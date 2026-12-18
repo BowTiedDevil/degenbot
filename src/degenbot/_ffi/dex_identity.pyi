@@ -2,8 +2,6 @@
 # Do not edit by hand — regenerate with `just gen-stubs`; generator gaps live only in tests/ffi/stubtest_allowlist.txt (ADR-066 D3).
 
 """
-Register the `dex_identity` free function + the `PyDexIdentity` class on
-the `degenbot._ffi.dex_identity` submodule.
 The `degenbot._ffi.dex_identity` Python submodule (declarative
 `#[pymodule]`), carrying the DEX-identity preset lookup. The parent module
 registers the submodule itself and its

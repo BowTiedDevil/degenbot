@@ -6,14 +6,14 @@
 //! telemetry span live here so the standalone-Rust path gets the same
 //! builds.
 //!
-//! Invariants preserved from the shell:
-//! - Incident 2026-08-20 #2: the caller (`PyBot`) releases the GIL across
-//!   the WHOLE build+register scope — each entry point here blocks on the
-//!   shared runtime and takes its `BotState` guard under the caller's
-//!   `py.detach`, never under a held GIL.
-//! - the registry-of-record pre-check answers an already-registered
-//!   address BEFORE the io fetch (the pre-check lives on the shell's flight
-//!   seam per ADR-006 D4; these methods are only reached for fresh builds).
+//! Invariants:
+//! - each build door takes a [`BuildDoorScope`] and runs the WHOLE
+//!   build+register scope (construction I/O, the shared-runtime `block_on`, and
+//!   the `BotState` guard) inside `scope.detached` — the Python shell implements
+//!   the scope with `py.detach`, standalone Rust with [`StandaloneBuildScope`],
+//!   so the GIL-release boundary lives in the door rather than caller prose.
+//! - the token build doors answer an already-registered address from the
+//!   registry of record BEFORE any construction I/O or metadata read.
 //! - The historical Python error surfaces stay at the shell: the methods
 //!   return typed errors carrying exactly the facts the shell's messages
 //!   interpolate (the method prefix stays at the shell, which owns the
@@ -38,27 +38,50 @@ use super::registration_ledger::{RefusalKind, RegistrationPhase};
 use degenbot_core::fee::fee_ratio;
 use degenbot_pools::{BuildFailure, RegisteredPoolFamily};
 
+/// The host-lock boundary for the build-and-register doors.
+///
+/// The Python shell implements this with `py.detach`, so the whole build
+/// (construction I/O, the runtime `block_on`, and the `BotState` guard) runs
+/// with the GIL released; the standalone Rust path uses
+/// [`StandaloneBuildScope`] (no host lock). A build door cannot be invoked
+/// without choosing a scope, so GIL-release correctness is no longer caller
+/// prose.
+pub trait BuildDoorScope {
+    /// Run `work` with the host lock released.
+    fn detached<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R;
+}
+
+/// The standalone-Rust scope: there is no host interpreter lock to release.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StandaloneBuildScope;
+
+impl StandaloneBuildScope {
+    /// A standalone scope value.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl BuildDoorScope for StandaloneBuildScope {
+    fn detached<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R {
+        work()
+    }
+}
+
 // The facade calc ops share the pool-handle cluster's typed failure
 // ([`SwapOpError`]) and its request/`SwapRead`→result logic, so the facade and
 // a `PyLiquidityPool` handle cannot diverge on which read outcomes are
 // refusals versus a computed zero. There is no separate facade error
 // vocabulary.
 
-/// The build-and-register return payload: `(pool_id, identity)` with the
-/// core-computed identity `(token0, token1, address, variant)` — the
-/// builder's return surface (checksummed hex strings).
-#[expect(dead_code)]
-pub type PoolBuildPayload = (u64, (String, String, String, String));
-
 /// The refusal a token build makes when its `decimals()` read answered nothing.
 ///
 /// A registered token's decimals is CONSUMED as a measurement — it is the
 /// scale factor a stable pool's invariant multiplies by and a swap's amounts
 /// are converted with — so the registry of record has no truthful stand-in for
-/// an unread value. "The usual 18" used to be registered here, which made a
-/// failed read indistinguishable from a real 18-decimal token for every later
-/// reader. The failure is I/O-derived (a re-read can answer), so it classifies
-/// as transient and is never memoized as a token fact.
+/// an unread value. The failure is I/O-derived (a re-read can answer), so it
+/// classifies as transient and is never memoized as a token fact.
 fn unresolved_decimals_refusal(address: Address) -> RefusalKind {
     RefusalKind::BuildRefused {
         family: None,
@@ -80,6 +103,16 @@ impl Bot {
             .ok_or_else(|| RefusalKind::missing_construction_io(family, RegistrationPhase::Build))
     }
 
+    /// The registry-of-record answer for an already-registered token: the
+    /// get-or-register pre-check that answers BEFORE any RPC, so a repeated
+    /// build of the same address issues no metadata reads.
+    fn registered_token_metadata(&self, address: Address) -> Option<(String, String, u8)> {
+        self.state_arc()
+            .read_at(LockSite::Orchestrator)
+            .token_entry(&address)
+            .map(|entry| (entry.name.clone(), entry.symbol.clone(), entry.decimals))
+    }
+
     /// Build + register a Curve `StableSwap` pool (the full detection
     /// choreography — coins + balances, `A`/`fee`/`admin_fee`, A-ramping,
     /// lending, crypto params, `lp_token`, metapool base + underlying coins,
@@ -88,28 +121,34 @@ impl Bot {
     ///
     /// # Errors
     /// [`RefusalKind::MissingConstructionIo`] / [`RefusalKind::BuildRefused`].
-    pub fn build_and_register_curve_pool(
+    pub fn build_and_register_curve_pool<S: BuildDoorScope + ?Sized>(
         &self,
+        scope: &S,
         address: Address,
         registry_addresses: &[Address],
         block: Option<u64>,
     ) -> Result<u64, RefusalKind> {
-        let io = self.construction_io_required(None)?;
-        let constructed = degenbot_core::runtime::get_runtime()
-            .block_on(self.construct_pool(
-                &route::ConstructionRoute::generic_only(),
-                PoolConstruction::Curve {
-                    address,
-                    registries: registry_addresses.to_vec(),
-                },
-                &io,
-                block,
-            ))
-            .into_result()
-            .map_err(|refusal| {
-                RefusalKind::from_construction_refusal(&refusal, Some(RegisteredPoolFamily::Curve))
-            })?;
-        Ok(constructed.pool_id)
+        scope.detached(|| {
+            let io = self.construction_io_required(None)?;
+            let constructed = degenbot_core::runtime::get_runtime()
+                .block_on(self.construct_pool(
+                    &route::ConstructionRoute::generic_only(),
+                    PoolConstruction::Curve {
+                        address,
+                        registries: registry_addresses.to_vec(),
+                    },
+                    &io,
+                    block,
+                ))
+                .into_result()
+                .map_err(|refusal| {
+                    RefusalKind::from_construction_refusal(
+                        &refusal,
+                        Some(RegisteredPoolFamily::Curve),
+                    )
+                })?;
+            Ok(constructed.pool_id)
+        })
     }
 
     /// Build + register an ERC-20 token: `builder::build_erc20_metadata`
@@ -125,29 +164,40 @@ impl Bot {
     ///
     /// # Errors
     /// [`RefusalKind::MissingConstructionIo`] / [`RefusalKind::BuildRefused`].
-    pub fn build_and_register_erc20_token(
+    pub fn build_and_register_erc20_token<S: BuildDoorScope + ?Sized>(
         &self,
+        scope: &S,
         chain_id: u64,
         address: Address,
         block: Option<u64>,
     ) -> Result<(String, String, u8), RefusalKind> {
-        let io = self.construction_io_required(None)?;
-        #[expect(clippy::cast_possible_wrap)] // ids are small; core signature is i64
-        let resolved = degenbot_core::runtime::get_runtime()
-            .block_on(builder::build_erc20_metadata(
-                &io,
-                chain_id as i64,
-                address,
-                block,
-            ))
-            .map_err(|err| RefusalKind::from_builder_error(&err, None, RegistrationPhase::Build))?;
-        let (name, symbol, decimals) = resolved
-            .registry_triple()
-            .ok_or_else(|| unresolved_decimals_refusal(address))?;
-        self.state_arc()
-            .write_at(LockSite::Orchestrator)
-            .register_token(address, name.clone(), symbol.clone(), decimals, chain_id);
-        Ok((name, symbol, decimals))
+        scope.detached(|| {
+            // Get-or-register BEFORE I/O: an already-registered token answers its
+            // existing registry row without requiring construction I/O or issuing
+            // any metadata read.
+            if let Some(existing) = self.registered_token_metadata(address) {
+                return Ok(existing);
+            }
+            let io = self.construction_io_required(None)?;
+            #[expect(clippy::cast_possible_wrap)] // ids are small; core signature is i64
+            let resolved = degenbot_core::runtime::get_runtime()
+                .block_on(builder::build_erc20_metadata(
+                    &io,
+                    chain_id as i64,
+                    address,
+                    block,
+                ))
+                .map_err(|err| {
+                    RefusalKind::from_builder_error(&err, None, RegistrationPhase::Build)
+                })?;
+            let (name, symbol, decimals) = resolved
+                .registry_triple()
+                .ok_or_else(|| unresolved_decimals_refusal(address))?;
+            self.state_arc()
+                .write_at(LockSite::Orchestrator)
+                .register_token(address, name.clone(), symbol.clone(), decimals, chain_id);
+            Ok((name, symbol, decimals))
+        })
     }
 
     /// Build + register MANY ERC-20 tokens: the batch call shape over the
@@ -162,55 +212,95 @@ impl Bot {
     ///
     /// Per token: [`RefusalKind::MissingConstructionIo`] (reported on every
     /// entry when no I/O is attached) or [`RefusalKind::BuildRefused`].
-    pub fn build_and_register_erc20_tokens(
+    pub fn build_and_register_erc20_tokens<S: BuildDoorScope + ?Sized>(
         &self,
+        scope: &S,
         chain_id: u64,
         addresses: &[Address],
         block: Option<u64>,
     ) -> Vec<Result<(String, String, u8), RefusalKind>> {
-        let io = match self.construction_io_required(None) {
-            Ok(io) => io,
-            Err(kind) => {
-                return addresses.iter().map(|_| Err(kind.clone())).collect();
+        scope.detached(|| {
+            // Get-or-register BEFORE I/O: already-registered addresses answer their
+            // existing row, and only the missing unique addresses reach the builder.
+            let existing: Vec<Option<(String, String, u8)>> = addresses
+                .iter()
+                .map(|&address| self.registered_token_metadata(address))
+                .collect();
+            let mut missing: Vec<Address> = Vec::new();
+            for (&address, row) in addresses.iter().zip(&existing) {
+                if row.is_none() && !missing.contains(&address) {
+                    missing.push(address);
+                }
             }
-        };
-
-        #[expect(clippy::cast_possible_wrap)] // ids are small; core signature is i64
-        let results = degenbot_core::runtime::get_runtime().block_on(
-            builder::build_erc20_metadata_batch(&io, chain_id as i64, addresses, block),
-        );
-
-        addresses
-            .iter()
-            .zip(results)
-            .map(|(&address, result)| {
-                result
-                    .map_err(|err| {
-                        RefusalKind::from_builder_error(&err, None, RegistrationPhase::Build)
+            if !missing.is_empty() {
+                let io = match self.construction_io_required(None) {
+                    Ok(io) => io,
+                    Err(kind) => {
+                        return addresses
+                            .iter()
+                            .zip(existing)
+                            .map(|(_, row)| row.map_or_else(|| Err(kind.clone()), Ok))
+                            .collect();
+                    }
+                };
+                #[expect(clippy::cast_possible_wrap)] // ids are small; core signature is i64
+                let results = degenbot_core::runtime::get_runtime().block_on(
+                    builder::build_erc20_metadata_batch(&io, chain_id as i64, &missing, block),
+                );
+                let mut built: std::collections::HashMap<
+                    Address,
+                    Result<(String, String, u8), RefusalKind>,
+                > = std::collections::HashMap::new();
+                for (&address, result) in missing.iter().zip(results) {
+                    let outcome = result
+                        .map_err(|err| {
+                            RefusalKind::from_builder_error(&err, None, RegistrationPhase::Build)
+                        })
+                        .and_then(|resolved| {
+                            let (name, symbol, decimals) = resolved
+                                .registry_triple()
+                                .ok_or_else(|| unresolved_decimals_refusal(address))?;
+                            self.state_arc()
+                                .write_at(LockSite::Orchestrator)
+                                .register_token(
+                                    address,
+                                    name.clone(),
+                                    symbol.clone(),
+                                    decimals,
+                                    chain_id,
+                                );
+                            Ok((name, symbol, decimals))
+                        });
+                    built.insert(address, outcome);
+                }
+                return addresses
+                    .iter()
+                    .zip(existing)
+                    .map(|(&address, row)| match row {
+                        Some(existing) => Ok(existing),
+                        None => match built.get(&address).cloned() {
+                            Some(outcome) => outcome,
+                            None => Err(RefusalKind::BuildRefused {
+                                family: None,
+                                phase: RegistrationPhase::Build,
+                                failure: BuildFailure::Transient(format!(
+                                    "token {address}: batch build returned no outcome for a requested address"
+                                )),
+                            }),
+                        },
                     })
-                    .and_then(|resolved| {
-                        let (name, symbol, decimals) = resolved
-                            .registry_triple()
-                            .ok_or_else(|| unresolved_decimals_refusal(address))?;
-                        self.state_arc()
-                            .write_at(LockSite::Orchestrator)
-                            .register_token(
-                                address,
-                                name.clone(),
-                                symbol.clone(),
-                                decimals,
-                                chain_id,
-                            );
-                        Ok((name, symbol, decimals))
+                    .collect();
+            }
+            existing
+                .into_iter()
+                .map(|row| {
+                    row.ok_or_else(|| {
+                        RefusalKind::missing_construction_io(None, RegistrationPhase::Build)
                     })
-            })
-            .collect()
+                })
+                .collect()
+        })
     }
-
-    // (The `build_and_register_v4` verb retired with the V4 fold: the
-    // construction door's `route::construct_v4` arm composes the same
-    // builder + write door from the request's resolved identity, and the
-    // caller-supplied-identity echo it guarded no longer exists.)
 
     /// The attached `ConstructionIo` or the typed no-io refusal — for the
     /// families whose build entry takes the io as a parameter (the V3 route),
@@ -357,7 +447,6 @@ mod tests {
     };
     use degenbot_substrate::PoolRegistration;
 
-    /// A non-JSON factory (CREATE2 verify skipped).
     /// The shipped Uniswap V2 mainnet factory the fixture registrations name, so
     /// the CREATE2 identity they declare is one the deployment table recomputes.
     fn shipped_v2_factory() -> Address {
@@ -382,8 +471,8 @@ mod tests {
         }
     }
 
-    /// Register a fixture V2 pool (the facade registration; the CREATE2
-    /// verify is skipped for the non-JSON factory).
+    /// Register a fixture V2 pool (the facade registration; the CREATE2 verify
+    /// runs against the shipped deployment row).
     fn register_v2_fixture(bot: &Bot) -> (u64, Address) {
         let token0 = Address::from([0x01u8; 20]);
         let token1 = Address::from([0x02u8; 20]);
@@ -481,7 +570,7 @@ mod tests {
         ));
         let token = Address::from([0x11u8; 20]);
 
-        let outcome = bot.build_and_register_erc20_token(1, token, None);
+        let outcome = bot.build_and_register_erc20_token(&StandaloneBuildScope, 1, token, None);
         assert!(
             outcome.is_err(),
             "a token whose decimals() read fails must be REFUSED, never registered with a fabricated 18: {outcome:?}"
@@ -504,14 +593,72 @@ mod tests {
         let bot = Bot::new(1);
         let addr = Address::from([0x11u8; 20]);
         assert!(matches!(
-            bot.build_and_register_curve_pool(addr, &[], None),
+            bot.build_and_register_curve_pool(&StandaloneBuildScope, addr, &[], None),
             Err(RefusalKind::MissingConstructionIo { .. })
         ));
         assert!(matches!(
-            bot.build_and_register_erc20_token(1, addr, None),
+            bot.build_and_register_erc20_token(&StandaloneBuildScope, 1, addr, None),
             Err(RefusalKind::MissingConstructionIo { .. })
         ));
         assert_eq!(bot.pool_count(), 0, "nothing registered on refusal");
+    }
+
+    /// A token already in the registry answers from its row BEFORE any
+    /// construction I/O: both the single and batch build doors return the
+    /// existing metadata with no `ConstructionIo` attached and no RPC issued.
+    #[test]
+    fn registered_token_answers_before_construction_io() {
+        let bot = Bot::new(1);
+        let token = Address::from([0x22u8; 20]);
+        bot.state_arc()
+            .write_at(LockSite::Orchestrator)
+            .register_token(token, "Token".to_string(), "TKN".to_string(), 6, 1);
+        let want = Ok(("Token".to_string(), "TKN".to_string(), 6u8));
+        assert_eq!(
+            bot.build_and_register_erc20_token(&StandaloneBuildScope, 1, token, None),
+            want
+        );
+        assert_eq!(
+            bot.build_and_register_erc20_tokens(&StandaloneBuildScope, 1, &[token, token], None),
+            vec![want.clone(), want],
+            "the batch door answers every already-registered entry before I/O too"
+        );
+    }
+
+    /// In a mixed batch, a registered token answers from its row and a token
+    /// whose metadata reads answer nothing is refused at its own entry — the
+    /// batch door never fills a missing build outcome or fabricates decimals.
+    #[test]
+    fn batch_build_keeps_registered_rows_and_refuses_unanswered_metadata() {
+        let bot = Bot::new(1);
+        bot.set_construction_io(crate::bot_core::construction_io::ConstructionIo::new(
+            std::sync::Arc::new(crate::bot_core::construction_io::NoDb),
+            std::sync::Arc::new(SilentMetadataRpc),
+        ));
+        let known = Address::from([0x22u8; 20]);
+        let unknown = Address::from([0x33u8; 20]);
+        bot.state_arc()
+            .write_at(LockSite::Orchestrator)
+            .register_token(known, "Token".to_string(), "TKN".to_string(), 6, 1);
+
+        let results =
+            bot.build_and_register_erc20_tokens(&StandaloneBuildScope, 1, &[known, unknown], None);
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0],
+            Ok(("Token".to_string(), "TKN".to_string(), 6u8))
+        );
+        assert!(
+            results[1].is_err(),
+            "an unanswered token build is refused, not fabricated: {:?}",
+            results[1]
+        );
+        assert!(
+            !bot.state_arc()
+                .read_at(LockSite::Orchestrator)
+                .has_token(&unknown),
+            "the refused token never reaches the registry of record"
+        );
     }
 
     /// `calculate_tokens_out` through the facade matches the on-chain
@@ -759,6 +906,128 @@ mod tests {
             None,
             "an address that is not a registered reserve pair is the refusal, not a silent no-op"
         );
+    }
+
+    /// The build doors route the whole build+register scope through the
+    /// caller-supplied host-lock scope: one detach per call, and construction
+    /// I/O runs while detached.
+    #[test]
+    fn build_doors_run_the_whole_scope_inside_the_supplied_detach() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct RecordingScope {
+            calls: AtomicUsize,
+            active: Arc<AtomicBool>,
+        }
+
+        impl BuildDoorScope for RecordingScope {
+            fn detached<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.active.store(true, Ordering::SeqCst);
+                let outcome = work();
+                self.active.store(false, Ordering::SeqCst);
+                outcome
+            }
+        }
+
+        struct DetachWatchingRpc {
+            active: Arc<AtomicBool>,
+            saw_detached_read: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl crate::bot_core::construction_io::RpcConstruction for DetachWatchingRpc {
+            async fn get_block_number(&self) -> Result<u64, degenbot_core::errors::ProviderError> {
+                Ok(1)
+            }
+
+            async fn get_block(
+                &self,
+                _block_number: u64,
+            ) -> Result<
+                Option<degenbot_rpc::provider::EthBlock>,
+                degenbot_core::errors::ProviderError,
+            > {
+                Ok(None)
+            }
+
+            async fn get_block_timestamp(
+                &self,
+                _block_number: u64,
+            ) -> Result<Option<u64>, degenbot_core::errors::ProviderError> {
+                Ok(None)
+            }
+
+            async fn get_code(
+                &self,
+                _address: Address,
+                _block_number: Option<u64>,
+            ) -> Result<Bytes, degenbot_core::errors::ProviderError> {
+                Ok(Bytes::from_static(&[0x60, 0x80]))
+            }
+
+            async fn get_balance(
+                &self,
+                _address: Address,
+                _block_number: Option<u64>,
+            ) -> Result<U256, degenbot_core::errors::ProviderError> {
+                Err(unanswered_read())
+            }
+
+            async fn call(
+                &self,
+                _to: Address,
+                _data: Bytes,
+                _block_number: Option<u64>,
+            ) -> Result<Bytes, degenbot_core::errors::ProviderError> {
+                self.saw_detached_read
+                    .store(self.active.load(Ordering::SeqCst), Ordering::SeqCst);
+                Err(unanswered_read())
+            }
+        }
+
+        let scope = RecordingScope::default();
+        let saw_detached = Arc::new(AtomicBool::new(false));
+        let bot = Bot::new(1);
+        bot.set_construction_io(crate::bot_core::construction_io::ConstructionIo::new(
+            Arc::new(crate::bot_core::construction_io::NoDb),
+            Arc::new(DetachWatchingRpc {
+                active: Arc::clone(&scope.active),
+                saw_detached_read: Arc::clone(&saw_detached),
+            }),
+        ));
+        let token = Address::from([0x44u8; 20]);
+        let _ = bot.build_and_register_erc20_token(&scope, 1, token, None);
+        assert_eq!(scope.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            saw_detached.load(Ordering::SeqCst),
+            "the construction read ran inside the door's detach scope"
+        );
+
+        let curve_scope = RecordingScope::default();
+        let curve_bot = Bot::new(1);
+        assert!(matches!(
+            curve_bot.build_and_register_curve_pool(
+                &curve_scope,
+                Address::from([0x55u8; 20]),
+                &[],
+                None,
+            ),
+            Err(RefusalKind::MissingConstructionIo { .. })
+        ));
+        assert_eq!(curve_scope.calls.load(Ordering::SeqCst), 1);
+
+        let batch_scope = RecordingScope::default();
+        let batch_bot = Bot::new(1);
+        let known = Address::from([0x66u8; 20]);
+        batch_bot
+            .state_arc()
+            .write_at(LockSite::Orchestrator)
+            .register_token(known, "Token".to_string(), "TKN".to_string(), 6, 1);
+        let results = batch_bot.build_and_register_erc20_tokens(&batch_scope, 1, &[known], None);
+        assert_eq!(results.len(), 1);
+        assert_eq!(batch_scope.calls.load(Ordering::SeqCst), 1);
     }
 
     /// `update_v3_pool` journals the scalar priors under the core write

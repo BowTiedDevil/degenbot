@@ -192,13 +192,6 @@ impl AerodromeV2PoolState {
     }
 }
 
-impl AerodromeV2PoolState {
-    // Apply `Sync` is on `ReservePairPoolState` —
-    // byte-identical to the V2 impl modulo the struct name). Aerodrome
-    // shares the `V2BlockDelta` full-state delta with V2 (Solidly mirrors
-    // v2-core's `Sync(uint112, uint112)`).
-}
-
 impl ReservePairPoolState for AerodromeV2PoolState {
     fn apply_sync(&mut self, reserve0: U112, reserve1: U112, block_number: u64) {
         self.journal.push_delta(V2BlockDelta {
@@ -241,11 +234,16 @@ impl ReorgPoolState for AerodromeV2PoolState {
     fn newest_block(&self) -> Option<u64> {
         self.journal.newest_block()
     }
+
+    fn has_genesis_anchor(&self) -> bool {
+        true
+    }
+
+    fn earliest_block(&self) -> Option<u64> {
+        self.journal.earliest_block()
+    }
 }
 
-// ===========================================================================
-// Tests for the relocated apply method (ADR-014 D1 — reserve-pair half of Q1).
-// ===========================================================================
 #[cfg(test)]
 mod apply_inherent_tests {
     #![expect(unused_imports)]
@@ -264,8 +262,6 @@ mod apply_inherent_tests {
 
     #[test]
     fn apply_sync_updates_reserves_advances_block_and_journals_priors() {
-        // Aerodrome twin of the V2 test — Aerodrome shares V2BlockDelta +
-        // the same reserve shape (Solidly mirrors v2-core's Sync(uint112)).
         let mut state = state_with_reserves(100, 200);
         let before_len = state.journal.len();
 

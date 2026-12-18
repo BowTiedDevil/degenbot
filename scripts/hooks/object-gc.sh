@@ -47,11 +47,23 @@ fi
 
 # count-objects -v reports "count: N", "size: N" (KiB), "garbage: N".
 read_stats() {
-  local stats
-  stats="$(git count-objects -v)"
-  stat_count="$(awk -F': ' '$1=="count"{print $2}' <<<"$stats")"
-  stat_kib="$(awk -F': ' '$1=="size"{print $2}' <<<"$stats")"
-  stat_garbage="$(awk -F': ' '$1=="garbage"{print $2}' <<<"$stats")"
+  local stats field value
+  if ! stats="$(git count-objects -v)"; then
+    echo "object-gc: 'git count-objects -v' failed; cannot decide healthy or prune." >&2
+    exit 1
+  fi
+  for field in count size garbage; do
+    value="$(awk -F': ' -v key="$field" '$1==key{print $2}' <<<"$stats")"
+    if ! [[ "$value" =~ ^[0-9]+$ ]]; then
+      echo "object-gc: 'git count-objects -v' reported no numeric '$field' field (got '${value:-<missing>}'); cannot decide healthy or prune." >&2
+      exit 1
+    fi
+    case "$field" in
+      count) stat_count="$value" ;;
+      size) stat_kib="$value" ;;
+      garbage) stat_garbage="$value" ;;
+    esac
+  done
 }
 stat_count=0
 stat_kib=0

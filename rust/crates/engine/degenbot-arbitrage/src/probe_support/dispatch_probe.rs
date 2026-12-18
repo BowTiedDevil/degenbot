@@ -53,6 +53,36 @@ pub const BLOCK: u64 = 100;
 /// write, so a head that serves it settles READY and carries nothing.
 pub const EMPTY_BAL: &[u8] = &[0xc0];
 
+/// A malformed RLP BAL list: `0xff` declares a list 8 bytes longer than the one
+/// byte that follows, so the fetch decodes as unreadable and takes the terminal
+/// cold path.
+pub const UNREADABLE_BAL: &[u8] = &[0xff, 0x00];
+
+/// The session-scoped handles one fan-out mutates. Fresh per run, so one
+/// fan-out's suppression, divergence, FoT and bot-state feedback can never reach
+/// another's.
+pub struct SessionFilters {
+    pub suppression: Arc<Mutex<degenbot_submission::PathSuppression>>,
+    pub divergence: Arc<Mutex<crate::PoolDivergence>>,
+    pub fot: Arc<Mutex<crate::FeeOnTransferRegistry>>,
+    pub bot_state: Arc<degenbot_substrate::state_lock::StateLock<degenbot_substrate::BotState>>,
+}
+
+impl SessionFilters {
+    /// Fresh handles, so no feedback crosses between fan-out runs.
+    #[must_use]
+    pub fn fresh() -> Self {
+        Self {
+            suppression: Arc::new(Mutex::new(degenbot_submission::PathSuppression::new())),
+            divergence: Arc::new(Mutex::new(crate::PoolDivergence::new())),
+            fot: Arc::new(Mutex::new(crate::FeeOnTransferRegistry::new())),
+            bot_state: Arc::new(degenbot_substrate::state_lock::StateLock::new(
+                degenbot_substrate::BotState::new(),
+            )),
+        }
+    }
+}
+
 /// The raw RLP BAL method the scripted node serves.
 const RAW_BAL_METHOD: &str = "debug_getRawBlockAccessList";
 
@@ -89,8 +119,9 @@ impl StorageLatency {
         bal_fetch: 0,
     };
 
-    /// The default NONZERO point: a 400 us storage round trip carrying a 20 us
-    /// per-member transfer cost, a 400 us serial read, and a 400 us list fetch.
+    /// A named NONZERO pricing preset: a 400 us storage round trip carrying a
+    /// 20 us per-member transfer cost, a 400 us serial read, and a 400 us list
+    /// fetch. `Default` is `ZERO`; callers select this preset explicitly.
     pub const STORAGE_400US: Self = Self {
         batch_round: 400,
         batch_member: 20,
@@ -123,7 +154,10 @@ pub struct WireCensus {
     pub bal_fetches: u64,
     /// Requests of any other method (account basics, code, ...).
     pub other_requests: u64,
-    /// Every dispatched request, a batch counted as one packet.
+    /// Sum of `storage_batches + storage_singles + bal_fetches + header_reads
+    /// + other_requests`. A non-storage batch contributes its member count to
+    /// `other_requests` (so `packets` counts it as N, not one); a BAL member
+    /// inside a batch is counted in both `bal_fetches` and `other_requests`.
     pub packets: u64,
 }
 
@@ -202,6 +236,9 @@ pub struct DeltaRecorder {
     /// dispatch order — so a lane's traffic can be compared byte for byte
     /// against another construction's.
     wire: Arc<Mutex<Vec<String>>>,
+    /// Every scripted storage read's typed `(address, slot)` identity, logged
+    /// at the dispatch door so the census never re-parses a wire body.
+    storage_identities: Arc<Mutex<Vec<(Address, U256)>>>,
 }
 
 impl Default for DeltaRecorder {
@@ -222,6 +259,7 @@ impl Default for DeltaRecorder {
             storage: Arc::default(),
             latency: StorageLatency::ZERO,
             wire: Arc::default(),
+            storage_identities: Arc::default(),
         }
     }
 }
@@ -341,28 +379,14 @@ impl DeltaRecorder {
         self.wire.lock().expect("recorder mutex").clear();
     }
 
-    /// The storage identities the recorded wire named, in dispatch order:
+    /// The storage identities the dispatch door parsed, in dispatch order:
     /// every batch member and every serial read, as `(address, slot)`.
     #[must_use]
     pub fn storage_identities(&self) -> Vec<(Address, U256)> {
-        self.wire()
-            .iter()
-            .filter_map(|request| {
-                let params = request.strip_prefix("eth_getStorageAt ")?;
-                let params: serde_json::Value = serde_json::from_str(params).ok()?;
-                let address: Address = params.get(0)?.as_str()?.parse().ok()?;
-                // One strict read in the OLD `U256::from_str` domain
-                // (degenbot_core::hex_utils::parse_prefixed_quantity): a 0x/0o/0b
-                // prefix selects its radix and an unprefixed body is DECIMAL, so
-                // "10" stays slot 10. A digit-free body refuses, which ruint
-                // answered as zero.
-                let slot = degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(
-                    params.get(1)?.as_str()?,
-                )
-                .ok()?;
-                Some((address, slot))
-            })
-            .collect()
+        self.storage_identities
+            .lock()
+            .expect("recorder mutex")
+            .clone()
     }
 
     /// The census every counter above adds up to.
@@ -441,9 +465,8 @@ fn storage_key(req: &SerializedRequest) -> Option<(Address, U256)> {
     let params = req.params()?;
     let value: serde_json::Value = serde_json::from_str(params.get()).ok()?;
     let address: Address = value.get(0)?.as_str()?.parse().ok()?;
-    // Same strict read as `storage_identities` (see there): the old
-    // `U256::from_str` domain (0x/0o/0b prefix dispatch, else decimal, no trim),
-    // refusing a digit-free body — which ruint answered as slot zero.
+    // Strict slot read: 0x/0o/0b prefix dispatch, decimal default, no trim;
+    // a digit-free body refuses rather than yielding slot zero.
     let slot =
         degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(value.get(1)?.as_str()?).ok()?;
     Some((address, slot))
@@ -456,7 +479,7 @@ fn block_number(req: &SerializedRequest) -> Option<u64> {
     let number = value.get(0)?;
     number
         .as_str()
-        .and_then(|text| u64::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16).ok())
+        .and_then(|text| degenbot_core::hex_utils::parse_prefixed_quantity::<u64>(text).ok())
         .or_else(|| number.as_u64())
 }
 
@@ -560,7 +583,7 @@ impl tower::Service<RequestPacket> for RecordingTransport {
                     if r.method() == "eth_getStorageAt" {
                         recorder.storage_singles.fetch_add(1, Ordering::Relaxed);
                     }
-                    ResponsePacket::Single(respond(&recorder, &r))
+                    ResponsePacket::Single(respond(&recorder, &r)?)
                 }
                 RequestPacket::Batch(rs) => {
                     if rs.iter().all(|r| r.method() == "eth_getStorageAt") {
@@ -575,7 +598,11 @@ impl tower::Service<RequestPacket> for RecordingTransport {
                             Ordering::Relaxed,
                         );
                     }
-                    ResponsePacket::Batch(rs.iter().map(|r| respond(&recorder, r)).collect())
+                    let answers = rs
+                        .iter()
+                        .map(|r| respond(&recorder, r))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    ResponsePacket::Batch(answers)
                 }
             })
         })
@@ -587,20 +614,33 @@ impl tower::Service<RequestPacket> for RecordingTransport {
 /// endpoint's own `eth_chainId`, which names the chain a resolved anchor
 /// belongs to. Every answer is recorded on the wire first, so the tests'
 /// request-shape assertions see exactly what the transport was asked.
-fn respond(recorder: &DeltaRecorder, req: &SerializedRequest) -> Response {
+fn respond(recorder: &DeltaRecorder, req: &SerializedRequest) -> Result<Response, TransportError> {
     record_wire(recorder, req);
     let payload = match req.method() {
         "eth_getBalance" | "eth_getTransactionCount" => success("0x0"),
         "eth_getCode" => success("0x"),
         "eth_chainId" => success("0x1"),
         "eth_getStorageAt" => {
-            let (address, slot) = storage_key(req).expect("the storage read names its key");
+            let (address, slot) = storage_key(req).ok_or_else(|| {
+                TransportError::local_usage_str(
+                    "eth_getStorageAt requires a parseable address and slot",
+                )
+            })?;
+            recorder
+                .storage_identities
+                .lock()
+                .expect("recorder mutex")
+                .push((address, slot));
             let word = recorder.storage_word(address, slot);
             success(&format!("0x{word:064x}"))
         }
         "eth_getBlockByNumber" => {
             recorder.head_reads.fetch_add(1, Ordering::Relaxed);
-            let number = block_number(req).expect("the lineage read names its block");
+            let number = block_number(req).ok_or_else(|| {
+                TransportError::local_usage_str(
+                    "eth_getBlockByNumber requires a parseable block tag",
+                )
+            })?;
             let (hash, parent) = recorder.head(number);
             let raw: Box<RawValue> = to_raw_value(&serde_json::json!({
                 "number": format!("0x{number:x}"),
@@ -620,14 +660,14 @@ fn respond(recorder: &DeltaRecorder, req: &SerializedRequest) -> Response {
             // method absence here; an unsupported endpoint answers
             // that way for BOTH methods.
             if mode == BalMode::Unsupported || req.method() == JSON_BAL_METHOD {
-                return Response {
+                return Ok(Response {
                     id: req.id().clone(),
                     payload: ResponsePayload::Failure(ErrorPayload {
                         code: -32_601,
                         message: format!("method not found: {}", req.method()).into(),
                         data: None,
                     }),
-                };
+                });
             }
             let payload = recorder.bal_payload.lock().expect("recorder mutex").clone();
             let raw: Box<RawValue> = to_raw_value(&serde_json::Value::String(
@@ -637,21 +677,15 @@ fn respond(recorder: &DeltaRecorder, req: &SerializedRequest) -> Response {
             ResponsePayload::Success(raw)
         }
         other => {
-            recorder.other_requests.fetch_add(1, Ordering::Relaxed);
-            return Response {
-                id: req.id().clone(),
-                payload: ResponsePayload::Failure(ErrorPayload {
-                    code: -32_601,
-                    message: format!("method not found: {other}").into(),
-                    data: None,
-                }),
-            };
+            return Err(TransportError::local_usage_str(&format!(
+                "unscripted RPC method issued to the dispatch-lane scripted chain: {other}"
+            )));
         }
     };
-    Response {
+    Ok(Response {
         id: req.id().clone(),
         payload,
-    }
+    })
 }
 
 /// Deliver, prepare and apply ONE head exactly as the canonical-head pipeline
@@ -663,8 +697,12 @@ pub async fn settle_head(driver: &Arc<BalHeadDriver>, head: ChainAnchor) -> Head
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "the scripted-wire fixture asserts its own requests serialize"
+)]
 mod tests {
-    use super::{storage_key, DeltaRecorder};
+    use super::{block_number, respond, storage_key, DeltaRecorder};
     use alloy::primitives::{Address, U256};
     use alloy::rpc::json_rpc::{Id, Request, SerializedRequest};
     use serde_json::json;
@@ -738,22 +776,76 @@ mod tests {
         }
     }
 
-    /// The same refusal at the recorder's census door, which reads the recorded
-    /// wire bodies back. A digit-free slot must not enter `storage_identities`.
+    /// The same refusal at the dispatch door: a digit-free slot refuses the
+    /// packet and never joins `storage_identities` as a fabricated slot zero.
     #[test]
-    fn the_storage_identities_door_drops_digit_free_slots_in_every_spelling() {
+    fn the_storage_identities_door_refuses_digit_free_slots_in_every_spelling() {
         let recorder = DeltaRecorder::default();
-        let mut wire = recorder.wire.lock().expect("recorder mutex");
         for slot in ["", "  ", "0x", "0X", "_", "0x_"] {
-            wire.push(format!("eth_getStorageAt {}", json!([IDENTITY, slot])));
+            let error = respond(&recorder, &request(slot))
+                .expect_err("a digit-free slot refuses the packet");
+            assert!(
+                error.to_string().contains("eth_getStorageAt"),
+                "{slot:?}: {error}"
+            );
         }
-        wire.push(format!("eth_getStorageAt {}", json!([IDENTITY, "0x7"])));
-        drop(wire);
+        assert!(
+            recorder.storage_identities().is_empty(),
+            "no refused slot joins the recorded identities"
+        );
 
+        respond(&recorder, &request("0x7")).expect("a readable slot answers");
         assert_eq!(
             recorder.storage_identities(),
             vec![(identity(), U256::from(7u8))],
-            "only the readable slot joins the recorded identities"
+            "the readable slot is logged as a typed identity"
         );
+    }
+
+    /// An unscripted method is a transport refusal that fails the run, never a
+    /// benign counter plus a -32601 response.
+    #[test]
+    fn an_unscripted_method_refuses_the_packet_instead_of_counting_it() {
+        let recorder = DeltaRecorder::default();
+        let request = SerializedRequest::try_from(Request::new(
+            "eth_unmodelled",
+            Id::Number(1),
+            serde_json::json!([]),
+        ))
+        .expect("a request serializes");
+        let error = respond(&recorder, &request).expect_err("an unscripted method refuses the run");
+        assert!(error.to_string().contains("eth_unmodelled"), "{error}");
+        assert_eq!(
+            recorder.census().other_requests,
+            0,
+            "the method is refused, not counted as a benign request"
+        );
+    }
+
+    /// The block-tag door reads the same prefixed-quantity domain as the slot
+    /// door: unprefixed bodies are decimal, not forced hex.
+    #[test]
+    fn the_block_number_door_uses_the_prefixed_quantity_domain() {
+        let tag = |text: &str| {
+            block_number(
+                &SerializedRequest::try_from(Request::new(
+                    "eth_getBlockByNumber",
+                    Id::Number(1),
+                    (text, false),
+                ))
+                .expect("a request serializes"),
+            )
+        };
+        for (text, expected) in [
+            ("100", 100u64),
+            ("0x64", 100),
+            ("0o144", 100),
+            ("0b1100100", 100),
+        ] {
+            assert_eq!(tag(text), Some(expected), "{text:?}");
+        }
+        for text in ["", "0x", " 10", "_"] {
+            assert_eq!(tag(text), None, "{text:?} must refuse");
+        }
     }
 }

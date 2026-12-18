@@ -1167,8 +1167,8 @@ fn the_builtin_binding_injects_code_only_when_declared() {
     let settlement = deployed
         .settlement()
         .expect("the built-in deployment declares its settlement identities");
-    assert_eq!(settlement.weth_address, WETH);
-    assert_eq!(settlement.pool_manager_address, Some(POOL_MANAGER));
+    assert_eq!(settlement.weth_address(), WETH);
+    assert_eq!(settlement.pool_manager_address(), Some(POOL_MANAGER));
 
     let injected = binding
         .injected(test_deployment_id(), EXECUTOR, Bytes::from_static(&[0xfe]))
@@ -1235,7 +1235,8 @@ fn capital_overrides_name_the_executor_in_both_deployment_arms() {
             .settlement()
             .expect("both arms declare the settlement identities");
         assert_eq!(
-            settlement.slots, executor_slots,
+            settlement.slots(),
+            executor_slots,
             "{arm}: the warmup slots key on the executor, not the owner"
         );
         let capital = deployment
@@ -1318,7 +1319,7 @@ fn self_funded_probe_overrides_install_the_plan_requirement() {
         .with_capital_layouts(lab_layouts());
     for (arm, deployment) in [("declared", declared), ("deployed", deployed)] {
         assert_eq!(
-            deployment.settlement().map(|settlement| settlement.slots),
+            deployment.settlement().map(|settlement| settlement.slots()),
             Some(executor_slots),
             "{arm}: the warmup slots key on the executor, not the owner"
         );
@@ -1458,10 +1459,11 @@ fn the_default_production_deployment_enables_no_probe_capital() {
         let settlement = deployment
             .settlement()
             .expect("the built-in deployment declares its settlement identities");
-        assert_eq!(settlement.weth_address, WETH);
-        assert_eq!(settlement.pool_manager_address, Some(POOL_MANAGER));
+        assert_eq!(settlement.weth_address(), WETH);
+        assert_eq!(settlement.pool_manager_address(), Some(POOL_MANAGER));
         assert_eq!(
-            settlement.slots, default_slots,
+            settlement.slots(),
+            default_slots,
             "{arm}: the warmup keys on the executor, not the owner, and enables no probe"
         );
     }

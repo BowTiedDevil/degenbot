@@ -10,8 +10,8 @@ use degenbot_core::errors::AbiDecodeError;
 /// Returns `AbiDecodeError` if encoding fails.
 pub fn encode_single_rust(abi_type: &str, value: &AbiValue) -> Result<Vec<u8>, AbiDecodeError> {
     // Fixed-point types are not representable in `AbiValue` and have no alloy
-    // DynSolType mapping — reject up front so the binding layer can fall back
-    // to eth_abi (mirroring decode_single_rust's guard).
+    // DynSolType mapping, so encoding refuses them up front with
+    // `FixedPointNotImplemented`.
     if abi_type.contains("fixed") || abi_type.contains("ufixed") {
         return Err(AbiDecodeError::FixedPointNotImplemented);
     }
@@ -34,13 +34,13 @@ pub fn encode_rust(types: &[&str], values: &[AbiValue]) -> Result<Vec<u8>, AbiDe
         )));
     }
 
-    if types.is_empty() {
+    if crate::empty_types::guard_empty_types(false, types.len())? {
         return Ok(Vec::new());
     }
 
     // Fixed-point types are not representable in `AbiValue` and have no alloy
-    // DynSolType mapping — reject up front so the binding layer can fall back
-    // to eth_abi (mirroring decode_rust's guard).
+    // DynSolType mapping, so encoding refuses them up front with
+    // `FixedPointNotImplemented`.
     for ty in types {
         if ty.contains("fixed") || ty.contains("ufixed") {
             return Err(AbiDecodeError::FixedPointNotImplemented);
@@ -88,7 +88,7 @@ pub fn encode_for_types(types: &[AbiType], values: &[AbiValue]) -> Result<Vec<u8
         )));
     }
 
-    if types.is_empty() {
+    if crate::empty_types::guard_empty_types(false, types.len())? {
         return Ok(Vec::new());
     }
 
@@ -138,7 +138,7 @@ pub fn encode_packed_rust(types: &[&str], values: &[AbiValue]) -> Result<Vec<u8>
         )));
     }
 
-    if types.is_empty() {
+    if crate::empty_types::guard_empty_types(false, types.len())? {
         return Ok(Vec::new());
     }
 
@@ -231,7 +231,7 @@ mod tests {
     #[test]
     fn test_encode_rejects_fixed_point_single() {
         // Fixed-point types are not representable in AbiValue / alloy DynSolType;
-        // the guard lets the binding layer fall back to eth_abi (mirror decode).
+        // the guard refuses them up front.
         let value = AbiValue::Uint(U256::from(1u64), BitWidth::BITS_256);
         let err = encode_single_rust("fixed168x10", &value).unwrap_err();
         assert!(matches!(err, AbiDecodeError::FixedPointNotImplemented));

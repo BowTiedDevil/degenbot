@@ -33,18 +33,16 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alloy::hex::FromHex;
-use alloy::primitives::{Address, Bytes, B256, U256};
 use serde_json::Value as Json;
 
-use degenbot_core::{op_info, time::unix_ms};
+use degenbot_core::op_info;
 use degenbot_eventhub::{detached_pending_ring, PendingTx, PendingTxPublisher, PendingTxView};
 
 use crate::feed_pump::{
-    hex_u128, hex_u64, raw_wire_bytes, run_loop, Count, FeedSession, FrameVerdict, PumpConfig,
-    PumpCounters, PumpShared, WsStream,
+    run_loop, Count, FeedSession, FrameVerdict, PumpConfig, PumpCounters, PumpShared, WsStream,
 };
 use crate::feed_shell::{spawn_feed_loop, DeferredFeedShell};
+use crate::pending_tx_wire::{parse_pending_tx_fields, PendingTxParsePolicy, PendingTxReject};
 
 /// The default searcher WS; re-exported so the readiness resolution and
 /// this crate share one constant.
@@ -119,6 +117,9 @@ pub struct BackrunFeedStatus {
     pub rejected_chain_id: u64,
     pub rejected_parse: u64,
     pub reconnects: u64,
+    /// Terminal dial failures: the configured endpoint URL could not be parsed,
+    /// so the pump stopped before ever connecting.
+    pub invalid_url: u64,
     pub last_event_unix_ms: u64,
 }
 
@@ -131,6 +132,7 @@ impl From<PumpCounters> for BackrunFeedStatus {
             rejected_chain_id: c.rejected_chain_id,
             rejected_parse: c.rejected_parse,
             reconnects: c.reconnects,
+            invalid_url: c.invalid_url,
             last_event_unix_ms: c.last_event_unix_ms,
         }
     }
@@ -148,6 +150,7 @@ impl From<crate::txpool_feed::TxpoolFeedStatus> for BackrunFeedStatus {
             rejected_chain_id: st.rejected_chain_id,
             rejected_parse: st.rejected_parse,
             reconnects: st.reconnects,
+            invalid_url: st.invalid_url,
             last_event_unix_ms: st.last_event_unix_ms,
         }
     }
@@ -277,6 +280,56 @@ impl BackrunWire {
     }
 }
 
+impl BackrunWire {
+    /// The wire's frame handling without the session socket: this feed writes
+    /// nothing, so tests drive the real handler directly.
+    async fn handle_frame_inner(
+        &mut self,
+        shared: &PumpShared,
+        sub_id: Option<&str>,
+        v: Json,
+    ) -> FrameVerdict {
+        let expected_chain_id = self.expected_chain_id;
+        // A non-null `error` is a failure, never data: the searcher stream
+        // can answer a notice with an `error` AND still carry a
+        // `params.result`, and reading that result publishes a transaction
+        // the stream never delivered. First, so no arm reads past it.
+        if v.get("error").is_some_and(|error| !error.is_null()) {
+            shared.count(Count::RejectedParse);
+            return FrameVerdict::Continue;
+        }
+        let is_sub_notif = v.get("method").and_then(Json::as_str) == Some("eth_subscription");
+        let sub_matches = sub_id
+            .zip(v.pointer("/params/subscription").and_then(Json::as_str))
+            .is_some_and(|(a, b)| a == b);
+        if is_sub_notif && sub_matches {
+            match v.pointer("/params/result") {
+                Some(result) => {
+                    if let Some(ev) = parse_event(result, expected_chain_id, shared) {
+                        op_info!(
+                            domain = rpc,
+                            hash = %ev.hash,
+                            from = %ev.from,
+                            to = ?ev.to,
+                            chain_id = ev.chain_id,
+                            gas = ev.gas,
+                            nonce = ev.nonce,
+                            "{}: pending tx", Self::LABEL
+                        );
+                        shared.push(ev);
+                    }
+                }
+                None => shared.count(Count::RejectedParse),
+            }
+            return FrameVerdict::Continue;
+        }
+        // Server-initiated frames we do not recognize (e.g. a different
+        // subscription id) count as parse rejects, not fatal.
+        shared.count(Count::RejectedParse);
+        FrameVerdict::Continue
+    }
+}
+
 impl FeedSession for BackrunWire {
     const LABEL: &'static str = "backrun feed";
     const SUBSCRIBE_METHOD: &'static str = BACKRUN_SUBSCRIPTION_METHOD;
@@ -288,251 +341,31 @@ impl FeedSession for BackrunWire {
         sub_id: Option<&str>,
         v: Json,
     ) -> impl Future<Output = FrameVerdict> + Send {
-        let expected_chain_id = self.expected_chain_id;
-        async move {
-            // A non-null `error` is a failure, never data: the searcher stream
-            // can answer a notice with an `error` AND still carry a
-            // `params.result`, and reading that result publishes a transaction
-            // the stream never delivered. First, so no arm reads past it.
-            if v.get("error").is_some_and(|error| !error.is_null()) {
-                shared.count(Count::RejectedParse);
-                return FrameVerdict::Continue;
-            }
-            let is_sub_notif = v.get("method").and_then(Json::as_str) == Some("eth_subscription");
-            let sub_matches = sub_id
-                .zip(v.pointer("/params/subscription").and_then(Json::as_str))
-                .is_some_and(|(a, b)| a == b);
-            if is_sub_notif && sub_matches {
-                match v.pointer("/params/result") {
-                    Some(result) => {
-                        if let Some(ev) = parse_event(result, expected_chain_id, shared) {
-                            op_info!(
-                                domain = rpc,
-                                hash = %ev.hash,
-                                from = %ev.from,
-                                to = ?ev.to,
-                                chain_id = ev.chain_id,
-                                gas = ev.gas,
-                                nonce = ev.nonce,
-                                "{}: pending tx", Self::LABEL
-                            );
-                            shared.push(ev);
-                        }
-                    }
-                    None => shared.count(Count::RejectedParse),
-                }
-                return FrameVerdict::Continue;
-            }
-            // Server-initiated frames we do not recognize (e.g. a different
-            // subscription id) count as parse rejects, not fatal.
-            shared.count(Count::RejectedParse);
-            FrameVerdict::Continue
-        }
+        self.handle_frame_inner(shared, sub_id, v)
     }
-}
-
-/// One frame quantity under the capture pair's whole absent/present split:
-/// ABSENT (or JSON null) is the documented omission and keeps `default`, a
-/// PRESENT spelling must read, and one that does not REFUSES the frame —
-/// counted here so no arm can forget it.
-///
-/// The omission and the refusal are separate outcomes because folding them
-/// together is the silent-default family exactly: `frame_pipeline::parse_frame_line`
-/// keeps this same split, so a spelling folded into a default would emit a value
-/// the wire never sent, and the replay corpus would carry a transaction that
-/// never existed.
-fn quantity_field<T>(
-    shared: &PumpShared,
-    v: &Json,
-    key: &str,
-    default: T,
-    read: impl FnOnce(&Json) -> Option<T>,
-) -> Option<T> {
-    let Some(present) = v.get(key).filter(|value| !value.is_null()) else {
-        return Some(default);
-    };
-    let Some(value) = read(present) else {
-        shared.count(Count::RejectedParse);
-        return None;
-    };
-    Some(value)
-}
-
-/// A frame quantity's wire spelling under this door's own dispatch — strip AT
-/// MOST one LOWERCASE `0x`, then read the body as hex — with the
-/// digits/emptiness rule owned by the family's one home
-/// (`degenbot_core::hex_utils::parse_hex_digits`; the wire field is read
-/// verbatim, so this door keeps its no-trim semantics).
-///
-/// Lowercase-only is the baseline shape: `"value": "0X10"` was never a prefix
-/// here, and a doubled prefix fails the same way. The digit-free rule matters
-/// twice over: `ruint`'s `from_str_radix("", 16)` answers ZERO, and it also
-/// SKIPS `_` separators — so `""`, `"0x"` and `"_"` would all land as the
-/// quantity zero the wire never sent.
-fn hex_quantity(s: &str) -> Option<U256> {
-    degenbot_core::hex_utils::parse_hex_digits::<U256>(s.strip_prefix("0x").unwrap_or(s)).ok()
-}
-
-/// One frame quantity the wire MUST state. The frame vocabulary has no sound
-/// default for these — a gas limit the wire never sent is not zero gas, and a
-/// missing EIP-2718 type is not legacy 0 — so an ABSENT (or null) spelling is
-/// refused exactly as an unreadable one is, the direction the chain statement
-/// already takes. The capture loader's defaults for such keys therefore describe
-/// hand-authored lines only: a frame a feed emits always carries both, so a
-/// fabricated zero can never reach the replay corpus.
-fn required_quantity_field<T>(
-    shared: &PumpShared,
-    v: &Json,
-    key: &str,
-    read: impl FnOnce(&Json) -> Option<T>,
-) -> Option<T> {
-    let Some(present) = v.get(key).filter(|value| !value.is_null()) else {
-        shared.count(Count::RejectedParse);
-        return None;
-    };
-    let Some(value) = read(present) else {
-        shared.count(Count::RejectedParse);
-        return None;
-    };
-    Some(value)
-}
-
-/// A frame byte (the EIP-2718 type): the wire must state one, and a value wider
-/// than its byte is a malformed frame, not legacy type 0.
-fn required_byte_field(shared: &PumpShared, v: &Json, key: &str) -> Option<u8> {
-    let value = required_quantity_field(shared, v, key, |x| hex_u64(Some(x)))?;
-    let Ok(byte) = u8::try_from(value) else {
-        shared.count(Count::RejectedParse);
-        return None;
-    };
-    Some(byte)
-}
-
-/// The frame's calldata: `input` and `data` are one fact under two spellings,
-/// and a node may spell it either way. `input` SHADOWS `data` when present, so
-/// an unreadable spelling refuses the frame instead of emitting the shadowed
-/// field's bytes. The readable shapes are the capture loader's `data` ones:
-/// absent (or null) is empty calldata, and the empty string IS empty calldata.
-fn calldata(v: &Json, shared: &PumpShared) -> Option<Bytes> {
-    let selected = match v.get("input") {
-        None | Some(Json::Null) => v.get("data"),
-        Some(input) => Some(input),
-    };
-    let Some(x) = selected.filter(|value| !value.is_null()) else {
-        return Some(Bytes::new());
-    };
-    let Some(bytes) = x.as_str().and_then(|s| alloy::hex::decode(s).ok()) else {
-        shared.count(Count::RejectedParse);
-        return None;
-    };
-    Some(Bytes::from(bytes))
 }
 
 fn parse_event(v: &Json, expected_chain: u64, shared: &PumpShared) -> Option<PendingTx> {
-    // A chain statement is what attributes the frame to this stream: absent,
-    // null, and every unreadable present spelling are malformed notifications,
-    // while a readable id that is not this feed's is the chain gate's own reject.
-    let chain_id = match v.get("chainId") {
-        None | Some(Json::Null) => {
-            shared.count(Count::RejectedParse);
-            return None;
-        }
-        Some(x) => {
-            let Some(id) = hex_u64(Some(x)) else {
-                shared.count(Count::RejectedParse);
-                return None;
-            };
-            id
-        }
-    };
-    if chain_id != expected_chain {
-        shared.count(Count::RejectedChainId);
+    let Some(obj) = v.as_object() else {
+        shared.count(Count::RejectedParse);
         return None;
+    };
+    match parse_pending_tx_fields(
+        obj,
+        PendingTxParsePolicy::Wire {
+            expected_chain_id: expected_chain,
+        },
+    ) {
+        Ok(frame) => Some(frame),
+        Err(PendingTxReject::Malformed) => {
+            shared.count(Count::RejectedParse);
+            None
+        }
+        Err(PendingTxReject::WrongChain) => {
+            shared.count(Count::RejectedChainId);
+            None
+        }
     }
-    // A frame with no readable sender has no replay: absent, null, a non-string
-    // and an unreadable spelling all refuse it, by count.
-    let Some(from) = v
-        .get("from")
-        .and_then(Json::as_str)
-        .and_then(|s| Address::from_hex(s).ok())
-    else {
-        shared.count(Count::RejectedParse);
-        return None;
-    };
-    // `to`'s three states each replay as a DIFFERENT transaction: an ABSENT
-    // target (no key, or null) is a contract creation, a readable address is the
-    // call target, and any OTHER present spelling — the empty string and a
-    // non-string included — is a malformed notification. The old `x.as_str()?`
-    // refused such a frame with NO count, so it vanished from the telemetry the
-    // operator reads.
-    let to = match v.get("to") {
-        None | Some(Json::Null) => None,
-        Some(x) => {
-            let Some(address) = x.as_str().and_then(|s| Address::from_hex(s).ok()) else {
-                shared.count(Count::RejectedParse);
-                return None;
-            };
-            Some(address)
-        }
-    };
-    let Some(hash) = v
-        .get("hash")
-        .and_then(Json::as_str)
-        .and_then(|h| B256::from_hex(h).ok())
-    else {
-        shared.count(Count::RejectedParse);
-        return None;
-    };
-    let data = calldata(v, shared)?;
-    // Every remaining quantity keeps that same split: absent (or null) is the
-    // documented omission and keeps the frame's default, a present one must read
-    // — never a default standing in for a spelling the wire did send.
-    let value = quantity_field(shared, v, "value", U256::ZERO, |x| {
-        x.as_str().and_then(hex_quantity)
-    })?;
-    let gas = required_quantity_field(shared, v, "gas", |x| hex_u64(Some(x)))?;
-    let max_fee_per_gas = quantity_field(shared, v, "maxFeePerGas", 0_u128, |x| hex_u128(Some(x)))?;
-    let max_priority_fee_per_gas =
-        quantity_field(shared, v, "maxPriorityFeePerGas", 0_u128, |x| {
-            hex_u128(Some(x))
-        })?;
-    let nonce = quantity_field(shared, v, "nonce", 0_u64, |x| hex_u64(Some(x)))?;
-    let tx_type = required_byte_field(shared, v, "type")?;
-    // The access list is a FACT the frame vocabulary carries, and the capture
-    // loader preserves it only in its readable shape (a JSON array: a present
-    // non-array drops the whole captured line). Passing a node's spelling
-    // through verbatim therefore let a live frame vanish at reload. Keep the
-    // same absent/present split as the sibling `to`/`data`/`value` arms:
-    // absent (or null) is the documented omission, an array is delivered
-    // verbatim, anything else present rejects the frame.
-    let access_list = match v.get("accessList") {
-        None | Some(Json::Null) => Json::Null,
-        Some(x) if x.is_array() => x.clone(),
-        Some(_) => {
-            shared.count(Count::RejectedParse);
-            return None;
-        }
-    };
-    // The searcher stream carries the UNSIGNED pending tx, so `raw` is normally
-    // absent; the zero-byte rule's one home is `feed_pump::raw_wire_bytes`,
-    // shared with the txpool feed.
-    let raw_signed_tx = raw_wire_bytes(shared, v)?;
-    Some(PendingTx {
-        chain_id,
-        from,
-        to,
-        value,
-        data,
-        gas,
-        max_fee_per_gas,
-        max_priority_fee_per_gas,
-        nonce,
-        hash,
-        access_list,
-        tx_type,
-        received_unix_ms: unix_ms(),
-        raw_signed_tx,
-    })
 }
 
 /// The feed-parse probe for a DOWNSTREAM crate's tests (crate feature
@@ -551,12 +384,11 @@ pub fn probe_wire_parse_event(v: &Json, expected_chain_id: u64) -> (Option<Pendi
 #[cfg(test)]
 mod tests {
     use super::{parse_event, BackrunWire};
-    use crate::feed_pump::{FeedSession as _, FrameVerdict, PumpShared, WsStream};
+    use crate::feed_pump::{FrameVerdict, PumpShared};
     use alloy::primitives::{Bytes, U256};
     use degenbot_eventhub::detached_pending_ring;
     use serde_json::Value as Json;
     use std::num::NonZeroUsize;
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     /// The digit-free family at the frame quantity door: the empty check above
     /// the parse catches `""` and `"0x"`, but ruint also SKIPS `_` separators
@@ -565,21 +397,27 @@ mod tests {
     fn the_hex_quantity_door_refuses_digit_free_bodies_in_every_spelling() {
         for text in ["", "0x", "_", "__", "0x_", "0x__"] {
             assert!(
-                super::hex_quantity(text).is_none(),
+                crate::pending_tx_wire::wire_hex_quantity(text).is_none(),
                 "frame quantity {text:?} must refuse a digit-free body"
             );
         }
         // The pinned readable cases.
-        assert_eq!(super::hex_quantity("0x7"), Some(U256::from(7u8)));
-        assert_eq!(super::hex_quantity("7"), Some(U256::from(7u8)));
+        assert_eq!(
+            crate::pending_tx_wire::wire_hex_quantity("0x7"),
+            Some(U256::from(7u8))
+        );
+        assert_eq!(
+            crate::pending_tx_wire::wire_hex_quantity("7"),
+            Some(U256::from(7u8))
+        );
         // Lowercase-only, exactly as the baseline dispatch was: an uppercase
         // prefix and a doubled prefix both refuse.
         assert!(
-            super::hex_quantity("0X10").is_none(),
+            crate::pending_tx_wire::wire_hex_quantity("0X10").is_none(),
             "an uppercase prefix was never the frame's hex arm"
         );
         assert!(
-            super::hex_quantity("0x0x10").is_none(),
+            crate::pending_tx_wire::wire_hex_quantity("0x0x10").is_none(),
             "a doubled prefix refuses"
         );
     }
@@ -782,10 +620,7 @@ mod tests {
     }
 
     /// `to`'s three states each replay as a DIFFERENT transaction, and every
-    /// PRESENT spelling that does not read refuses the frame BY COUNT. The old
-    /// `x.as_str()?` returned the frame with no count at all, so a numeric or
-    /// object target — a frame the loader would drop — vanished from the
-    /// telemetry the operator reads.
+    /// PRESENT spelling that does not read refuses the frame BY COUNT.
     #[test]
     #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
     fn a_present_but_unreadable_to_is_rejected_and_counted() {
@@ -1064,32 +899,6 @@ mod tests {
         assert_eq!(foreign.counters().rejected_chain_id, 1);
     }
 
-    /// One connected client socket against a mock server that accepts and then
-    /// holds the connection open: the backrun wire writes nothing, so a live
-    /// socket is all `handle_frame` needs to be driven directly.
-    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
-    async fn mock_socket() -> WsStream {
-        use futures_util::StreamExt as _;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind a mock server");
-        let addr = listener.local_addr().expect("the bound address");
-        tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                    while let Some(Ok(_)) = ws.next().await {}
-                }
-            }
-        });
-        let url = format!("ws://127.0.0.1:{}", addr.port());
-        let request = url.as_str().into_client_request().expect("a ws request");
-        tokio_tungstenite::connect_async(request)
-            .await
-            .expect("connect to the mock server")
-            .0
-    }
-
     /// A non-null `error` is a failure, never data: the searcher stream can
     /// answer a notice with an `error` AND still carry a `params.result`, and
     /// reading that result would publish a transaction the stream never
@@ -1098,12 +907,10 @@ mod tests {
     #[tokio::test]
     async fn an_error_frame_is_refused_before_any_result_is_read() {
         let refused = shared();
-        let mut ws = mock_socket().await;
         let mut wire = BackrunWire::new(1);
 
         let verdict = wire
-            .handle_frame(
-                &mut ws,
+            .handle_frame_inner(
                 &refused,
                 Some("0x1"),
                 serde_json::json!({
@@ -1137,9 +944,7 @@ mod tests {
                 frame["error"] = error;
             }
             let accepted = shared();
-            let verdict = wire
-                .handle_frame(&mut ws, &accepted, Some("0x1"), frame)
-                .await;
+            let verdict = wire.handle_frame_inner(&accepted, Some("0x1"), frame).await;
             assert_eq!(verdict, FrameVerdict::Continue);
             assert_eq!(
                 accepted.counters().accepted,

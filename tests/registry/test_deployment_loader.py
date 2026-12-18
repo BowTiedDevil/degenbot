@@ -217,15 +217,11 @@ class TestOverlayMerge:
         # The shipped entries are unaffected.
         assert len(records) > 1
 
-    def test_missing_overlay_file_is_silent_noop(self, tmp_path) -> None:
-        """A non-existent overlay path falls back to shipped defaults only."""
-        records = load_deployments(overlay_path=tmp_path / "nonexistent.json")
-        # Same count as the shipped JSON (no overlay applied).
-        shipped = load_deployments()
-        assert len(records) == len(shipped)
-        assert {(r.chain_id, r.factory) for r in records} == {
-            (r.chain_id, r.factory) for r in shipped
-        }
+    def test_missing_overlay_file_is_refused(self, tmp_path) -> None:
+        """A declared overlay path that does not exist is refused loudly."""
+        missing = tmp_path / "nonexistent.json"
+        with pytest.raises(DegenbotValueError, match="does not exist"):
+            load_deployments(overlay_path=missing)
 
     def test_config_file_overlay_is_read_from_the_selected_file(self, tmp_path) -> None:
         """The `[deployments] overlay` is read from the file `config_file_path()` selects.
@@ -297,6 +293,32 @@ class TestOverlayMerge:
         assert answer["file"] == str(config_file)
         assert "Config-File Uniswap V2" in answer["names"]
 
+    def test_importing_pool_type_directly_populates_the_singleton_lazily(self) -> None:
+        """The registry owner loads shipped deployments on first lookup.
+
+        No top-level package import calls `register_from_deployments`; a fresh
+        interpreter that reaches the registry through its own module still sees
+        the shipped registration on the first lookup.
+        """
+        import json
+
+        probe = (
+            "import json\n"
+            "from degenbot.registry.pool_type import pool_type_registry\n"
+            "print(json.dumps({\n"
+            "  'v2': pool_type_registry.has_registration(\n"
+            "      1, '0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f'),\n"
+            "}))\n"
+        )
+        completed = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - fixed argv, no shell
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert json.loads(completed.stdout)["v2"] is True
+
     def test_a_config_file_named_after_install_is_not_the_file_the_overlay_reads(
         self, tmp_path, monkeypatch
     ) -> None:
@@ -350,10 +372,10 @@ class TestOverlayConfigFailsLoudly:
     "no config file / no section / no overlay key" remains a quiet ``None``.
     """
 
-    def test_no_config_file_is_quiet(self, tmp_path) -> None:
+    def test_no_config_file_is_quiet(self) -> None:
         """A process with no file layer returns the shipped defaults, quietly."""
         records = load_deployments(config_path=None)
-        assert records == load_deployments(overlay_path=tmp_path / "nonexistent.json")
+        assert records == _RECORDS
 
     def test_absent_section_is_quiet(self, tmp_path) -> None:
         """A config file without a ``[deployments]`` section returns shipped defaults."""

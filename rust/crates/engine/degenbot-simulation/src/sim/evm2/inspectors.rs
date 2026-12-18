@@ -1,21 +1,19 @@
-//! The evm2 composite inspector — the port of the revm-side `SimInspector`
-//! trio (access-list collector, call trace, swap-event capture) into ONE
-//! evm2 `Inspector`. evm2's typed-retrieval surface (`inspector_mut` +
-//! `NonStaticAny` downcast) removes the `Rc<RefCell>` handle pattern: the
-//! inspector stays in the EVM across runs and the caller drains through a
-//! downcast.
+//! The evm2 composite inspector — the access-list collector, call trace, and
+//! swap-event capture in ONE evm2 `Inspector`. evm2's typed-retrieval surface
+//! (`inspector_mut` + `NonStaticAny` downcast) removes the `Rc<RefCell>` handle
+//! pattern: the inspector stays in the EVM across runs and the caller drains
+//! through a downcast.
 //!
 //! Every captured type and the whole frame-nesting protocol is the SHARED
-//! engine-neutral shape from `sim::capture` — this module is hook bindings only,
-//! so a divergence between engines is an engine bug, not a port skew:
+//! engine-neutral shape from `sim::capture` — this module is hook bindings only:
 //!
 //! - swap capture + call trace — ONE [`FrameStack`]: the `call`/`create` hooks
 //!   open a bracket, the `log` hook stages a decoded swap in the innermost open
-//!   one, and `call_end`/`create_end` closes it with the frame's `InstrStop` (`is_success`
-//!   is the same three-variant set as revm's). Only closed frames reach the
+//!   one, and `call_end`/`create_end` closes it with the frame's `InstrStop`
+//!   (`is_success` is the three-variant set). Only closed frames reach the
 //!   trace, and a frame's swaps follow its outcome into one sink.
 //! - access list — `CollectedSlots`, driven by the `step` hook on
-//!   `SLOAD`/`SSTORE` (the slot is the stack top, same as revm).
+//!   `SLOAD`/`SSTORE` (the slot is the stack top).
 
 use alloy::primitives::B256;
 use alloy::rpc::types::eth::AccessList;
@@ -25,7 +23,7 @@ use ::evm2::{BaseEvmTypes, Inspector};
 
 use crate::sim::capture::CollectedSlots;
 use crate::sim::capture::{
-    CaptureDrain, CapturedSwap, FrameCall, FrameOutcome, FrameStack, HaltReason,
+    CaptureDrain, CapturedSwap, FrameCall, FrameOutcome, FrameStack, HaltReason, UnmatchedBracket,
 };
 
 /// The evm2 composite inspector (see the module doc). `Default` — set into
@@ -35,6 +33,9 @@ pub struct Evm2SimInspector {
     frames: FrameStack,
     slots: CollectedSlots,
     log_count: usize,
+    /// End hooks that arrived with no matching open bracket; counted rather
+    /// than silently losing a frame from the trace.
+    unmatched_brackets: usize,
 }
 
 impl Evm2SimInspector {
@@ -43,15 +44,30 @@ impl Evm2SimInspector {
     /// and the swaps can never describe different runs.
     pub fn drain(&mut self) -> CaptureDrain {
         let mut drained = self.frames.drain();
-        drained.log_full_count = std::mem::take(&mut self.log_count);
+        drained.log_full_count = Some(std::mem::take(&mut self.log_count));
         drained
     }
 
     /// Every `log` hook invocation count (diagnostic — includes non-swap logs and
-    /// reverted-frame logs; the revm-side `log_full_count` analog).
+    /// reverted-frame logs).
     #[must_use]
     pub fn log_count(&self) -> usize {
         self.log_count
+    }
+
+    /// End hooks that found no matching frame bracket to close.
+    #[must_use]
+    pub fn unmatched_brackets(&self) -> usize {
+        self.unmatched_brackets
+    }
+
+    /// Close the innermost frame bracket, counting (and logging) an unmatched
+    /// end hook instead of silently discarding it.
+    fn close_frame(&mut self, outcome: FrameOutcome) {
+        if let Err(UnmatchedBracket) = self.frames.close(outcome) {
+            self.unmatched_brackets += 1;
+            tracing::warn!("evm2 inspector: unmatched frame end hook (no open bracket)");
+        }
     }
 
     /// Drain the collected slot set into an EIP-2930 access list + reset
@@ -62,7 +78,8 @@ impl Evm2SimInspector {
 }
 
 /// The first 4 bytes of the calldata, zero-padded if shorter (`0x00000000`
-/// for value transfers with no calldata) — mirrors the revm-side selector.
+/// for value transfers with no calldata). The field contract is
+/// [`FrameCall::selector`].
 fn selector_of(input: &[u8]) -> [u8; 4] {
     let mut s = [0u8; 4];
     let n = input.len().min(4);
@@ -70,9 +87,9 @@ fn selector_of(input: &[u8]) -> [u8; 4] {
     s
 }
 
-/// Map an evm2 message result to the shared `FrameOutcome` (the revm-side
-/// mapping: `is_success` → Success, `Revert` → Revert, anything else → Halt;
-/// the gas figure is the after-refund `used`, revm's `total_gas_spent`).
+/// Map an evm2 message result to the shared `FrameOutcome`: `is_success` →
+/// Success, `Revert` → Revert, anything else → Halt; the gas figure is the
+/// after-refund `used`.
 fn outcome_of(result: &MessageResult<BaseEvmTypes>) -> FrameOutcome {
     let gas_used = result.gas.used();
     if result.stop.is_success() {
@@ -95,7 +112,7 @@ fn outcome_of(result: &MessageResult<BaseEvmTypes>) -> FrameOutcome {
 
 impl Inspector<BaseEvmTypes> for Evm2SimInspector {
     /// Record the slot on every `SLOAD`/`SSTORE` (the slot is the stack top,
-    /// the address the running frame's destination — the revm-side rule).
+    /// the address the running frame's destination).
     fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
         let opcode = interp.opcode();
         if opcode == op::SLOAD || opcode == op::SSTORE {
@@ -106,8 +123,8 @@ impl Inspector<BaseEvmTypes> for Evm2SimInspector {
         }
     }
 
-    /// Fires at LOG emission (evm2's single unified hook — the revm-side
-    /// `log_full` analog). A decoded swap is staged in the innermost open frame.
+    /// Fires at LOG emission (evm2's single unified hook). A decoded swap is
+    /// staged in the innermost open frame.
     fn log(&mut self, log: &alloy::primitives::Log, _host: &mut ::evm2::Evm<'_, BaseEvmTypes>) {
         self.log_count += 1;
         if let Some(swap) = CapturedSwap::from_log(log) {
@@ -136,7 +153,7 @@ impl Inspector<BaseEvmTypes> for Evm2SimInspector {
         _message: &Message<BaseEvmTypes>,
         result: &mut MessageResult<BaseEvmTypes>,
     ) {
-        let _unmatched = self.frames.close(outcome_of(result));
+        self.close_frame(outcome_of(result));
     }
 
     fn create(
@@ -165,6 +182,24 @@ impl Inspector<BaseEvmTypes> for Evm2SimInspector {
         _message: &Message<BaseEvmTypes>,
         result: &mut MessageResult<BaseEvmTypes>,
     ) {
-        let _unmatched = self.frames.close(outcome_of(result));
+        self.close_frame(outcome_of(result));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy::primitives::Bytes;
+
+    use super::{Evm2SimInspector, FrameOutcome};
+
+    /// An unmatched end hook is counted (and logged), never silently dropped.
+    #[test]
+    fn an_unmatched_frame_end_is_counted_not_discarded() {
+        let mut inspector = Evm2SimInspector::default();
+        inspector.close_frame(FrameOutcome::Success {
+            gas_used: 0,
+            output: Bytes::new(),
+        });
+        assert_eq!(inspector.unmatched_brackets(), 1);
     }
 }

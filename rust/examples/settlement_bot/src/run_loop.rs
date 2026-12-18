@@ -1,5 +1,5 @@
 //! The live arm's run-until-shutdown phase — parity-ledger rows 16/19
-//! wiring .
+//! wiring.
 //!
 //! Mirrors `src/degenbot/runner/bot_runner.py::BotRunner.run`'s final step:
 //! once registration (the Python `build_paths` step) has attached, the session
@@ -207,9 +207,11 @@ mod tests {
         let progress = SessionProgress::new();
         // Two batches on one block (streaming-delivery fan-out), then one on
         // the next: batches and blocks must be reported as distinct counts.
-        progress.note_batch(21_000_042);
-        progress.note_batch(21_000_042);
-        progress.note_batch(21_000_043);
+        progress.note_batch();
+        progress.note_batch();
+        progress.note_block(21_000_042);
+        progress.note_batch();
+        progress.note_block(21_000_043);
         let seen = RefCell::new(Vec::new());
         let end = run_session_loop(&config, &progress, std::future::pending(), |hb| {
             seen.borrow_mut().push(*hb);

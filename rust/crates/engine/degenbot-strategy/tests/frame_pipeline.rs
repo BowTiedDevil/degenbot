@@ -187,6 +187,9 @@ fn runtime_fixture() -> (MarketContext, u64, u64) {
         token1_id: u64::try_from(weth_id).unwrap(),
         address: P,
         fees: v2_fee_pair(),
+        variant: degenbot_pools::DexVariant::UniswapV2,
+        factory: alloy::primitives::Address::ZERO,
+        stable_swap: false,
     });
     index.push_edge(degenbot_substrate::connector_index::V2Edge {
         pool_id: 102,
@@ -194,6 +197,9 @@ fn runtime_fixture() -> (MarketContext, u64, u64) {
         token1_id: u64::try_from(weth_id).unwrap(),
         address: Q,
         fees: v2_fee_pair(),
+        variant: degenbot_pools::DexVariant::UniswapV2,
+        factory: alloy::primitives::Address::ZERO,
+        stable_swap: false,
     });
     // The pipeline's sidecars quote chains of 1 (mainnet).
     (
@@ -573,6 +579,9 @@ fn touched_set_trace_reports_cap_pins_and_multi_touched() {
         token1_id: WETH_ID,
         address: P1,
         fees: v2_fee_pair(),
+        variant: degenbot_pools::DexVariant::UniswapV2,
+        factory: alloy::primitives::Address::ZERO,
+        stable_swap: false,
     });
     index.push_edge(V2Edge {
         pool_id: 202,
@@ -580,6 +589,9 @@ fn touched_set_trace_reports_cap_pins_and_multi_touched() {
         token1_id: B_ID,
         address: P2,
         fees: v2_fee_pair(),
+        variant: degenbot_pools::DexVariant::UniswapV2,
+        factory: alloy::primitives::Address::ZERO,
+        stable_swap: false,
     });
     index.push_edge(V2Edge {
         pool_id: 203,
@@ -587,6 +599,9 @@ fn touched_set_trace_reports_cap_pins_and_multi_touched() {
         token1_id: C_ID,
         address: P3,
         fees: v2_fee_pair(),
+        variant: degenbot_pools::DexVariant::UniswapV2,
+        factory: alloy::primitives::Address::ZERO,
+        stable_swap: false,
     });
     index.push_edge(V2Edge {
         pool_id: 204,
@@ -594,6 +609,9 @@ fn touched_set_trace_reports_cap_pins_and_multi_touched() {
         token1_id: WETH_ID,
         address: P4,
         fees: v2_fee_pair(),
+        variant: degenbot_pools::DexVariant::UniswapV2,
+        factory: alloy::primitives::Address::ZERO,
+        stable_swap: false,
     });
     let graph = AnchoredGraph::from_connector_index(&index);
 
@@ -636,6 +654,9 @@ fn touched_set_trace_reports_cap_pins_and_multi_touched() {
             dfs_cycles: cycles.len(),
             dfs_chains: 1,
             unsupported_hop: 0,
+            missing_hop: 0,
+            duplicate_cycles: 0,
+            non_chaining_cycles: 0,
             affected: 1,
             non_weth_cycles: refused,
             non_base_quote_dropped: false,
@@ -659,6 +680,9 @@ fn touched_set_trace_reports_cap_pins_and_multi_touched() {
     );
     assert_eq!(discover["cycles_with_multi_touched"].as_u64(), Some(0));
     assert_eq!(discover["non_weth_cycles"].as_u64(), Some(0));
+    assert_eq!(discover["missing_hop"].as_u64(), Some(0));
+    assert_eq!(discover["duplicate_cycles"].as_u64(), Some(0));
+    assert_eq!(discover["non_chaining_cycles"].as_u64(), Some(0));
     assert_eq!(discover["cycle_reject"], "non_weth_cycle");
 
     // The solve stage runs end-to-end; the trace capture lands in a temp file.
@@ -823,6 +847,9 @@ fn usdc_quoted_pair_admits_with_quote_orientation() {
             token1_id: t1,
             address: addr,
             fees: v2_fee_pair(),
+            variant: degenbot_pools::DexVariant::UniswapV2,
+            factory: alloy::primitives::Address::ZERO,
+            stable_swap: false,
         });
     }
     let rt = market_context(
@@ -920,6 +947,9 @@ fn unsupported_family_observes_loudly_not_silently() {
         token1_id: weth_id,
         address: P,
         fees: v2_fee_pair(),
+        variant: degenbot_pools::DexVariant::UniswapV2,
+        factory: alloy::primitives::Address::ZERO,
+        stable_swap: false,
     });
     assert_eq!(
         index.unsupported_kind(LFJ),
@@ -1459,6 +1489,9 @@ fn admit_v2(
                     address,
                     token0,
                     token1,
+                    variant: degenbot_pools::DexVariant::UniswapV2,
+                    factory: alloy::primitives::Address::ZERO,
+                    stable_swap: false,
                 },
                 state: V2State {
                     reserve0: reserves.0,

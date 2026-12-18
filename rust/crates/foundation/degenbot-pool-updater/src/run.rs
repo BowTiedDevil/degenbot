@@ -221,6 +221,18 @@ pub enum MapError {
         /// The pool whose fee couldn't be resolved.
         pool_address: Address,
     },
+    /// A canonical V2 pool whose spec carries no constant `v2_fee_token`: the
+    /// fee would otherwise be written as zero and every quote priced as free.
+    #[error(
+        "canonical V2 pool {pool_address} on exchange {exchange} needs a constant v2_fee_token; \
+         the spec carries none and no pool may be written with a fake zero fee"
+    )]
+    V2FeeNeeded {
+        /// The pool whose fee couldn't be resolved.
+        pool_address: Address,
+        /// The exchange whose spec omitted the constant fee.
+        exchange: String,
+    },
 }
 
 /// Map a decoded `PoolCreated`/`Initialize` event to its DB `V*PoolRowInput`,
@@ -242,7 +254,10 @@ pub fn map_pool_creation(
         DecodedPoolCreated::V2(e) => {
             // Canonical V2: constant fee from the spec's `v2_fee_token`
             // (uniswap_v2: 3, pancakeswap_v2: 25, sushiswap_v2/swapbased_v2: 3).
-            let fee = spec.v2_fee_token.unwrap_or(0);
+            let fee = spec.v2_fee_token.ok_or_else(|| MapError::V2FeeNeeded {
+                pool_address: e.pool_address,
+                exchange: spec.name.clone(),
+            })?;
             Ok(PoolCreationToWrite::V2 {
                 exchange_id: spec.id,
                 row: V2PoolRowInput {

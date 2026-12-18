@@ -518,7 +518,7 @@ impl crate::bot_core::construction_io::DbConstruction for FakeDb {
     async fn fetch_pool_kind(
         &self,
         _kind: &str,
-        _pool_id: i64,
+        _pool_id: degenbot_db::PoolRowId,
     ) -> Result<Option<degenbot_db::rows::PoolKindRow>, degenbot_db::error::DbError> {
         Ok(None)
     }
@@ -2667,6 +2667,36 @@ async fn build_balancer_weighted_refuses_a_composable_weighted_pool() {
 /// A rate provider that reverts (a nested pool killed or in recovery mode)
 /// leaves the parent pool unable to price its own tokens: a pool fact, so the
 /// stable arm refuses it by name rather than surfacing an RPC error.
+/// A composed (BPT-bearing) stable pool whose `getRateProviders` reverts has
+/// an unreadable rate-provider set and is refused by name, never silently
+/// priced from `base_sf`.
+#[tokio::test]
+async fn build_balancer_stable_refuses_a_composable_pool_whose_rate_providers_revert() {
+    let mut f = balancer_stable_fakes(&[TO, T0, T1]);
+    f.responses.remove(&abi::selector(b"getRateProviders()"));
+    let io = io_with(f);
+    assert!(matches!(
+        builder::build_balancer_stable(VAULT, TO, &io, None, None).await,
+        Err(builder::PoolBuilderError::Spec(
+            SpecRefusal::BalancerRateProviderUnreadable
+        ))
+    ));
+}
+
+/// A non-composable stable pool (no BPT in its token list) legitimately reverts
+/// `getRateProviders` and stays a static-rate pool.
+#[tokio::test]
+async fn build_balancer_stable_keeps_a_static_rate_pool_when_rate_providers_revert() {
+    let mut f = balancer_stable_fakes(&[T0, T1]);
+    f.responses.remove(&abi::selector(b"getRateProviders()"));
+    let io = io_with(f);
+    let p = builder::build_balancer_stable(VAULT, TO, &io, None, None)
+        .await
+        .expect("a static-rate stable pool builds");
+    assert_eq!(p.bpt_idx, None);
+    assert_eq!(p.scaling_factors.len(), 2);
+}
+
 #[tokio::test]
 async fn build_balancer_stable_refuses_a_pool_whose_rate_provider_reverts() {
     let mut f = balancer_stable_fakes(&[T0, T1]);
@@ -2736,6 +2766,54 @@ async fn discover_curve_coins_uint256_prototype_stops_at_zero() {
     assert_eq!(
         r.balance_prototype,
         Some(curve_choreography::CurvePrototype::Uint256)
+    );
+}
+
+#[tokio::test]
+async fn discover_curve_coins_detects_balance_prototype_independently_of_coin_prototype() {
+    let mut f = FakeRpc::new();
+    let coin0: Address = alloy::primitives::address!("0xccc0000000000000000000000000000000000001");
+    let coin1: Address = alloy::primitives::address!("0xccc0000000000000000000000000000000000002");
+    // Coins answer with the uint256 prototype...
+    f.set_full(
+        abi::ICurvePool::coinsCall { i: U256::ZERO }.abi_encode(),
+        addr_word(coin0),
+    );
+    f.set_full(
+        abi::ICurvePool::coinsCall {
+            i: U256::from(1u64),
+        }
+        .abi_encode(),
+        addr_word(coin1),
+    );
+    f.set_full(
+        abi::ICurvePool::coinsCall {
+            i: U256::from(2u64),
+        }
+        .abi_encode(),
+        addr_word(Address::ZERO),
+    );
+    // ...while only the int128 balance getter answers.
+    f.set_full(
+        abi::ICurvePoolInt128::balancesCall { i: 0i128 }.abi_encode(),
+        enc(DynSolValue::Uint(U256::from(11u64), 256)),
+    );
+    f.set_full(
+        abi::ICurvePoolInt128::balancesCall { i: 1i128 }.abi_encode(),
+        enc(DynSolValue::Uint(U256::from(22u64), 256)),
+    );
+    let io = io_with(f);
+    let r = curve_choreography::discover_curve_coins(&io, TO, None).await;
+    assert_eq!(r.token_addresses, vec![coin0, coin1]);
+    assert_eq!(r.balances, vec![U256::from(11u64), U256::from(22u64)]);
+    assert_eq!(
+        r.coin_prototype,
+        Some(curve_choreography::CurvePrototype::Uint256)
+    );
+    assert_eq!(
+        r.balance_prototype,
+        Some(curve_choreography::CurvePrototype::Int128),
+        "the balance prototype is detected independently, never copied from the coin prototype"
     );
 }
 
@@ -3032,6 +3110,21 @@ async fn detect_curve_metapool_resolves_base_and_underlying() {
     assert!(r.is_meta);
     assert_eq!(r.base_pool_address, Some(base));
     assert_eq!(r.tokens_underlying, Some(vec![u1, u2]));
+}
+
+/// A confirmed metapool whose underlying-coins read fails stays positively
+/// classified (`is_meta: true`), never downgraded to a plain pool.
+#[tokio::test]
+async fn detect_curve_metapool_keeps_positive_classification_when_underlying_fails() {
+    let mut f = FakeRpc::new();
+    f.set_full(
+        abi::ICurveRegistry::is_metaCall { pool: TO }.abi_encode(),
+        enc(DynSolValue::Bool(true)),
+    );
+    let io = io_with(f);
+    let r = curve_choreography::detect_curve_metapool(&io, TO, &[], &[REGISTRY], None).await;
+    assert!(r.is_meta, "the positive classification is kept");
+    assert_eq!(r.tokens_underlying, None);
 }
 
 #[tokio::test]
@@ -3718,6 +3811,30 @@ async fn build_curve_pool_rejects_a_coin_whose_decimals_read_reverts() {
 /// registration layer asserts N-consistency. The build must refuse with the
 /// same `Spec` taxonomy as the `BrokenPool` guard rather than assembling
 /// params that panic downstream.
+/// An unreadable coin answer truncates enumeration; the builder refuses the
+/// partial set instead of registering a two-coin pool it never enumerated.
+#[tokio::test]
+async fn build_curve_pool_refuses_a_truncated_coin_discovery() {
+    let mut f = curve_pool_fakes([1_000_000, 2_000_000]);
+    // Coin index 2 answers an undecodable word instead of a clean revert: the
+    // enumeration must flag truncation and the build must refuse.
+    f.set_full(
+        abi::ICurvePool::coinsCall {
+            i: U256::from(2u64),
+        }
+        .abi_encode(),
+        vec![0x11; 8],
+    );
+    let io = io_with(f);
+    assert!(
+        matches!(
+            builder::build_curve_pool(1, TO, &[REGISTRY], &io, Some(1)).await,
+            Err(builder::PoolBuilderError::Decoding { .. })
+        ),
+        "a truncated coin discovery must refuse the build"
+    );
+}
+
 #[tokio::test]
 async fn build_curve_pool_rejects_a_coin_whose_balance_read_fails() {
     let mut f = FakeRpc::new();
@@ -3868,6 +3985,35 @@ async fn resolve_v4_identity_orders_currencies_and_derives_hook_flags() {
         u16::from_be_bytes([SV[18], SV[19]])
     );
     assert_eq!(id.state_view, SV);
+}
+
+/// A DB read error during V4 identity resolution is a typed `PoolBuilderError::Db`,
+/// never folded into "pool not in the database" and answered from overrides.
+#[tokio::test]
+async fn resolve_v4_identity_propagates_a_db_read_error() {
+    let io = io_with_db(
+        FakeRpc::new(),
+        FakeIdentityDb {
+            pool: None,
+            exchange: None,
+            fail: true,
+        },
+    );
+    let overrides = builder::V4PoolBuildOverrides {
+        currency0: Some(TO),
+        currency1: Some(SV),
+        fee: Some(500),
+        tick_spacing: Some(10),
+        hook_address: Some(SV),
+        state_view: Some(SV),
+    };
+    let err = builder::resolve_v4_identity(1, TO, POOL_ID, &overrides, &io)
+        .await
+        .expect_err("a DB read error must not fall through to overrides");
+    assert!(
+        matches!(err, builder::PoolBuilderError::Db(_)),
+        "expected the typed DB error, got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -4606,6 +4752,30 @@ fn v4_door_key(fee: u32, hooks: Address) -> V4PoolKey {
     }
 }
 
+/// A complete, truthful V4 registration fixture (no struct-default base).
+fn v4_door_params(
+    pool_manager: Address,
+    pool_id: [u8; 32],
+    key: V4PoolKey,
+) -> RegisterV4PoolParams {
+    RegisterV4PoolParams {
+        pool_manager,
+        pool_id,
+        pool_key: key,
+        state_view: Address::repeat_byte(0x77),
+        protocol_fee: 0,
+        sqrt_price_x96: U256::from(1u128) << 96,
+        liquidity: 1_000_000,
+        tick: 0,
+        tick_data: HashMap::new(),
+        update_block: 11_000_000,
+        tick_data_block: None,
+        coverage: degenbot_pools::PoolTickCoverage::Sparse,
+        fetcher: None,
+        known_bitmap_words: Vec::new(),
+    }
+}
+
 /// F1 / ADR-037: a `DYNAMIC_FEE_FLAG`-keyed pool carrying a hook is ADMITTED,
 /// so the get half answers it like any other registered pool — the same typed
 /// result a fresh construction answers, with no I/O and no gate refusal.
@@ -4616,12 +4786,11 @@ async fn construction_door_v4_answers_a_registered_dynamic_fee_hooked_pool() {
     let hook: Address = alloy::primitives::address!("0x00000000000000000000000000000000000000c0");
     let bot = Bot::new(1);
     let pool_id = bot
-        .register(PoolRegistration::V4(Box::new(RegisterV4PoolParams {
-            pool_manager: pm,
-            pool_id: pid,
-            pool_key: v4_door_key(V4_DYNAMIC_FEE_FLAG, hook),
-            ..RegisterV4PoolParams::default()
-        })))
+        .register(PoolRegistration::V4(Box::new(v4_door_params(
+            pm,
+            pid,
+            v4_door_key(V4_DYNAMIC_FEE_FLAG, hook),
+        ))))
         .expect("a dynamic-fee hooked V4 pool registers (F1 / ADR-037)")
         .pool_id();
 
@@ -4685,12 +4854,11 @@ async fn a_dynamic_fee_v4_pool_mints_the_sentinel_fee_not_a_fabricated_one() {
     let hook: Address = alloy::primitives::address!("0x00000000000000000000000000000000000000c0");
     let bot = Bot::new(1);
     let pool_id = bot
-        .register(PoolRegistration::V4(Box::new(RegisterV4PoolParams {
-            pool_manager: pm,
-            pool_id: pid,
-            pool_key: v4_door_key(V4_DYNAMIC_FEE_FLAG, hook),
-            ..RegisterV4PoolParams::default()
-        })))
+        .register(PoolRegistration::V4(Box::new(v4_door_params(
+            pm,
+            pid,
+            v4_door_key(V4_DYNAMIC_FEE_FLAG, hook),
+        ))))
         .expect("a dynamic-fee hooked V4 pool registers (F1 / ADR-037)")
         .pool_id();
 
@@ -4731,12 +4899,11 @@ async fn construction_door_v4_fee_refused_pool_keeps_its_typed_refusal_without_i
     let pm: Address = alloy::primitives::address!("0x3333333333333333333333333333333333333333");
     let pid: [u8; 32] = [0x82; 32];
     let bot = Bot::new(1);
-    bot.register(PoolRegistration::V4(Box::new(RegisterV4PoolParams {
-        pool_manager: pm,
-        pool_id: pid,
-        pool_key: v4_door_key(320_000, Address::ZERO),
-        ..RegisterV4PoolParams::default()
-    })))
+    bot.register(PoolRegistration::V4(Box::new(v4_door_params(
+        pm,
+        pid,
+        v4_door_key(320_000, Address::ZERO),
+    ))))
     .expect_err("a fee above the encoder limit is admission-refused");
 
     let verdict = bot
@@ -4836,6 +5003,13 @@ async fn construction_door_v4_registers_the_state_view_and_tick_word_source() {
         core.state_view_for_pool(pool_id),
         Some(pm),
         "the door registers the StateView for the solver-state gate"
+    );
+    assert_eq!(
+        core.pool_slice::<degenbot_pools::V4PoolIdentity>(pool_id)
+            .expect("the registered V4 pool exposes its identity")
+            .state_view,
+        Some(pm),
+        "the built registration params carry the roster StateView, never Address::ZERO"
     );
     let fetcher_attached = core
         .pool_slice::<degenbot_pools::V4PoolState>(pool_id)
@@ -5509,7 +5683,7 @@ impl crate::bot_core::construction_io::DbConstruction for FakeIdentityDb {
     async fn fetch_pool_kind(
         &self,
         _kind: &str,
-        _pool_id: i64,
+        _pool_id: degenbot_db::PoolRowId,
     ) -> Result<Option<degenbot_db::rows::PoolKindRow>, degenbot_db::error::DbError> {
         Ok(None)
     }
@@ -5539,12 +5713,18 @@ impl crate::bot_core::construction_io::DbConstruction for FakeIdentityDb {
         _chain_id: i64,
         _address: Address,
     ) -> Result<Option<degenbot_db::rows::PoolManagerRow>, degenbot_db::error::DbError> {
+        if self.fail {
+            return Err(degenbot_db::error::DbError::LedgerArmed);
+        }
         Ok(None)
     }
     async fn fetch_v4_pool_by_pool_hash(
         &self,
         _pool_hash_hex: &str,
     ) -> Result<Option<degenbot_db::rows::V4PoolRow>, degenbot_db::error::DbError> {
+        if self.fail {
+            return Err(degenbot_db::error::DbError::LedgerArmed);
+        }
         Ok(None)
     }
     async fn fetch_managed_liquidity_positions(

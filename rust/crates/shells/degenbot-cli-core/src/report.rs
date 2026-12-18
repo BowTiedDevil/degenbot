@@ -1,5 +1,5 @@
 //! Typed command reports (ADR-051 D1: execution returns typed results; the
-//! facade renders them — Q1).
+//! facade renders them).
 
 use std::path::PathBuf;
 
@@ -684,7 +684,7 @@ pub enum PoolReport {
         chain_id: i64,
         sync: CoordinatedSync,
         /// The chain's durable trust mark, when the run's first pass over
-        /// inherited data recorded one (ADR-111 D13/Q16).
+        /// inherited data recorded one (ADR-111 D13).
         verified: Option<degenbot_db::VerificationPass>,
     },
     /// `pool update` across every chain with active exchanges, in ascending
@@ -1203,8 +1203,9 @@ pub enum StrategyReport {
     },
     Shown {
         descriptor: StrategyFacetDescriptor,
-        /// The facet's activation + endpoint posture (`None` when no config
-        /// file could be read).
+        /// The facet's activation + endpoint posture; `strategy show` resolves
+        /// the config or refuses before building the report, so it is `Some` for
+        /// every report it produces.
         activation: Option<crate::strategy::EndpointSummary>,
     },
     Activated {
@@ -1311,6 +1312,9 @@ fn posture_line(summary: &crate::strategy::EndpointSummary) -> String {
             format!("default ({})", urls.join(", "))
         }
         crate::strategy::EndpointSummary::Explicit(urls) => urls.join(", "),
+        crate::strategy::EndpointSummary::Unresolved(reason) => {
+            format!("UNRESOLVED ({reason})")
+        }
     }
 }
 
@@ -1422,10 +1426,10 @@ impl AaveUpdateOutcome {
     #[must_use]
     pub const fn disposition(&self) -> TerminalDisposition {
         match self {
-            Self::Advanced { .. }
-            | Self::Cancelled { .. }
-            | Self::NeedsBootstrap
-            | Self::DryRun { .. } => TerminalDisposition::Clean,
+            Self::Advanced { .. } | Self::Cancelled { .. } | Self::DryRun { .. } => {
+                TerminalDisposition::Clean
+            }
+            Self::NeedsBootstrap => TerminalDisposition::OperatorActionRequired,
             Self::Stopped { reason, .. } => reason.disposition(),
         }
     }
@@ -1514,7 +1518,7 @@ pub enum AaveReport {
         debt: Vec<AavePositionLine>,
     },
     /// `aave verify`: the market's committed positions compared against chain
-    /// truth at `block_number`, read-only (ADR-111 D13/Q31 — the sibling of
+    /// truth at `block_number`, read-only (ADR-111 D13 — the sibling of
     /// `pool verify`).
     Verified {
         chain_id: u64,
@@ -1552,27 +1556,19 @@ pub enum AaveReport {
     },
 }
 
-/// `aave verify`'s operator lines: GREEN (one line naming what matched) or the
-/// named divergences, one per fact.
-fn aave_verification_lines(report: &AaveReport) -> Vec<String> {
-    let AaveReport::Verified {
-        chain_id,
-        market_id,
-        market_name,
-        block_number,
-        positions,
-        stk_aave,
-        gho_discount,
-        divergences,
-    } = report
-    else {
-        let AaveReport::VerifyNoMarket { market, chain_id } = report else {
-            return Vec::new();
-        };
-        return vec![format!(
-            "No Aave market {market} is registered on chain {chain_id}."
-        )];
-    };
+/// `aave verify`'s operator lines for a verified market: GREEN (one line naming
+/// what matched) or the named divergences, one per fact.
+#[expect(clippy::too_many_arguments)]
+fn aave_verified_lines(
+    chain_id: u64,
+    market_id: i64,
+    market_name: &str,
+    block_number: u64,
+    positions: usize,
+    stk_aave: usize,
+    gho_discount: usize,
+    divergences: &[degenbot_aave::verify::VerificationDivergence],
+) -> Vec<String> {
     let scope = format!(
         "{positions} scaled-token position(s), {stk_aave} stkAAVE balance(s), {gho_discount} \
          GHO discount(s)"
@@ -1642,7 +1638,28 @@ impl AaveReport {
                 *dry_run,
                 reinit.as_ref(),
             ),
-            Self::Verified { .. } | Self::VerifyNoMarket { .. } => aave_verification_lines(self),
+            Self::Verified {
+                chain_id,
+                market_id,
+                market_name,
+                block_number,
+                positions,
+                stk_aave,
+                gho_discount,
+                divergences,
+            } => aave_verified_lines(
+                *chain_id,
+                *market_id,
+                market_name,
+                *block_number,
+                *positions,
+                *stk_aave,
+                *gho_discount,
+                divergences,
+            ),
+            Self::VerifyNoMarket { market, chain_id } => vec![format!(
+                "No Aave market {market} is registered on chain {chain_id}."
+            )],
             Self::Position {
                 user_address,
                 market,
@@ -2221,6 +2238,9 @@ fn updater_health_line(entry: &UpdaterStatus) -> String {
         ),
         (Health::Lagging, _) => "lagging (the cursor trails the last observed head)".to_string(),
         (Health::NotApplicable, _) => "not applicable".to_string(),
+        (Health::Unknown, _) => {
+            "unknown (no cursor mirror or chain observation to judge liveness)".to_string()
+        }
     };
     format!("{PREFIX}{verdict}")
 }
@@ -2236,6 +2256,7 @@ fn health_label(health: Health) -> &'static str {
         Health::Compromised => "compromised",
         Health::Stale => "stale",
         Health::Lagging => "lagging",
+        Health::Unknown => "unknown",
         Health::Live => "live",
     }
 }

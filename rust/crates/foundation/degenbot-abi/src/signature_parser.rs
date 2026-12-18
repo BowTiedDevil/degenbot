@@ -1,5 +1,7 @@
-//! Parses source-level signatures such as
-//! `transfer(address,uint256) returns (uint256)`.
+//! Parses canonical ABI signature text with an optional returns clause, such
+//! as `transfer(address,uint256)` or `balanceOf(address) returns (uint256)`.
+//! Solidity source-level forms (parameter names, visibility or `function`
+//! keywords) are refused.
 
 use crate::abi_types::type_::{AbiType, AbiTypeError};
 use std::iter::Peekable;
@@ -56,11 +58,9 @@ impl<'a> SignatureParser<'a> {
 
         self.skip_whitespace();
 
-        if self.chars.peek().is_some() {
-            let pos = self.pos;
-            let found = self.chars.peek().copied().unwrap_or('\0');
+        if let Some(&found) = self.chars.peek() {
             return Err(ParseError::UnexpectedChar {
-                pos,
+                pos: self.pos,
                 expected: "end of input".to_string(),
                 found,
             });
@@ -108,11 +108,17 @@ impl<'a> SignatureParser<'a> {
             let type_str = self.collect_type_string()?;
 
             if type_str.is_empty() {
-                return Err(ParseError::UnexpectedChar {
-                    pos: self.pos,
-                    expected: "type name".to_string(),
-                    found: self.chars.peek().copied().unwrap_or('\0'),
-                });
+                return match self.chars.peek() {
+                    Some(&found) => Err(ParseError::UnexpectedChar {
+                        pos: self.pos,
+                        expected: "type name".to_string(),
+                        found,
+                    }),
+                    None => Err(ParseError::UnexpectedEnd {
+                        pos: self.pos,
+                        expected: "type name".to_string(),
+                    }),
+                };
             }
 
             let abi_type = AbiType::parse(&type_str).map_err(|e| ParseError::InvalidType {
@@ -128,11 +134,17 @@ impl<'a> SignatureParser<'a> {
             } else if self.peek_char(')') {
                 break;
             } else {
-                return Err(ParseError::UnexpectedChar {
-                    pos: self.pos,
-                    expected: "',' or ')'".to_string(),
-                    found: self.chars.peek().copied().unwrap_or('\0'),
-                });
+                return match self.chars.peek() {
+                    Some(&found) => Err(ParseError::UnexpectedChar {
+                        pos: self.pos,
+                        expected: "',' or ')'".to_string(),
+                        found,
+                    }),
+                    None => Err(ParseError::UnexpectedEnd {
+                        pos: self.pos,
+                        expected: "',' or ')'".to_string(),
+                    }),
+                };
             }
         }
 
@@ -321,6 +333,15 @@ pub fn parse_signature(input: &str) -> Result<ParsedSignature, ParseError> {
     SignatureParser::new(input).parse()
 }
 
+/// Compute the 4-byte Solidity function selector, keccak256(signature)[..4].
+#[must_use]
+pub fn selector(signature: &[u8]) -> [u8; 4] {
+    let hash = alloy::primitives::keccak256(signature);
+    let mut selector = [0u8; 4];
+    selector.copy_from_slice(&hash[..4]);
+    selector
+}
+
 impl ParsedSignature {
     /// Canonical signature text without the returns clause: the form a selector is
     /// hashed from.
@@ -330,20 +351,21 @@ impl ParsedSignature {
         format!("{}({})", self.name, input_types.join(","))
     }
 
+    /// The canonical 4-byte selector for this signature.
+    #[must_use]
+    pub fn selector(&self) -> [u8; 4] {
+        selector(self.to_signature_string().as_bytes())
+    }
+
     /// Canonical signature text including the returns clause, for display.
     #[must_use]
     pub fn to_full_signature_string(&self) -> String {
-        let input_types: Vec<String> = self.inputs.iter().map(ToString::to_string).collect();
+        let signature = self.to_signature_string();
         let output_types: Vec<String> = self.outputs.iter().map(ToString::to_string).collect();
         if self.outputs.is_empty() {
-            format!("{}({})", self.name, input_types.join(","))
+            signature
         } else {
-            format!(
-                "{}({}) returns ({})",
-                self.name,
-                input_types.join(","),
-                output_types.join(",")
-            )
+            format!("{signature} returns ({})", output_types.join(","))
         }
     }
 }
@@ -353,6 +375,16 @@ impl ParsedSignature {
 mod tests {
     use super::*;
     use crate::abi_types::type_::BitWidth;
+
+    #[test]
+    fn selector_is_the_hash_of_the_canonical_signature() {
+        let parsed = parse_signature("transfer(address,uint256)").unwrap();
+        let expected = alloy::primitives::keccak256(parsed.to_signature_string().as_bytes());
+        assert_eq!(
+            parsed.selector(),
+            [expected[0], expected[1], expected[2], expected[3]]
+        );
+    }
 
     #[test]
     fn test_simple_signature() {
@@ -386,8 +418,7 @@ mod tests {
     fn test_returns_no_close_paren() {
         let err = parse_signature("foo()returns(uint256").unwrap_err();
         assert!(
-            matches!(err, ParseError::UnexpectedEnd { .. })
-                || matches!(err, ParseError::UnexpectedChar { .. }),
+            matches!(err, ParseError::UnexpectedEnd { .. }),
             "Got unexpected error type: {err:?}",
         );
     }
@@ -402,8 +433,16 @@ mod tests {
     fn test_only_open_paren() {
         let err = parse_signature("transfer(").unwrap_err();
         assert!(
-            matches!(err, ParseError::UnexpectedEnd { .. })
-                || matches!(err, ParseError::UnexpectedChar { .. }),
+            matches!(err, ParseError::UnexpectedEnd { .. }),
+            "Got unexpected error type: {err:?}",
+        );
+    }
+
+    #[test]
+    fn test_missing_close_paren_after_type() {
+        let err = parse_signature("f(uint256").unwrap_err();
+        assert!(
+            matches!(err, ParseError::UnexpectedEnd { .. }),
             "Got unexpected error type: {err:?}",
         );
     }

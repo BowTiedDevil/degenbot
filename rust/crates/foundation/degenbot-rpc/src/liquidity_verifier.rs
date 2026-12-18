@@ -144,18 +144,60 @@ pub enum LiquidityMapVerifyError {
     SparseInput,
     /// The RPC read failed.
     #[error("liquidity-map RPC read failed: {reason}")]
-    Read { reason: String },
+    Read { reason: String, fault: ReadFault },
     /// The RPC response could not be decoded.
     #[error("liquidity-map response decode failed: {reason}")]
-    Decode { reason: String },
+    Decode {
+        reason: String,
+        refusal: Option<MapDomainRefusal>,
+    },
+}
+
+/// The structured refusal a malformed map carries ahead of any read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapDomainRefusal {
+    /// Tick spacing outside [1, 32767].
+    TickSpacingOutOfRange { tick_spacing: i32 },
+    /// Tick outside the V3 integer tick bounds.
+    TickOutOfRange { tick: i32 },
+    /// Bitmap word outside int16.
+    WordOutOfInt16 { word: i32 },
+    /// Stored tick not a multiple of the map tick spacing.
+    TickNotOnSpacing { tick: i32, tick_spacing: i32 },
+    /// Stored tick named by a word the map omits.
+    TickMissingWord { tick: i32, word: i32 },
+    /// Stored tick expected a bit the supplied word leaves clear.
+    TickBitClear { tick: i32, word: i32, bit: u8 },
+    /// Bitmap word outside the spacing-bounded domain.
+    WordOutsideDomain {
+        word: i32,
+        tick_spacing: i32,
+        lowest: i32,
+        highest: i32,
+    },
+    /// A word/bit pair produced an invalid tick or bit index.
+    BitmapResult { word: i32, bit: u8 },
+}
+
+/// The class of a liquidity-map read failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFault {
+    /// Transport/provider fault or other non-revert read error.
+    Provider,
+    /// A sub-call reverted.
+    Reverted,
 }
 
 impl LiquidityMapVerifyError {
     fn provider(error: ProviderError) -> Self {
         match error {
             ProviderError::DecodingError { message }
-            | ProviderError::InvalidResponse { message } => Self::Decode { reason: message },
+            | ProviderError::InvalidResponse { message } => Self::Decode {
+                reason: message,
+                refusal: None,
+            },
             other => Self::Read {
+                fault: ReadFault::Provider,
                 reason: other.to_string(),
             },
         }
@@ -239,6 +281,7 @@ async fn verify_v3(
     }
     for &word in &words {
         let word_i16 = i16::try_from(word).map_err(|_| LiquidityMapVerifyError::Decode {
+            refusal: None,
             reason: format!("V3 bitmap word {word} does not fit int16"),
         })?;
         calls.push((pool, bitmap_calldata(word_i16)));
@@ -436,6 +479,9 @@ fn compare_maps(
 fn validate_map_domains(map: &LiquidityMap) -> Result<(), LiquidityMapVerifyError> {
     if !(1..=32_767).contains(&map.tick_spacing) {
         return Err(LiquidityMapVerifyError::Decode {
+            refusal: Some(MapDomainRefusal::TickSpacingOutOfRange {
+                tick_spacing: map.tick_spacing,
+            }),
             reason: format!("tick spacing {} is outside [1, 32767]", map.tick_spacing),
         });
     }
@@ -451,9 +497,10 @@ fn validate_map_domains(map: &LiquidityMap) -> Result<(), LiquidityMapVerifyErro
 /// The spacing-bounded bitmap word domain: every word that can hold a tick at
 /// `tick_spacing`, and nothing else. Word `w` covers compressed ticks
 /// `[w*256, w*256+255]`.
-pub(crate) fn bitmap_word_domain(tick_spacing: i32) -> Result<(i32, i32), LiquidityMapVerifyError> {
+pub fn bitmap_word_domain(tick_spacing: i32) -> Result<(i32, i32), LiquidityMapVerifyError> {
     if !(1..=32_767).contains(&tick_spacing) {
         return Err(LiquidityMapVerifyError::Decode {
+            refusal: Some(MapDomainRefusal::TickSpacingOutOfRange { tick_spacing }),
             reason: format!("tick spacing {tick_spacing} is outside [1, 32767]"),
         });
     }
@@ -481,6 +528,12 @@ fn validate_bitmap_domain(
     for &word in map.bitmaps.keys() {
         if !(lowest..=highest).contains(&word) {
             return Err(LiquidityMapVerifyError::Decode {
+                refusal: Some(MapDomainRefusal::WordOutsideDomain {
+                    word,
+                    tick_spacing: map.tick_spacing,
+                    lowest,
+                    highest,
+                }),
                 reason: format!(
                     "bitmap word {word} is outside the spacing-{}-bounded word domain [{lowest}, {highest}]",
                     map.tick_spacing
@@ -493,6 +546,10 @@ fn validate_bitmap_domain(
     for tick in ticks {
         if tick.rem_euclid(map.tick_spacing) != 0 {
             return Err(LiquidityMapVerifyError::Decode {
+                refusal: Some(MapDomainRefusal::TickNotOnSpacing {
+                    tick,
+                    tick_spacing: map.tick_spacing,
+                }),
                 reason: format!(
                     "stored tick {tick} is not a multiple of tick spacing {}",
                     map.tick_spacing
@@ -505,12 +562,14 @@ fn validate_bitmap_domain(
         // the bit index type here keeps the shift operand exact.
         let bit = u8::try_from(compressed.rem_euclid(256)).map_err(|_| {
             LiquidityMapVerifyError::Decode {
+                refusal: None,
                 reason: format!("stored tick {tick} produced bit index outside [0, 255]"),
             }
         })?;
         match map.bitmaps.get(&word) {
             None => {
                 return Err(LiquidityMapVerifyError::Decode {
+                    refusal: Some(MapDomainRefusal::TickMissingWord { tick, word }),
                     reason: format!(
                         "stored tick {tick} is named by bitmap word {word}, which the map omits; a bitmap-bearing map must carry every word that sets its own ticks"
                     ),
@@ -518,6 +577,7 @@ fn validate_bitmap_domain(
             }
             Some(bitmap) if !bitmap.bit(usize::from(bit)) => {
                 return Err(LiquidityMapVerifyError::Decode {
+                    refusal: Some(MapDomainRefusal::TickBitClear { tick, word, bit }),
                     reason: format!(
                         "stored tick {tick} expects bit {bit} set in bitmap word {word}, but the supplied word leaves it clear"
                     ),
@@ -534,6 +594,7 @@ fn validate_tick(tick: i32, family: &str) -> Result<(), LiquidityMapVerifyError>
         Ok(())
     } else {
         Err(LiquidityMapVerifyError::Decode {
+            refusal: Some(MapDomainRefusal::TickOutOfRange { tick }),
             reason: format!("{family} tick {tick} is outside [{MIN_TICK}, {MAX_TICK}]"),
         })
     }
@@ -544,6 +605,7 @@ fn validate_word(word: i32, family: &str) -> Result<(), LiquidityMapVerifyError>
         Ok(())
     } else {
         Err(LiquidityMapVerifyError::Decode {
+            refusal: Some(MapDomainRefusal::WordOutOfInt16 { word }),
             reason: format!("{family} bitmap word {word} does not fit int16"),
         })
     }
@@ -563,6 +625,7 @@ fn bitmap_ticks(
                 .and_then(|value| value.checked_add(i32::from(bit)))
                 .and_then(|value| value.checked_mul(tick_spacing))
                 .ok_or_else(|| LiquidityMapVerifyError::Decode {
+                    refusal: Some(MapDomainRefusal::BitmapResult { word, bit }),
                     reason: format!("bitmap word {word} bit {bit} produces an invalid tick"),
                 })?;
             validate_tick(compressed, "V3/V4")?;
@@ -583,6 +646,7 @@ fn returned_data<'a>(
         MulticallOutcome::Returned(data) => Ok(data),
         MulticallOutcome::Reverted(_) => Err(LiquidityMapVerifyError::Read {
             reason: format!("{read} reverted"),
+            fault: ReadFault::Reverted,
         }),
     }
 }
@@ -593,6 +657,7 @@ fn decode_v3_result(
 ) -> Result<(U128, i128), LiquidityMapVerifyError> {
     let data = returned_data(result, &format!("V3 ticks({tick})"))?;
     let liquidity = TickLiquidity::decode(data).map_err(|e| LiquidityMapVerifyError::Decode {
+        refusal: None,
         reason: format!("V3 ticks({tick}): {e}"),
     })?;
     Ok((liquidity.gross, liquidity.net))
@@ -605,6 +670,7 @@ fn decode_v3_bitmap_result(
     let data = returned_data(result, &format!("V3 tickBitmap({word})"))?;
     IUniswapV3Pool::tickBitmapCall::abi_decode_returns_validate(data).map_err(|e| {
         LiquidityMapVerifyError::Decode {
+            refusal: None,
             reason: format!("V3 tickBitmap({word}): {e}"),
         }
     })
@@ -615,13 +681,13 @@ fn decode_v3_bitmap_result(
 /// # Errors
 ///
 /// [`LiquidityMapVerifyError::Decode`] when `tick` does not fit `int24`: the
-/// refusal names the tick instead of truncating it or panicking, which is what
-/// makes the shared support arm the authority over the copies this replaced.
+/// refusal names the tick instead of truncating it or panicking.
 pub fn tick_calldata(tick: i32) -> Result<Bytes, LiquidityMapVerifyError> {
     let call = IUniswapV3Pool::ticksCall {
         tick: tick
             .try_into()
             .map_err(|_| LiquidityMapVerifyError::Decode {
+                refusal: None,
                 reason: format!("V3 tick {tick} does not fit int24"),
             })?,
     };
@@ -718,36 +784,47 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tracked_empty_map_is_valid_without_rpc() {
+    fn offline_empty_provider() -> AlloyProvider {
+        crate::offline::OfflineProvider::from_json_str(
+            &serde_json::json!({
+                "chain_id": 1,
+                "block_number": 1,
+                "timestamp": 0,
+                "calls": {},
+                "code": {}
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .as_alloy_provider()
+    }
+
+    #[tokio::test]
+    async fn tracked_empty_map_is_valid_without_rpc() {
         let map = LiquidityMap::tracked_with_spacing(HashMap::new(), HashMap::new(), 1);
-        let runtime = degenbot_core::runtime::get_runtime();
-        let provider = runtime
-            .block_on(AlloyProvider::new("http://127.0.0.1:9/", 1))
-            .unwrap();
-        let result = runtime.block_on(verify_liquidity_map(
+        let provider = offline_empty_provider();
+        let result = verify_liquidity_map(
             &provider,
             LiquidityMapTarget::V3(address!("0000000000000000000000000000000000000001")),
             &map,
             Some(1),
-        ));
+        )
+        .await;
         assert_eq!(result.unwrap(), Vec::<LiquidityMapDivergence>::new());
     }
 
-    #[test]
-    fn sparse_map_is_rejected() {
+    #[tokio::test]
+    async fn sparse_map_is_rejected() {
         let mut map = LiquidityMap::tracked_with_spacing(HashMap::new(), HashMap::new(), 1);
         map.coverage = PoolTickCoverage::Sparse;
-        let runtime = degenbot_core::runtime::get_runtime();
-        let provider = runtime
-            .block_on(AlloyProvider::new("http://127.0.0.1:9/", 1))
-            .unwrap();
-        let result = runtime.block_on(verify_liquidity_map(
+        let provider = offline_empty_provider();
+        let result = verify_liquidity_map(
             &provider,
             LiquidityMapTarget::V3(address!("0000000000000000000000000000000000000001")),
             &map,
             Some(1),
-        ));
+        )
+        .await;
         assert!(matches!(result, Err(LiquidityMapVerifyError::SparseInput)));
     }
 
@@ -1016,7 +1093,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(&error, LiquidityMapVerifyError::Decode { reason } if reason.contains("tick 120") && reason.contains("word 0")),
+            matches!(&error, LiquidityMapVerifyError::Decode { reason, .. } if reason.contains("tick 120") && reason.contains("word 0")),
             "a stored tick whose bitmap word the map omits is incomplete coverage, got {error:?}"
         );
 
@@ -1034,7 +1111,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(&error, LiquidityMapVerifyError::Decode { reason } if reason.contains("tick 120") && reason.contains("bit 12")),
+            matches!(&error, LiquidityMapVerifyError::Decode { reason, .. } if reason.contains("tick 120") && reason.contains("bit 12")),
             "a stored tick whose bit the map's word does not set is incomplete coverage, got {error:?}"
         );
     }
@@ -1055,7 +1132,7 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(
-            matches!(&error, LiquidityMapVerifyError::Decode { reason } if reason.contains("125") && reason.contains("spacing 10")),
+            matches!(&error, LiquidityMapVerifyError::Decode { reason, .. } if reason.contains("125") && reason.contains("spacing 10")),
             "got {error:?}"
         );
 
@@ -1069,7 +1146,7 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(
-            matches!(&error, LiquidityMapVerifyError::Decode { reason } if reason.contains("3466") && reason.contains("[-58, 57]")),
+            matches!(&error, LiquidityMapVerifyError::Decode { reason, .. } if reason.contains("3466") && reason.contains("[-58, 57]")),
             "a bitmap word outside the spacing-bounded domain is not a Tracked map, got {error:?}"
         );
     }
@@ -1111,7 +1188,14 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(error, LiquidityMapVerifyError::Decode { reason } if reason.contains("887273"))
+            matches!(
+                error,
+                LiquidityMapVerifyError::Decode {
+                    refusal: Some(MapDomainRefusal::TickOutOfRange { tick: 887_273 }),
+                    ..
+                }
+            ),
+            "an out-of-range V3 tick is refused before reads: {error:?}"
         );
 
         let v3_word = LiquidityMap::tracked_with_spacing(
@@ -1124,7 +1208,14 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(
-            matches!(error, LiquidityMapVerifyError::Decode { reason } if reason.contains("int16"))
+            matches!(
+                error,
+                LiquidityMapVerifyError::Decode {
+                    refusal: Some(MapDomainRefusal::WordOutOfInt16 { word: 32_768 }),
+                    ..
+                }
+            ),
+            "a word outside int16 is refused before reads: {error:?}"
         );
 
         let v4 = LiquidityMap::tracked_with_spacing(
@@ -1145,7 +1236,14 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(error, LiquidityMapVerifyError::Decode { reason } if reason.contains("-887273"))
+            matches!(
+                error,
+                LiquidityMapVerifyError::Decode {
+                    refusal: Some(MapDomainRefusal::TickOutOfRange { tick: -887_273 }),
+                    ..
+                }
+            ),
+            "an out-of-range V4 tick is refused before reads: {error:?}"
         );
 
         let word = LiquidityMap::tracked_with_spacing(
@@ -1165,7 +1263,14 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(error, LiquidityMapVerifyError::Decode { reason } if reason.contains("int16"))
+            matches!(
+                error,
+                LiquidityMapVerifyError::Decode {
+                    refusal: Some(MapDomainRefusal::WordOutOfInt16 { word: 32_768 }),
+                    ..
+                }
+            ),
+            "a V4 word outside int16 is refused before reads: {error:?}"
         );
 
         let negative_word = LiquidityMap::tracked_with_spacing(
@@ -1185,31 +1290,57 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(error, LiquidityMapVerifyError::Decode { reason } if reason.contains("int16"))
+            matches!(
+                error,
+                LiquidityMapVerifyError::Decode {
+                    refusal: Some(MapDomainRefusal::WordOutOfInt16 { word: -32_769 }),
+                    ..
+                }
+            ),
+            "a negative word outside int16 is refused before reads: {error:?}"
         );
     }
 
     #[tokio::test]
     async fn valid_negative_tick_boundaries_remain_accepted() {
-        let provider = crate::offline::OfflineProvider::from_json_str(
-            &serde_json::json!({"chain_id": 1, "block_number": 42, "timestamp": 0, "calls": {}, "code": {}}).to_string(),
-        )
-        .unwrap()
-        .as_alloy_provider();
+        let pool = address!("0000000000000000000000000000000000000001");
+        let tick_value = tick(0, 0);
+        let ticks_return = {
+            let mut data = vec![0u8; 64];
+            data[16..32].copy_from_slice(&tick_value.liquidity_gross.to::<u128>().to_be_bytes());
+            // ABI int128 net is sign-extended across its full 32-byte word.
+            data[32..48].fill(if tick_value.liquidity_net < 0 {
+                0xff
+            } else {
+                0
+            });
+            data[48..64].copy_from_slice(&tick_value.liquidity_net.to_be_bytes());
+            data
+        };
+        let calls = vec![(pool, tick_calldata(-887_272).unwrap())];
+        let batch = crate::multicall3::encode_aggregate3(&calls).unwrap();
+        let json = serde_json::json!({
+            "chain_id": 1,
+            "block_number": 42,
+            "timestamp": 0,
+            "calls": { call_key(crate::multicall3::MULTICALL3_ADDRESS, &batch): aggregate_return(&[(true, ticks_return)]) },
+            "code": {}
+        });
+        let provider = crate::offline::OfflineProvider::from_json_str(&json.to_string())
+            .unwrap()
+            .as_alloy_provider();
         let map = LiquidityMap::tracked_with_spacing(
-            HashMap::from([(-887_272, tick(0, 0))]),
+            HashMap::from([(-887_272, tick_value)]),
             HashMap::new(),
             1,
         );
-        let error = verify_liquidity_map(
-            &provider,
-            LiquidityMapTarget::V3(address!("0000000000000000000000000000000000000001")),
-            &map,
-            Some(42),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(error, LiquidityMapVerifyError::Read { .. }));
+        let result =
+            verify_liquidity_map(&provider, LiquidityMapTarget::V3(pool), &map, Some(42)).await;
+        assert_eq!(
+            result.unwrap(),
+            Vec::<LiquidityMapDivergence>::new(),
+            "the boundary tick is accepted and verified against chain state"
+        );
     }
 
     #[tokio::test]
@@ -1291,8 +1422,14 @@ mod tests {
                 .unwrap_err();
 
         assert!(
-            matches!(&error, LiquidityMapVerifyError::Read { reason } if !reason.contains("reverted")),
-            "an outage must surface as a read failure that does not claim a revert, got {error:?}"
+            matches!(
+                &error,
+                LiquidityMapVerifyError::Read {
+                    fault: ReadFault::Provider,
+                    ..
+                }
+            ),
+            "an outage must surface as a provider read failure, not a revert, got {error:?}"
         );
     }
 

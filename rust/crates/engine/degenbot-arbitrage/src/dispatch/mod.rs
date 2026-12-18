@@ -89,10 +89,9 @@
 //! the inline hook re-quote arm's equally shaped trace rows carry no
 //! identifier at all and stay unattributed.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use degenbot_execution::{CandidateId, PathInfo};
+use degenbot_execution::CandidateId;
 use degenbot_submission::PathSuppression;
 use degenbot_substrate::state_lock::StateLock;
 use degenbot_substrate::BotState;
@@ -109,7 +108,7 @@ mod feedback;
 mod outcome;
 mod v2_trace;
 
-pub use outcome::{is_gas_profitable, DispatchOutcome, MIN_PROFIT_NET};
+pub use outcome::{is_gas_profitable, read_set, verdicts, DispatchOutcome, MIN_PROFIT_NET};
 
 use categorize::categorize_sim_results;
 use fanout::{compose_capital_plan, simulate_fanout};
@@ -129,7 +128,8 @@ pub use crate::candidate::{DispatchCandidate, SolveStep};
 // them, the crate root's): the module boundary is an implementation fact, not a
 // consumer-visible one.
 pub use crate::admission::{
-    candidate_is_stale, filter_thin_margin_results, BPS_DENOM, MAX_SIMULATE_CONCURRENT,
+    candidate_is_stale, filter_thin_margin_results, StaleRefusal, BPS_DENOM,
+    MAX_SIMULATE_CONCURRENT,
 };
 
 /// Fan out [`simulate_path_on_evm`] over the candidates the admission policy
@@ -276,7 +276,7 @@ pub fn dispatch_profitable_results(
             current_block,
             min_profit_margin_bps,
         },
-    );
+    )?;
     let outcome = leaf_outcome(admitted.skips, admitted.admitted.len());
     simulate_leaf(
         admitted.admitted,
@@ -374,7 +374,7 @@ pub(crate) fn dispatch_admitted_profitable_results(
             bot_state: bot_state.as_deref(),
             current_block,
         },
-    );
+    )?;
     let outcome = leaf_outcome(finalized.skips, finalized.admitted.len());
     simulate_leaf(
         finalized.admitted,
@@ -456,6 +456,7 @@ fn leaf_outcome(skips: admission::AdmissionSkips, candidate_count: usize) -> Dis
         divergent_dropped: skips.divergent,
         fot_dropped: skips.fee_on_transfer,
         stale_dropped: skips.stale,
+        cap_dropped: skips.cap,
         candidate_count,
         ..DispatchOutcome::default()
     }
@@ -512,7 +513,7 @@ fn simulate_leaf(
     // can be simulated, so only they need an entry. Its key is the solver
     // path id, and one identity per row (enforced by both leaves' entry check)
     // means two rows can never overwrite each other's entry.
-    let path_info_by_id: HashMap<u64, PathInfo> = candidates
+    let path_info_by_id: crate::PathInfoIndex = candidates
         .iter()
         .map(|c| (c.candidate_id.path_id(), c.path_info.clone()))
         .collect();
@@ -540,7 +541,7 @@ fn simulate_leaf(
         bot_state,
         warm_cache,
         current_block,
-    );
+    )?;
 
     let succeeded_candidate_ids = categorize_sim_results(sim_results, &mut outcome);
 
@@ -571,9 +572,9 @@ fn simulate_leaf(
     sort_by_net_profit(&mut outcome);
 
     // Emit the env-gated `[sim-divergence] summary` for this block's dispatch
-    // fan-out — the tally of engine-vs-RPC
-    // tracked-slot comparisons run inside `BotStateDb::storage_ref` during
-    // the sim fan-out above. No-op when the probe is off; when on, logs
+    // fan-out — the tally of engine-vs-RPC tracked-slot comparisons run
+    // inside the sim DB's `get_storage` callback during the sim fan-out
+    // above. No-op when the probe is off; when on, logs
     // `slots_compared/divergent_slots/divergent_pairs/divergent_pools`
     // alongside the driver's `[sim]` per-block line. The divergence lines
     // themselves (`[sim-divergence] pool=..`) emit per-mismatch during the

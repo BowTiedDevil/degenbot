@@ -7,18 +7,17 @@
 //! (it catches the value error + calls the pools-defined `TickWordSource`
 //! trait to fill the word, then retries).
 //!
-//! The **not-yet-Rust-side** sentinel (`Ok(U256::ZERO)`) is RETIRED (C6): the
-//! last arm that carried it — the non-`STANDARD` Curve swap styles (crypto,
-//! live-admin, metapool `get_dy` base-pool dispatch) — now answers the typed
-//! [`SimulateSwapError::NotComputable`] at the family read door (the
-//! companion's Curve read path was verified to carry no zero-vs-error
-//! distinguishing consumer; those styles' `get_dy` math is the calculator
-//! path's). V2, V3/V4 concentrated liquidity, Balancer weighted+stable, Aerodrome V2 volatile
-//! **and** stable, and Curve standard stableswap are all ported — the Python companions
-//! for those delegate to this core rather than doing their own math. The
-//! per-family design arms live behind the family read modules' read doors
-//! (ADR-073 D1) — Aerodrome **stable** behind `families::solidly` — and this
-//! dispatch keeps ONE row per family and no family math.
+//! No arm answers `Ok(U256::ZERO)` to mean "not yet ported": the non-`STANDARD`
+//! Curve swap styles (crypto, live-admin, metapool `get_dy` base-pool dispatch)
+//! answer the typed [`SimulateSwapError::NotComputable`] at the family read
+//! door. `Ok(U256::ZERO)` remains only for genuine zero outcomes (zero amount, V2
+//! with zero reserves). V2, V3/V4 concentrated liquidity, Balancer
+//! weighted+stable, Aerodrome V2 volatile **and** stable, and Curve standard
+//! stableswap are all ported — the Python companions for those delegate to this
+//! core rather than doing their own math. The per-family design arms live behind
+//! the family read modules' read doors (ADR-073 D1) — Aerodrome **stable**
+//! behind `families::solidly` — and this dispatch keeps ONE row per family and
+//! no family math.
 //!
 //! **Relocated** (the value core) from
 //! `degenbot-bot/src/bot_core/mod.rs::BotState::calculate_tokens_out_miss_aware`;
@@ -87,9 +86,6 @@ pub fn simulate_swap(
         // the V3 Swap callback: zfo pays token0, receives token1).
         PoolEntry::V3(p) => {
             let (identity, state) = (&p.0, &p.1);
-            if amount_in.is_zero() {
-                return Ok(U256::ZERO);
-            }
             let Ok(spec) = I256::try_from(amount_in) else {
                 return Err(SimulateSwapError::NotComputable);
             };
@@ -108,9 +104,6 @@ pub fn simulate_swap(
         // request is the SAME negative exact-input amount.
         PoolEntry::V4(p) => {
             let (identity, state) = (&p.0, &p.1);
-            if amount_in.is_zero() {
-                return Ok(U256::ZERO);
-            }
             let Ok(spec) = I256::try_from(amount_in) else {
                 return Err(SimulateSwapError::NotComputable);
             };

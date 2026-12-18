@@ -599,8 +599,8 @@ fn an_explicit_latest_target_is_refused_when_finalized_is_unsupported() {
             assert_finalized_unsupported(&err, fault);
             assert_eq!(
                 node.requested_tags(),
-                vec!["latest".to_string(), "finalized".to_string()],
-                "{raw}: the tip was observed, then finality refused it"
+                vec!["finalized".to_string()],
+                "{raw}: finality is read first, the same head-pair order the default target uses"
             );
         }
     }
@@ -615,8 +615,8 @@ fn an_explicit_latest_target_is_refused_when_the_finalized_observation_fails() {
             assert_finalized_observation_failed(&err, fault);
             assert_eq!(
                 node.requested_tags(),
-                vec!["latest".to_string(), "finalized".to_string()],
-                "{raw}: the tip was observed, then the finalized observation failed"
+                vec!["finalized".to_string()],
+                "{raw}: finality is read first, the same head-pair order the default target uses"
             );
         }
     }

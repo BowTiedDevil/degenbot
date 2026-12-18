@@ -12,10 +12,12 @@ Two public functions:
   typed thresholds to the live process posture policy and return the
   effective policy (all six fields + the current `Nominal|Cordoned`
   posture). Every change emits one loud `tracing::warn!` line listing
-  old -> new per changed key (Rust side). Validation lives ONCE in the Rust
-  core (`PosturePolicyPatch::validate`): unknown keys, an empty patch,
-  wrong value types, and out-of-range thresholds raise the typed
-  :class:`PostureRetuneError` — rejected, never clamped.
+  old -> new per changed key (Rust side). The value checks live in the Rust
+  core (`PosturePolicyPatch::validate`): unknown keys, an empty patch, wrong
+  value types, and out-of-range thresholds raise the typed
+  :class:`PostureRetuneError` — rejected, never clamped. The operator wire
+  layer also rejects unknown keys and an empty patch ahead of that call as
+  defense-in-depth.
 - :func:`current_posture` — the read side: the effective policy + current
   posture with no write.
 

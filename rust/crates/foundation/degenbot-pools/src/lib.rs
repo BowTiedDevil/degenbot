@@ -57,10 +57,9 @@
 //! delegates each method to the value core in this crate.
 //!
 //! This crate is `pyo3`-free under its default features (enforced by `just
-//! check-no-pyo3-in-cores`); it depends on `alloy`, `thiserror`, and the
-//! per-family math leaf crates (`degenbot-v2-math`, `degenbot-concentrated-liquidity-math`,
-//! `degenbot-curve-math`, `degenbot-balancer-math`, `degenbot-solidly-math`)
-//! plus `degenbot-uniswap` (for `DexVariant`). It is consumed by
+//! check-no-pyo3-in-cores`); it depends on `alloy`, `thiserror`, and
+//! `degenbot-math` (the consolidated per-family math crate) plus
+//! `degenbot-uniswap` (for `DexVariant`). It is consumed by
 //! `degenbot-bot` and re-exported by the `degenbot` umbrella for standalone
 //! Rust consumers.
 //!
@@ -175,7 +174,7 @@ pub use sim::tick_fetch::{
 pub use sim::registration_refusal::{BuildFailure, RegisterRefusal, SpecRefusal};
 
 pub use sim::pool::{
-    BalanceVectorVariant, BalanceVectorView, BinnedLiquidityVariant, ConcentratedLiquidityVariant,
+    BalanceVectorVariant, BalanceVectorView, ConcentratedLiquidityVariant,
     ConcentratedLiquidityView, Identity, Pool, ReservePairVariant, ReservePairView, Structure,
 };
 
@@ -229,8 +228,8 @@ pub use state::v3_state::{
 };
 
 pub use state::v4_hook_fee::{
-    charge_is_hook_carried, direction_slot, HookFeeReading, HookFeeRecord, HOOK_FEE_REFRESH_BLOCKS,
-    MAX_RANKABLE_HOOK_FEE_PIPS,
+    charge_is_hook_carried, direction_slot, HookFeeReading, HookFeeRecord, HookFeeUnsearchable,
+    HOOK_FEE_REFRESH_BLOCKS, MAX_RANKABLE_HOOK_FEE_PIPS,
 };
 
 pub use state::v4_state::{
@@ -286,7 +285,9 @@ pub use sim::registry::{
 /// The concentrated-liquidity family's write door (ADR-080 D1/D4) — the write
 /// twin of `ConcentratedLiquidityPool`, whose five verbs are written once in
 /// the family tree (`families/concentrated_liquidity/state_mutation.rs`).
-pub use families::concentrated_liquidity::state_mutation::ConcentratedLiquidityPoolMut;
+pub use families::concentrated_liquidity::state_mutation::{
+    ConcentratedLiquidityPoolMut, UnknownBoundaryWord,
+};
 
 /// The `PoolEntry`-dispatched stateless swap simulator and the Curve strategy
 /// resolver a builder needs before it can name a hop.

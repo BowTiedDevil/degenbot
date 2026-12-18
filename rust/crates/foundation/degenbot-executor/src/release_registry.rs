@@ -17,11 +17,13 @@
 //!
 //! [`CmdStreamV1Encoding`] is the production encoding — the current
 //! `cmd_executor/2` release, whose command stream, packed config, and `execute`
-//! ABI are the v1 encoding unchanged. A future major adds one manifest plus one
-//! encoding and lands in [`ReleaseRegistry::with_releases`]; no generic crate
-//! changes (ADR-098 D4/D5). A test may inject its own release for the same reason, and
-//! the registry will not tell it apart from a shipped one: the registry is the
-//! bound, not a flag.
+//! ABI are the v1 encoding unchanged. A future major adds one manifest, one
+//! `ProductionRelease` variant in `ProductionRelease::ALL`, and one encoding;
+//! no generic crate changes (ADR-098 D4/D5). [`ReleaseRegistry::production`]
+//! builds from `ProductionRelease::ALL`; [`ReleaseRegistry::with_releases`] is
+//! the explicit-injection door for tests and a future major under development.
+//! A test may inject its own release and the registry will not tell it apart
+//! from a shipped one: the registry is the bound, not a flag.
 //!
 //! # Capability planning
 //!
@@ -39,8 +41,6 @@
 //! capability commitment is a binding-time verification fact, never a planning
 //! input.
 
-#[cfg(test)]
-pub(crate) use crate::release_package::v2_encoding::enforce_stream_length;
 pub use crate::release_package::v2_encoding::{
     enforce_cmd_stream_v1_length, required_capabilities, CmdStreamV1Encoding,
 };
@@ -382,14 +382,24 @@ impl ReleaseRegistry {
 
 #[cfg(test)]
 mod tests {
+    #![expect(clippy::expect_used, reason = "test assertions fail loudly")]
+
     use super::*;
 
     #[test]
     fn stream_bound_accepts_exact_and_rejects_one_over() {
-        let commands = [0u8; 289];
-        assert!(enforce_stream_length(&commands[..288], 288).is_ok());
+        let registry = ReleaseRegistry::production().expect("the production registry builds");
+        let max = registry
+            .releases()
+            .iter()
+            .map(|release| release.manifest().call_encoding.max_stream_length)
+            .max()
+            .expect("production ships at least one release");
+        let max = usize::try_from(max).expect("the manifest bound fits usize");
+        let commands = vec![0u8; max + 1];
+        assert!(enforce_cmd_stream_v1_length(&commands[..max]).is_ok());
         assert!(matches!(
-            enforce_stream_length(&commands, 288),
+            enforce_cmd_stream_v1_length(&commands),
             Err(ComposeError::Unsupported(_))
         ));
     }

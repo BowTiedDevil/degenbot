@@ -61,17 +61,57 @@ use crate::conversion::alloy::{extract_python_u256, u256_to_py};
 /// `PySolveResult` — the typed solve-result **view** passed to a Python
 /// compose callable (ADR-025 D4).
 ///
-/// Carries the path id, hop count, the integer fixed-point amounts
+/// Carries the path id (or `None` when the compose intake cannot state it),
+/// hop count, the integer fixed-point amounts
 /// (`optimal_input` / `hop_outputs` / `consumed_inputs` / `net_profit`,
 /// all u256 integers — never floats), and the per-hop descriptors. Constructed
 /// by the Encode lift from the core seam's inputs; a Python callable reads it
 /// (attribute access) to build calldata for its own contract.
 #[pyclass(name = "SolveResult", module = "degenbot._ffi.execution")]
 pub struct PySolveResult {
-    inner: SolveResult,
+    /// The path id when the caller's seam states it; `None` when the source
+    /// seam cannot (the compose intake carries no path id, so it is typed
+    /// unknown rather than minted as zero).
+    path_id: Option<u64>,
+    hop_count: usize,
+    optimal_input: U256,
+    hop_outputs: Vec<U256>,
+    consumed_inputs: Vec<U256>,
+    net_profit: U256,
+    hop_descriptors: Vec<HopDescriptor>,
 }
 
 impl PySolveResult {
+    /// Build a fresh [`Py<Self>`] from already-projected fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` only if `Py::new` fails to allocate (essentially
+    /// infallible).
+    fn from_parts(
+        py: Python<'_>,
+        path_id: Option<u64>,
+        hop_count: usize,
+        optimal_input: U256,
+        hop_outputs: Vec<U256>,
+        consumed_inputs: Vec<U256>,
+        net_profit: U256,
+        hop_descriptors: Vec<HopDescriptor>,
+    ) -> PyResult<Py<Self>> {
+        Py::new(
+            py,
+            Self {
+                path_id,
+                hop_count,
+                optimal_input,
+                hop_outputs,
+                consumed_inputs,
+                net_profit,
+                hop_descriptors,
+            },
+        )
+    }
+
     /// A fresh [`Py<Self>`] wrapping a [`SolveResult`]. Rust builds the view;
     /// Python never constructs one directly (the view is produced by
     /// introspection on the solve path, not hand-assembled).
@@ -81,7 +121,16 @@ impl PySolveResult {
     /// Returns `Err` only if `Py::new` fails to allocate (essentially
     /// infallible).
     pub fn wrap(py: Python<'_>, inner: SolveResult) -> PyResult<Py<Self>> {
-        Py::new(py, Self { inner })
+        Self::from_parts(
+            py,
+            Some(inner.path_id),
+            inner.hop_count,
+            inner.optimal_input,
+            inner.hop_outputs,
+            inner.consumed_inputs,
+            inner.net_profit,
+            inner.hop_descriptors,
+        )
     }
 
     /// Project the view from the canonical solver intake (ADR-025 D4's "one
@@ -108,41 +157,42 @@ impl PySolveResult {
 
 #[pymethods]
 impl PySolveResult {
-    /// The path id (`path_id`).
+    /// The path id (`path_id`), or `None` when the compose intake cannot
+    /// state it.
     #[getter]
-    fn path_id(&self) -> u64 {
-        self.inner.path_id
+    fn path_id(&self) -> Option<u64> {
+        self.path_id
     }
 
     /// Number of hops in the path (`hop_count`).
     #[getter]
     fn hop_count(&self) -> usize {
-        self.inner.hop_count
+        self.hop_count
     }
 
     /// The flash input amount (`optimal_input`, uint256 integer).
     #[getter]
     fn optimal_input<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        u256_to_py(py, &self.inner.optimal_input)
+        u256_to_py(py, &self.optimal_input)
     }
 
     /// Per-hop output amounts (`hop_outputs`, list of uint256 integers).
     #[getter]
     fn hop_outputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let list = PyList::empty(py);
-        for v in &self.inner.hop_outputs {
+        for v in &self.hop_outputs {
             list.append(u256_to_py(py, v)?)?;
         }
         Ok(list.into_any())
     }
 
     /// Per-hop consumed input amounts (`consumed_inputs`, list of uint256
-    /// integers). The concentrated-liquidity-clamp swap-in matters: an over-fed concentrated liquidity hop is reduced
-    /// to `input_consumed − 1`.
+    /// integers) — the core `SolveResult::consumed_inputs` field carries the
+    /// clamp rule.
     #[getter]
     fn consumed_inputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let list = PyList::empty(py);
-        for v in &self.inner.consumed_inputs {
+        for v in &self.consumed_inputs {
             list.append(u256_to_py(py, v)?)?;
         }
         Ok(list.into_any())
@@ -152,7 +202,7 @@ impl PySolveResult {
     /// consumed_inputs[0]`.
     #[getter]
     fn net_profit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        u256_to_py(py, &self.inner.net_profit)
+        u256_to_py(py, &self.net_profit)
     }
 
     /// Per-hop descriptors — a list of dicts, one per hop:
@@ -160,7 +210,7 @@ impl PySolveResult {
     #[getter]
     fn hop_descriptors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let list = PyList::empty(py);
-        for d in &self.inner.hop_descriptors {
+        for d in &self.hop_descriptors {
             list.append(hop_descriptor_to_dict(py, d)?)?;
         }
         Ok(list.into_any())
@@ -249,9 +299,8 @@ fn compose_with_callable(
     path: &PathInfo,
     inputs: &ComposerInputs<'_>,
 ) -> Result<Bytes, ComposeError> {
-    let result = solve_result_from_path_inputs(path, inputs);
     Python::attach(|py| {
-        let view = PySolveResult::wrap(py, result)?;
+        let view = solve_result_from_path_inputs(py, path, inputs)?;
         let returned = callback.bind(py).call1((view,))?;
         let vec: Vec<u8> = returned.extract().map_err(|_| {
             PyValueError::new_err(
@@ -263,31 +312,36 @@ fn compose_with_callable(
     .map_err(|err: PyErr| Python::attach(|py| compose_error(py, &err)))
 }
 
-/// Build a [`SolveResult`] view from the seam's `(path, inputs)` intake.
+/// Build a [`PySolveResult`] view from the seam's `(path, inputs)` intake.
 ///
 /// The `PayloadComposer::compose` seam carries the solver-driven amounts as
 /// `ComposerInputs` (u128) + the hop descriptors via `PathInfo`, but not the
-/// solver's `path_id`. The view path (`ExecutionAdapter::compose_view`) is the
-/// one that carries a full `SolveResult` including `path_id`; here the encode
-/// seam doesn't need it, so it is projected as `0`. `net_profit` is derived as
-/// `final_output − consumed_inputs[0]` (the same identity the seam documents).
-fn solve_result_from_path_inputs(path: &PathInfo, inputs: &ComposerInputs<'_>) -> SolveResult {
+/// solver's `path_id`. That value is typed as unknown (`None`) rather than
+/// minted as `0`; the view path (`ExecutionAdapter::compose_view`) carries the
+/// real id. `net_profit` is derived as `final_output − consumed_inputs[0]`
+/// (the same identity the seam documents).
+fn solve_result_from_path_inputs(
+    py: Python<'_>,
+    path: &PathInfo,
+    inputs: &ComposerInputs<'_>,
+) -> PyResult<Py<PySolveResult>> {
     let final_output = inputs.hop_outputs.last().copied().unwrap_or(0);
     let consumed_0 = inputs.consumed_inputs.first().copied().unwrap_or(0);
     let net_profit = final_output.saturating_sub(consumed_0);
-    SolveResult {
-        path_id: 0,
-        hop_count: path.hops.len(),
-        optimal_input: U256::from(inputs.optimal_input),
-        hop_outputs: inputs.hop_outputs.iter().map(|v| U256::from(*v)).collect(),
-        consumed_inputs: inputs
+    PySolveResult::from_parts(
+        py,
+        None,
+        path.hops.len(),
+        U256::from(inputs.optimal_input),
+        inputs.hop_outputs.iter().map(|v| U256::from(*v)).collect(),
+        inputs
             .consumed_inputs
             .iter()
             .map(|v| U256::from(*v))
             .collect(),
-        net_profit: U256::from(net_profit),
-        hop_descriptors: path.hops.iter().map(HopDescriptor::from_hop_info).collect(),
-    }
+        U256::from(net_profit),
+        path.hops.iter().map(HopDescriptor::from_hop_info).collect(),
+    )
 }
 
 /// `PyPayloadComposer` — wrap an arbitrary Python callable
@@ -443,7 +497,7 @@ fn parse_probe(entry: &Bound<'_, PyAny>) -> PyResult<ProbeSpec> {
              or {'label', 'account'} for a native balance read",
         )
     })?;
-    let keys = probe_keys(dict)?;
+    let keys = sorted_keys(dict, "probe dict")?;
     let keys_sorted: Vec<&str> = keys.iter().map(String::as_str).collect();
     let is_call = PROBE_CALL_KEYS.as_slice() == keys_sorted.as_slice();
     let is_native = PROBE_NATIVE_KEYS.as_slice() == keys_sorted.as_slice();
@@ -486,20 +540,6 @@ fn parse_probe(entry: &Bound<'_, PyAny>) -> PyResult<ProbeSpec> {
     let account = crate::address_utils::parse_address(&account)
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
     Ok(ProbeSpec::native_balance(label, account))
-}
-
-/// The sorted key set of one probe declaration dict, so an unknown or missing
-/// key fails loud instead of silently narrowing the declaration.
-fn probe_keys(dict: &Bound<'_, PyDict>) -> PyResult<Vec<String>> {
-    let mut keys = Vec::with_capacity(dict.len());
-    for key in dict.keys() {
-        keys.push(
-            key.extract::<String>()
-                .map_err(|_| PyValueError::new_err("probe dict keys must be str"))?,
-        );
-    }
-    keys.sort();
-    Ok(keys)
 }
 
 #[pymethods]
@@ -1629,11 +1669,7 @@ fn abi_encode_call<'py>(
             "signature must not declare a `returns` clause (calldata has no outputs)",
         ));
     }
-    // 4-byte function selector = keccak256(canonical-signature)[..4].
-    let mut selector = [0u8; 4];
-    selector.copy_from_slice(
-        &alloy::primitives::keccak256(parsed.to_signature_string().as_bytes())[..4],
-    );
+    let selector = parsed.selector();
     // Delegate the argument encoding to the canonical `degenbot.abi.encode`
     // (types + values), which already handles Python→AbiValue conversion.
     let types: Vec<String> = parsed.inputs.iter().map(ToString::to_string).collect();
@@ -1720,7 +1756,7 @@ mod tests {
             let callback = py
                 .eval(
                     c"lambda result: bytes([0xCA, 0xFE]) \
-                     + bytes([result.path_id, result.hop_count]) \
+                     + bytes([0xFF if result.path_id is None else 0, result.hop_count]) \
                      + result.consumed_inputs[0].to_bytes(16, 'big')",
                     None,
                     None,
@@ -1739,12 +1775,40 @@ mod tests {
                 .compose(&path, &inputs)
                 .expect("compose should succeed");
             assert_eq!(&bytes[..2], &[0xCA, 0xFE]);
-            assert_eq!(bytes[2], 0);
+            assert_eq!(
+                bytes[2], 0xFF,
+                "the compose intake cannot state a path id, so it is None, never minted 0"
+            );
             assert_eq!(bytes[3], 2);
             assert_eq!(
                 bytes[4..].to_vec(),
                 1_000_000_000_000_000_000u128.to_be_bytes().to_vec()
             );
+        });
+    }
+
+    #[test]
+    fn compose_view_types_an_unknown_path_id_as_none() {
+        Python::attach(|py| {
+            let callback = py
+                .eval(
+                    c"lambda result: bytes([result.path_id is None])",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let composer = PyPayloadComposer::new(callback.unbind()).unwrap();
+            let path = sample_path();
+            let outputs = [10u128, 11u128];
+            let consumed = [10u128, 10u128];
+            let inputs = ComposerInputs {
+                optimal_input: outputs[0],
+                hop_outputs: &outputs,
+                consumed_inputs: &consumed,
+                opts: degenbot_execution::ComposeOptions,
+            };
+            let bytes = composer.compose(&path, &inputs).expect("compose");
+            assert_eq!(bytes.to_vec(), vec![1]);
         });
     }
 
@@ -1977,19 +2041,50 @@ mod tests {
                 .extract()
                 .unwrap();
             assert_eq!(descs.len(), 2);
+            let expected = [
+                (
+                    degenbot_pools::RegisteredPoolFamily::V2.tag().to_string(),
+                    String::from("0x1111111111111111111111111111111111111111"),
+                    WETH.to_checksum(None),
+                    USDC.to_checksum(None),
+                    true,
+                ),
+                (
+                    degenbot_pools::RegisteredPoolFamily::V2.tag().to_string(),
+                    String::from("0x2222222222222222222222222222222222222222"),
+                    USDC.to_checksum(None),
+                    WETH.to_checksum(None),
+                    true,
+                ),
+            ];
+            for (desc, (family, pool_address, token0, token1, zfo)) in descs.iter().zip(expected) {
+                let d = desc.bind(py);
+                assert_eq!(
+                    d.get_item("family").unwrap().extract::<String>().unwrap(),
+                    family
+                );
+                assert_eq!(
+                    d.get_item("pool_address")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    pool_address
+                );
+                assert_eq!(
+                    d.get_item("token0").unwrap().extract::<String>().unwrap(),
+                    token0
+                );
+                assert_eq!(
+                    d.get_item("token1").unwrap().extract::<String>().unwrap(),
+                    token1
+                );
+                assert_eq!(d.get_item("zfo").unwrap().extract::<bool>().unwrap(), zfo);
+                assert!(d.get_item("v4_pool_id").unwrap().is_none());
+            }
         });
     }
 
-    /// The three non-list spellings every list slot refuses: a dict, a string
-    /// and empty bytes all iterate to nothing, so a door that accepts any
-    /// iterable reads malformed input as a measured-empty sequence.
-    fn not_lists(py: Python<'_>) -> [Bound<'_, PyAny>; 3] {
-        [
-            PyDict::new(py).into_any(),
-            pyo3::types::PyString::new(py, "").into_any(),
-            pyo3::types::PyBytes::new(py, &[]).into_any(),
-        ]
-    }
+    use crate::prelude::not_lists;
 
     /// One-function ABI JSON: a declaration needs a callable surface before the
     /// selector allow-list means anything.

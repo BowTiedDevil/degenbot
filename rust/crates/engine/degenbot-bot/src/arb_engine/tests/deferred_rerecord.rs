@@ -43,12 +43,11 @@ fn kjwik5_deferred_future_price(outcome: &CycleOutcome) -> usize {
     }
 }
 
-/// Red-first (d): with the hook unset (direct engine drive, no driver),
-/// the deferral keeps today's dropped behavior — the deferred path is not
-/// submitted, its siblings still solve, and the typed arm reports the
-/// deferral count.
+/// With the hook unset (direct engine drive, no driver), a future-price
+/// deferral is REFUSED by the epoch instead of silently dropping the path with
+/// retry left log-driven.
 #[test]
-fn deferred_path_without_hook_keeps_today_drop_behavior() {
+fn deferred_path_without_hook_refuses_the_cycle() {
     let (mut engine, pool_ids, path_ids) = detached_fixture(0);
     let deferred = path_ids[1];
     engine.cycle.force_deferred = Some(HashSet::from([deferred]));
@@ -58,18 +57,11 @@ fn deferred_path_without_hook_keeps_today_drop_behavior() {
         &BlockMetadata::default(),
         &kjwik5_affected_keys(&pool_ids),
     );
-    assert_eq!(
-        kjwik5_deferred_future_price(&outcome),
-        1,
-        "the typed arm carries the deferral count"
-    );
-    let (results, _block) = latest_results(&engine);
     assert!(
-        !results.contains_key(&deferred),
-        "with the hook unset the deferred path keeps today's dropped behavior"
+        matches!(outcome.arm, CycleArm::Refused),
+        "a hookless deferral refuses the cycle: {:?}",
+        outcome.arm
     );
-    assert!(results.contains_key(&path_ids[0]));
-    assert!(results.contains_key(&path_ids[2]));
 }
 
 /// Red-first (c): the deferral count is reported on the typed cycle arm —
@@ -77,6 +69,9 @@ fn deferred_path_without_hook_keeps_today_drop_behavior() {
 #[test]
 fn future_price_counter_semantics_are_unchanged() {
     let (mut engine, pool_ids, path_ids) = detached_fixture(0);
+    engine.cycle.deferred_re_record = Some(std::sync::Arc::new(
+        |_keys: &[degenbot_pools::AffectedKey], _block: u64| {},
+    ));
     let affected = kjwik5_affected_keys(&pool_ids);
     let baseline = run_test_cycle(&mut engine, 100, &BlockMetadata::default(), &affected);
     assert_eq!(

@@ -458,7 +458,7 @@ fn handle_fleet_posture(op: &str, payload: &Value) -> Result<HandlerResponse, St
         .validate()
         .map_err(|err: PostureRetuneError| format!("PostureRetuneError: {err}"))?;
     let effective = owner.policy().patched_with(patch);
-    owner.retune(effective);
+    owner.retune(effective, degenbot::bot::arb_engine::wake_hosts);
     Ok(HandlerResponse {
         detail: String::new(),
         effective: Some(effective_json(owner.policy(), owner.current())),

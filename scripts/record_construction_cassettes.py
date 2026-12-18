@@ -39,17 +39,21 @@ import argparse
 import json
 import os
 import sys
-import threading
-import time
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.error import URLError
-from urllib.request import Request, urlopen
+
+from recording_proxy import (
+    BLOCK_INDEX,
+    RecordingProxy,
+    classify_error,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+# Re-exported for the script-boundary tests that exercise the one classifier.
+_classify_error = classify_error
 
 
 # Script mode puts scripts/ on sys.path, not the repo root the tests.* helpers
@@ -73,19 +77,10 @@ BASE_UPSTREAM = (
 )
 ARBITRUM_UPSTREAM = "https://arbitrum-one.public.blastapi.io"
 
-# Pin spellings the proxy rewrites to the scenario's block before forwarding.
-_TAGS = {"latest", "pending", "safe", "finalized", "earliest"}
-# `eth_call` / `eth_getCode` / `eth_getBalance` take `[target, block]`;
-# `eth_getBlockByNumber` takes `[block, full]`.
-_BLOCK_INDEX = {"eth_call": 1, "eth_getCode": 1, "eth_getBalance": 1, "eth_getBlockByNumber": 0}
 # The projection understands exactly these; anything else would replay as an
 # unrecorded method and is a fixture gap.
 _PROJECTED_METHODS = {"eth_call", "eth_getCode", "eth_getBalance", "eth_getBlockByNumber"}
 _PASSTHROUGH_METHODS = {"eth_blockNumber", "eth_chainId"}
-
-_RETRIES = 8
-# geth-family JSON-RPC error code for an execution revert.
-_REVERT_ERROR_CODE = 3
 
 
 @dataclass(frozen=True)
@@ -110,114 +105,6 @@ class Scenario:
         return f"tests/fixtures/chain_data/{self.chain_id}/{self.out}"
 
 
-def _fetch(upstream: str, body: bytes, pace_s: float) -> bytes:
-    last: Exception | None = None
-    for attempt in range(_RETRIES):
-        time.sleep(pace_s)
-        try:
-            req = Request(  # ruff: ignore[suspicious-url-open-usage] -- operator-configured RPC endpoint over https
-                upstream,
-                data=body,
-                # The public gateways reject the urllib default agent.
-                headers={"Content-Type": "application/json", "User-Agent": "degenbot-recorder/1"},
-            )
-            # The upstream is the operator-configured endpoint.
-            with urlopen(req, timeout=60) as response:  # ruff: ignore[suspicious-url-open-usage]
-                return response.read()
-        except (URLError, TimeoutError, OSError) as exc:
-            last = exc
-            time.sleep(0.5 * (attempt + 1))
-    assert last is not None
-    raise last
-
-
-def _classify_error(response: dict) -> None:
-    """Fail loud on a node error that is not a contract revert.
-
-    A revert is corpus truth (recorded as ``null``); every other error is a
-    fixture gap (endpoint weather, missing archive state) and must not be
-    stored as chain truth.
-
-    Raises:
-        RuntimeError: The node answered with a non-revert JSON-RPC error.
-
-    """
-    error = response.get("error")
-    if error is None:
-        return
-    message = str(error.get("message", ""))
-    if "revert" in message.lower() or error.get("code") == _REVERT_ERROR_CODE:
-        return
-    msg = f"node error that is not a contract revert: {error!r}"
-    raise RuntimeError(msg)
-
-
-class _Recorder:
-    """Recording HTTP proxy: pin the head, forward paced, keep the ledger."""
-
-    def __init__(self, upstream: str, pin: int, pace_s: float) -> None:
-        self.upstream = upstream
-        self.pin = pin
-        self.pace_s = pace_s
-        self.entries: list[tuple[str, list, dict]] = []
-        self._lock = threading.Lock()
-        self._server: ThreadingHTTPServer | None = None
-
-    def _respond(self, request: dict) -> dict:
-        method = request.get("method")
-        if method == "eth_blockNumber":
-            return {"jsonrpc": "2.0", "id": request.get("id"), "result": hex(self.pin)}
-        params = request.get("params")
-        if isinstance(params, list) and method in _BLOCK_INDEX:
-            idx = _BLOCK_INDEX[method]
-            if len(params) > idx and (params[idx] is None or params[idx] in _TAGS):
-                params[idx] = hex(self.pin)
-        response = json.loads(_fetch(self.upstream, json.dumps(request).encode(), self.pace_s))
-        _classify_error(response)
-        with self._lock:
-            self.entries.append((method, params, response))
-        return response
-
-    def _make_handler(self) -> type[BaseHTTPRequestHandler]:
-        recorder = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_args: object) -> None:
-                pass
-
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", 0))
-                sent = json.loads(self.rfile.read(length))
-                batch = isinstance(sent, list)
-                responses = [recorder._respond(rq) for rq in (sent if batch else [sent])]
-                out = json.dumps(responses if batch else responses[0]).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
-
-        return Handler
-
-    def __enter__(self) -> str:
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
-        return f"http://127.0.0.1:{self._server.server_address[1]}"
-
-    def __exit__(self, *_exc: object) -> None:
-        assert self._server is not None
-        self._server.shutdown()
-
-    def fetch_block_timestamp(self) -> None:
-        """Record the pin's own block header (the corpus timestamp source)."""
-        self._respond({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "eth_getBlockByNumber",
-            "params": [hex(self.pin), False],
-        })
-
-
 def _project(entries: list[tuple[str, list, dict]], pin: int) -> dict:
     """Project the ledger onto the per-block OfflineProvider wire shape.
 
@@ -236,7 +123,7 @@ def _project(entries: list[tuple[str, list, dict]], pin: int) -> dict:
     timestamps: set[int] = set()
 
     def _block_of(params: list, method: str) -> int:
-        raw = params[_BLOCK_INDEX[method]]
+        raw = params[BLOCK_INDEX[method]]
         block = int(raw, 16) if isinstance(raw, str) and raw.startswith("0x") else int(raw)
         if block != pin:
             msg = f"{method} recorded at block {block}, expected the pin {pin}"
@@ -391,7 +278,7 @@ SCENARIOS = [
 
 
 def _record_pass(scenario: Scenario, pace_s: float) -> dict:
-    recorder = _Recorder(scenario.upstream, scenario.block, pace_s)
+    recorder = RecordingProxy(scenario.upstream, scenario.block, pace_s)
     with recorder as url:
         scenario.drive(url)
         recorder.fetch_block_timestamp()

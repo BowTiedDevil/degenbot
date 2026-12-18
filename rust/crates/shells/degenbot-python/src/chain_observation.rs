@@ -15,6 +15,12 @@
 //! then enters a read session, so no RPC can run inside a `SQLite` transaction.
 
 use degenbot_core::errors::ProviderError;
+#[cfg(feature = "db")]
+use degenbot_db::read_session::Observation;
+#[cfg(feature = "db")]
+use pyo3::exceptions::PyValueError;
+#[cfg(feature = "db")]
+use pyo3::prelude::*;
 
 /// The observation adapter a read session injects, or the typed absence of one.
 #[derive(Clone)]
@@ -63,6 +69,60 @@ pub fn chain_observation_adapter(rpc_url: &str) -> Result<ChainObservationAdapte
 // not depend on the domains its build selected.
 pub fn chain_observation_adapter(_rpc_url: &str) -> Result<ChainObservationAdapter, ProviderError> {
     Ok(ChainObservationAdapter::Unavailable)
+}
+
+/// A chain observation acquired before any database handle exists, so the
+/// read-session constructor that requires it cannot run an RPC inside a
+/// SQLite transaction. The inner observation is reachable only through this
+/// type, which the adapter factory produces.
+#[cfg(feature = "db")]
+pub(crate) struct AcquiredObservation(Observation);
+
+#[cfg(feature = "db")]
+impl AcquiredObservation {
+    /// The observation the read session runs against.
+    pub(crate) fn into_inner(self) -> Observation {
+        self.0
+    }
+
+    /// The test-only door for a fixture observation.
+    #[cfg(test)]
+    pub(crate) const fn for_test(observation: Observation) -> Self {
+        Self(observation)
+    }
+}
+
+/// Build the adapter over `rpc_url` and acquire its one chain observation.
+///
+/// # Errors
+///
+/// `ValueError` carrying the adapter's or the observation's own message.
+#[cfg(all(feature = "db", feature = "rpc"))]
+pub(crate) fn acquire_observation(py: Python<'_>, rpc_url: &str) -> PyResult<AcquiredObservation> {
+    match chain_observation_adapter(rpc_url)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?
+    {
+        ChainObservationAdapter::Available(provider) => py
+            .detach(|| crate::provider_seam::drive(Observation::acquire(&provider)))
+            .map(AcquiredObservation)
+            .map_err(|error| PyValueError::new_err(error.to_string())),
+    }
+}
+
+/// The `rpc`-less build's answer: there is no observation to hand over.
+///
+/// # Errors
+///
+/// Always `ValueError`: this build holds no chain observation at all.
+#[cfg(all(feature = "db", not(feature = "rpc")))]
+pub(crate) fn acquire_observation(
+    _py: Python<'_>,
+    _rpc_url: &str,
+) -> PyResult<AcquiredObservation> {
+    Err(PyValueError::new_err(
+        "this database read requires a chain observation, and this build carries no \
+         observation provider (the `rpc` feature is off)",
+    ))
 }
 
 #[cfg(test)]

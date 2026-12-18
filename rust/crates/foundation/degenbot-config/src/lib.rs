@@ -231,8 +231,7 @@ pub fn parse_string_list_map(
 ///
 /// Truthy: `1`, `true`, `yes`, `on`, `y`. Falsey: `0`, `false`, `off`, `no`,
 /// `n` (case-insensitive, trimmed). Anything else (including an empty
-/// value) is an error - the loader is fail-closed; per-site fail-open
-/// variants migrate explicitly.
+/// value) is an error - the loader is fail-closed.
 ///
 /// # Errors
 ///

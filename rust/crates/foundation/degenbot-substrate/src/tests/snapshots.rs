@@ -5,12 +5,11 @@ use degenbot_pools::PoolLiquidityUpdate;
 
 #[test]
 fn pool_update_block_tracks_forward_sync_and_returns_zero_for_unknown() {
-    // The `pool_update_block` accessor is the per-pool freshness
-    // signal the block-boundary FSM  will use to
-    // re-solve at block completion. Registers a V2 pool at `update_block=0`,
-    // applies a forward Sync, and asserts the accessor advances + returns 0
-    // for an unregistered id (the FSM treats 0 as stale: a missing pool
-    // defers its path until registered).
+    // The `pool_update_block` accessor is the per-pool freshness signal the
+    // block-boundary FSM uses to re-solve at block completion. Registers a V2
+    // pool at `update_block=0`, applies a forward Sync, and asserts the
+    // accessor advances and returns 0 for an unregistered id (the FSM treats 0
+    // as stale: a missing pool defers its path until registered).
     let mut core = BotState::new();
     let pool_id = core
         .register_v2_pool(&make_params(U112::from(1000), U112::from(2000)))
@@ -42,7 +41,7 @@ fn pool_state_head_is_max_update_block_across_all_pools() {
     // exceed the drain `block_number` — that head is the block the live
     // state reflects, and the correct anchor. Unchanged pools have
     // byte-identical EVM state from `update_block` to head, so one head
-    // anchor reproduces each path's solver state (B2 collapse).
+    // anchor reproduces each path's solver state.
     let mut core = BotState::new();
     assert_eq!(core.pool_state_head(), 0, "empty state head is 0");
 
@@ -79,38 +78,42 @@ fn pool_state_head_is_max_update_block_across_all_pools() {
 
 #[test]
 fn pool_tick_data_block_exposes_staged_liquidity_clock() {
-    // Two-stamp rule / the `0x5653` staged-clock class: a concentrated liquidity pool whose
-    // PRICE clock (`update_block`) is fresh but whose LIQUIDITY clock
-    // (`tick_data_block`) lags. The scalar-only ADR-021 diff keys on
-    // `update_block` and therefore cannot see this stagger; the new
-    // `pool_tick_data_block` accessor makes it observable so a tick-map
-    // consumer can key on the right clock.
+    // Two-stamp rule: a concentrated liquidity pool whose PRICE clock
+    // (`update_block`) is fresh but whose LIQUIDITY clock (`tick_data_block`)
+    // lags. The scalar-only ADR-021 diff keys on `update_block` and therefore
+    // cannot see this stagger; `pool_tick_data_block` makes it observable so a
+    // tick-map consumer can key on the right clock.
+    use crate::{PoolTickCoverage, RegisterV3PoolParams};
     let mut core = BotState::new();
     let pool_addr = Address::from([0xabu8; 20]);
-    let pool_id = register_v3_on_core(&mut core, pool_addr, 100);
+    let pool_id = core
+        .register_v3_pool(&RegisterV3PoolParams {
+            address: pool_addr,
+            token0: Address::ZERO,
+            token1: Address::from([1u8; 20]),
+            fee: 3_000,
+            tick_spacing: 60,
+            factory: Address::ZERO,
+            sqrt_price_x96: U256::from(1u128) << 96,
+            liquidity: 1_000_000,
+            tick: 0,
+            tick_data: HashMap::new(),
+            update_block: 200,
+            tick_data_block: Some(100),
+            coverage: PoolTickCoverage::Sparse,
+            fetcher: None,
+            ..Default::default()
+        })
+        .expect("split-clock V3 registration");
     assert_eq!(
         core.pool_update_block(pool_id),
-        100,
-        "registered pool: price clock at seed block"
+        200,
+        "the split seed's price clock is the head block"
     );
     assert_eq!(
         core.pool_tick_data_block(pool_id),
         100,
-        "registered pool: liquidity clock at seed block"
-    );
-    // Simulate a buggy scalar-only advance that moves the price clock
-    // without touching the tick map (direct poke — the two-stamp mutators
-    // keep them in lockstep, which is exactly why this class only arises
-    // from a bug / non-concentrated-liquidity-advancing path).
-    if let Some(crate::PoolEntry::V3(p)) = core.pools.get_mut(pool_id) {
-        let state = &mut p.1;
-        state.update_block = 200;
-    }
-    assert_eq!(core.pool_update_block(pool_id), 200, "price clock advanced");
-    assert_eq!(
-        core.pool_tick_data_block(pool_id),
-        100,
-        "liquidity clock still lags → the stagger is observable"
+        "the liquidity clock lags at the DB block → the stagger is observable"
     );
     // Non-concentrated-liquidity families fall back to `update_block` for the total accessor.
     let v2_id = core
@@ -185,14 +188,13 @@ fn seed_genesis_anchors_journal_without_advancing_clocks() {
     ));
 }
 
-/// the snapshot seed must be retained separately from the live
-/// `tick_data` so step-1 verify can compare the *seed* against
-/// on-chain@snapshot_block, NOT the pump-mutated current. During a rolling
-/// start (`resume()` precedes `build_paths`) the pump applies Mint/Burn to
-/// `tick_data`; without a pinned seed, step-1 reads engine-current (seed +
-/// journal) vs on-chain@snapshot (pre-journal) → false mismatch on every
-/// active pool (logs/perm-V2-V3-V2.log). The seed is pinned at registration
-/// and never mutated by `apply_liquidity_update`.
+/// The snapshot seed is retained separately from the live `tick_data` so
+/// step-1 verify compares the seed against on-chain@snapshot_block, not the
+/// pump-mutated current. During a rolling start (`resume()` precedes
+/// `build_paths`) the pump applies Mint/Burn to `tick_data`; without a pinned
+/// seed, step-1 reads engine-current (seed + journal) vs on-chain@snapshot
+/// (pre-journal), a false mismatch on every active pool. The seed is pinned at
+/// registration and never mutated by `apply_liquidity_update`.
 #[test]
 fn v3_snapshot_seed_survives_pump_liquidity_update() {
     use alloy::primitives::U128;
@@ -267,7 +269,7 @@ fn v3_snapshot_seed_survives_pump_liquidity_update() {
         core.snapshot_seed(PoolLookup::from_address(v3_addr))
             .cloned(),
         Some(seed_clone.clone()),
-        "snapshot seed must be immutable across pump Mint/Burn (the rolling-start race fix)"
+        "snapshot seed must be immutable across pump Mint/Burn"
     );
 
     // `take_v3_snapshot_seed` returns the seed once and clears the slot
@@ -285,10 +287,9 @@ fn v3_snapshot_seed_survives_pump_liquidity_update() {
 /// The post-drain pin is captured atomically with `apply_buffer_v3`'s final
 /// drain and must be IMMUTABLE across a subsequent pump Mint/Burn — otherwise
 /// step-2 (verify post-drain state vs on-chain@backfill) reads engine-current
-/// (drain + pump journal) vs on-chain@backfill (pre-journal) → a false
-/// mismatch on every active pool during a rolling start
-/// (logs/verify-race-hotloop.log: tick 59940, `update_block=25396803 >
-/// block=25396790`). The pin is taken once (step-2 verify) then freed.
+/// (drain + pump journal) vs on-chain@backfill (pre-journal), a false mismatch
+/// on every active pool during a rolling start. The pin is taken once (step-2
+/// verify) then freed.
 #[test]
 fn v3_post_drain_snapshot_survives_pump_liquidity_update() {
     use alloy::primitives::U128;
@@ -622,7 +623,7 @@ fn v4_snapshot_seed_survives_pump_modify_liquidity() {
         })
         .cloned(),
         Some(seed_clone.clone()),
-        "V4 snapshot seed must be immutable across pump ModifyLiquidity (rolling-start race fix)"
+        "V4 snapshot seed must be immutable across pump ModifyLiquidity"
     );
 
     // take: returns the seed exactly once then clears.
@@ -958,8 +959,7 @@ fn lifecycle_of(core: &BotState, key: PoolLookup) -> RegistrationLifecycle {
 
 /// Quarantine `key`, stage one liquidity event, tombstone block 99 only, and
 /// drain: the event stays buffered because the drain's horizon stops at the
-/// tombstone. A pool whose map is stamped at 100 lands in the shape the old
-/// clamp papered over.
+/// tombstone. A pool whose map is stamped at 100 lands in that refusal shape.
 fn quarantine_buffer_and_drain_behind_the_clock(
     core: &mut BotState,
     key: PoolLookup,
@@ -1092,9 +1092,7 @@ fn pin_incomplete_is_rebuilt_by_the_next_drain() {
 }
 
 /// A pool with no tombstone at all (`cutoff == 0`) proves nothing about a
-/// seeded map's clock, so a held-back event still refuses the pin. A clamp
-/// guarded by `cutoff > 0` skips the clamp here and stamps the map at its
-/// clock — the same contradiction, unwarned.
+/// seeded map's clock, so a held-back event still refuses the pin.
 #[test]
 fn pin_refuses_incomplete_with_no_tombstone_yet() {
     let mut core = BotState::new();

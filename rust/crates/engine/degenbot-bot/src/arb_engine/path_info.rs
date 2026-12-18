@@ -11,11 +11,10 @@
 
 use ::degenbot_pools::solve::{HopType, MixedPoolRef};
 use degenbot_execution::PathInfo;
-use degenbot_pools::PoolEntry;
 
 use super::probe_quote::{
-    ExactInputHop, ExactInputQuoteError, ExactInputQuotePlan, InProcessHop, V3ExactInputHop,
-    V4ExactInputHop,
+    ExactInputHop, ExactInputQuoteError, ExactInputQuotePlan, InProcessHop, ReservePairEntry,
+    V3ExactInputHop, V4ExactInputHop,
 };
 use super::ArbitrageEngine;
 use degenbot_substrate::path_info::PathInfoBuildError;
@@ -34,12 +33,27 @@ pub struct SessionRelevancePaths {
     /// The registry's identity clock at the projection
     /// (`PathRegistry::revision`, bumped by every commit and every removal).
     pub revision: u64,
-    /// Every registered path, projected, in registry iteration order.
+    /// Every registered path that projected, in registry iteration order.
     ///
-    /// A path one of whose hops cannot be resolved contributes nothing: its
-    /// identities are unknown, so it can neither name an address to seed nor
-    /// make a served word wrong.
+    /// A path one of whose hops cannot be resolved contributes no addresses
+    /// (its identities are unknown, so it can neither name an address to seed
+    /// nor make a served word wrong) and is carried in `unprojected` instead
+    /// of being silently dropped.
     pub paths: Vec<PathInfo>,
+    /// Registered paths whose encoder projection failed, with the typed reason
+    /// rendered. Carried so a consumer can tell "no addresses" from "could not
+    /// project" instead of treating a projection gap as an empty path.
+    pub unprojected: Vec<UnprojectedPath>,
+}
+
+/// One registered path whose encoder projection failed at the session's
+/// projection revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnprojectedPath {
+    /// The registry id of the path that could not project.
+    pub path_id: u64,
+    /// The projection refusal, rendered.
+    pub error: String,
 }
 
 /// Project every registered path at the registry's CURRENT revision.
@@ -59,14 +73,22 @@ pub(crate) fn session_paths(engine: &ArbitrageEngine) -> SessionRelevancePaths {
     let core = engine
         .core
         .read_at(degenbot_substrate::state_lock::LockSite::Solver);
-    let paths = engine
-        .registry
-        .iter()
-        .filter_map(|(_, path)| {
-            degenbot_substrate::path_info::build_path_info(&core, &path.pools).ok()
-        })
-        .collect();
-    SessionRelevancePaths { revision, paths }
+    let mut paths = Vec::new();
+    let mut unprojected = Vec::new();
+    for (&path_id, path) in engine.registry.iter() {
+        match degenbot_substrate::path_info::build_path_info(&core, &path.pools) {
+            Ok(info) => paths.push(info),
+            Err(error) => unprojected.push(UnprojectedPath {
+                path_id,
+                error: error.to_string(),
+            }),
+        }
+    }
+    SessionRelevancePaths {
+        revision,
+        paths,
+        unprojected,
+    }
 }
 
 /// Build the engine-facing `PathInfo` for `path_id` by
@@ -158,8 +180,8 @@ fn exact_input_hop(
             // the production math reads.
             let entry = core
                 .pool_entry(pool_id)
-                .filter(|entry| matches!(entry, PoolEntry::V2(_) | PoolEntry::AerodromeV2(_)))
                 .cloned()
+                .and_then(|entry| ReservePairEntry::try_new(entry).ok())
                 .ok_or(ExactInputQuoteError::PoolNotRegistered { path_id, pool_id })?;
             Ok(ExactInputHop::InProcess(InProcessHop {
                 pool_id,
@@ -259,12 +281,14 @@ pub(crate) fn describe_hop(
 #[cfg(test)]
 mod tests {
     use crate::arb_engine::lifecycle::register_path;
+    use crate::arb_engine::path_registry::PathRegistration;
     use crate::arb_engine::ArbitrageEngine;
     use ::degenbot_decoders::v4_swap_decoder::V4PoolId;
     use ::degenbot_pools::solve::PoolHop;
     use ::degenbot_pools::V4PoolKey;
     use alloy::primitives::{aliases::U112, Address, U256};
     use degenbot_execution::HopInfo;
+    use degenbot_pools::solve::{HopType, MixedPoolRef};
     use degenbot_pools::RegisterV4PoolParams;
     use degenbot_pools::{PoolTickCoverage, RegisterV3PoolParams};
     use hashbrown::HashMap;
@@ -495,7 +519,12 @@ mod tests {
                 tick: 0,
                 tick_data: HashMap::new(),
                 coverage: PoolTickCoverage::Tracked,
-                ..Default::default()
+                state_view: alloy::primitives::Address::ZERO,
+                protocol_fee: 0,
+                update_block: 0,
+                tick_data_block: None,
+                fetcher: None,
+                known_bitmap_words: Vec::new(),
             })
             .expect("register_v4_pool");
         let pool2_id = engine.register_v2_pool(
@@ -533,6 +562,46 @@ mod tests {
         assert_eq!(v4.tick_spacing, 10);
         assert_eq!(v4.hook_address, Address::ZERO);
         assert!(v4.zfo);
+    }
+
+    /// A registered path whose hop identity cannot resolve is carried in the
+    /// projection's `unprojected` list instead of silently vanishing from the
+    /// relevance inputs.
+    #[test]
+    fn session_paths_carries_unprojected_paths_with_their_refusal() {
+        let mut engine = ArbitrageEngine::new();
+        let path_id = engine
+            .registry
+            .commit(PathRegistration {
+                signature: vec![(404, true), (405, true)],
+                pool_refs: vec![
+                    MixedPoolRef {
+                        hop_type: HopType::V2,
+                        pool_key: 404,
+                        zero_for_one: true,
+                    },
+                    MixedPoolRef {
+                        hop_type: HopType::V2,
+                        pool_key: 405,
+                        zero_for_one: true,
+                    },
+                ],
+            })
+            .expect("commit");
+
+        let relevance = super::session_paths(&engine);
+
+        assert!(
+            relevance.paths.is_empty(),
+            "the path has no resolvable identity"
+        );
+        assert_eq!(relevance.unprojected.len(), 1);
+        assert_eq!(relevance.unprojected[0].path_id, path_id);
+        assert!(
+            relevance.unprojected[0].error.contains("404"),
+            "the refusal names the missing pool: {}",
+            relevance.unprojected[0].error
+        );
     }
 
     /// Unknown `path_id` → `None` (matches "no Python `PathInfo` in the registry").

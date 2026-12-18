@@ -3,8 +3,9 @@
 //! The routing table's direct-apply arm refuses a tick mutation whose boundary
 //! bitmap word the pool has not checked (`ApplyOutcome::MissingTickWord`,
 //! armed by `pump.strict_sparse_apply`) instead of applying over an unknown
-//! region — see `degenbot_pools::families::concentrated_liquidity::state_seeding::unknown_boundary_word`
-//! for why applying corrupts the reorg journal's per-tick priors.
+//! region — the owner's checked `apply_liquidity_update` refuses an unchecked
+//! sparse boundary word before any write, so applying cannot corrupt the
+//! reorg journal's per-tick priors.
 //!
 //! The router cannot fetch the word itself: it is called under the state write
 //! guard, and the fetch is a multi-second RPC. This module owns the half the
@@ -27,6 +28,7 @@
 
 use degenbot_pools::WordFetchOutcome;
 
+use crate::concentrated_liquidity_orchestration::WordFetchContext;
 use crate::concentrated_liquidity_route::ApplyOutcome;
 use crate::state_lock::LockSite;
 use crate::state_lock::StateLock;
@@ -37,17 +39,18 @@ use crate::BotState;
 /// bursts.
 const MAX_WORD_ATTEMPTS: u8 = 3;
 
-/// Bounded attempts per event: two boundary words, plus one tolerant re-try for
-/// a second-install race.
+/// Bounded word fetches per event: each loop iteration consumes one refused
+/// boundary word. `apply` also runs once before the loop, so an event can take
+/// up to `MAX_EVENT_ATTEMPTS + 1` routing passes.
 const MAX_EVENT_ATTEMPTS: u8 = 3;
 
 /// Route one decoded event, satisfying the strict sparse-word gate by fetching
 /// and installing the refused boundary word(s) between attempts.
 ///
 /// `apply` performs one routing pass (the event's own `apply`); `fetch_block`
-/// is the state context the word is fetched at — the event's block minus one,
-/// the state the event applies OVER (the same context the retired Python gate
-/// fetched at).
+/// is the state context used for the FIRST fetch of each word — the event's
+/// block minus one, the state the event applies OVER. A retried word fetch
+/// re-anchors to the pool clock minus one inside `backfill_word`.
 pub fn route_with_word_fetch(
     state: &StateLock<BotState>,
     fetch_block: u64,
@@ -73,12 +76,15 @@ pub fn route_with_word_fetch(
 /// is stored or the fetch failed.
 fn backfill_word(state: &StateLock<BotState>, pool_id: u64, word: i32, fetch_block: u64) -> bool {
     for attempt in 0..MAX_WORD_ATTEMPTS {
-        let Some(staged) = state.write_at(LockSite::Core).stage_word_fetch_by_pool_id(
-            pool_id,
-            word,
-            fetch_block,
-            attempt > 0,
-        ) else {
+        let context = if attempt > 0 {
+            WordFetchContext::PoolClock
+        } else {
+            WordFetchContext::Companion(fetch_block)
+        };
+        let Some(staged) = state
+            .write_at(LockSite::Core)
+            .stage_word_fetch_by_pool_id(pool_id, word, context)
+        else {
             return false;
         };
         // NO state lock held across the fetch.

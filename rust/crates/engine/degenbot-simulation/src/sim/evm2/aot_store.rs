@@ -185,8 +185,8 @@ fn verified(
     if keccak256(object_bytes).0 != manifest.content_hash {
         return None;
     }
-    // A truncated/over-long object is a miss even when a hash collision would
-    // be needed to reach here: cheap structural check first.
+    // The hash check above runs first; a truncated/over-long object is still a
+    // miss even when its bytes hashed to the manifest's content_hash.
     if object_bytes.len() != manifest.artifact_len {
         return None;
     }

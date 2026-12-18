@@ -193,12 +193,18 @@ fn v3_families() -> Vec<(&'static str, &'static str)> {
 }
 
 /// Column-list prefix shared by every V2/V3 union branch: the base `pools`
-/// row, then the two token joins, then the exchange row.
-const V2V3_SELECT_PREFIX: &str = "p.id, p.address, p.chain, p.kind, p.token0_id, \
-     p.token1_id, p.exchange_id, \
-     t0.id, t0.chain, t0.address, t0.name, t0.symbol, t0.decimals, \
-     t1.id, t1.chain, t1.address, t1.name, t1.symbol, t1.decimals, \
-     e.id, e.chain_id, e.name, e.active, e.factory, e.deployer";
+/// row, then the two token joins, then the exchange row. Every column carries
+/// a unique alias and the decoders address it by name, so inserting a column
+/// or reordering the projection cannot silently shift a decoded field.
+const V2V3_SELECT_PREFIX: &str = "p.id AS pool_id, p.address AS pool_address, \
+     p.chain AS pool_chain, p.kind AS pool_kind, p.token0_id AS pool_token0_id, \
+     p.token1_id AS pool_token1_id, p.exchange_id AS pool_exchange_id, \
+     t0.id AS t0_id, t0.chain AS t0_chain, t0.address AS t0_address, \
+     t0.name AS t0_name, t0.symbol AS t0_symbol, t0.decimals AS t0_decimals, \
+     t1.id AS t1_id, t1.chain AS t1_chain, t1.address AS t1_address, \
+     t1.name AS t1_name, t1.symbol AS t1_symbol, t1.decimals AS t1_decimals, \
+     e.id AS e_id, e.chain_id AS e_chain_id, e.name AS e_name, e.active AS e_active, \
+     e.factory AS e_factory, e.deployer AS e_deployer";
 
 /// Join clause shared by every V2/V3 union branch.
 const V2V3_JOINS: &str = "FROM pools p \
@@ -231,8 +237,10 @@ fn discovery_v2v3_select(include_v3: bool) -> String {
         let stable = if aerodrome { "s.stable" } else { "NULL" };
         branches.push(format!(
             "SELECT {V2V3_SELECT_PREFIX}, \
-             s.fee_token0, s.fee_token1, s.fee_denominator, \
-             {stable}, NULL, NULL, NULL \
+             s.fee_token0 AS fee_token0, s.fee_token1 AS fee_token1, \
+             s.fee_denominator AS fee_denominator, \
+             {stable} AS stable, NULL AS tick_spacing, \
+             NULL AS liquidity_update_block, NULL AS liquidity_update_log_index \
              {V2V3_JOINS} \
              JOIN {table} s ON s.pool_id = p.id \
              WHERE p.chain = ?1 AND p.kind = '{kind}'"
@@ -241,9 +249,11 @@ fn discovery_v2v3_select(include_v3: bool) -> String {
     for (kind, table) in v3 {
         branches.push(format!(
             "SELECT {V2V3_SELECT_PREFIX}, \
-             s.fee_token0, s.fee_token1, s.fee_denominator, \
-             NULL, s.tick_spacing, s.liquidity_update_block, \
-             s.liquidity_update_log_index \
+             s.fee_token0 AS fee_token0, s.fee_token1 AS fee_token1, \
+             s.fee_denominator AS fee_denominator, \
+             NULL AS stable, s.tick_spacing AS tick_spacing, \
+             s.liquidity_update_block AS liquidity_update_block, \
+             s.liquidity_update_log_index AS liquidity_update_log_index \
              {V2V3_JOINS} \
              JOIN {table} s ON s.pool_id = p.id \
              WHERE p.chain = ?1 AND p.kind = '{kind}'"
@@ -252,16 +262,25 @@ fn discovery_v2v3_select(include_v3: bool) -> String {
     format!("{union} ORDER BY 1", union = branches.join(" UNION ALL "))
 }
 
-/// The one-statement V4 discovery SELECT.
+/// The one-statement V4 discovery SELECT. Every column carries a unique alias
+/// for the same named-decode reason as the V2/V3 union.
 fn v4_select() -> String {
     format!(
-        "SELECT mp.id, u.pool_hash, u.hooks, u.currency0_id, u.currency1_id, \
-         u.fee_currency0, u.fee_currency1, u.fee_denominator, u.tick_spacing, \
-         u.liquidity_update_block, u.liquidity_update_log_index, \
-         pm.id, pm.address, pm.chain, pm.kind, pm.state_view, pm.exchange_id, \
-         t0.id, t0.chain, t0.address, t0.name, t0.symbol, t0.decimals, \
-         t1.id, t1.chain, t1.address, t1.name, t1.symbol, t1.decimals, \
-         e.id, e.chain_id, e.name, e.active, e.factory, e.deployer \
+        "SELECT mp.id AS mp_id, u.pool_hash AS pool_hash, u.hooks AS hooks, \
+         u.currency0_id AS currency0_id, u.currency1_id AS currency1_id, \
+         u.fee_currency0 AS fee_currency0, u.fee_currency1 AS fee_currency1, \
+         u.fee_denominator AS fee_denominator, u.tick_spacing AS tick_spacing, \
+         u.liquidity_update_block AS liquidity_update_block, \
+         u.liquidity_update_log_index AS liquidity_update_log_index, \
+         pm.id AS pm_id, pm.address AS pm_address, pm.chain AS pm_chain, \
+         pm.kind AS pm_kind, pm.state_view AS pm_state_view, \
+         pm.exchange_id AS pm_exchange_id, \
+         t0.id AS t0_id, t0.chain AS t0_chain, t0.address AS t0_address, \
+         t0.name AS t0_name, t0.symbol AS t0_symbol, t0.decimals AS t0_decimals, \
+         t1.id AS t1_id, t1.chain AS t1_chain, t1.address AS t1_address, \
+         t1.name AS t1_name, t1.symbol AS t1_symbol, t1.decimals AS t1_decimals, \
+         e.id AS e_id, e.chain_id AS e_chain_id, e.name AS e_name, \
+         e.active AS e_active, e.factory AS e_factory, e.deployer AS e_deployer \
          FROM {UNISWAP_V4_POOLS} u \
          JOIN {MANAGED_POOLS} mp ON mp.id = u.managed_pool_id \
          JOIN {POOL_MANAGERS} pm ON pm.id = mp.manager_id \
@@ -273,79 +292,90 @@ fn v4_select() -> String {
     )
 }
 
-/// Decode the base `pools` row from columns `[0, 7)` of a V2/V3 branch.
+/// Read one aliased column by name; a missing or renamed alias is a decode
+/// error rather than a silently shifted positional read.
+fn named_column<T: rusqlite::types::FromSql>(row: &Row<'_>, name: &str) -> Result<T, DbError> {
+    Ok(row.get(name)?)
+}
+
+/// Decode the base `pools` row from a V2/V3 branch.
 fn decode_pool_base(row: &Row<'_>) -> Result<LiquidityPoolRow, DbError> {
     Ok(LiquidityPoolRow {
-        id: row.get(0)?,
-        address: decode_address(&row.get::<_, String>(1)?)?,
-        chain: row.get(2)?,
-        kind: row.get(3)?,
-        token0_id: row.get(4)?,
-        token1_id: row.get(5)?,
-        exchange_id: row.get(6)?,
+        id: named_column(row, "pool_id")?,
+        address: decode_address(&named_column::<String>(row, "pool_address")?)?,
+        chain: named_column(row, "pool_chain")?,
+        kind: named_column(row, "pool_kind")?,
+        token0_id: named_column(row, "pool_token0_id")?,
+        token1_id: named_column(row, "pool_token1_id")?,
+        exchange_id: named_column(row, "pool_exchange_id")?,
     })
 }
 
-/// Decode an `erc20_tokens` row starting at `base`.
-fn decode_token(row: &Row<'_>, base: usize) -> Result<Erc20TokenRow, DbError> {
+/// Decode an `erc20_tokens` row from a `t0`/`t1` alias prefix.
+fn decode_token(row: &Row<'_>, prefix: &str) -> Result<Erc20TokenRow, DbError> {
+    let field = |suffix: &str| format!("{prefix}_{suffix}");
     Ok(Erc20TokenRow {
-        id: row.get(base)?,
-        chain: row.get(base + 1)?,
-        address: decode_address(&row.get::<_, String>(base + 2)?)?,
-        name: row.get(base + 3)?,
-        symbol: row.get(base + 4)?,
-        decimals: row.get(base + 5)?,
+        id: named_column(row, &field("id"))?,
+        chain: named_column(row, &field("chain"))?,
+        address: decode_address(&named_column::<String>(row, &field("address"))?)?,
+        name: named_column(row, &field("name"))?,
+        symbol: named_column(row, &field("symbol"))?,
+        decimals: named_column(row, &field("decimals"))?,
     })
 }
 
-/// Decode an `exchanges` row starting at `base`.
-fn decode_exchange(row: &Row<'_>, base: usize) -> Result<ExchangeRow, DbError> {
+/// Decode an `exchanges` row from its `e_*` aliases.
+fn decode_exchange(row: &Row<'_>) -> Result<ExchangeRow, DbError> {
     Ok(ExchangeRow {
-        id: row.get(base)?,
-        chain_id: row.get(base + 1)?,
-        name: row.get(base + 2)?,
-        active: row.get(base + 3)?,
-        factory: decode_address(&row.get::<_, String>(base + 4)?)?,
-        deployer: decode_opt_address(row.get::<_, Option<String>>(base + 5)?.as_deref())?,
+        id: named_column(row, "e_id")?,
+        chain_id: named_column(row, "e_chain_id")?,
+        name: named_column(row, "e_name")?,
+        active: named_column(row, "e_active")?,
+        factory: decode_address(&named_column::<String>(row, "e_factory")?)?,
+        deployer: decode_opt_address(
+            named_column::<Option<String>>(row, "e_deployer")?.as_deref(),
+        )?,
     })
 }
 
-/// Decode a [`DiscoveryV4Row`] from the [`v4_select`] column layout.
+/// Decode a [`DiscoveryV4Row`] from the [`v4_select`] named columns.
 fn decode_v4_row(row: &Row<'_>) -> Result<DiscoveryV4Row, DbError> {
     Ok(DiscoveryV4Row {
-        managed_pool_id: row.get(0)?,
-        pool_hash: decode_pool_hash(&row.get::<_, String>(1)?)?,
-        hooks: decode_address(&row.get::<_, String>(2)?)?,
+        managed_pool_id: named_column(row, "mp_id")?,
+        pool_hash: decode_pool_hash(&named_column::<String>(row, "pool_hash")?)?,
+        hooks: decode_address(&named_column::<String>(row, "hooks")?)?,
         manager: PoolManagerRow {
-            id: row.get(11)?,
-            address: decode_address(&row.get::<_, String>(12)?)?,
-            chain: row.get(13)?,
-            kind: row.get(14)?,
-            state_view: decode_opt_address(row.get::<_, Option<String>>(15)?.as_deref())?,
-            exchange_id: row.get(16)?,
+            id: named_column(row, "pm_id")?,
+            address: decode_address(&named_column::<String>(row, "pm_address")?)?,
+            chain: named_column(row, "pm_chain")?,
+            kind: named_column(row, "pm_kind")?,
+            state_view: decode_opt_address(
+                named_column::<Option<String>>(row, "pm_state_view")?.as_deref(),
+            )?,
+            exchange_id: named_column(row, "pm_exchange_id")?,
         },
-        token0: decode_token(row, 17)?,
-        token1: decode_token(row, 23)?,
-        exchange: decode_exchange(row, 29)?,
-        fee_currency0: row.get(5)?,
-        fee_currency1: row.get(6)?,
-        fee_denominator: row.get(7)?,
-        tick_spacing: row.get(8)?,
-        liquidity_update_block: row.get(9)?,
-        liquidity_update_log_index: row.get(10)?,
+        token0: decode_token(row, "t0")?,
+        token1: decode_token(row, "t1")?,
+        exchange: decode_exchange(row)?,
+        fee_currency0: named_column(row, "fee_currency0")?,
+        fee_currency1: named_column(row, "fee_currency1")?,
+        fee_denominator: named_column(row, "fee_denominator")?,
+        tick_spacing: named_column(row, "tick_spacing")?,
+        liquidity_update_block: named_column(row, "liquidity_update_block")?,
+        liquidity_update_log_index: named_column(row, "liquidity_update_log_index")?,
     })
 }
 
-/// Decode one V2/V3 union row from the shared SELECT layout.
+/// Decode one V2/V3 union row from the shared named-column layout.
 fn decode_v2_v3_row(row: &Row<'_>) -> Result<DiscoveryPoolRow, DbError> {
-    let kind: String = row.get(3)?;
+    let kind: String = named_column(row, "pool_kind")?;
     let pool = decode_pool_base(row)?;
-    let token0 = decode_token(row, 7)?;
-    let token1 = decode_token(row, 13)?;
-    let exchange = decode_exchange(row, 19)?;
-    let fee_token0: i64 = row.get(25)?;
-    let fee_token1: i64 = row.get(26)?;
-    let fee_denominator: i64 = row.get(27)?;
+    let token0 = decode_token(row, "t0")?;
+    let token1 = decode_token(row, "t1")?;
+    let exchange = decode_exchange(row)?;
+    let fee_token0: i64 = named_column(row, "fee_token0")?;
+    let fee_token1: i64 = named_column(row, "fee_token1")?;
+    let fee_denominator: i64 = named_column(row, "fee_denominator")?;
     if crate::schema::table::is_v2_kind(&kind) {
         return Ok(DiscoveryPoolRow::V2(DiscoveryV2Row {
             pool,
@@ -355,7 +385,7 @@ fn decode_v2_v3_row(row: &Row<'_>) -> Result<DiscoveryPoolRow, DbError> {
             fee_token0,
             fee_token1,
             fee_denominator,
-            stable: row.get(28)?,
+            stable: named_column(row, "stable")?,
         }));
     }
     if crate::schema::table::is_v3_kind(&kind) {
@@ -367,9 +397,9 @@ fn decode_v2_v3_row(row: &Row<'_>) -> Result<DiscoveryPoolRow, DbError> {
             fee_token0,
             fee_token1,
             fee_denominator,
-            tick_spacing: row.get(29)?,
-            liquidity_update_block: row.get(30)?,
-            liquidity_update_log_index: row.get(31)?,
+            tick_spacing: named_column(row, "tick_spacing")?,
+            liquidity_update_block: named_column(row, "liquidity_update_block")?,
+            liquidity_update_log_index: named_column(row, "liquidity_update_log_index")?,
         }));
     }
     Err(DbError::Decode(format!(

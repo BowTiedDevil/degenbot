@@ -108,6 +108,31 @@ pub enum DispatchRefusal {
         /// The typed composition refusal, naming the asset.
         error: degenbot_simulation::CapitalPlanError,
     },
+    /// The optional order index ranked fewer or different candidates than it
+    /// was given: an incomplete ranking is refused, never silently replaced by
+    /// the caller's input order.
+    RankingIncomplete {
+        /// Number of candidates the surface returned.
+        ranked: usize,
+        /// Number of candidates it was given.
+        candidates: usize,
+    },
+    /// The fan-out's per-block simulation handle could not be built. Refused
+    /// for the batch, never synthesised into one `rpc-failed` row per path.
+    SimulationHandle {
+        /// Why the handle could not be built.
+        detail: String,
+    },
+    /// The batch mixed solve anchors: every candidate in one fan-out must
+    /// share ONE solve block so the shared EVM reads at the state the solver
+    /// saw (ADR-105 D10). Refused rather than silently reading every row at a
+    /// max-reduced block.
+    MixedSolveAnchors {
+        /// The anchor the first candidate named.
+        first: u64,
+        /// The first conflicting anchor in input order.
+        other: u64,
+    },
 }
 
 impl std::fmt::Display for DispatchRefusal {
@@ -123,6 +148,17 @@ impl std::fmt::Display for DispatchRefusal {
             Self::CapitalPlan { error } => write!(
                 f,
                 "the probe capital override could not be composed: {error}"
+            ),
+            Self::RankingIncomplete { ranked, candidates } => write!(
+                f,
+                "the order index ranked {ranked} of {candidates} candidates: an incomplete ranking is refused, never a silent input-order fallback"
+            ),
+            Self::SimulationHandle { detail } => {
+                write!(f, "the simulation handle could not be built: {detail}")
+            }
+            Self::MixedSolveAnchors { first, other } => write!(
+                f,
+                "batch mixed solve anchors: first candidate solved at {first}, another at {other} — one fan-out reads one solved block"
             ),
             Self::UnregisteredDeployment {
                 candidate_id,

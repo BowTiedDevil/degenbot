@@ -177,3 +177,28 @@ def test_cargo_unit_layout_is_swept_and_duplicate_binaries_are_kept_newest(
     assert not dup_old_artifact.exists()
     assert dup_new_artifact.is_file()
     assert not lock.exists()
+
+
+def test_fresh_incremental_cache_is_kept(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    target = repo / "rust" / "target"
+    fresh = target / "debug" / "incremental"
+    fresh.mkdir(parents=True)
+    _write(fresh / "session", "active session\n")
+    os.utime(fresh, None)
+
+    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        [str(SCRIPT)],
+        cwd=REPO_ROOT,
+        env={**os.environ, "AGE": "7", "DRY_RUN": "1", "GC_TARGET_DIR": str(target)},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert _fields(result.stdout, "reclaimable-bytes") == ["0"]
+    family = next(
+        line for line in result.stdout.splitlines() if line.startswith("family=normal-cargo ")
+    )
+    assert dict(part.split("=", 1) for part in family.split())["selected-paths"] == "0"
+    assert str(fresh) not in result.stdout

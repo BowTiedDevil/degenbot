@@ -1960,7 +1960,18 @@ mod tests {
         later.block_hash = Some(B256::repeat_byte(0x02));
 
         let decoded = decode_aave_report_log(&earlier);
-        assert!(decoded.is_some());
+        assert_eq!(
+            decoded,
+            Some(DecodedAaveReport::DeficitCovered(
+                AaveV3DeficitCoveredReport {
+                    emitter: pool,
+                    reserve,
+                    caller,
+                    amount_covered: U256::from(9u64),
+                }
+            )),
+            "the DeficitCovered fields decode from the log"
+        );
         assert_eq!(decoded, decode_aave_report_log(&later));
     }
 

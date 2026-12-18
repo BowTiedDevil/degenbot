@@ -34,13 +34,13 @@ pub mod topics;
 pub mod watchdog;
 
 pub use events::{IngestEvent, PoolEvent};
-pub use filter::{backfill_filter, build_backfill_filter};
+pub use filter::build_backfill_filter;
 pub use handshake::{
     HandshakeCompletion, HandshakeEffect, HandshakeEvent, HandshakeMachine, HandshakeState,
 };
 pub use ingestor::{
-    SubscribeBoundary, WsIngestor, BACKFILL_TIMEOUT_SECS, DEFAULT_BACKFILL_CHUNK_SIZE,
-    LOG_CATCHUP_SETTLE_SECS,
+    exact_relevant_indices, SubscribeBoundary, WsIngestor, BACKFILL_TIMEOUT_SECS,
+    DEFAULT_BACKFILL_CHUNK_SIZE, LOG_CATCHUP_SETTLE_SECS,
 };
 pub use topics::{is_relevant_log, is_relevant_topic, RELEVANT_TOPICS};
 pub use watchdog::Watchdog;

@@ -1409,8 +1409,8 @@ impl<'db> PoolUpdaterDb<'db> {
         &self,
         read: impl FnOnce(&PoolDiagnosticTx<'_>) -> Result<R, DbError>,
     ) -> Result<R, DbError> {
-        let connection = self.lock();
-        let transaction = connection.unchecked_transaction()?;
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
         let value = read(&PoolDiagnosticTx {
             transaction: &transaction,
             verification_scope: self.verification_scope,

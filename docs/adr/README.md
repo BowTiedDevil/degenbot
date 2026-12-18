@@ -74,9 +74,9 @@ The load-bearing decisions behind the two-consumer architecture:
 | [039](ADR-039-state-lock-sim-anchor-projection.md) | State-lock — enumerated sim-anchor projection | accepted |
 | [040](ADR-040-per-bucket-failure-reactions.md) | Failure reactions are per-bucket | accepted |
 | [041](ADR-041-block-epoch-pipeline.md) | The block-epoch pipeline — one stage machine over a cheap-read data plane | implemented |
-| [042](ADR-042-role-switching-worker-fleet.md) | One role-switching worker fleet; one fractional-quota reading (floor on both sizing sides) | proposed (sign-off satisfied; fleet-core may begin) |
-| [043](ADR-043-observability-standard.md) | The observability standard | accepted (exit-phase raw-fd panic/teardown fallback per §2/§6) |
-| [044](ADR-044-fleet-intake-liveness.md) | Fleet intake liveness — BackstopTick + PostureEdge | accepted (state model refined: derived progress projections + a separate per-host fault resolution) |
+| [042](ADR-042-role-switching-worker-fleet.md) | One role-switching worker fleet; one fractional-quota reading (floor on both sizing sides) | proposed (sign-off satisfied; fleet-core may begin; operational notes recorded) |
+| [043](ADR-043-observability-standard.md) | The observability standard | accepted (exit-phase raw-fd panic/teardown fallback per §2/§6; §11 records span-name ownership and diagnostic-instrument history) |
+| [044](ADR-044-fleet-intake-liveness.md) | Fleet intake liveness — BackstopTick + PostureEdge | accepted (state model refined: derived progress projections + a separate per-host fault resolution; operational notes recorded) |
 | [045](ADR-045-solve-cycle-extraction.md) | The solve cycle as a deep module | accepted |
 | [046](ADR-046-stage-handlers-pump-control-split.md) | StageHandlers / PumpControl split | accepted |
 | [047](ADR-047-retire-subscriber-bus.md) | Retire the ADR-006 D4 subscriber bus | accepted (D4 reaffirmed and enforced by ADR-087) |
@@ -84,15 +84,15 @@ The load-bearing decisions behind the two-consumer architecture:
 | [049](ADR-049-engine-stage-driver-seam.md) | The engine's interface is one stage seam | accepted |
 | [050](ADR-050-rust-native-engine-driver.md) | A public `EngineDriver` is the Rust driver seam | accepted (partially superseded by [093](ADR-093-session-lifecycle-and-consumer.md) — consumer attachment, the driver-resident registration lifecycles, the synchronous stop mechanism) |
 | [051](ADR-051-rust-owned-console.md) | The degenbot console is a Rust binary | accepted (D1's declared exit-code set extended at the one `CliError → ExitCode` site by ADR-112 D11 — `64`/`69`/`75`/`78`; D11 records the one soak-gated harness binary whose argv lives in the soak feature, outside the console façade; D9's façade-rendered status lines and `aave sync --silent` added for the unbounded follow loop; D7's second interrupt re-raises default SIGINT rather than SIGABRT, avoiding core dumps) |
-| [052](ADR-052-db-auto-upgrade-alembic-retirement.md) | The database upgrades itself at open — Alembic retires in-tree | accepted (D2/D4 partially superseded by [ADR-112](ADR-112-updater-aware-database-interface.md) — schema application is the explicit fenced upgrade; executed; supersedes ADR-010/011) |
+| [052](ADR-052-db-auto-upgrade-alembic-retirement.md) | The database upgrades itself at open — Alembic retires in-tree | accepted (D2/D4 partially superseded by [ADR-112](ADR-112-updater-aware-database-interface.md) — schema application is the explicit fenced upgrade; D3 records the rusqlite_migration rejection; executed; supersedes ADR-010/011) |
 | [054](ADR-054-strategy-plumbing-surface.md) | The strategy plumbing surface | accepted |
 | [055](ADR-055-pending-tx-strategy-seams.md) | Pending-transaction strategy seams | accepted |
 | [056](ADR-056-retire-gated-serving-seam.md) | Retire the gated serving seam | accepted |
 | [057](ADR-057-strategy-host.md) | The strategy host — one process, many drivers | accepted (host-less settlement lane retired) |
 | [058](ADR-058-strategy-crate-split.md) | The strategy crate split | accepted (channel registration is the common pre-share phase) |
 | [059](ADR-059-pool-family-kernel.md) | The pool family kernel | accepted |
-| [060](ADR-060-collapse-v2-walk-representation-vs-interface.md) | Collapsing the V2 walk dispatch | accepted (Option B shipped; Option A refuted by probe) |
-| [061](ADR-061-pool-ingress-plane-capability.md) | Pool-state provisioning is a plane capability | accepted (placement reopened by ADR-067) |
+| [060](ADR-060-collapse-v2-walk-representation-vs-interface.md) | Collapsing the V2 walk dispatch | accepted (Option B shipped; Option A refuted by probe; operational notes recorded) |
+| [061](ADR-061-pool-ingress-plane-capability.md) | Pool-state provisioning is a plane capability | accepted (placement reopened by ADR-067; operational notes recorded) |
 | [062](ADR-062-one-operator-file-four-layers.md) | One operator file, four layers | accepted |
 | [063](ADR-063-config-env-interpolation.md) | `${env:NAME}` expansion for string-valued config keys | proposed |
 | [064](ADR-064-session-object-registry-cutover.md) | The session object registry is the cutover | accepted |
@@ -120,7 +120,7 @@ The load-bearing decisions behind the two-consumer architecture:
 | [087](ADR-087-deletion-is-the-retirement.md) | Deletion is the retirement — retirement tripwires rejected | accepted (reaffirms and enforces ADR-047 D4; D4 amended — code/test tombstones only, prose review-owned) |
 | [088](ADR-088-release-profile-default-16.md) | Release profile default 16 codegen units — one pin, no per-crate list | accepted |
 | [089](ADR-089-evm2-pilot-flag-gated-parallel-engine.md) | The evm2 pilot — the engine on production paths, the JIT an explicit Linux opt-in feature, the dependency pinned at a rev with no `version` key | accepted |
-| [090](ADR-090-v4-hook-black-box-finalist-requote.md) | V4 hooked pools — approximate search, sender-honest finalist re-quote, exact-only execution | accepted (implemented) |
+| [090](ADR-090-v4-hook-black-box-finalist-requote.md) | V4 hooked pools — approximate search, sender-honest finalist re-quote, exact-only execution | accepted (implemented; F2 hook-charge census recorded) |
 | [091](ADR-091-retire-revm-completely.md) | Retire revm completely — evm2 sole EVM; Tier-3 oracles ported; reth is the independent interpreter | implemented |
 | [092](ADR-092-regenerable-math-oracles.md) | Frozen math oracles are regenerable — one generator per snapshot, the deployed contract is the authority | accepted |
 | [093](ADR-093-session-lifecycle-and-consumer.md) | The settlement session — a lifecycle-only Driver seam, one ordered Session event stream, one Session consumer | accepted / implemented (§6.7's slices landed; §6.8 pairs each with its commit) |
@@ -151,6 +151,13 @@ The load-bearing decisions behind the two-consumer architecture:
 | [118](ADR-118-certified-compiler-builds.md) | Certified compiler builds — the tag names semantics; a compiler bump appends a build | accepted (implemented) |
 | [119](ADR-119-moving-pin-pool-synchronization.md) | Moving-pin pool synchronization — fresh per-batch pins, per-pool cursors, one coordinator | accepted (implemented; live Base V4 rollout 3,489,683 ready at 70,547,091; amended 2026-12-15: unified one-coordinator/two-policy/durable-scan-frontier contract implemented; legacy forward engine retired; amended 2026-12-16: v24 exchange-sync consolidation implemented — configuration-only exchanges, exchange_discovery_state, exchange_sync_status/status CLI, restore/launcher guard, pending/incomplete/missing_cursor; amended 2026-12-16: legacy sync adoption contract recorded (schema v25 design, implementation pending — baseline/provenance/staging/resolution, adopt-legacy door and refusal table, D5/D6 amendments)) |
 | [120](ADR-120-discovery-completeness-predicate.md) | Discovery completeness is a two-sided predicate — never complete with an unreconciled candidate, always complete when none remains; a withheld V4 `Initialize` is an accepted, named limit | accepted (implemented; live Base V4 registry completed with 0 pending pools; property matrix binds P1–P4; amended 2026-12-15/2026-12-16: durable exchange_discovery_state frontier/claim, chain-qualified doors, claim-only classification, and target-scoped UntilTarget implemented; amended 2026-12-16: legacy adoption baseline separate from genesis coverage and named baseline_covered forward-complete predicate recorded (design, implementation pending)) |
+| [121](ADR-121-runtime-measurements-and-rejected-staleness-gates.md) | Runtime measurements, rejected gates, and adoption verdicts — mimalloc purge-delay soak, reverted solve-time freshness gate, V4 swap-capture/hook-fee census measurements, retry-layer adoption verdicts, and the PancakeSwap V3 slot-layout incident | accepted (measurement record) |
+| [122](ADR-122-planning-workspace-explicit-state-admission.md) | Planning workspace admits through the canonical BotState registrations | accepted (implemented) |
+| [123](ADR-123-unbounded-websocket-frame-caps.md) | Unbounded WebSocket message and frame size caps for the operator node | accepted (implemented) |
+| [124](ADR-124-pool-ingress-db-chain-precedence.md) | Pool ingress stages tick maps with one Db → Chain precedence | accepted (implemented) |
+| [125](ADR-125-pre-admitted-fan-out-entry.md) | Pre-admitted fan-out entry and raw-caller migration | accepted (implemented) |
+| [126](ADR-126-read-hub-single-read-migration.md) | ReadHub single-read migration | accepted (implemented) |
+| [127](ADR-127-lpt-prebalanced-solve-bins.md) | LPT pre-balanced solve bins | accepted (implemented) |
 
 ## Historical — provenance only
 

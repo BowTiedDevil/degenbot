@@ -34,7 +34,6 @@ ENGINE_SEAM_MEMBERS: tuple[str, ...] = (
     "pool_id_for_v4_pool",
     "session_end_future",
     "register_and_solve_path",
-    "release_all_v3_v4_quarantined",
     "enable_facets",
     "start_hosted_session",
     "run_registration_lifecycle",
@@ -71,7 +70,6 @@ class EngineSeam(Protocol):
     def pool_id_for_v4_pool(self, pool_manager: str, pool_id_hex: str) -> int | None: ...
     def install_inline_simulator(self, context: object) -> None: ...
     def set_path_cap(self, cap: int | None) -> None: ...
-    def release_all_v3_v4_quarantined(self) -> None: ...
     def last_processed_block(self) -> int | None: ...
     def reserve_pair_pool_count(self) -> int: ...
     def v3_pool_count(self) -> int: ...
@@ -119,7 +117,6 @@ class FakeEngine:
         self.run_calls: list[dict[str, Any]] = []
         self.register_calls: list[list[tuple[int, bool]]] = []
         self.fail_next: str | None = None
-        self.released_quarantines = 0
         self.inline_sim_installs: list[dict[str, Any]] = []
         self.path_cap: int | None = None
         #: The declared pool identities this double answers lookups from —
@@ -193,10 +190,6 @@ class FakeEngine:
 
     def path_count(self) -> int:
         return 0
-
-    def release_all_v3_v4_quarantined(self) -> None:
-        self.released_quarantines += 1
-        self._record("release_all_v3_v4_quarantined")
 
     def set_path_cap(self, cap: int | None) -> None:
         self.path_cap = cap

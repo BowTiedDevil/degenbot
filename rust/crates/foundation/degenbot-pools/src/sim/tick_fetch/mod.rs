@@ -25,4 +25,6 @@ pub use policy::{
     WordFetchOutcome, WordFetchPolicy,
 };
 pub(crate) use policy::{overlay_fetched_ticks, tick_map_fingerprint};
-pub use source::{FetchedTickWord, TickWordFetchError, TickWordKey, TickWordSource};
+pub use source::{
+    FetchedTickWord, MissingV4StateView, TickWordFetchError, TickWordKey, TickWordSource,
+};

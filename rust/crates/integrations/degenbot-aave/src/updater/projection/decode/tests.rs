@@ -241,6 +241,58 @@ fn every_journaled_effect_reconstructs_from_its_row() {
     }
 }
 
+/// `ReserveDataUpdated.block_number` is a property of the row, not the
+/// encoding: a delta stating another block decodes to the row's anchor block
+/// (decode.rs's documented elision).
+#[test]
+fn reserve_data_updated_block_is_supplied_by_the_row_not_the_encoding() {
+    let at = source(3);
+    let delta = CanonicalDelta::new(
+        at,
+        None,
+        DeltaEffect::Configuration(ConfigurationEffect::ReserveDataUpdated {
+            asset_id: 16,
+            liquidity_rate: U256::from(17_u64),
+            variable_borrow_rate: U256::from(18_u64),
+            liquidity_index: U256::from(19_u64),
+            variable_borrow_index: U256::from(20_u64),
+            block_number: 26_130_400,
+        }),
+    );
+    let entry = journal_entry(&delta);
+    let decoded = CanonicalDelta::decode(&journaled(
+        at,
+        entry.generation,
+        &entry.encoding,
+        DELTA_ENCODING_VERSION,
+    ))
+    .unwrap();
+    assert_eq!(
+        decoded.encode(),
+        delta.encode(),
+        "the encoding elides the block number"
+    );
+    assert!(
+        matches!(
+            decoded.effect(),
+            DeltaEffect::Configuration(ConfigurationEffect::ReserveDataUpdated { .. })
+        ),
+        "expected a ReserveDataUpdated configuration effect"
+    );
+    let DeltaEffect::Configuration(ConfigurationEffect::ReserveDataUpdated {
+        block_number, ..
+    }) = decoded.effect()
+    else {
+        return;
+    };
+    assert_eq!(
+        *block_number,
+        at.tx().anchor().number(),
+        "the row's anchor block supplies the elided block number"
+    );
+    assert_ne!(*block_number, 26_130_400);
+}
+
 #[test]
 fn an_event_activated_generation_round_trips_through_its_row() {
     let at = source(7);

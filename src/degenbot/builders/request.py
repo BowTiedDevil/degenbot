@@ -14,8 +14,8 @@ class BuildPoolRequest:
     """Typed request object carrying optional parameters for pool construction.
 
     Carries all optional parameters for build_pool() and its dispatched
-    builders. Required parameters (address, chain_id, io) remain on
-    builder.build() as positional/keyword arguments.
+    builders. Required parameters (address, chain_id) remain on builder.build()
+    as positional/keyword arguments.
 
     Builders read the fields they recognize and ignore the rest. Note that
     the retired tick-map fields (``tick_bitmap``/``tick_data``) are NOT
@@ -33,9 +33,9 @@ class BuildPoolRequest:
     # generic-only route (the behavior-preserving default).
     construction_route: ConstructionRoute | None = None
 
-    # Balancer options (flat fields matching existing pattern)
-    bpt_idx: int | None = None  # Override BPT index detection
-    invariant_version: int | None = None  # Override: INVARIANT_V1 or INVARIANT_V2
+    # Balancer stable option: pins the invariant version
+    # (INVARIANT_V1 or INVARIANT_V2); None leaves detection to the core.
+    invariant_version: int | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)

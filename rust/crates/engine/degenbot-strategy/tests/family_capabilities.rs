@@ -15,8 +15,7 @@ use degenbot_pools::{
     capabilities, Arm, Family, ENCODER_FAMILIES, V4_FEE_CEILING_EXCLUSIVE, V4_HOOKLESS_ONLY,
 };
 use degenbot_pools::{
-    BalanceVectorVariant, BinnedLiquidityVariant, ConcentratedLiquidityVariant, Identity,
-    ReservePairVariant,
+    BalanceVectorVariant, ConcentratedLiquidityVariant, Identity, ReservePairVariant,
 };
 use degenbot_strategy::backrun_engine::LaneFamilyTag;
 
@@ -49,10 +48,6 @@ fn identity_for(family: Family) -> Identity {
         },
         Family::CurveStableswap => Identity::BalanceVector {
             variant: BalanceVectorVariant::Curve,
-            dex: None,
-        },
-        Family::LfjBinned => Identity::BinnedLiquidity {
-            variant: BinnedLiquidityVariant::Lfj,
             dex: None,
         },
     }
@@ -136,19 +131,6 @@ fn hop_type_solve_coverage_and_settlement_compose_match_the_declaration() {
         );
     }
     assert_eq!(ENCODER_FAMILIES, [Family::V2, Family::V3, Family::V4]);
-
-    // The LFJ taxonomy identity reaches the declared NONE rows and lags every
-    // tier vocabulary: no hop engine, no lane tag, no graph kind string.
-    let lfj = identity_for(Family::LfjBinned);
-    assert_eq!(Family::from_identity(&lfj), Family::LfjBinned);
-    assert_eq!(HopType::try_from(&lfj).ok(), None);
-    assert_eq!(LaneFamilyTag::from_identity(&lfj), None);
-    for arm in Arm::ALL {
-        assert_eq!(
-            capabilities(arm, Family::LfjBinned),
-            Some(degenbot_pools::FamilyCapabilities::NONE),
-        );
-    }
 }
 
 #[test]

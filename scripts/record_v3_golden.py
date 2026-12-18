@@ -7,8 +7,9 @@ a zero price is effectively unbounded, so realistic amounts never reach
 the tick bounds — retrying each directional walk until the frontier
 converges. A failed word fetch aborts the simulation without marking the
 word known, so every retry advances it; the map persists across attempts
-on the pool object. Set DEGENBOT_TICK_FETCH_MIN_INTERVAL_MS (the rate
-governor) to keep the retry burst under the RPC plan limit.
+on the pool object. The script defaults the tick-fetch rate governor to
+20ms (overridable via DEGENBOT_TICK_FETCH_MIN_INTERVAL_MS) so a recording
+run stays under the RPC plan limit without operator setup.
 
 The boundary check refuses to write a partial map: both protocol bound
 words (MIN_WORD/MAX_WORD) must be present, mirroring the anti-truncation
@@ -26,6 +27,7 @@ Requires the live archive RPC (TEST_ETHEREUM_HISTORY_NODE_URIS).
 from __future__ import annotations
 
 import argparse
+import os
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -42,6 +44,9 @@ if TYPE_CHECKING:
     from degenbot.uniswap.v3_liquidity_pool import UniswapV3LiquidityPool
 
 PROTOCOL_TICK_BOUND = 887_272
+
+# Default the tick-fetch rate governor before any Bot is built.
+os.environ.setdefault("DEGENBOT_TICK_FETCH_MIN_INTERVAL_MS", "20")
 
 
 def parse_args() -> argparse.Namespace:

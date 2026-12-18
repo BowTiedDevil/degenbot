@@ -485,11 +485,11 @@ class TestPerPoolUpdateBlock:
         assert mainnet.get_chain_snapshot_v3()["newest_block"] == 100
         assert other.get_chain_snapshot_v3()["newest_block"] == 700
 
-    def test_an_unstamped_pool_reports_no_update_block(
+    def test_an_unstamped_pool_with_initialized_ticks_refuses(
         self, node: FakeHeadNode, tmp_path: pathlib.Path
     ) -> None:
-        """A pool whose own row carries no stamp reports None, never a global block."""
-        database_path = tmp_path / "unstamped.sqlite3"
+        """Initialized ticks without their own stamp refuse, never fold to a global block."""
+        database_path = tmp_path / "unstamped_ticks.sqlite3"
         seed_v3_topology(
             database_path,
             [(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
@@ -507,8 +507,34 @@ class TestPerPoolUpdateBlock:
 
         engine = EngineSnapshot(chain_id=CHAIN, database_path=str(database_path), rpc_url=node.url)
 
+        with pytest.raises(
+            ValueError,
+            match="has initialized liquidity ticks but no liquidity_update_block stamp",
+        ):
+            engine.get_pool_snapshot_v3(FIRST_POOL_ADDRESS)
+        assert engine.get_chain_snapshot_v3()["newest_block"] is None, (
+            "no ready per-pool cursor => the derived family anchor is None"
+        )
+
+    def test_a_ticks_free_unstamped_pool_reports_no_update_block(
+        self, node: FakeHeadNode, tmp_path: pathlib.Path
+    ) -> None:
+        """A pool with no initialized ticks and no stamp is valid: None, never a global block."""
+        database_path = tmp_path / "unstamped_empty.sqlite3"
+        seed_v3_topology(
+            database_path,
+            [(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
+            chain_id=CHAIN,
+            exchange_name="uniswap_v3",
+            fee_denominator=10000,
+            factory=FACTORY_ADDRESS,
+        )
+
+        engine = EngineSnapshot(chain_id=CHAIN, database_path=str(database_path), rpc_url=node.url)
+
         snapshot = engine.get_pool_snapshot_v3(FIRST_POOL_ADDRESS)
         assert snapshot is not None
+        assert snapshot["tick_data"] == {}
         assert snapshot["update_block"] is None
         assert engine.get_chain_snapshot_v3()["newest_block"] is None, (
             "no ready per-pool cursor => the derived family anchor is None"

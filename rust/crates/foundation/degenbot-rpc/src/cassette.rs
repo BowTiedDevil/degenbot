@@ -264,11 +264,34 @@ pub struct CassetteEntry {
 
 /// The recorder's write digest for an entry: keccak256 over the canonical
 /// compact JSON serialization of the response.
+///
+/// # Errors
+///
+/// [`serde_json::Error`] when the response cannot be serialized; a digest is
+/// never minted from a fallback literal, so an unserializable response is
+/// refused at the recorder boundary.
+pub fn try_entry_digest(response: &CassetteResponse) -> Result<String, serde_json::Error> {
+    let canonical = serde_json::to_string(response)?;
+    Ok(alloy::primitives::keccak256(canonical.as_bytes()).to_string())
+}
+
+/// The infallible-shaped convenience for fixture builders whose response is a
+/// JSON value. Production recording and the drift gate call
+/// [`try_entry_digest`].
+///
+/// # Panics
+///
+/// Panics if `response` cannot be serialized (a `CassetteResponse` is a JSON
+/// `Value`, so this cannot fail in practice).
 #[must_use]
 pub fn entry_digest(response: &CassetteResponse) -> String {
-    let canonical =
-        serde_json::to_string(response).unwrap_or_else(|_| "unserializable".to_string());
-    alloy::primitives::keccak256(canonical.as_bytes()).to_string()
+    #[expect(
+        clippy::expect_used,
+        reason = "CassetteResponse holds serde_json::Value, whose serialization cannot fail"
+    )]
+    {
+        try_entry_digest(response).expect("CassetteResponse serialization is infallible")
+    }
 }
 
 /// A recorded RPC answer: the JSON-RPC `result` or the `error` payload.
@@ -511,7 +534,8 @@ pub fn verify_cassette_bytes(bytes: &[u8]) -> Result<(), String> {
         ));
     }
     for (key, entry) in &cassette.entries {
-        let recomputed = entry_digest(&entry.response);
+        let recomputed = try_entry_digest(&entry.response)
+            .map_err(|error| format!("cassette entry {key} response cannot be hashed: {error}"))?;
         if recomputed != entry.digest {
             return Err(format!(
                 "cassette entry {key} fails its write digest (recorded {}, recomputed {recomputed}): \
@@ -908,42 +932,68 @@ impl RecordingTransport {
 
     /// Record one aligned request/response pair (first write wins — a
     /// repeated request against a pinned span is the same answer).
-    fn record_pair(&self, req: &SerializedRequest, resp: &Response) {
-        let params = req
-            .params()
-            .and_then(|rv| serde_json::from_str::<Value>(rv.get()).ok())
-            .unwrap_or(Value::Null);
+    fn record_pair(&self, req: &SerializedRequest, resp: &Response) -> Result<(), String> {
+        let params = match req.params() {
+            None => Value::Null,
+            Some(raw) => serde_json::from_str::<Value>(raw.get())
+                .map_err(|error| format!("request params are not JSON: {error}"))?,
+        };
         let key = entry_key(req.method(), &params);
         let response = match &resp.payload {
-            ResponsePayload::Success(raw) => CassetteResponse::Success {
-                result: serde_json::from_str::<Value>(raw.get())
-                    .map_or_else(|_| Value::Null, |v| canonicalize_value(&v)),
-            },
-            ResponsePayload::Failure(err) => CassetteResponse::Failure {
-                error: serde_json::to_value(err)
-                    .map_or_else(|_| Value::Null, |v| canonicalize_value(&v)),
-            },
-        };
-        let entry = CassetteEntry {
-            digest: entry_digest(&response),
-            response,
-        };
-        self.entries.lock().entry(key).or_insert(entry);
-    }
-
-    fn record_packet(&self, req: &RequestPacket, resp: &ResponsePacket) {
-        match (req, resp) {
-            (RequestPacket::Single(req), ResponsePacket::Single(resp)) => {
-                self.record_pair(req, resp);
-            }
-            (RequestPacket::Batch(reqs), ResponsePacket::Batch(resps)) => {
-                for (req, resp) in reqs.iter().zip(resps.iter()) {
-                    self.record_pair(req, resp);
+            ResponsePayload::Success(raw) => {
+                let value: Value = serde_json::from_str(raw.get()).map_err(|error| {
+                    format!(
+                        "node answer for {} is not decodable JSON: {error}",
+                        req.method()
+                    )
+                })?;
+                CassetteResponse::Success {
+                    result: canonicalize_value(&value),
                 }
             }
-            // Mismatched shapes cannot come from a conforming transport;
-            // nothing meaningful is recordable.
-            _ => {}
+            ResponsePayload::Failure(err) => {
+                let value = serde_json::to_value(err).map_err(|error| {
+                    format!(
+                        "node error for {} cannot be recorded as JSON: {error}",
+                        req.method()
+                    )
+                })?;
+                CassetteResponse::Failure {
+                    error: canonicalize_value(&value),
+                }
+            }
+        };
+        let digest = try_entry_digest(&response)
+            .map_err(|error| format!("response for {} cannot be hashed: {error}", req.method()))?;
+        let entry = CassetteEntry { digest, response };
+        self.entries.lock().entry(key).or_insert(entry);
+        Ok(())
+    }
+
+    fn record_packet(&self, req: &RequestPacket, resp: &ResponsePacket) -> Result<(), String> {
+        match (req, resp) {
+            (RequestPacket::Single(req), ResponsePacket::Single(resp)) => {
+                self.record_pair(req, resp)
+            }
+            (RequestPacket::Batch(reqs), ResponsePacket::Batch(resps)) => {
+                if reqs.len() != resps.len() {
+                    return Err(format!(
+                        "batch request carries {} entries but the response carries {}",
+                        reqs.len(),
+                        resps.len()
+                    ));
+                }
+                for (req, resp) in reqs.iter().zip(resps.iter()) {
+                    self.record_pair(req, resp)?;
+                }
+                Ok(())
+            }
+            (RequestPacket::Single(_), ResponsePacket::Batch(_)) => {
+                Err("single request answered with a batch response".to_string())
+            }
+            (RequestPacket::Batch(_), ResponsePacket::Single(_)) => {
+                Err("batch request answered with a single response".to_string())
+            }
         }
     }
 }
@@ -957,7 +1007,11 @@ impl RecordingTransport {
         let this = self.clone();
         Box::pin(async move {
             let resp = tower::Service::call(&mut inner, req.clone()).await?;
-            this.record_packet(&req, &resp);
+            if let Err(reason) = this.record_packet(&req, &resp) {
+                return Err(alloy::transports::TransportError::local_usage_str(
+                    &format!("recording transport refused the packet: {reason}"),
+                ));
+            }
             Ok(resp)
         })
     }
@@ -1108,6 +1162,44 @@ mod tests {
         assert_eq!(rfc3339_utc(2_147_483_647), "2038-01-19T03:14:07Z");
     }
 
+    #[test]
+    fn record_packet_refuses_mismatched_shapes_and_batch_lengths() {
+        use alloy::rpc::json_rpc::{Id, Request};
+        use serde_json::value::RawValue;
+
+        let request = || {
+            Request::new(
+                "eth_blockNumber",
+                Id::Number(1),
+                serde_json::Value::Array(Vec::new()),
+            )
+            .serialize()
+            .expect("request serializes")
+        };
+        let response = || -> Response {
+            let raw =
+                serde_json::from_str::<Box<RawValue>>(r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#)
+                    .expect("response raw value parses");
+            serde_json::from_str(raw.get()).expect("response deserializes")
+        };
+        let recorder = RecordingTransport::new(
+            alloy::transports::mock::MockTransport::new(Asserter::new()).boxed(),
+        );
+
+        let single_req = RequestPacket::Single(request());
+        let batch_req = RequestPacket::Batch(vec![request(), request()]);
+        let single_resp = ResponsePacket::Single(response());
+        let batch_resp = ResponsePacket::Batch(vec![response()]);
+
+        assert!(recorder.record_packet(&single_req, &single_resp).is_ok());
+        assert!(recorder.record_packet(&batch_req, &single_resp).is_err());
+        assert!(recorder.record_packet(&single_req, &batch_resp).is_err());
+        assert!(
+            recorder.record_packet(&batch_req, &batch_resp).is_err(),
+            "a batch response shorter than the request must refuse instead of zip-truncating"
+        );
+    }
+
     // ------------------------------------------------------------------
     // RecordingTransport at the public seam: drive a real AlloyProvider
     // over a mock inner transport, inspect the flushed cassette.
@@ -1195,9 +1287,7 @@ mod tests {
     }
 
     /// Negative probe (unit level): flip one recorded response byte and the
-    /// drift gate must go red. The demonstrated red-path transcript (the
-    /// same check run through the driver's --check mode) is in the task
-    /// result.
+    /// drift gate must go red.
     #[tokio::test]
     async fn mutated_response_byte_fails_the_drift_gate() {
         let asserter = Asserter::new();
@@ -1839,28 +1929,30 @@ mod tests {
             .join("../../../../tests/fixtures/cassettes")
     }
 
+    /// Every `.json.zst` cassette in the corpus home, recursively. The home
+    /// carries the seed recordings at the top level and per-scenario
+    /// subdirectories beneath it (`aave_adversarial/`, `aave_config_spans/`,
+    /// `aave_upgrade_spans/`), so a subdirectory can never hide a cassette from
+    /// a guard.
+    fn collect_cassette_files(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("cassette corpus missing at {}: {e}", dir.display()))
+        {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_cassette_files(&path, files);
+            } else if path.extension().is_some_and(|ext| ext == "zst") {
+                files.push(path);
+            }
+        }
+    }
+
     /// Drift gate over the committed seed corpus: every `.json.zst` package
     /// must decode to bytes byte-identical to the canonical regeneration
     /// through the recorder's writer, and the corpus must carry at least the
     /// two pinned spans (one pool-updater chunk, one Aave market chunk).
     #[test]
     fn committed_cassette_corpus_is_byte_identical() {
-        // The corpus home carries the seed recordings at the top level and
-        // per-scenario subdirectories beneath it (`aave_adversarial/`,
-        // `aave_config_spans/`, `aave_upgrade_spans/`) — the guard walks the
-        // whole home so a subdirectory can never hide a drifted cassette.
-        fn collect(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(dir)
-                .unwrap_or_else(|e| panic!("cassette corpus missing at {}: {e}", dir.display()))
-            {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    collect(&path, files);
-                } else if path.extension().is_some_and(|ext| ext == "zst") {
-                    files.push(path);
-                }
-            }
-        }
         let dir = corpus_dir();
         for required in [
             "aave_update_chunk_26130440-26130445.json.zst",
@@ -1873,7 +1965,7 @@ mod tests {
             );
         }
         let mut files = Vec::new();
-        collect(&dir, &mut files);
+        collect_cassette_files(&dir, &mut files);
         files.sort();
         assert!(
             files.len() >= 2,
@@ -1997,11 +2089,8 @@ mod tests {
     #[test]
     fn committed_corpus_hex_tokens_round_trip_byte_exactly() {
         let dir = corpus_dir();
-        let mut files: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap_or_else(|e| panic!("cassette corpus missing at {}: {e}", dir.display()))
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "zst"))
-            .collect();
+        let mut files = Vec::new();
+        collect_cassette_files(&dir, &mut files);
         files.sort();
 
         let mut total_tokens = 0usize;

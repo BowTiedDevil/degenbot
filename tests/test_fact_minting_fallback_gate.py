@@ -290,6 +290,21 @@ def test_a_zone_entry_naming_an_absent_module_fails_closed(tmp_path):
     assert "does not exist" in result.stderr, result.stderr
 
 
+def test_a_zone_tree_entry_with_no_source_files_fails_closed(tmp_path):
+    """A tree row whose directory holds no .rs file certifies nothing: refuse it."""
+    tree = _tree(tmp_path, {_MINTING_MODULE: _NO_SITE})
+    empty = tree / "rust" / "crates" / "fixture-crate" / "src" / "empty"
+    empty.mkdir(parents=True)
+    (empty / "README.txt").write_text("not source", encoding="utf-8")
+    zone = _zone(
+        tmp_path,
+        _row(_MINTING_MODULE) + _row("rust/crates/fixture-crate/src/empty", scope="tree"),
+    )
+    result = _run(tree, zone)
+    assert result.returncode != 0
+    assert "names no source file" in result.stderr, result.stderr
+
+
 # --- the committed zone and its wiring --------------------------------------
 def test_every_zone_entry_is_a_live_module_with_a_reason():
     """Every declared entry resolves in the real tree and scans at least one file."""

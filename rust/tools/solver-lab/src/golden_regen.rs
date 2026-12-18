@@ -2,7 +2,9 @@ use std::path::Path;
 
 use alloy::primitives::U256;
 use degenbot_pools::solve::fixtures::{write_fixture, FixtureWriteOutcome};
-use degenbot_pools::solve::golden_gate::{classify, parse_golden, GateVerdict, ReplaySolution};
+use degenbot_pools::solve::golden_gate::{
+    classify, parse_golden, GateVerdict, ReplayProfit, ReplaySolution,
+};
 use serde_json::{json, Value};
 
 #[derive(Debug)]
@@ -58,6 +60,14 @@ impl GoldenRefresh {
         let replay = replay.ok_or_else(|| {
             RegenError::new(format!("path {path_id}: over-shoot has no replay solution"))
         })?;
+        let new_profit = match replay.profit() {
+            ReplayProfit::Gain(profit) => profit,
+            ReplayProfit::Loss(loss) => {
+                return Err(RegenError::new(format!(
+                    "path {path_id}: over-shoot replay carries a net loss of {loss}"
+                )));
+            }
+        };
         let old_hop_outputs = doc
             .get("golden")
             .and_then(|golden| golden.get("hop_outputs"))
@@ -75,7 +85,7 @@ impl GoldenRefresh {
             old_input: golden.optimal_input,
             old_profit: golden.profit,
             new_input: replay.optimal_input,
-            new_profit: replay.profit(),
+            new_profit,
             old_hop_outputs,
             hop_outputs: replay.hop_outputs.clone(),
             over_shoot: over,

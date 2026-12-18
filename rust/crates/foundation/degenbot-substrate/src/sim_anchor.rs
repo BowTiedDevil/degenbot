@@ -1,27 +1,16 @@
-//! `SimAnchorState` — the engine's owned snapshot of what the sim consults
-//! (incident 2026-08-20 #1 root fix) — plus the [`SimAnchorOracle`]
-//! seam the sim DB is generic over.
+//! `SimAnchorState` — the engine's owned snapshot of what the sim consults —
+//! plus the [`SimAnchorOracle`] seam the sim DB is generic over.
 //!
-//! Before this type, the per-block handle build borrowed `&BotState` for the
-//! whole serial sim loop — every cold-miss fetch went over RPC while the
-//! read guard was held, parking any writer behind it for the transport
-//! delay (minutes on a stalled RPC pre-F2). Now the fan-out takes a SHORT
-//! read, snapshots what the sim actually consults, and drops the guard
-//! before any provider I/O.
+//! The per-block handle build takes a SHORT `BotState` read, snapshots what the
+//! sim actually consults, and drops the guard before any provider I/O, so a
+//! cold-miss fetch never holds the read guard across transport delay.
 //!
-//! # The gated serving seam retired; the observation path stayed
-//!
-//! The env-gated serving seam read these words to override
-//! `BotStateDb::storage_ref`; its premise (stale engine state) was already
-//! refuted and production ran gate-off, and the seam is now DELETED (see
-//! `docs/adr/ADR-056-retire-gated-serving-seam.md`). What
-//! survives is the always-live divergence observer, which is also a consumer
-//! of `probe_tracked_storage_slot`. So the words stay — but the sim DB no
-//! longer depends on this concrete type: it takes a [`SimAnchorOracle`].
-//! Pool membership (the `basic_ref` code-less tripwire's question) is answered
-//! by the boot-snapshot [`RouteRegistry`](super::RouteRegistry) in the hosted
+//! The sim DB takes a [`SimAnchorOracle`], not this concrete type. Pool
+//! membership (the `basic_ref` code-less tripwire's question) is answered by
+//! the boot-snapshot [`RouteRegistry`](super::RouteRegistry) in the hosted
 //! backrun boot, and by this snapshot in the Python engine (which has no
-//! connector index).
+//! connector index). The always-live divergence observer is the other consumer
+//! of `probe_tracked_storage_slot`.
 //!
 //! What the sim consults through [`super::BotState`] (the complete surface —
 //! verified by the audit):
@@ -61,8 +50,7 @@ pub trait SimAnchorOracle: Send + Sync {
 
     /// The on-chain-packed engine word for a tracked scalar slot, if this view
     /// carries state. State-less views (the registry) return `None`, leaving
-    /// the divergence observer inert — the same behavior as the retired empty
-    /// empty anchor.
+    /// the divergence observer inert.
     fn probe_tracked_storage_slot(
         &self,
         address: Address,
@@ -73,8 +61,8 @@ pub trait SimAnchorOracle: Send + Sync {
     }
 }
 
-/// The state-less oracle: no membership, no words. Used by a host whose boot
-/// registry load failed (the discovery lane disabled).
+/// The state-less oracle: no membership, no words. Used by a host whose
+/// discovery fan is shut (the boot registry is absent).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoSimAnchor;
 
@@ -167,7 +155,6 @@ mod tests {
     use crate::divergence_probe::{derive_v4_pool_state_base, TrackedSlotKind};
     use crate::{PoolTickCoverage, RegisterV4PoolParams, V4PoolKey};
     use degenbot_pools::TickInfo;
-    use std::time::Instant;
 
     fn sn_anchor_word(
         anchor: &SimAnchorState,
@@ -262,7 +249,12 @@ mod tests {
                 tick: 0,
                 tick_data: hashbrown::HashMap::new(),
                 update_block: 17_999_999,
-                ..Default::default()
+                state_view: alloy::primitives::Address::ZERO,
+                protocol_fee: 0,
+                tick_data_block: None,
+                coverage: degenbot_pools::PoolTickCoverage::Sparse,
+                fetcher: None,
+                known_bitmap_words: Vec::new(),
             })
             .expect("V4 registration");
         }
@@ -332,20 +324,36 @@ mod tests {
 
     #[test]
     fn snapshot_is_enumerated_not_a_scan() {
-        // The ADR-039 perf gate: the projection enumerates per-family scalars
-        // and NEVER iterates tick maps (V3 arbitrary-index fallthrough) or the
-        // V4 reverse-map (O(V^2) keccak). Fabricate a heavy state and bound
-        // the snapshot wall time.
+        // Structural projection parity: a heavy state (120 V3 pools x 1800
+        // ticks + 200 V4 pools) produces exactly the per-family slot anchors
+        // for every pool — no tick-map row and no V4 reverse-map entry is
+        // consulted or emitted. The deterministic counts replace a wall-clock
+        // perf threshold, which flaked under load without proving the property.
         let core = heavy_state(120, 1_800, 200);
-        let t0 = Instant::now();
-        let _snap = SimAnchorState::snapshot(&core);
-        let elapsed = t0.elapsed();
+        let snap = SimAnchorState::snapshot(&core);
 
+        assert_eq!(
+            snap.tracked_pools.len(),
+            121,
+            "the V2 pool plus the 120 address-keyed V3 pools enter the tripwire set"
+        );
+        assert_eq!(
+            snap.anchor_words.len(),
+            1 + 120 * 2 + 200 * 2,
+            "V2 contributes slot 8, each V3 pool slots 0/4, each V4 pool S_state/+3"
+        );
         assert!(
-            elapsed.as_millis() < 150,
-            "snapshot must be an enumerated projection (ADR-039): took {}ms for \
-             120 V3 pools x 1800 ticks + 200 V4 pools",
-            elapsed.as_millis()
+            snap.anchor_words
+                .keys()
+                .all(|(address, _)| *address != Address::ZERO),
+            "no tick-map row is emitted as an anchor"
+        );
+        assert_eq!(
+            snap.anchor_words
+                .get(&(v3_addr(0), U256::ZERO))
+                .map(|entry| entry.kind),
+            Some(TrackedSlotKind::V3Slot0),
+            "V3 pool's slot-0 anchor is present with its family kind"
         );
     }
 
@@ -485,6 +493,9 @@ mod tests {
             token1_id: 20,
             address: V2,
             fees: degenbot_core::fee::V2FeePair::from_discovered(Some(3), Some(3), Some(1_000)),
+            variant: degenbot_uniswap::dex_identity::DexVariant::UniswapV2,
+            factory: alloy::primitives::Address::ZERO,
+            stable_swap: false,
         });
         index.push_v3_edge(V3Edge {
             pool_id: 2,

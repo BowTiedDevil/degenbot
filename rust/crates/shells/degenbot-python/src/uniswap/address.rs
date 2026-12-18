@@ -32,20 +32,15 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 ///
 /// # Example
 ///
-/// ```
-/// use degenbot_rs::address_utils::to_checksum_address_str;
+/// ```python
+/// from degenbot._rs import to_checksum_address
 ///
-/// let result = to_checksum_address_str("0x66f9664f97f2b50f62d13ea064982f936de76657");
-/// match result {
-///     Ok(checksummed) => println!("Checksummed: {}", checksummed),
-///     Err(e) => eprintln!("Error: {}", e),
-/// }
+/// to_checksum_address("0x66f9664f97f2b50f62d13ea064982f936de76657")
 /// ```
 #[pyfunction(signature = (address))]
 pub fn to_checksum_address(address: &Bound<'_, PyAny>) -> PyResult<String> {
-    // to_checksum_address takes ~50ns — below the ~200ns GIL
-    // release/reacquire overhead, so holding the GIL is faster (measured by
-    // `cargo bench --bench address_utils`).
+    // ~50ns — below the GIL release/reacquire overhead, so holding the GIL
+    // is faster than detaching.
     if let Ok(s) = address.extract::<&str>() {
         return to_checksum_address_str(s)
             .map_err(|e| PyErr::new::<PyValueError, _>(e.to_string()));
@@ -64,8 +59,7 @@ pub fn to_checksum_address(address: &Bound<'_, PyAny>) -> PyResult<String> {
 /// Compute an Aerodrome V2-style EIP-1167 clone pool address (CREATE2).
 ///
 /// Thin binding over the pure-Rust `degenbot_uniswap::create2::
-/// compute_aerodrome_v2_address` — byte-exact parity with the Python
-/// `aerodrome.functions.generate_aerodrome_v2_pool_address`.
+/// compute_aerodrome_v2_address`.
 ///
 /// The salt is `keccak256(abi.encodePacked(token0_sorted, token1_sorted,
 /// stable))` and the pool is the EIP-1167 minimal-proxy clone of
@@ -100,8 +94,7 @@ pub fn compute_aerodrome_v2_pool_address(
 /// Compute an Aerodrome V3 (Slipstream)-style EIP-1167 clone pool address.
 ///
 /// Thin binding over the pure-Rust `degenbot_uniswap::create2::
-/// compute_aerodrome_v3_address` — byte-exact parity with the Python
-/// `aerodrome.functions.generate_aerodrome_v3_pool_address`.
+/// compute_aerodrome_v3_address`.
 ///
 /// The salt is `keccak256(abi.encode(token0_sorted, token1_sorted,
 /// tick_spacing))` and the pool is the EIP-1167 minimal-proxy clone of
@@ -175,12 +168,11 @@ pub fn create2_address(
 mod tests {
     use super::parse_b256_hex;
 
-    /// The CREATE2 call's salt and init-code hash are the only hex fields the
-    /// derivation parses, so a refusal there is a refusal of the call: every
-    /// error this door raises crosses the binding as a `PyValueError`.
+    /// A refusal from `parse_b256_hex` crosses the binding as a `PyValueError`
+    /// and names the field.
     #[test]
     fn create2_salt_and_init_code_hash_refuse_a_second_prefix() {
-        pyo3::Python::attach(|_py| {
+        pyo3::Python::attach(|py| {
             let word = "ab".repeat(32);
             let expected = alloy::primitives::B256::from_slice(&[0xab; 32]);
             assert_eq!(
@@ -191,6 +183,10 @@ mod tests {
             for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
                 let error = parse_b256_hex(&format!("{spelling}{word}"), "salt")
                     .expect_err("a second prefix must not read as the salt");
+                assert!(
+                    error.is_instance_of::<pyo3::exceptions::PyValueError>(py),
+                    "{spelling}: refusal must cross as PyValueError"
+                );
                 let message = error.to_string();
                 assert!(message.contains("invalid salt"), "{spelling}: {message}");
             }
@@ -198,8 +194,7 @@ mod tests {
     }
 }
 
-/// Compute a Uniswap V2-style CREATE2 pool address — byte-exact counterpart
-/// of the Python `degenbot.uniswap.v2_functions.generate_v2_pool_address`.
+/// Compute a Uniswap V2-style CREATE2 pool address.
 ///
 /// `salt = keccak256(abi.encodePacked(token0_sorted, token1_sorted))`.
 ///
@@ -226,8 +221,7 @@ pub fn generate_v2_pool_address(
     ))
 }
 
-/// Compute a Uniswap V3-style CREATE2 pool address — byte-exact counterpart
-/// of the Python `degenbot.uniswap.v3_functions.generate_v3_pool_address`.
+/// Compute a Uniswap V3-style CREATE2 pool address.
 ///
 /// `salt = keccak256(abi.encode(token0_sorted, token1_sorted, fee))` — the
 /// token addresses may be passed in any order (sorted internally).

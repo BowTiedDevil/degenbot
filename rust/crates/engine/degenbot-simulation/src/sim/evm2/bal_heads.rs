@@ -50,9 +50,9 @@
 //!
 //! # Relevance: the session's set, materialized once per registry revision
 //!
-//! A head's final writes seed under a relevance set (§4.5 of the design): a
-//! write to a key the generation already serves always overwrites, and an
-//! unknown key seeds only when its address is relevant.
+//! A head's final writes seed under a relevance set: a write to a key the
+//! generation already serves always overwrites, and an unknown key seeds only
+//! when its address is relevant.
 //!
 //! The pump edge has no candidates and therefore no relevance to hand over, so
 //! the set is a property of the APPLY:
@@ -121,9 +121,9 @@ pub struct SessionRelevance {
 /// block clock, which has no candidates and therefore no read set to hand over.
 ///
 /// The derivation itself is the session's (`path_relevance_addresses` over the
-/// registered paths and the settlement identities, §4.5 of the design) and this
-/// trait is the seam a session implements it behind. A session that installs no
-/// source keeps [`NoRelevance`].
+/// registered paths and the settlement identities) and this trait is the seam a
+/// session implements it behind. A session that installs no source keeps
+/// [`NoRelevance`].
 pub trait HeadRelevanceSource: Send + Sync + 'static {
     /// The session's relevance inputs, read at ONE registry revision.
     fn session_relevance(&self) -> SessionRelevance;
@@ -552,8 +552,7 @@ mod tests {
 
     /// The head row names the lineage refusal the cold selection label collapses,
     /// on the transition that produced it, together with the prepare and apply
-    /// walls — the two facts a live capture needs after the fact (gaps 2 and 4 of
-    /// the design's evidence list).
+    /// walls — the facts a live capture needs after the fact.
     #[test]
     fn the_head_row_names_the_lineage_refusal_that_the_selection_label_collapses() {
         let cold = HeadCold::Settled {

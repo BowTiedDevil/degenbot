@@ -9,14 +9,14 @@
 use super::expect_u32;
 use crate::graph::PoolKind;
 
-/// The widest hop bound a search can carry: a depth bound is a hop count in
-/// `0..=MAX_HOP_DEPTH`, and `None` (unlimited) is the only other
-/// representation — no in-range value is a sentinel for "unlimited".
+/// The widest hop bound representable by the walk's budget arithmetic: `u32`
+/// is the width the walk's remaining-budget arithmetic works in, and
+/// `MAX_HOP_DEPTH == u32::MAX` therefore spans the whole `u32` domain.
 ///
-/// The bound is a `u32` because that is the width the walk's remaining-budget
-/// arithmetic works in, and the width every compact index in the graph is
-/// bounded by. A caller holding a wider number rejects an out-of-range value at
-/// its own boundary; nothing inside a search reinterprets one.
+/// `None` is the explicit no-limit representation; `Some(u32::MAX)` is the
+/// largest numeric bound and admits every graph-representable path. A caller
+/// holding a wider number rejects an out-of-range value at its own boundary;
+/// nothing inside a search reinterprets one.
 pub const MAX_HOP_DEPTH: u32 = u32::MAX;
 
 /// All caller-supplied parameters of one path search — the value that
@@ -35,8 +35,9 @@ pub struct SearchSpec {
     /// Minimum number of hops in a completed path.
     pub min_depth: usize,
     /// Maximum number of hops in `0..=MAX_HOP_DEPTH`, or `None` for no
-    /// limit (the only unlimited representation). Zero admits no completed
-    /// path: only an empty walk can satisfy it, at `min_depth == 0`.
+    /// limit. `Some(u32::MAX)` is the largest numeric bound and covers every
+    /// graph-representable path. Zero admits no completed path: only an empty
+    /// walk can satisfy it, at `min_depth == 0`.
     pub max_depth: Option<u32>,
     /// If `true`, each found path is yielded again in reverse.
     pub include_reverse: bool,
@@ -95,6 +96,15 @@ impl SearchSpec {
     /// looks up `node_valid_depths[node][next_depth]` against the same
     /// filter depths). Mutating the filter here would silently
     /// desynchronize that table.
+    /// The one owner of the per-depth-filter minimum-depth floor.
+    #[must_use]
+    pub const fn effective_min_depth(min_depth: usize, filter_len: Option<usize>) -> usize {
+        match filter_len {
+            Some(n) if n > min_depth => n,
+            _ => min_depth,
+        }
+    }
+
     pub fn validate(&mut self) {
         if let Some(filter) = &self.pool_type_per_depth {
             let filter_len = filter.len();
@@ -103,7 +113,22 @@ impl SearchSpec {
                 Some(md) => md.min(filter_hops),
                 None => filter_hops,
             });
-            self.min_depth = self.min_depth.max(filter_len);
+            self.min_depth = Self::effective_min_depth(self.min_depth, Some(filter_len));
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_floor_tests {
+    use super::SearchSpec;
+
+    #[test]
+    fn effective_min_depth_is_the_one_filter_floor_rule() {
+        assert_eq!(SearchSpec::effective_min_depth(2, None), 2);
+        assert_eq!(SearchSpec::effective_min_depth(2, Some(5)), 5);
+        assert_eq!(SearchSpec::effective_min_depth(4, Some(2)), 4);
+        let mut spec = SearchSpec::new(0, 10, 2, None, false, Some(vec![None; 3]));
+        spec.validate();
+        assert_eq!(spec.min_depth, SearchSpec::effective_min_depth(2, Some(3)));
     }
 }

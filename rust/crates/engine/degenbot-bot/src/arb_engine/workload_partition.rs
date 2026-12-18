@@ -10,9 +10,7 @@
 //! guard) or the machine-derived solve worker count when no fleet hosts it.
 //! A cordon resize re-declares the ADMISSION budget (queue bounds, shares); the
 //! boot-frozen seat table it cannot change, so a "live seats < intended bins"
-//! decision would have no input that could ever differ. The named-decision
-//! type that used to live here was deleted for exactly that reason (O7RNJD): if
-//! a live-seat/structural-seat split ever lands, this is where it goes.
+//! decision would have no input that could ever differ.
 //!
 //! The binning/costing seams and their invariants live at this interface,
 //! independently of the lane walk.
@@ -24,8 +22,8 @@ use ::degenbot_pools::solve::ResolvedMixedPath;
 /// fleet's structural Solver seat count (pins == bins, so every bin owns a
 /// warm keyed seat); every other arm bins at the machine-derived solve
 /// worker count. One funnel so the arms can never re-derive the count and
-/// drift apart (a hermetic fleet under machine-derived bins aborts at the
-/// T2 grant — the host-only `just test-rust` failure).
+/// drift apart; a hermetic fleet under machine-derived bins aborts at the
+/// grant rather than multiplying seats.
 pub(crate) fn solve_bin_count() -> Result<usize, degenbot_workers::dispatcher::BootError> {
     // A latched divergent-boot ride refuses the solve token itself: the count
     // cannot be derived from a fleet booted for another cfg, and the refusal is
@@ -38,13 +36,9 @@ pub(crate) fn solve_bin_count() -> Result<usize, degenbot_workers::dispatcher::B
 /// descending cost and greedily assigns each to the least-loaded bin. Returns
 /// indices into the original items slice, one Vec per bin.
 ///
-/// The rayon lab (removed in the stale-docs cleanup `9e8db621e`; recoverable
-/// from git history) showed rayon work-stealing
-/// par_iter achieves only 4.91/8 efficiency on the heavy-concentrated-liquidity capture corpus
-/// because the workload has extreme cost skew (top 8 of 80 paths = 60% of CPU).
 /// LPT pre-balances so no thread gets stuck with an unsplittable giant while
-/// others idle — achieving 7.80/8 (35% wall reduction). Same solver, same
-/// threads, same memory bandwidth.
+/// others idle: extreme cost skew makes work-stealing partition lose (ADR-123
+/// records the measurement).
 pub(crate) fn lpt_partition(
     n_items: usize,
     n_bins: usize,
@@ -91,10 +85,10 @@ pub(crate) fn path_cost_proxy(resolved: &ResolvedMixedPath) -> usize {
 /// LPT cost used at binning: max(structural word-boundary proxy, previous
 /// block's measured walk sims + measured gate µs). The measured counts
 /// predict the current block's combinatorics better for stable pool shapes;
-/// the proxy floors it for freshly dirty pools. (loop-12 lab;
-/// loop-18 adds the gate-µs term — gate-heavy paths carry sims≈0 and were
-/// bin-packed cheap while dominating wall time.) The sims and gate terms add
-/// (same µs-scale: a walk sim ≈0.7-0.8µs, so `sims` ≈ walk µs). Both come
+/// the proxy floors it for freshly dirty pools. The gate-µs term is added
+/// because gate-heavy paths carry sims≈0 and would be bin-packed cheap while
+/// dominating wall time. The sims and gate terms add (same µs-scale: a walk
+/// sim ≈0.7-0.8µs, so `sims` ≈ walk µs). Both come
 /// from the per-cycle cost snapshot the bin packer takes once
 /// (`path_cost_ledger::CostSnapshot::cost`); the lane walk no longer writes
 /// any map the packer reads.
@@ -116,7 +110,6 @@ pub(crate) fn sims_aware_cost(
 #[cfg(test)]
 mod lpt_partition_tests {
     use super::*;
-    // ---- determinism, runtime fallback, promotion gate ----
     /// LPT is bit-stable — the same input & cost fn yields
     /// IDENTICAL bins across 50 invocations at widely varying shape, and
     /// equal-cost ties resolve by the FIXED rule (original index order) —
@@ -224,7 +217,7 @@ mod lpt_partition_tests {
         assert_eq!(sims_aware_cost(300, Some(900), None), 900);
         // Oversized measured values saturate to usize::MAX rather than wrap.
         assert_eq!(sims_aware_cost(1, Some(u64::MAX), None), usize::MAX);
-        // Loop-18: gate-heavy paths (sims≈0, gate 14ms) now register real cost.
+        // Gate-heavy paths (sims≈0, gate 14ms) register real cost.
         assert_eq!(sims_aware_cost(1, Some(0), Some(14_000)), 14_000);
         // Sims + gate terms ADD (both µs-scale) before the proxy comparison.
         assert_eq!(sims_aware_cost(500, Some(300), Some(14_000)), 14_300);
@@ -240,12 +233,11 @@ mod lpt_partition_tests {
 // corpus consumers (ADR-084 D3).
 #[cfg(all(test, feature = "executor-ab-probe"))]
 mod dispatch_binning_properties {
-    //! Solver dispatch binning properties over
-    //! ARBITRARY item counts, cost shapes and seat shapes. The spawn-seam
-    //! invariant (`FleetSolveExecutor::spawn` aborts on a bin >= the
-    //! structural seat count, commit `ccc148275`) must never be the
-    //! discovery mechanism again: a future binning regression shows up here
-    //! as a shrunk counterexample, not a host-only SIGABRT.
+    //! Solver dispatch binning properties over ARBITRARY item counts, cost
+    //! shapes and seat shapes. The spawn-seam invariant
+    //! (`FleetSolveExecutor::spawn` aborts on a bin >= the structural seat
+    //! count) is pinned here: a binning regression shows up as a shrunk
+    //! counterexample, not a host-only SIGABRT.
     use super::lpt_partition;
     use crate::arb_engine::executor_ab_probe::prod_lpt_bins;
     use degenbot_pools::solve::ResolvedMixedPath;
@@ -332,13 +324,6 @@ mod dispatch_binning_properties {
         }
     }
 }
-// ---------------------------------------------------------------------------
-// direct coverage for the moved items the relocated
-// islands did not pin at their own interface (`solve_bin_count` was pinned
-// only through the engine's binning; `path_cost_proxy` only through
-// `prod_lpt_bins`). The moved islands above pin `lpt_partition`,
-// `plan_bins`/`SeatPlan`/`CordonFallbackDecision`, and `sims_aware_cost`.
-// ---------------------------------------------------------------------------
 #[cfg(test)]
 mod direct_seam_tests {
     #![expect(clippy::expect_used)] // known-good tick-range fixture

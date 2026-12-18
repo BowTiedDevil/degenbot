@@ -22,7 +22,7 @@
 //! | V3/V4 `sqrtPriceX96` | `uint160` | `[MIN_SQRT_RATIO, MAX_SQRT_RATIO)` (`TickMath` rejects out-of-range) |
 //! | V3/V4 liquidity | `uint128` | `≤ 2^128 − 1` (already enforced by the Rust `u128` type — no check) |
 //! | V3 `fee` | `uint24` | `< 1_000_000` (V3 factory `require(fee < 1000000)`) |
-//! | V4 `lpFee` | `uint24` | `< 1 << 24` (static-fee path reserves the `0x800000` bit for the dynamic-fee flag) |
+//! | V4 `lpFee` | `uint24` | `< 1 << 24` (uint24 width check; the `0x800000` dynamic-fee flag bit is admitted as the sentinel) |
 //! | V3/V4 `tick` | `int24` | `[MIN_TICK = −887_272, MAX_TICK = 887_272]` |
 //! | V3/V4 `tickSpacing` | `int24` | `[1, 32_767]` (V4 spec: `MIN_TICK_SPACING=1, MAX_TICK_SPACING=type(int16).max`) |
 //!

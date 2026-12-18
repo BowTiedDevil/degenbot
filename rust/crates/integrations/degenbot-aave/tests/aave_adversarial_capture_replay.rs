@@ -134,7 +134,7 @@ const SPAN_TO: u64 = 1002;
 /// The totals are per scenario because each scenario's recorded log set resolves
 /// its own evidence heights. The scenarios carry no `LiquidationCall`, so none
 /// asks for a call trace.
-const S1_EXPECTED_RPC_ROUND_TRIPS: u64 = 24;
+const S1_EXPECTED_RPC_ROUND_TRIPS: u64 = 22;
 /// Scenario 4's whole surface: FIVE getLogs passes (address-provider,
 /// configurator, pool, oracle, discount-config — no scaled-token pass, the
 /// market seeds no reserve), the forward driver's own facts (the `Forward`
@@ -149,7 +149,7 @@ const S4_EXPECTED_RPC_ROUND_TRIPS: u64 = 19;
 /// `eth_getStorageAt` reads (both proxies of both reserves).
 const S5_EXPECTED_RPC_ROUND_TRIPS: u64 = 30;
 const S2_EXPECTED_RPC_ROUND_TRIPS: u64 = 23;
-const S3_EXPECTED_RPC_ROUND_TRIPS: u64 = 24;
+const S3_EXPECTED_RPC_ROUND_TRIPS: u64 = 22;
 
 /// The pinned chain literals (the generator's `ACTOR_PINS` + free literals;
 /// a frame-sequence change fails these loudly at generation time). Each
@@ -1124,10 +1124,11 @@ fn aave_adversarial_captures_replay_to_the_committed_goldens() {
 
     // ── probe 3 (s3 negative): the deprecation premise is load-bearing ───
     // Seed the asset revision AT the deprecation value: the pre-pass takes
-    // the V4+ snapshot path, so the recorded discount call AND the two exact
-    // parent-anchor header reads its pre-block seed owes go unserved — the
-    // fixture's premise (revision < 4) is what keeps the option-(a) shape
-    // executable.
+    // the V4+ snapshot path, so the recorded discount call goes unserved. The
+    // parent-anchor header reads its pre-block seed no longer owes were already
+    // dropped by the no-discount-token path, so only the discount call drops
+    // from the scenario's served surface — the fixture's premise (revision < 4)
+    // is what keeps the option-(a) shape executable.
     let s3_probe = replay_probe(
         s3_name,
         &ScenarioSeed::S3,
@@ -1137,9 +1138,8 @@ fn aave_adversarial_captures_replay_to_the_committed_goldens() {
     );
     assert_eq!(
         s3_probe.served.served,
-        S3_EXPECTED_RPC_ROUND_TRIPS - 3,
-        "s3 probe: at the deprecation revision the recorded discount call and the \
-         two parent-anchor header reads of its pre-block seed drop"
+        S3_EXPECTED_RPC_ROUND_TRIPS - 1,
+        "s3 probe: at the deprecation revision the recorded discount call drops"
     );
     assert_eq!(
         served_eth_calls(&s3_probe.served),

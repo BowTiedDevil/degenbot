@@ -53,6 +53,31 @@ fn signed(value: i128) -> I256 {
     I256::try_from(value).expect("the captured deltas fit i128")
 }
 
+/// The ray index the captured block's debt events carry for `v_token`: the
+/// parent position row's `last_index` equals it, so the GHO accrual basis is
+/// stated rather than absent.
+fn captured_debt_index(logs: &[Log], v_token: Address) -> U256 {
+    use degenbot_decoders::aave_event_decoder::{AAVE_BURN_TOPIC, AAVE_MINT_TOPIC};
+    logs.iter()
+        .find_map(|log| {
+            if log.address() != v_token {
+                return None;
+            }
+            let topic0 = log.topics().first().copied()?;
+            if topic0 != AAVE_MINT_TOPIC && topic0 != AAVE_BURN_TOPIC {
+                return None;
+            }
+            let data = log.data().data.as_ref();
+            if data.len() < 96 {
+                return None;
+            }
+            let mut buf = [0u8; 32];
+            buf.copy_from_slice(&data[64..96]);
+            Some(U256::from_be_bytes::<32>(buf))
+        })
+        .expect("the capture carries a debt event index for the position")
+}
+
 /// One capture's liquidated position: the fixture pair, its owner, the debt
 /// vToken whose scaled balance the block moves, and the chain's own
 /// `scaledBalanceOf` for that position at the capture's parent block.
@@ -144,26 +169,32 @@ fn stated_debt_deltas(capture: &CapturedDebtLegs) -> Vec<I256> {
     let (_document, market, logs) = load_capture(capture.fixture);
     let db = seeded_market(&market);
     let conn = db.lock();
-    let users = captured_users(&logs);
-    // Interning creates the position rows; the substrate the reduction reads is
-    // built after the inherited balance is written.
-    ChunkSeed::for_tests_users(&conn, 1, market.chain_id, &users);
-    if let Some(inherited) = capture.inherited {
-        let user = Address::from_str(capture.user).expect("the captured user address");
-        let v_token = Address::from_str(capture.v_token).expect("the captured vToken address");
-        conn.execute(
-            "UPDATE aave_v3_debt_positions SET balance = ?1 WHERE id = ?2",
-            rusqlite::params![
-                U256::from_str(inherited)
-                    .expect("the captured parent balance")
-                    .to_string(),
-                debt_position_id(&conn, &user, &v_token)
-            ],
+    let log_refs: Vec<&Log> = logs.iter().collect();
+    let user = Address::from_str(capture.user).expect("the captured user address");
+    let v_token = Address::from_str(capture.v_token).expect("the captured vToken address");
+    let starting_positions: Vec<crate::updater::run::seed::TestDebtPositionSeed> = capture
+        .inherited
+        .map(
+            |inherited| crate::updater::run::seed::TestDebtPositionSeed {
+                user,
+                v_token,
+                balance: U256::from_str(inherited).expect("the captured parent balance"),
+                last_index: captured_debt_index(&logs, v_token),
+            },
         )
-        .expect("the seeded position takes the chain's inherited balance");
-    }
-    let mut substrate =
-        ChunkSeed::for_tests_users(&conn, 1, market.chain_id, &users).into_substrate();
+        .into_iter()
+        .collect();
+    let (seed, _position_ids) = ChunkSeed::for_tests_logs_with_debt_positions(
+        &conn,
+        1,
+        market.chain_id,
+        &log_refs,
+        &starting_positions,
+    );
+    let mut substrate = seed.into_substrate();
+    let debt_position = substrate
+        .debt_position_id_for_test(user, v_token)
+        .expect("the seeded debt position resolves");
     let evidence = bound_evidence(capture.fixture, capture.trace);
     let discounts = HashMap::new();
     let mut view = ProjectionView::new();
@@ -179,9 +210,6 @@ fn stated_debt_deltas(capture: &CapturedDebtLegs) -> Vec<I256> {
     let reduction = reducer
         .reduce_transaction(&evidence, &[])
         .expect("the captured block must reduce (the chunk aborts otherwise)");
-    let user = Address::from_str(capture.user).expect("the captured user address");
-    let v_token = Address::from_str(capture.v_token).expect("the captured vToken address");
-    let debt_position = debt_position_id(&conn, &user, &v_token);
     let mut stated = Vec::new();
     for delta in &reduction.deltas {
         if let DeltaEffect::ScaledBalance {
@@ -198,34 +226,6 @@ fn stated_debt_deltas(capture: &CapturedDebtLegs) -> Vec<I256> {
         }
     }
     stated
-}
-
-/// The position row the captured user's debt vToken resolves to.
-fn debt_position_id(conn: &rusqlite::Connection, user: &Address, v_token: &Address) -> i64 {
-    conn.query_row(
-        "SELECT p.id FROM aave_v3_debt_positions p \
-         JOIN aave_v3_users u ON u.id = p.user_id \
-         JOIN aave_v3_assets a ON a.id = p.asset_id \
-         JOIN erc20_tokens t ON t.id = a.v_token_id \
-         WHERE u.address = ?1 AND t.address = ?2",
-        rusqlite::params![user.to_checksum(None), v_token.to_checksum(None)],
-        |row| row.get(0),
-    )
-    .expect("the captured position exists")
-}
-
-/// Every address a captured receipt names in a log topic: the chunk seed interns
-/// each as a position identity, because the reduction's position lookups read
-/// decoded events rather than the log slice handed to the seed.
-fn captured_users(logs: &[Log]) -> Vec<Address> {
-    let mut users: Vec<Address> = logs
-        .iter()
-        .flat_map(|log| log.topics().iter().skip(1).copied())
-        .map(Address::from_word)
-        .collect();
-    users.sort_unstable();
-    users.dedup();
-    users
 }
 
 fn total(stated: &[I256]) -> I256 {

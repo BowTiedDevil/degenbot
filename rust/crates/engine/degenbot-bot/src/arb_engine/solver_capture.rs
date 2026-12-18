@@ -8,7 +8,7 @@ use ::degenbot_pools::solve::{ResolvedHop, ResolvedMixedPath, SolvePathResult};
 use ::degenbot_pools::{DegeneratePathEvent, DegeneratePathSink};
 
 /// Degenerate-path capture sink — the engine-owned FILE-WRITING adapter for
-/// the solver's degenerate-path capture events (C2.3). The solver builds the
+/// the solver's degenerate-path capture events. The solver builds the
 /// typed event and performs no I/O; this owns the write lock, the `MAX_PATHS`
 /// counter, the serialization and the append.
 #[derive(Debug)]
@@ -17,6 +17,34 @@ pub(crate) struct DegeneratePathFileSink {
     max_paths: u64,
     count: std::sync::atomic::AtomicU64,
     write_lock: std::sync::Mutex<()>,
+    /// Rows LOST because the capture file could not be opened or written.
+    failed: std::sync::atomic::AtomicU64,
+}
+
+impl DegeneratePathFileSink {
+    /// Record a dropped capture row and log the FIRST failure, so a full disk
+    /// or permission change leaves an observable fact instead of an empty file
+    /// indistinguishable from an idle run.
+    fn note_failure(&self, error: &std::io::Error) {
+        let failures = self
+            .failed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if failures == 1 {
+            tracing::warn!(
+                path = %self.out_path.display(),
+                %error,
+                "degenerate-path capture write failed; rows are being dropped"
+            );
+        }
+    }
+
+    /// Rows lost to open/write failures (test/diagnostic witness).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn failed_writes(&self) -> u64 {
+        self.failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl DegeneratePathSink for DegeneratePathFileSink {
@@ -46,15 +74,23 @@ impl DegeneratePathSink for DegeneratePathFileSink {
             .write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Ok(mut f) = std::fs::OpenOptions::new()
+        let mut f = match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.out_path)
-        else {
-            return;
+        {
+            Ok(f) => f,
+            Err(error) => {
+                self.note_failure(&error);
+                return;
+            }
         };
-        let _ = f.write_all(serialized.as_bytes());
-        let _ = f.write_all(b"\n");
+        if let Err(error) = f
+            .write_all(serialized.as_bytes())
+            .and_then(|()| f.write_all(b"\n"))
+        {
+            self.note_failure(&error);
+        }
     }
 }
 
@@ -71,6 +107,7 @@ pub(crate) fn gate_capture_from_cfg(
         max_paths: u64::try_from(cfg.capture.gate_capture_cap).unwrap_or(u64::MAX),
         count: std::sync::atomic::AtomicU64::new(0),
         write_lock: std::sync::Mutex::new(()),
+        failed: std::sync::atomic::AtomicU64::new(0),
     })
 }
 /// One-shot capture of heavy solver inputs, so the offline replay harnesses
@@ -115,8 +152,8 @@ pub(crate) enum CaptureVariant {
     HeavyMixed,
 }
 impl CaptureVariant {
-    /// The production default OUT path (loop-18: working rows, never the
-    /// exact-wei fixtures dir).
+    /// The production default OUT path: working rows under `logs/solver_capture`,
+    /// never the exact-wei fixtures directory.
     fn default_out_path(self) -> std::path::PathBuf {
         let file = match self {
             Self::HeavyConcentratedLiquidity => "concentrated_liquidity_heavy_paths.jsonl",
@@ -133,73 +170,65 @@ impl CaptureVariant {
             Self::HeavyConcentratedLiquidity => p,
             Self::HeavyMixed => {
                 let mut pb = p;
-                if pb.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                    if let Some(stem) = pb.file_stem().and_then(|s| s.to_str()) {
-                        pb.set_file_name(format!("{stem}_mixed.jsonl"));
-                    }
+                let stem = pb.file_stem().and_then(|s| s.to_str()).map(str::to_owned);
+                let extension = pb.extension().and_then(|e| e.to_str()).map(str::to_owned);
+                if let Some(stem) = stem {
+                    let name = match extension {
+                        Some(extension) => format!("{stem}_mixed.{extension}"),
+                        None => format!("{stem}_mixed"),
+                    };
+                    pb.set_file_name(name);
                 }
                 pb
             }
         }
     }
-    /// The path-shape filter: at least 2 hops, then the variant's hop mix.
-    fn shape_matches(self, resolved: &ResolvedMixedPath) -> bool {
+    /// Validate the variant's hop shape AND serialize the per-hop body in one
+    /// operation: `None` means the path does not match this variant, so a
+    /// capture can never declare `n_hops` over a dropped/missing hop. `hop_order`
+    /// is only emitted by the mixed variant (it drives the replay's
+    /// reconstruction of the V2/`concentrated_liquidity` interleave).
+    fn serialize_capture(
+        self,
+        resolved: &ResolvedMixedPath,
+    ) -> Option<(Option<Vec<bool>>, Vec<serde_json::Value>)> {
         if resolved.hops.len() < 2 {
-            return false;
+            return None;
         }
         match self {
             Self::HeavyConcentratedLiquidity => {
-                resolved.hops.iter().all(|h| h.as_int_sequence().is_some())
+                // Every hop must carry an int sequence; any missing one refuses
+                // the whole capture instead of silently shortening the hops array.
+                let hops = resolved
+                    .hops
+                    .iter()
+                    .map(|h| h.as_int_sequence().map(concentrated_liquidity_ranges_json))
+                    .collect::<Option<Vec<_>>>()?;
+                Some((None, hops))
             }
             Self::HeavyMixed => {
                 // >=1 V2 hop AND >=1 concentrated liquidity hop. The
                 // all-concentrated-liquidity capture owns
                 // pure-concentrated-liquidity; all-V2 dispatches to the
-                // closed-form Mobius solver.
+                // closed-form Mobius solver. Any other hop family refuses the
+                // capture rather than serializing a Null hole.
                 let has_v2 = resolved
                     .hops
                     .iter()
                     .any(|h| matches!(h, ResolvedHop::V2 { .. }));
                 let has_concentrated_liquidity =
                     resolved.hops.iter().any(|h| h.as_int_sequence().is_some());
-                has_v2 && has_concentrated_liquidity
-            }
-        }
-    }
-    /// Serialize the per-hop body as `(hop_order, hops)`. `hop_order` is only
-    /// emitted by the mixed variant (it drives the replay's reconstruction of
-    /// the V2/`concentrated_liquidity` interleave).
-    fn serialize_hops(
-        self,
-        resolved: &ResolvedMixedPath,
-    ) -> (Option<Vec<bool>>, Vec<serde_json::Value>) {
-        match self {
-            Self::HeavyConcentratedLiquidity => {
-                // Every hop carries an int sequence (shape filter), so the `?`
-                // never drops an element — it just satisfies the type checker
-                // without an `unwrap`.
-                let hops = resolved
-                    .hops
-                    .iter()
-                    .filter_map(|h| Some(concentrated_liquidity_ranges_json(h.as_int_sequence()?)))
-                    .collect();
-                (None, hops)
-            }
-            Self::HeavyMixed => {
-                // Per-hop serialization: a `kind` discriminant + the hop's raw
-                // fields. V2 -> reserve_in/out + gamma + fee_denom (decimal
-                // strings, no alloy serde). A concentrated-liquidity hop -> the same
-                // `IntV3TickRangeSequence.ranges` shape the all-concentrated-liquidity fixture
-                // uses, so the replay harness shares a concentrated-liquidity-range parser.
+                if !has_v2 || !has_concentrated_liquidity {
+                    return None;
+                }
                 let hop_order = resolved
                     .hops
                     .iter()
                     .map(|h| matches!(h, ResolvedHop::V2 { .. }))
                     .collect();
-                let hops = resolved
-                    .hops
-                    .iter()
-                    .map(|h| match h {
+                let mut hops = Vec::with_capacity(resolved.hops.len());
+                for h in &resolved.hops {
+                    hops.push(match h {
                         ResolvedHop::V2 { state } => serde_json::json!({
                             "kind": "V2",
                             "reserve_in": state.reserve_in.to_string(),
@@ -216,10 +245,10 @@ impl CaptureVariant {
                                 "ranges": concentrated_liquidity_ranges_json(&prepared.int_seq),
                             })
                         }
-                        _ => serde_json::Value::Null,
-                    })
-                    .collect();
-                (Some(hop_order), hops)
+                        _ => return None,
+                    });
+                }
+                Some((Some(hop_order), hops))
             }
         }
     }
@@ -293,18 +322,20 @@ impl HeavyPathCapture {
         if micros_us < self.min_us && sims < self.min_sims {
             return;
         }
-        if !self.variant.shape_matches(resolved) {
-            return;
-        }
-        let Ok(mut seen) = self.seen.lock() else {
+        // Validate + serialize in one owner: a dropped hop refuses the capture
+        // before the id/count are consumed.
+        let Some((hop_order, hops)) = self.variant.serialize_capture(resolved) else {
             return;
         };
+        let mut seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !seen.insert(pid) {
             return;
         }
         self.count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (hop_order, hops) = self.variant.serialize_hops(resolved);
         let golden_json = golden.map_or(serde_json::Value::Null, |g| {
             serde_json::json!({
                 "optimal_input": g.optimal_input.to_string(),
@@ -312,9 +343,7 @@ impl HeavyPathCapture {
                 "hop_outputs": g.hop_outputs.iter().map(std::string::ToString::to_string).collect::<Vec<_>>(),
             })
         });
-        // Insertion order mirrors the two former hand-built docs (`hop_order`
-        // is mixed-only); serde_json preserves it only under `preserve_order`,
-        // but the map is built identically either way.
+        // `hop_order` is emitted for the mixed variant only.
         let mut doc = serde_json::Map::new();
         doc.insert("path_id".into(), serde_json::json!(pid));
         doc.insert("block".into(), serde_json::json!(block));
@@ -543,7 +572,60 @@ mod heavy_path_capture_tests {
             base.file_stem().and_then(|s| s.to_str()).unwrap()
         ));
         assert_eq!(mixed.out_path, expected);
+
+        // Any other extension still gets the sibling suffix rather than
+        // appending into the all-concentrated-liquidity fixture.
+        let json_base = base.with_extension("json");
+        let mixed_json =
+            HeavyPathCapture::from_capture(&cfg(json_base.clone()), CaptureVariant::HeavyMixed)
+                .expect("gated on");
+        let mut expected_json = json_base.clone();
+        expected_json.set_file_name(format!(
+            "{}_mixed.json",
+            json_base.file_stem().and_then(|s| s.to_str()).unwrap()
+        ));
+        assert_eq!(mixed_json.out_path, expected_json);
+
+        let bare_base = base.with_extension("");
+        let mixed_bare =
+            HeavyPathCapture::from_capture(&cfg(bare_base.clone()), CaptureVariant::HeavyMixed)
+                .expect("gated on");
+        let mut expected_bare = bare_base.clone();
+        expected_bare.set_file_name(format!(
+            "{}_mixed",
+            bare_base.file_stem().and_then(|s| s.to_str()).unwrap()
+        ));
+        assert_eq!(mixed_bare.out_path, expected_bare);
     }
+    /// A poisoned dedup set is recovered (capture is best-effort diagnostics),
+    /// so one panicking thread does not silently end the run's capture.
+    #[test]
+    #[expect(clippy::panic, reason = "the fixture poisons the dedup mutex")]
+    fn a_poisoned_dedup_set_recovers_and_captures() {
+        let out = temp_out();
+        let cap = HeavyPathCapture::from_capture(
+            &cfg(out.clone()),
+            CaptureVariant::HeavyConcentratedLiquidity,
+        )
+        .expect("gated on");
+        let resolved = path(vec![
+            concentrated_liquidity_hop(),
+            concentrated_liquidity_hop(),
+        ]);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cap.seen.lock().unwrap();
+            panic!("poison seen");
+        }));
+        assert!(cap.seen.is_poisoned(), "the fixture poisoned the dedup set");
+        cap.maybe_capture(1, 1, 60_000, 0, 0, None, &resolved);
+        assert_eq!(
+            lines(&cap.out_path).len(),
+            1,
+            "a poisoned dedup set recovers instead of silencing capture"
+        );
+        let _ = std::fs::remove_file(&out);
+    }
+
     /// The shared append preamble creates a missing parent dir for BOTH
     /// variants (the mixed writer previously lacked this and dropped rows
     /// silently on a missing parent).
@@ -577,6 +659,7 @@ mod degenerate_path_file_sink_tests {
             max_paths,
             count: std::sync::atomic::AtomicU64::new(0),
             write_lock: std::sync::Mutex::new(()),
+            failed: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -609,5 +692,18 @@ mod degenerate_path_file_sink_tests {
             assert!(doc["hops"][0]["ranges"].is_null());
         }
         let _ = std::fs::remove_file(&out);
+    }
+
+    /// A write/open failure leaves an observable dropped-row count instead of an
+    /// empty file indistinguishable from an idle run.
+    #[test]
+    fn a_failed_capture_write_is_counted_not_silent() {
+        let dir = std::env::temp_dir();
+        let s = sink(dir, 2);
+        let hops: [Option<HopMath<'_>>; 1] = [None];
+        s.capture(&event(&hops));
+        assert_eq!(s.failed_writes(), 1, "the first failure is counted");
+        s.capture(&event(&hops));
+        assert_eq!(s.failed_writes(), 2, "every dropped row is counted");
     }
 }

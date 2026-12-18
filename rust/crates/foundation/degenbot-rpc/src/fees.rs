@@ -2,11 +2,10 @@
 //! p10/p50 parse.
 //!
 //! A generic market-data RPC primitive (not simulation-specific). A sandwich /
-//! liquidation / settlement-arbitrage searcher wanting the same market oracle reaches it
-//! through this crate, not a settlement-arbitrage-shaped simulation crate. Moved here from
-//! the settlement-arbitrage dispatch leaf by ADR-019 D5 — the fee leaf is market data, so
-//! it belongs with the rest of the typed RPC surface (`AlloyProvider`,
-//! `EthBlock`, the block fetchers).
+//! liquidation / settlement-arbitrage searcher wanting the same market oracle
+//! reaches it through this crate, not a settlement-arbitrage-shaped simulation
+//! crate. The fee leaf is market data, so it belongs with the rest of the
+//! typed RPC surface (`AlloyProvider`, `EthBlock`, the block fetchers).
 //!
 //! # Parity gate (`docs/architecture/parity-gate.md`)
 //!
@@ -39,15 +38,15 @@ pub const FEE_PERCENTILES: [f64; 2] = [
     PRIORITY_FEE_PERCENTILES[P50_INDEX] as f64,
 ];
 
-/// A per-block percentile fee summary the `_compute_priority_fee` consumer reads.
+/// A per-block percentile fee summary the `compute_priority_fee` consumer reads.
 ///
 /// The `block_priority_fees[block]` view: p10 and p50 priority-fee samples for
 /// a single block, keyed by percentile (the last reward row zipped with
 /// `FEE_PERCENTILES`).
 ///
 /// The strategy-side consumer (`compute_priority_fee`) lives in
-/// `degenbot-simulation` (the `sim::evm` submodule), which imports this type
-/// from here — the fee struct is market data, produced by the RPC leaf below.
+/// `degenbot-arbitrage` (`simulator.rs`), which imports this type from here —
+/// the fee struct is market data, produced by the RPC leaf below.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockPriorityFees {
     /// The block number these fees describe.
@@ -60,7 +59,7 @@ pub struct BlockPriorityFees {
 
 /// Dispatch an `eth_feeHistory` for the latest block + poll the p10/p50
 /// percentiles, returning the typed per-block summary the
-/// `_compute_priority_fee` consumer reads.
+/// `compute_priority_fee` consumer reads.
 ///
 /// The `fee_history(block_count=1, newest_block, reward_percentiles)` request
 /// and its `reward[-1]` percentile pairing.

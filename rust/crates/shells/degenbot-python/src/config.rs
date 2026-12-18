@@ -158,25 +158,23 @@ impl StrategyReadinessView {
 static LOADED: ::std::sync::RwLock<Option<&'static ::degenbot_config::LoadedConfig>> =
     ::std::sync::RwLock::new(None);
 
+/// The lazy floor, kept OUTSIDE the published slot: reading before the module
+/// init publishes a load must never freeze the empty-provenance floor into
+/// the first-wins slot, or the boot load could never replace it.
+static FLOOR: ::std::sync::OnceLock<&'static ::degenbot_config::LoadedConfig> =
+    ::std::sync::OnceLock::new();
+
 /// The layers [`publish_loaded`] recorded.
 ///
 /// Before any owner published (a construction that never booted a driver), the
 /// floor stands: the installed typed config with no provenance recorded, so
-/// every value reports the file layer — the bottom of the cascade — rather
-/// than inventing a winner.
+/// `source_of` answers `None` — an unrecorded layer is absent rather than
+/// misreported as `file`.
 pub(crate) fn loaded() -> &'static ::degenbot_config::LoadedConfig {
     if let Some(loaded) = read_layers() {
         return loaded;
     }
-    let mut slot = LOADED
-        .write()
-        .unwrap_or_else(::std::sync::PoisonError::into_inner);
-    if let Some(loaded) = *slot {
-        return loaded;
-    }
-    let leaked: &'static ::degenbot_config::LoadedConfig = Box::leak(Box::new(floor_loaded()));
-    *slot = Some(leaked);
-    leaked
+    *FLOOR.get_or_init(|| Box::leak(Box::new(floor_loaded())))
 }
 
 /// Read the published layers, ignoring a poisoned writer.
@@ -205,15 +203,25 @@ fn floor_loaded() -> ::degenbot_config::LoadedConfig {
 /// THAT config, so the published layers carry it — with no provenance, which
 /// the resolvers already read as the floor layer.
 pub(crate) fn publish_loaded(loaded: ::degenbot_config::LoadedConfig, installed: bool) {
-    let mut slot = LOADED
-        .write()
-        .unwrap_or_else(::std::sync::PoisonError::into_inner);
-    if (*slot).is_none() {
-        *slot = Some(Box::leak(Box::new(if installed {
-            loaded
+    let published = {
+        let mut slot = LOADED
+            .write()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner);
+        if (*slot).is_none() {
+            *slot = Some(Box::leak(Box::new(if installed {
+                loaded
+            } else {
+                floor_loaded()
+            })));
+            true
         } else {
-            floor_loaded()
-        })));
+            false
+        }
+    };
+    if published {
+        // A verdict built from the floor before the boot load landed is
+        // stale now; the loader's publish replaces it with the real layers.
+        reset_verdict();
     }
 }
 
@@ -1201,6 +1209,31 @@ mod tests {
                         .any(|key| key.toml_path == path)
                 }),
                 "every projected layer must belong to a declared key"
+            );
+        });
+    }
+
+    /// Reading the verdict before the boot publish must not freeze the floor
+    /// into the first-wins slot: the publish replaces it with the real layers.
+    #[test]
+    fn publish_replaces_a_floor_verdict_built_before_the_boot_load() {
+        ::pyo3::Python::attach(|_py| {
+            let floor = super::loaded();
+            assert!(
+                floor.provenance.is_empty(),
+                "the pre-publish floor carries no provenance"
+            );
+            let _ = super::verdict();
+            let boot_load = loaded(&[("DEGENBOT_RPC_CHAINID_1", "wss://node.example/ws")]);
+            super::publish_loaded(boot_load, true);
+            let published = super::verdict();
+            assert!(
+                published
+                    .layers
+                    .provenance
+                    .values()
+                    .any(|source| { *source == Source::Env }),
+                "the published load must replace the floor verdict"
             );
         });
     }

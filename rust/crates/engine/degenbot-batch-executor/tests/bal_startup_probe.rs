@@ -146,7 +146,7 @@ fn on_cache() -> Arc<parking_lot::RwLock<WarmCodeCacheInner>> {
 /// The shared scripted chain serving [`HEAD`] and one complete decodable list at
 /// its exact hash.
 fn serving_node() -> ChainStub {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     stub.serve_head(HEAD, head_hash(), head_parent_hash());
     stub.serve_bal_at(head_hash(), chain_stub::worked_list());
     stub

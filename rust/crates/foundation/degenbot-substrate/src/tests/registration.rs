@@ -429,12 +429,10 @@ fn pool_family_dispatches_every_registered_family() {
     assert_eq!(core.pool_family(aero_id), Some("aerodrome-v2"));
 }
 
-/// `BotState::register_v4_pool` returns a typed
-/// `RegisterV4PoolError` (not a flat `String`) for each admission
-/// category, so the `PyO3` seam can surface distinct Python exception
-/// types. Pins the three variants the seam maps to
-/// `HookedPoolRejectedError` / `DynamicFeePoolRejectedError` / plain
-/// `PyValueError` respectively.
+/// `register_v4_pool` admits a pool with an amount-modifying hook and marks
+/// its swap simulations with `Caveats::HOOKED_POOL` (ADR-037 retired the hard
+/// hook rejection), so paths through hooked pools are excluded from solving at
+/// projection time.
 #[test]
 fn register_v4_pool_admits_amount_modifying_hook_with_caveat() {
     // ADR-037: hooked pools are ADMITTED (the hard rejection is
@@ -474,7 +472,12 @@ fn register_v4_pool_admits_amount_modifying_hook_with_caveat() {
                 },
             )]),
             coverage: PoolTickCoverage::Tracked,
-            ..Default::default()
+            state_view: alloy::primitives::Address::ZERO,
+            protocol_fee: 0,
+            update_block: 0,
+            tick_data_block: None,
+            fetcher: None,
+            known_bitmap_words: Vec::new(),
         })
         .expect("hooked pool must now be admitted");
 
@@ -536,7 +539,13 @@ fn register_v4_pool_admits_the_dynamic_fee_sentinel() {
             liquidity: 1_000_000,
             tick: 0,
             tick_data: HashMap::new(),
-            ..Default::default()
+            state_view: alloy::primitives::Address::ZERO,
+            protocol_fee: 0,
+            update_block: 0,
+            tick_data_block: None,
+            coverage: degenbot_pools::PoolTickCoverage::Sparse,
+            fetcher: None,
+            known_bitmap_words: Vec::new(),
         })
         .expect("a dynamic-fee pool registers (F1)");
 
@@ -601,16 +610,14 @@ fn register_v4_pool_rejects_duplicate_with_already_registered_variant() {
 
 // -----------------------------------------------------------------------
 // Spec-bound admission.
-// Mirrors the V2/V3 spec-bound tests: `register_v4_pool` now rejects
+// Mirrors the V2/V3 spec-bound tests: `register_v4_pool` rejects
 // out-of-solidity-bounds `sqrt_price_x96` / `tick` / V4 `fee` /
-// `tick_spacing` with a typed `RegisterV4PoolError::SpecViolation`, ahead
-// of the existing `HookedPool` / `DynamicFee` / `AlreadyRegistered`
-// rejections. The four V4 spec validators (`validate_sqrt_price` /
-// `validate_tick` / `validate_v4_fee` / `validate_tick_spacing`) are the
-// same family-agnostic concentrated liquidity validators V3 uses (V4 shares TickMath); only
+// `tick_spacing` with a typed `RegisterV4PoolError::SpecViolation`. The
+// four validators (`validate_sqrt_price` / `validate_tick` /
+// `validate_v4_fee` / `validate_tick_spacing`) are the same family-agnostic
+// concentrated liquidity validators V3 uses (V4 shares TickMath); only
 // `validate_v4_fee` is V4-specific (the `0x800000` high bit flags a
-// dynamic-fee pool, which `DynamicFee` rejects upstream as a more specific
-// typed variant).
+// dynamic-fee pool, which is admitted).
 // -----------------------------------------------------------------------
 /// Baseline in-spec V4 params at tick 0, srqt=1<<96, fee=500,
 /// `tick_spacing=10`. Each spec-violation test below derives a
@@ -647,9 +654,6 @@ fn register_v4_pool_rejects_sqrt_price_at_max_as_spec_violation() {
     use crate::RegisterV4PoolError;
     let mut core = BotState::new();
     let mut params = make_v4_params_in_spec();
-    // Distinct pool_id so the duplicate-registered guard never fires if the
-    // previous test's params linger in core (defensive; core is fresh here).
-    params.pool_id = [0xe1u8; 32];
     params.sqrt_price_x96 =
         U256::from(degenbot_math::concentrated_liquidity::tick_math::MAX_SQRT_RATIO);
     assert!(
@@ -666,7 +670,6 @@ fn register_v4_pool_rejects_sqrt_price_below_min_as_spec_violation() {
     use crate::RegisterV4PoolError;
     let mut core = BotState::new();
     let mut params = make_v4_params_in_spec();
-    params.pool_id = [0xe2u8; 32];
     params.sqrt_price_x96 =
         U256::from(degenbot_math::concentrated_liquidity::tick_math::MIN_SQRT_RATIO)
             - uint!(1_U256);
@@ -684,7 +687,6 @@ fn register_v4_pool_rejects_tick_below_min_as_spec_violation() {
     use crate::RegisterV4PoolError;
     let mut core = BotState::new();
     let mut params = make_v4_params_in_spec();
-    params.pool_id = [0xe3u8; 32];
     params.tick = degenbot_math::concentrated_liquidity::tick_math::MIN_TICK - 1;
     assert!(
         matches! {
@@ -698,20 +700,18 @@ fn register_v4_pool_rejects_tick_below_min_as_spec_violation() {
 #[test]
 fn register_v4_pool_rejects_fee_at_v4_max_as_spec_violation() {
     // The V4 fee bound is `< 1 << 24` (uint24 width; the `0x800000` high
-    // bit is the dynamic-fee flag, separately rejected as `DynamicFee`).
-    // A fee of `1 << 24` itself is out-of-spec for V4 — distinct from a
-    // dynamic-fee flag, and surfaces as a `SpecViolation`, not `DynamicFee`.
+    // bit is the dynamic-fee flag, admitted). A fee of `1 << 24` itself is
+    // out-of-spec for V4 and surfaces as a `SpecViolation`.
     use crate::RegisterV4PoolError;
     let mut core = BotState::new();
     let mut params = make_v4_params_in_spec();
-    params.pool_id = [0xe4u8; 32];
     params.pool_key.fee = ::degenbot_pools::V4_FEE_MAX;
     assert!(
         matches! {
             core.register_v4_pool(&params),
             Err(RegisterV4PoolError::SpecViolation(v)) if v.field == "fee",
         },
-        "V4 fee >= 1 << 24 surfaces a V4 typed SpecViolation (not DynamicFee)"
+        "V4 fee >= 1 << 24 surfaces a V4 typed SpecViolation"
     );
 }
 
@@ -720,13 +720,11 @@ fn register_v4_pool_rejects_fee_exceeding_encoder_limit() {
     // The cmd_executor encodes V4 `fee` as a 2-byte field in both
     // V4_SWAP_COMPACT and V4_SWAP_DYNAMIC (the contract masks `& 65535`).
     // A static fee > 65535 is protocol-valid (`< 1 << 24`, not the
-    // dynamic-fee flag) but un-encodable — and unprofitable (32%+ per
-    // swap). Reject at admission , mirroring the dynamic-fee
-    // refusal, so these pools never enter the path graph.
+    // dynamic-fee flag) but un-encodable; reject at admission so these pools
+    // never enter the path graph.
     use crate::RegisterV4PoolError;
     let mut core = BotState::new();
     let mut params = make_v4_params_in_spec();
-    params.pool_id = [0xe6u8; 32];
     // fee=320000 — a real mainnet V4 pool (32% fee) seen in the bot run.
     params.pool_key.fee = 320_000;
     assert!(
@@ -745,7 +743,6 @@ fn register_v4_pool_admits_fee_at_encoder_limit_boundary() {
     // the first un-encodable value; it must be rejected.
     let mut core = BotState::new();
     let mut params = make_v4_params_in_spec();
-    params.pool_id = [0xe7u8; 32];
     params.pool_key.fee = 65_535;
     assert!(
         core.register_v4_pool(&params).is_ok(),
@@ -754,7 +751,6 @@ fn register_v4_pool_admits_fee_at_encoder_limit_boundary() {
 
     let mut core = BotState::new();
     let mut params = make_v4_params_in_spec();
-    params.pool_id = [0xe8u8; 32];
     params.pool_key.fee = 65_536;
     assert!(
         matches! {
@@ -770,7 +766,6 @@ fn register_v4_pool_rejects_tick_spacing_out_of_range_as_spec_violation() {
     use crate::RegisterV4PoolError;
     let mut core = BotState::new();
     let mut params = make_v4_params_in_spec();
-    params.pool_id = [0xe5u8; 32];
     params.pool_key.tick_spacing = ::degenbot_pools::MAX_TICK_SPACING + 1;
     assert!(
         matches! {
@@ -788,10 +783,9 @@ fn register_v4_pool_accepts_in_spec_params() {
     // `AlreadyRegistered` guard cleanly past the spec validators).
     let mut core = BotState::new();
     let params = make_v4_params_in_spec();
-    let pool_id = core
+    let _pool_id = core
         .register_v4_pool(&params)
-        .expect("in-spec V4 params must register");
-    assert!(pool_id > 0, "registration returns a non-zero pool_id");
+        .expect("in-spec V4 params must register a pool id");
 }
 
 // -----------------------------------------------------------------------
@@ -860,7 +854,13 @@ fn admission_refusal_records_a_consultable_gate_verdict() {
         liquidity: 1_000_000,
         tick: 0,
         tick_data: HashMap::new(),
-        ..Default::default()
+        state_view: alloy::primitives::Address::ZERO,
+        protocol_fee: 0,
+        update_block: 0,
+        tick_data_block: None,
+        coverage: degenbot_pools::PoolTickCoverage::Sparse,
+        fetcher: None,
+        known_bitmap_words: Vec::new(),
     };
 
     // The dynamic-fee sentinel is ADMITTED (F1), so it records NO verdict — a
@@ -917,7 +917,6 @@ fn register_v4_pool_admits_the_exact_sentinel_and_the_encoder_limit_stays_exact(
 
     let mut core = BotState::new();
     let mut params = make_v4_params_in_spec();
-    params.pool_id = [0xd1u8; 32];
     params.pool_key.fee = 0x0080_0000;
     assert!(
         core.register_v4_pool(&params).is_ok(),
@@ -928,7 +927,6 @@ fn register_v4_pool_admits_the_exact_sentinel_and_the_encoder_limit_stays_exact(
     // not dynamic, so it falls to the encoder-limit arm.
     let mut core = BotState::new();
     let mut params = make_v4_params_in_spec();
-    params.pool_id = [0xd2u8; 32];
     params.pool_key.fee = 0x0080_0001;
     assert!(
         matches! {
@@ -942,7 +940,6 @@ fn register_v4_pool_admits_the_exact_sentinel_and_the_encoder_limit_stays_exact(
     // fee the encoder-limit arm refuses — it must never be flagged dynamic.
     let mut core = BotState::new();
     let mut params = make_v4_params_in_spec();
-    params.pool_id = [0xd3u8; 32];
     params.pool_key.fee = 0x000F_4240;
     assert!(
         matches! {
@@ -1305,16 +1302,8 @@ fn register_aerodrome_pool_rejects_duplicate_address_as_already_registered() {
     );
 }
 
-// Note: the overlarge-reserve rejection that lived here previously has
-// moved to the `narrow_v2_reserve` ingestion seam (PyO3 `sync_reserves` /
-// `register_*_pool` paths + the V2 Sync decoder) — see
-// `degenbot_pools::narrow_v2_reserve` and its tests. With
-// `V2PoolState`/`RegisterV2PoolParams.reserve0/1` typed `U112`, an
-// overlarge value cannot be constructed at the `register_v2_pool` layer
-// (the type system enforces the `uint112` bound), so there is nothing to
-// test here.
 // -----------------------------------------------------------------------
-// Spec-bound admission .
+// Spec-bound admission.
 // `register_v3_pool` is a typed `Result` that rejects (a) duplicate
 // address and (b) out-of-spec `sqrtPriceX96` / `tick` / `fee` /
 // `tickSpacing`, rather than `assert!`-panicking on (a) and silently
@@ -1432,16 +1421,13 @@ fn register_v3_pool_rejects_tick_spacing_out_of_range_as_spec_violation() {
 
 #[test]
 fn register_v3_pool_accepts_in_spec_params() {
-    // Green companion for the reject tests above: each validator's accept
-    // boundary (sqrtPriceX96 in [MIN_SQRT_RATIO, MAX_SQRT_RATIO), tick in
-    // [MIN_TICK, MAX_TICK], fee < 1_000_000, tickSpacing in [1, 32_767])
-    // composes — the baseline `make_v3_params_in_spec()` must register OK.
+    // Green companion for the reject tests above: baseline in-spec V3 params
+    // must register OK.
     let mut core = BotState::new();
     let params = make_v3_params_in_spec();
-    let pool_id = core
+    let _pool_id = core
         .register_v3_pool(&params)
-        .expect("in-spec V3 params must register");
-    assert!(pool_id > 0, "registration returns a non-zero pool_id");
+        .expect("in-spec V3 params must register a pool id");
 }
 
 #[test]

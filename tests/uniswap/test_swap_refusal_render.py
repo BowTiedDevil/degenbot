@@ -57,13 +57,10 @@ def test_exact_output_refusal_reports_the_requested_output() -> None:
     assert rendered.amount_out == 2_500
 
 
-def test_a_refusal_without_a_request_context_renders_the_empty_pair() -> None:
-    """No amount ⇒ no claim about either side (the shape before the typing)."""
-    rendered = swap_refusal_to_error(_refusal(SwapRefusalKind.NotComputable))
-
-    assert isinstance(rendered, IncompleteSwap)
-    assert rendered.amount_in == 0
-    assert rendered.amount_out == 0
+def test_a_refusal_without_a_request_context_is_refused() -> None:
+    """No amount on a not-computable refusal is a seam failure, not a zero swap."""
+    with pytest.raises(ValueError, match="no request amount"):
+        swap_refusal_to_error(_refusal(SwapRefusalKind.NotComputable))
 
 
 @pytest.mark.parametrize(

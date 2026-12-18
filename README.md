@@ -1618,10 +1618,11 @@ async_provider = await AsyncAlloyProvider.create(
 async_contract = await AsyncContract.create("0x...", provider_url="https://...")
 result = await async_contract.call("balanceOf(address)", ["0x..."])
 
-# Batch multiple contract calls
+# Batch multiple contract calls; results stay in call order
 results = await async_contract.batch_call(
     [("balanceOf(address)", ["0x..."]), ("totalSupply()", [])],
 )
+# results[0] is balanceOf(...), results[1] is totalSupply()
 ```
 
 <!-- skip: end -->

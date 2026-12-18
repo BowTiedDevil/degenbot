@@ -11,9 +11,10 @@
 //! the path helper takes a seam and the resolvers do not.)
 //!
 //! Every result carries the winning [`Source`] exactly as [`LoadedConfig`]
-//! provenance does. The empty string and an absent value are
-//! indistinguishable (both mean "this layer supplied nothing"), so an
-//! exported-but-blank variable cannot silently become a value.
+//! provenance does. The family-shaped resolvers apply [`non_empty`] to their
+//! layers, so an exported-but-blank variable cannot silently become a value;
+//! simple scalar keys are assigned verbatim by the loader (a blank export
+//! becomes `Some("")` and wins the cascade over a file value).
 //!
 //! Layers, highest first:
 //!
@@ -21,7 +22,7 @@
 //! |----------|---------------------------------------------------------------------------|
 //! | database | `--database` > `DEGENBOT_DB_PATH` > `database.path` > state-home default   |
 //! | chain id | `--chain-id` > `DEGENBOT_DEFAULT_CHAIN_ID` > `session.chain_id` > fail loud |
-//! | node URI | explicit > `DEGENBOT_RPC_CHAINID_<id>` / `..._WS_...` / `..._HTTP_...` > the `nodes.*` entry, per scope |
+//! | node URI | explicit > `DEGENBOT_RPC_CHAINID_<id>` > `[nodes.endpoints]` entry, per scope |
 //!
 //! A node URI is additionally SCOPED: the consumer declares the capability it
 //! needs ([`NodeScope`]) and the scope decides which transports may win, ipc >
@@ -128,6 +129,21 @@ pub fn parse_endpoint_list(name: &str, raw: &str) -> Result<Vec<String>, ConfigE
 /// Refuses an empty list, an entry no transport can serve, and a repeated
 /// entry (see [`parse_endpoint_list`] for why a repeat is a mistake).
 pub fn parse_endpoint_entries(name: &str, entries: &[String]) -> Result<Vec<String>, ConfigError> {
+    parse_endpoint_entries_with_transports(name, entries).map(|accepted| {
+        accepted
+            .into_iter()
+            .map(|(entry, _transport)| entry)
+            .collect()
+    })
+}
+
+/// Validate one ordered endpoint list and carry each accepted entry's
+/// classified transport with it, so a consumer never re-classifies and cannot
+/// silently skip a validated entry whose transport check disagrees.
+fn parse_endpoint_entries_with_transports(
+    name: &str,
+    entries: &[String],
+) -> Result<Vec<(String, NodeTransport)>, ConfigError> {
     if entries.is_empty() {
         return Err(ConfigError::of(vec![format!(
             "{name} declares no endpoint"
@@ -135,9 +151,9 @@ pub fn parse_endpoint_entries(name: &str, entries: &[String]) -> Result<Vec<Stri
     }
 
     let mut problems: Vec<String> = Vec::new();
-    let mut accepted: Vec<String> = Vec::with_capacity(entries.len());
+    let mut accepted: Vec<(String, NodeTransport)> = Vec::with_capacity(entries.len());
     for (position, entry) in entries.iter().enumerate() {
-        if NodeTransport::classify(entry).is_none() {
+        let Some(transport) = NodeTransport::classify(entry) else {
             let hint =
                 crate::schema::ipc_path_hint(entry).map_or_default(|hint| format!("; {hint}"));
             problems.push(format!(
@@ -147,15 +163,15 @@ pub fn parse_endpoint_entries(name: &str, entries: &[String]) -> Result<Vec<Stri
                 position + 1
             ));
             continue;
-        }
-        if accepted.iter().any(|seen| seen == entry) {
+        };
+        if accepted.iter().any(|(seen, _)| seen == entry) {
             problems.push(format!(
                 "{name} entry {} repeats {entry:?}: order is the priority, so a repeated endpoint is a mistake",
                 position + 1
             ));
             continue;
         }
-        accepted.push(entry.clone());
+        accepted.push((entry.clone(), transport));
     }
 
     if problems.is_empty() {
@@ -558,12 +574,12 @@ pub fn resolve_chain_id(
 /// 1. the scope filters the transports — a subscription consults `nodes.ipc`
 ///    and `nodes.ws` and never `nodes.http`, so it fails loudly rather than
 ///    falling back to polling;
-/// 2. LAYERS OUTRANK TRANSPORT PREFERENCE — if any transport in scope has an
-///    explicit or exported endpoint, the most preferred of THOSE wins, and the
-///    file entries compete by preference only when no explicit value exists
-///    anywhere. A file `ipc` entry therefore loses to an exported `http` one,
-///    which is what keeps a container's env overrides working against a
-///    bind-mounted host file.
+/// 2. DECLARATION ORDER for list entries — explicit overrides win in the
+///    scope's transport preference order; otherwise the chain's
+///    `nodes.endpoints` list is consulted in DECLARATION order and the first
+///    entry whose transport the scope accepts wins (the schema's "order IS
+///    the priority"). A list `["https://remote/x", "ipc:///run/node.ipc"]`
+///    therefore resolves to the http endpoint for a Request consumer.
 ///
 /// # Errors
 ///
@@ -590,14 +606,11 @@ pub fn resolve_node_uri(
         .and_then(|tables| tables.get(&chain))
     {
         let name = format!("nodes.endpoints[{chain}]");
-        let entries = parse_endpoint_entries(&name, entries)?;
+        let entries = parse_endpoint_entries_with_transports(&name, entries)?;
         let source = cfg
             .entry_source_of(RPC_ENV_PREFIX, &chain)
             .unwrap_or(Source::File);
-        for entry in entries {
-            let Some(transport) = NodeTransport::classify(&entry) else {
-                continue;
-            };
+        for (entry, transport) in entries {
             if scope.transports().contains(&transport) {
                 return Ok(Resolved::new(entry, source));
             }

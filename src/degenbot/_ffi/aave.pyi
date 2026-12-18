@@ -143,7 +143,8 @@ def run_aave_update(
     # Returns
 
     A `dict` `{chain_id, market_id, from_block, to_block, chunks_committed,
-    total_events_applied}`.
+    total_events_applied, checkpoints}`; `from_block`/`to_block` may be
+    `None`.
 
     # Raises
 
@@ -246,14 +247,12 @@ def verify_touched_positions_on_chain(
     - `database_path` — the `DegenbotDb` path (opened read-only).
     - `rpc_url` — the HTTP RPC endpoint.
     - `market_id` — the `aave_v3_markets.id` to verify.
-    - `chain_id` — reserved for parity with `run_aave_update`; not used in
-      the verify path (the writer-state already filtered to `market_id`).
+    - `chain_id` — the chain the block header must agree with.
     - `block_number` — the block to verify against (`chunk_end` in the
       per-chunk gate).
     - `touched_users` — `None` (default) verifies ALL positions;
-      `["0x...", ...]` verifies only those users (the drive harness's
-      per-chunk path passes the `touched_user_addresses` from
-      `run_aave_update`'s progress dict for efficiency).
+      `["0x...", ...]` verifies only those users (per-chunk verification is
+      Rust-owned and passes `resolution.touched_user_addresses`).
     """
 
 __all__ = [

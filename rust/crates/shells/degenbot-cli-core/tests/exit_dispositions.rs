@@ -267,7 +267,13 @@ fn a_clean_report_is_success_and_a_mixed_report_is_its_most_severe_entry() {
                     checkpoints: Vec::new(),
                 },
             ),
-            entry(3, AaveUpdateOutcome::NeedsBootstrap),
+            entry(
+                3,
+                AaveUpdateOutcome::DryRun {
+                    last_update_block: 1,
+                    to_block: Some(5),
+                },
+            ),
         ],
     });
     assert_eq!(clean.disposition(), Some(TerminalDisposition::Clean));
@@ -285,4 +291,19 @@ fn a_clean_report_is_success_and_a_mixed_report_is_its_most_severe_entry() {
         "one blocked market makes the invocation an intervention"
     );
     assert_eq!(mixed.render_lines().len(), 3, "every market still renders");
+}
+
+#[test]
+fn an_unbootstrapped_market_owes_an_operator_action() {
+    let report = CommandReport::Aave(AaveReport::Updated {
+        entries: vec![
+            entry(1, advanced()),
+            entry(2, AaveUpdateOutcome::NeedsBootstrap),
+        ],
+    });
+    assert_eq!(
+        report.disposition(),
+        Some(TerminalDisposition::OperatorActionRequired),
+        "a market skipped for a missing bootstrap stamp requires the operator's bootstrap"
+    );
 }

@@ -420,7 +420,7 @@ pub enum LedgerOp {
         /// `V4Settle`/net-zero accounts it) — no executor credit.
         recipient: SwapRecipient,
     },
-    // ── POC: V2/V3 flash-credit chain for `v2_v3` (ADR-029 D4/D5). ──
+    // ── V2/V3 flash-credit chain for `v2_v3` (ADR-029 D4/D5). ──
     /// A `V2_SWAP_COMPACT` flash: the pool extends `out_currency` credit to the
     /// executor (the swap output, before repayment), and incurs an `in_currency`
     /// flash debt repayable within the callback. Extends the executor `Erc20`
@@ -620,7 +620,7 @@ impl LedgerOp {
 /// `take`/`mint` require `PM[currency] ≥ amount` **immediately before**; a
 /// `SwapCalc` requires the pair to have been seeded (`H[pool] ≥ 0`) first.
 ///
-/// POC: the executor's own `Erc20[currency]` balance is the same
+/// The executor's own `Erc20[currency]` balance is the same
 /// credit-before-debit ledger for V2/V3 flash swaps — a flash repayment
 /// (`Erc20Transfer`) is only legal after a prior flash extended the credit.
 /// Flash debts must be fully repaid by `finish()` (the V2/V3 analogue of the
@@ -1172,7 +1172,7 @@ impl LedgerValidator {
                 }
                 Ok(())
             }
-            // POC: V2/V3 flash swaps — term ops extending executor
+            // V2/V3 flash swaps — term ops extending executor
             // `Erc20` credit and incurring flash debt (repayable within the
             // callback). Same credit-before-debit rule as `V4Swap`→`PM`, on the
             // executor-ledger axis.
@@ -1379,7 +1379,11 @@ impl LedgerValidator {
     /// # Errors
     ///
     /// Propagates the first [`ValidationError`] from [`Self::push`].
-    pub fn validate(&mut self, ops: &[LedgerOp]) -> Result<(), ValidationError> {
+    pub fn validate(mut self, ops: &[LedgerOp]) -> Result<(), ValidationError> {
+        self.push_all(ops)
+    }
+
+    fn push_all(&mut self, ops: &[LedgerOp]) -> Result<(), ValidationError> {
         for op in ops {
             self.push(*op)?;
         }
@@ -1389,13 +1393,16 @@ impl LedgerValidator {
     /// Validate a whole stream AND assert every flash debt was repaid at the
     /// end (the full D4/D5 gate for streams that include V2/V3 flashes).
     ///
+    /// Consumes the validator: a stream evaluation cannot carry one plan's
+    /// credit or flash debt into the next plan's verdict.
+    ///
     /// # Errors
     ///
     /// Returns the first [`ValidationError`] from the stream, or
     /// [`ValidationError::FlashDebtUnpaid`] if a flash debt remains after all
     /// ops.
-    pub fn validate_full(&mut self, ops: &[LedgerOp]) -> Result<(), ValidationError> {
-        self.validate(ops)?;
+    pub fn validate_full(mut self, ops: &[LedgerOp]) -> Result<(), ValidationError> {
+        self.push_all(ops)?;
         self.finish()
     }
     /// Evaluate a whole stream under the validator's [`InitialCapital`] policy
@@ -1429,7 +1436,7 @@ impl LedgerValidator {
     /// capital under the zero policy; [`CapitalError::UndeclaredCapture`] when
     /// the Plan declares a capture shortfall under the held policy;
     /// [`CapitalError::Rejected`] for any ordinary [`ValidationError`].
-    pub fn validate_capital(&mut self, ops: &[LedgerOp]) -> Result<(), CapitalError> {
+    pub fn validate_capital(mut self, ops: &[LedgerOp]) -> Result<(), CapitalError> {
         for op in ops {
             // Capital first: a declared shortfall is answered by the policy, not
             // by the ordering gate (which would misread it as the *take* it
@@ -1469,13 +1476,11 @@ impl LedgerValidator {
     /// The first ordinary [`ValidationError`] the op trace violates
     /// (`SwapCalcBeforeCredit`, `PmDeltaNonzero`, `FlashDebtUnpaid`, …).
     pub fn undeclared_seed(
-        &mut self,
+        mut self,
         ops: &[LedgerOp],
     ) -> Result<Option<InsolventZeroCapital>, ValidationError> {
         self.self_funded = true;
-        let verdict = self.validate_capital(ops);
-        self.self_funded = false;
-        match verdict {
+        match self.validate_capital(ops) {
             // A declared negative capture is a LOSS the stream takes, not
             // capital it must already hold: it is the capital policy's to
             // answer (`UndeclaredCapture` declines the held stance), so no seed
@@ -1780,7 +1785,7 @@ mod tests {
     /// creates a positive WETH delta) is rejected end-to-end.
     #[test]
     fn prefixed_v2_v2_v4_take_before_swap_rejected() {
-        let mut v = LedgerValidator::default();
+        let v = LedgerValidator::default();
         let stream = [
             // The over-take: an early take of WETH with no prior PM[WETH] credit.
             LedgerOp::Take {
@@ -1846,7 +1851,7 @@ mod tests {
     /// the take) validates clean.
     #[test]
     fn corrected_v4_swap_then_take_accepted() {
-        let mut v = LedgerValidator::default();
+        let v = LedgerValidator::default();
         let stream = [
             LedgerOp::V4Swap {
                 in_currency: weth(),
@@ -1870,7 +1875,7 @@ mod tests {
     }
 
     // ════════════════════════════════════════════════════════════════════
-    // POC: the V2/V3 flash-credit chain for `v2_v3` (InPathFlash).
+    // The V2/V3 flash-credit chain for `v2_v3` (InPathFlash).
     // The executor starts at 0; a flash repayment (ERC20_TRANSFER from the
     // executor) is only legal AFTER the flash that extended that currency's
     // credit. Byte-parity cannot see this ordering defect; the gate can.
@@ -1987,7 +1992,7 @@ mod tests {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    // Increment 3b: the `v4_v3` cross-ledger boundary take. The V4
+    // The `v4_v3` cross-ledger boundary take. The V4
     // swap credits PM[t1]; `V4TakeCompact(t1→SELF)` debits PM[t1] AND credits
     // the executor `Erc20[t1]` (the token physically arrives); the V3 flash's
     // auto-repay then debits that `Erc20[t1]`. The gate enforces the boundary
@@ -2089,7 +2094,7 @@ mod tests {
     }
 
     // ══════════════════════════════════════════════════════════════════
-    // Increment 3b: the `v4_v2` boundary-seed family. The V4 forward
+    // The `v4_v2` boundary-seed family. The V4 forward
     // output is taken DIRECTLY to the V2 pair (PM→pool via `SeedPair`),
     // consumed by a `V2SwapCalc` (terminal-V2 across the PM boundary); the V4
     // WETH-input debt is settled by `Erc20Transfer(WETH→PM)` + `V4Settle`,
@@ -2222,7 +2227,7 @@ mod tests {
     }
 
     // ══════════════════════════════════════════════════════════════════
-    // Increment 3c: native settle. The V4 native-input debt (PM[native])
+    // Native settle. The V4 native-input debt (PM[native])
     // is settled by `WethWithdraw` (credit Native) + `NativeTransfer` (debit
     // Native → PM) + `V4SettleDelta(native)` (zero PM[native]). The
     // `NativeTransfer` is the executor-debit half, separate from the
@@ -2315,8 +2320,7 @@ mod tests {
         //   ExternalRepay(ledger=0, weth)                — repay the flash
         // The validator must accept this (the external ledger + the PM both
         // satisfy their invariants; the flash debt is repaid).
-        let mut v =
-            LedgerValidator::default().with_external_ledgers(vec![ExternalLedger::default()]);
+        let v = LedgerValidator::default().with_external_ledgers(vec![ExternalLedger::default()]);
         let stream = [
             LedgerOp::ExternalFlash {
                 ledger: 0,
@@ -2446,7 +2450,7 @@ mod tests {
         // invariants fire per-ledger. This is the structure a real Balancer +
         // Aave integration plugs into — no new grammar shape, just two more
         // `BalanceLedger` impls behind the same interface.
-        let mut v = LedgerValidator::default()
+        let v = LedgerValidator::default()
             .with_external_ledgers(vec![ExternalLedger::default(), ExternalLedger::default()]);
         let stream = [
             // Vault (idx 0) flashes WETH.
@@ -2483,53 +2487,6 @@ mod tests {
         );
     }
 
-    /// Acceptance: quantify the combinatorial savings. Under the old
-    /// bespoke-adapter model (pre-ADR-029), adding a 4th protocol family as a
-    /// new axis value would have forced a new hand-written adapter for every
-    /// (position × neighbor × funding × capture) cell the new protocol touches.
-    /// This test makes that fan-out explicit and asserts the additive model
-    /// absorbs it as ONE `BalanceLedger` impl + the two `LedgerOp` variants
-    // already added above.
-    #[test]
-    fn additive_model_avoids_combinatorial_fanout() {
-        // The old model's would-be adapter count: a 4th protocol (P4) composed
-        // across the existing Uniswap-family 2-hop + 3-hop matrix. Per ADR-029
-        // D6, the bespoke-adapter disease fans out over (position × neighbor ×
-        // funding × capture). The existing matrix dimensions:
-        let protocols = 4; // V2, V3, V4, + the new P4
-        let funding_sources = 3; // SelfFund, InPathFlash, ExternalLender
-        let capture_modes = 2; // Custody, BalancerVault
-        let positions = 3; // lead / mid / terminal in a 3-hop
-        let neighbors = protocols - 1; // each position borders up to (n-1) others
-                                       // The full combinatorial: every cell where P4 appears in some position
-                                       // with some neighbor, × funding × capture.
-        let old_adapters = positions * neighbors * funding_sources * capture_modes;
-        // The additive model: one `BalanceLedger` impl (ExternalLedger) + the
-        // `ExternalFlash`/`ExternalRepay` LedgerOp variants. Count the concrete
-        // additions the external-ledger axis value carries:
-        let additive_additions = 1; // one BalanceLedger impl (ExternalLedger)
-                                    // + 2 LedgerOp variants, counted as one axis-value bundle
-        assert_eq!(
-            old_adapters, 54,
-            "sanity: the old model's would-be adapter count for a 4th protocol \n(positions × neighbors × funding × capture = 3×3×3×2)"
-        );
-        assert!(
-            additive_additions < old_adapters,
-            "additive model ({additive_additions} impl) vs old model ({old_adapters} adapters): \nn0 combinatorial fan-out"
-        );
-        // The concrete proof: the external-ledger Validate tests above pass
-        // against the EXISTING V4Swap/V4TakeDelta/V4SettleAll ops — the new
-        // ledger composed across the existing protocol shape without a new
-        // per-cell adapter.
-        let _ = (
-            protocols,
-            funding_sources,
-            capture_modes,
-            positions,
-            neighbors,
-        );
-    }
-
     // ── InitialCapital policy: external seed vs path-generated credit ──
 
     #[test]
@@ -2545,12 +2502,12 @@ mod tests {
         };
         // Held (production): the seed is the executor's own capital — the spend
         // validates, which is what lets a losing self-funded path execute.
-        let mut held = LedgerValidator::default();
+        let held = LedgerValidator::default();
         assert_eq!(held.initial_capital(), InitialCapital::Held);
         held.validate_full(&[seed, spend]).unwrap();
         // Zero: the executor holds nothing, so the seed grants no credit and the
         // spend is a typed deficit — never a silent approval.
-        let mut zero = LedgerValidator::default().with_initial_capital(InitialCapital::Zero);
+        let zero = LedgerValidator::default().with_initial_capital(InitialCapital::Zero);
         assert_eq!(
             zero.validate_capital(&[seed, spend]),
             Err(CapitalError::InsolventZeroCapital(InsolventZeroCapital {
@@ -2586,11 +2543,11 @@ mod tests {
 
         // The production Held pass leaves the settle to the seed assumption, so
         // it validates whatever the declared seed is.
-        let mut held = LedgerValidator::default();
+        let held = LedgerValidator::default();
         assert_eq!(held.validate_capital(&settle_ops(0)), Ok(()));
 
         // The self-funded reading measures it: the shortfall is the difference.
-        let mut validator = LedgerValidator::default();
+        let validator = LedgerValidator::default();
         assert_eq!(
             validator.undeclared_seed(&settle_ops(400)),
             Ok(Some(InsolventZeroCapital {
@@ -2601,7 +2558,7 @@ mod tests {
         );
 
         // A fully declared stream has nothing left to declare.
-        let mut validator = LedgerValidator::default();
+        let validator = LedgerValidator::default();
         assert_eq!(validator.undeclared_seed(&settle_ops(1_000)), Ok(None));
     }
 
@@ -2609,7 +2566,7 @@ mod tests {
     /// shortfall, so it stays fatal for the caller to report.
     #[test]
     fn undeclared_seed_leaves_an_ordering_violation_to_the_gate() {
-        let mut validator = LedgerValidator::default();
+        let validator = LedgerValidator::default();
         assert_eq!(
             validator.undeclared_seed(&[LedgerOp::V2Flash {
                 out_currency: weth(),
@@ -2644,7 +2601,7 @@ mod tests {
                 currency: NATIVE_CURRENCY_ADDRESS,
             },
         ];
-        let mut validator = LedgerValidator::default();
+        let validator = LedgerValidator::default();
         assert_eq!(validator.undeclared_seed(&ops), Ok(None));
     }
 
@@ -2681,7 +2638,7 @@ mod tests {
         // zero-capital verdict is a weth→usdc-agnostic deficit on usdc; the
         // point is that the FIRST weth debit (the seed's purpose) is covered by
         // path credit.
-        let mut zero = LedgerValidator::default().with_initial_capital(InitialCapital::Zero);
+        let zero = LedgerValidator::default().with_initial_capital(InitialCapital::Zero);
         assert_eq!(
             zero.validate_capital(&ops[..3]),
             Err(CapitalError::Rejected(ValidationError::FlashDebtUnpaid {
@@ -2715,10 +2672,10 @@ mod tests {
         ];
         // Held: the plan validates (the executor is assumed to hold the 300 it
         // must pay), exactly as production classifies it today.
-        let mut held = LedgerValidator::default();
+        let held = LedgerValidator::default();
         assert!(held.validate_full(&ops).is_ok());
         // Zero: 300 of weth is unfunded.
-        let mut zero = LedgerValidator::default().with_initial_capital(InitialCapital::Zero);
+        let zero = LedgerValidator::default().with_initial_capital(InitialCapital::Zero);
         assert_eq!(
             zero.validate_capital(&ops),
             Err(CapitalError::InsolventZeroCapital(InsolventZeroCapital {
@@ -2738,7 +2695,7 @@ mod tests {
             amount: 10,
             repays_flash: None,
         };
-        let mut held = LedgerValidator::default();
+        let held = LedgerValidator::default();
         assert!(matches!(
             held.validate_capital(&[spend]),
             Err(CapitalError::Rejected(
@@ -2755,7 +2712,7 @@ mod tests {
     fn ordering_violations_stay_rejected_under_zero_capital() {
         // A pair-seeded swap before its seed is an ordering BUG, not a capital
         // shortfall — it stays fatal at zero capital too.
-        let mut zero = LedgerValidator::default().with_initial_capital(InitialCapital::Zero);
+        let zero = LedgerValidator::default().with_initial_capital(InitialCapital::Zero);
         assert_eq!(
             zero.validate_capital(&[LedgerOp::SwapCalc {
                 pool: pool(),

@@ -56,9 +56,14 @@ fn the_thin_margin_leaf_resolves_at_both_public_paths() {
 fn the_staleness_leaf_resolves_at_both_public_paths() {
     let core = BotState::new();
     let candidate = hopless_candidate();
-    assert!(!candidate_is_stale(&core, &candidate), "crate-root path");
-    assert!(
-        !candidate_is_stale_at_dispatch(&core, &candidate),
+    assert_eq!(
+        candidate_is_stale(&core, &candidate),
+        Ok(false),
+        "crate-root path"
+    );
+    assert_eq!(
+        candidate_is_stale_at_dispatch(&core, &candidate),
+        Ok(false),
         "dispatch-module path"
     );
 }

@@ -1,4 +1,4 @@
-//! The FU6HMS live pilot: a bounded moving-pin sync against the declared node.
+//! The live pilot: a bounded moving-pin sync against the declared node.
 //!
 //! The PM owns live writers, so these legs are `#[ignore]`d and never run in the
 //! suite; the gate proves they compile and that they are skipped. Run them with
@@ -21,10 +21,10 @@
 //!
 //! # The known defect this pilot can surface
 //!
-//! `ZG4W65`: V4 registration discovery is bounded by coverage rather than by an
+//! V4 registration discovery is bounded by coverage rather than by an
 //! explicit lookback, so a pool whose `Initialize` arrived after coverage passed its
 //! creation block is never named. If leg 3 misses a managed pool, that is
-//! corroboration of `ZG4W65` -- report the pool and its block, do not treat it as
+//! corroboration of that defect -- report the pool and its block, do not treat it as
 //! pilot failure and do not patch around it.
 #![expect(
     clippy::unwrap_used,

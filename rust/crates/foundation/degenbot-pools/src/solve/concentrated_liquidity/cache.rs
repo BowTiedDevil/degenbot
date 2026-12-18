@@ -17,11 +17,13 @@ use std::sync::Arc;
 
 use alloy::primitives::U256;
 
+#[cfg(test)]
+use crate::solve::concentrated_liquidity::IntV3TickRangeHop;
 use crate::solve::concentrated_liquidity::{
     build_concentrated_liquidity_crossing_table, build_concentrated_liquidity_word_profiles,
     build_concentrated_liquidity_word_profiles_from_crossings, ConcentratedLiquidityCrossingTable,
-    ConcentratedLiquidityProfileTable, IntTickRangeCrossing, IntV3TickRangeHop,
-    IntV3TickRangeSequence, PreparedConcentratedLiquidityHop,
+    ConcentratedLiquidityProfileTable, IntTickRangeCrossing, IntV3TickRangeSequence,
+    PreparedConcentratedLiquidityHop,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -114,59 +116,6 @@ fn struct_key(seq: &IntV3TickRangeSequence) -> String {
     s
 }
 
-fn ending_range(seq: &IntV3TickRangeSequence, k: usize) -> IntV3TickRangeHop {
-    let r = &seq.ranges[k];
-    if k == 0 {
-        return r.clone();
-    }
-    let zfo = seq.ranges[0].zero_for_one;
-    let entry = if zfo {
-        seq.ranges[k - 1].sqrt_price_lower_x96
-    } else {
-        seq.ranges[k - 1].sqrt_price_upper_x96
-    };
-    IntV3TickRangeHop {
-        liquidity: r.liquidity,
-        sqrt_price_x96: entry,
-        sqrt_price_lower_x96: r.sqrt_price_lower_x96,
-        sqrt_price_upper_x96: r.sqrt_price_upper_x96,
-        gamma_numer: r.gamma_numer,
-        fee_denom: r.fee_denom,
-        zero_for_one: r.zero_for_one,
-        word_boundary_prices: r.word_boundary_prices.clone(),
-    }
-}
-
-fn range_segment(seq: &IntV3TickRangeSequence, i: usize) -> Option<(U256, U256)> {
-    let r = ending_range(seq, i);
-    let scratch = IntV3TickRangeSequence::new(vec![r.clone(), r]).ok()?;
-    let c = scratch.compute_crossing(1)?;
-    Some((c.crossing_gross_input, c.crossing_output))
-}
-
-fn assemble_crossings(
-    seq: &IntV3TickRangeSequence,
-    segs: &[(U256, U256)],
-) -> Vec<IntTickRangeCrossing> {
-    let n = seq.ranges.len();
-    let mut gross = U256::ZERO;
-    let mut output = U256::ZERO;
-    let mut out = Vec::with_capacity(n);
-    for k in 0..n {
-        if k > 0 {
-            let (g, o) = segs[k - 1];
-            gross = gross.saturating_add(g);
-            output = output.saturating_add(o);
-        }
-        out.push(IntTickRangeCrossing {
-            crossing_gross_input: gross,
-            crossing_output: output,
-            ending_range: ending_range(seq, k),
-        });
-    }
-    out
-}
-
 /// Exactness guard for the segment-patch path (PriceMove/Liquidity reuse).
 ///
 /// The reassembled crossing table is byte-identical to a fresh
@@ -234,7 +183,7 @@ fn rebuild_range0_profile(
 
 fn profile_key(seq: &IntV3TickRangeSequence, k: usize) -> String {
     use std::fmt::Write as _;
-    let r = ending_range(seq, k);
+    let r = seq.ending_range(k);
     let mut s = String::with_capacity(48);
     let _ = write!(
         s,
@@ -482,14 +431,14 @@ impl ConcentratedLiquidityCacheStrategy for SegmentPrefixCache {
                         // valid — assembling below refreshes ending_range[0]'s
                         // price (and the range-0 profile).
                         true
-                    } else if let Some(s0) = range_segment(seq, 0) {
+                    } else if let Some(s0) = seq.range_segment(0) {
                         segs[0] = s0;
                         true
                     } else {
                         false
                     };
                     if patch_ok {
-                        let crossings = Arc::new(assemble_crossings(seq, &segs));
+                        let crossings = Arc::new(seq.crossings_from_segments(&segs));
                         let profiles = Arc::new(rebuild_range0_profile(
                             crossings.first().expect("non-empty"),
                             (*t.profiles).clone(),
@@ -575,14 +524,14 @@ impl ConcentratedLiquidityCacheStrategy for DirtySuffixSegmentCache {
                         // valid — assembling below refreshes ending_range[0]'s
                         // price (and the range-0 profile).
                         true
-                    } else if let Some(s0) = range_segment(seq, 0) {
+                    } else if let Some(s0) = seq.range_segment(0) {
                         segs[0] = s0;
                         true
                     } else {
                         false
                     };
                     if patch_ok {
-                        let crossings = Arc::new(assemble_crossings(seq, &segs));
+                        let crossings = Arc::new(seq.crossings_from_segments(&segs));
                         let profiles = Arc::new(rebuild_range0_profile(
                             crossings.first().expect("non-empty"),
                             (*t.profiles).clone(),
@@ -602,11 +551,11 @@ impl ConcentratedLiquidityCacheStrategy for DirtySuffixSegmentCache {
                     } else {
                         let mut segs = segs;
                         if range < segs.len() {
-                            if let Some(ns) = range_segment(seq, range) {
+                            if let Some(ns) = seq.range_segment(range) {
                                 segs[range] = ns;
                             }
                         } // trailing range: no segment slot; prefixes unchanged
-                        let crossings = Arc::new(assemble_crossings(seq, &segs));
+                        let crossings = Arc::new(seq.crossings_from_segments(&segs));
                         let profiles = Arc::new(rebuild_profile_at(
                             crossings.get(range).expect("range in table"),
                             range,
@@ -822,14 +771,14 @@ impl ConcentratedLiquidityCacheStrategy for CompositeSplitCache {
                             // Single-range sequence: the empty segment set stays
                             // valid; assembling refreshes ending_range[0]'s price.
                             true
-                        } else if let Some(s0) = range_segment(seq, 0) {
+                        } else if let Some(s0) = seq.range_segment(0) {
                             segs[0] = s0;
                             true
                         } else {
                             false
                         };
                         if patch_ok {
-                            let c = Arc::new(assemble_crossings(seq, &segs));
+                            let c = Arc::new(seq.crossings_from_segments(&segs));
                             self.segs
                                 .insert(i, (key.clone(), struct_key(seq), segs, Arc::clone(&c)));
                             self.counters.partial_rebuilds += 1;
@@ -853,11 +802,11 @@ impl ConcentratedLiquidityCacheStrategy for CompositeSplitCache {
                             // ending_range (fresh liquidity) from the seq.
                             let mut segs = segs;
                             if range < segs.len() {
-                                if let Some(ns) = range_segment(seq, range) {
+                                if let Some(ns) = seq.range_segment(range) {
                                     segs[range] = ns;
                                 }
                             }
-                            let c = Arc::new(assemble_crossings(seq, &segs));
+                            let c = Arc::new(seq.crossings_from_segments(&segs));
                             self.segs
                                 .insert(i, (key.clone(), struct_key(seq), segs, Arc::clone(&c)));
                             self.counters.partial_rebuilds += 1;
@@ -993,9 +942,9 @@ mod tests {
         let mut counters = BuildCounters::default();
         let (_t, segs0) = fresh_tables(&seq0, &mut counters);
         let mut segs = segs0;
-        let ns = range_segment(&seq1, 0).expect("current-range segment");
+        let ns = seq1.range_segment(0).expect("current-range segment");
         segs[0] = ns;
-        let assembled = assemble_crossings(&seq1, &segs);
+        let assembled = seq1.crossings_from_segments(&segs);
         let reference = build_concentrated_liquidity_crossing_table(&seq1);
         for (k, c) in assembled.iter().enumerate() {
             eprintln!(

@@ -4,7 +4,7 @@
 //!
 //! Semantics: validate BEFORE writing (a bad value never touches the file),
 //! preserve everything else in the document (comments, operator-added
-//! sections, key order) via a format-preserving TOL editor, and report when
+//! sections, key order) via a format-preserving TOML editor, and report when
 //! the process environment will shadow the written key (12-factor: env beats
 //! file — a silent shadow would be a lie that the value applies).
 
@@ -121,18 +121,32 @@ pub fn write_entry_with_env(
 ) -> Result<WriteOutcome, ConfigError> {
     let mut document = read_document(file)?;
     let mut entries = read_entry_table(&document, key)?;
-    entries.insert(entry.to_string(), raw_value.to_string());
+    let new_entry = if matches!(key.kind.base, BaseKind::StrList) {
+        WriterEntry::List(
+            raw_value
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )
+    } else {
+        WriterEntry::Scalar(raw_value.to_string())
+    };
+    entries.insert(entry.to_string(), new_entry);
     validate_entries(key, &entries)?;
 
     let segments: Vec<&str> = key.toml_path.split('.').collect();
     let table = navigate_path_mut(&mut document, &segments);
     if matches!(key.kind.base, BaseKind::StrList) {
+        let Some(WriterEntry::List(values)) = entries.get(entry) else {
+            return Err(ConfigError::of(vec![format!(
+                "{}.{entry} is not an array of endpoint strings",
+                key.toml_path
+            )]));
+        };
         let mut array = toml_edit::Array::new();
-        for value in raw_value
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
+        for value in values {
             array.push(value);
         }
         table.insert(entry, toml_edit::value(array));
@@ -182,40 +196,52 @@ fn validate_scalar(key: &'static KeyDecl, raw_value: &str) -> Result<(), ConfigE
 /// env-family merge speak, so the domain rules are applied exactly once.
 fn validate_entries(
     key: &'static KeyDecl,
-    entries: &BTreeMap<String, String>,
+    entries: &BTreeMap<String, WriterEntry>,
 ) -> Result<(), ConfigError> {
-    let raw = if matches!(key.kind.base, BaseKind::StrList) {
-        entries
+    let mut candidate = BotConfig::default();
+    if matches!(key.kind.base, BaseKind::StrList) {
+        let mut lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, entry) in entries {
+            let WriterEntry::List(values) = entry else {
+                return Err(ConfigError::of(vec![format!(
+                    "{}.{name} must be an array of endpoint strings",
+                    key.toml_path
+                )]));
+            };
+            lists.insert(name.clone(), values.clone());
+        }
+        candidate
+            .assign_string_list_map(key.section, key.field, &lists)
+            .map_err(|problem| ConfigError::of(vec![problem]))?;
+    } else {
+        let raw = entries
             .iter()
-            .flat_map(|(name, value)| {
-                value
-                    .split(',')
-                    .map(move |entry| format!("{name}={entry}"))
-                    .collect::<Vec<String>>()
+            .map(|(name, entry)| match entry {
+                WriterEntry::Scalar(value) => format!("{name}={value}"),
+                WriterEntry::List(_) => format!("{name}="),
             })
             .collect::<Vec<String>>()
-            .join(",")
-    } else {
-        entries
-            .iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<String>>()
-            .join(",")
-    };
-    let mut candidate = BotConfig::default();
-    candidate
-        .assign(key.section, key.field, &raw)
-        .map_err(|problem| ConfigError::of(vec![problem]))?;
+            .join(",");
+        candidate
+            .assign(key.section, key.field, &raw)
+            .map_err(|problem| ConfigError::of(vec![problem]))?;
+    }
     candidate.validate()
 }
 
 /// The current entries of a `StrMap` key, read from the format-preserving
 /// document (never from the typed tree, which a later layer may have
 /// overridden). An absent table is the empty map — the first write creates it.
+#[derive(Clone, Debug)]
+enum WriterEntry {
+    Scalar(String),
+    List(Vec<String>),
+}
+
 fn read_entry_table(
     document: &DocumentMut,
     key: &'static KeyDecl,
-) -> Result<BTreeMap<String, String>, ConfigError> {
+) -> Result<BTreeMap<String, WriterEntry>, ConfigError> {
     if !matches!(key.kind.base, BaseKind::StrMap | BaseKind::StrList) {
         return Err(ConfigError::of(vec![format!(
             "{} is not an operator-keyed table key",
@@ -261,7 +287,7 @@ fn read_entry_table(
                 };
                 joined.push(text.to_string());
             }
-            entries.insert(name.to_string(), joined.join(","));
+            entries.insert(name.to_string(), WriterEntry::List(joined));
             continue;
         }
         let Some(text) = value.as_str() else {
@@ -270,7 +296,7 @@ fn read_entry_table(
                 key.toml_path
             )]));
         };
-        entries.insert(name.to_string(), text.to_string());
+        entries.insert(name.to_string(), WriterEntry::Scalar(text.to_string()));
     }
     Ok(entries)
 }

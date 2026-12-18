@@ -421,12 +421,12 @@ fn sync_dir(_path: &Path) -> Result<(), DbError> {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::maintenance::MaintenanceGuard;
     use crate::migrate::SchemaState;
-    use crate::ops::{create_new_database, inspect_schema_state};
+    use crate::ops::{create_new_database, inspect_schema_state, AdvisoryLock};
     use rusqlite::Connection as RawConnection;
     use std::sync::atomic::AtomicBool;
 
@@ -604,18 +604,32 @@ mod tests {
             "the backup lock is the source's sibling artifact"
         );
 
+        let lock_path = src_dir.join("src.db.backup.lock");
+        assert!(
+            AdvisoryLock::try_acquire(&lock_path).unwrap().is_none(),
+            "the held backup keeps the source's backup lock exclusive"
+        );
+
         let acquired = std::sync::Arc::new(AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&acquired);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let queued_source = src.clone();
         let queued = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
             let second = BackupGuard::acquire(&queued_source).unwrap();
             flag.store(true, Ordering::SeqCst);
             second
         });
-        std::thread::sleep(Duration::from_millis(100));
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the queued backup reaches its acquire");
+        assert!(
+            AdvisoryLock::try_acquire(&lock_path).unwrap().is_none(),
+            "the queued backup cannot take the source's backup lock while it is held"
+        );
         assert!(
             !acquired.load(Ordering::SeqCst),
-            "a second backup of one source waits for the source's backup lock"
+            "the second backup has not acquired while the first holds the lock"
         );
 
         drop(other_participant);

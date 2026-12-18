@@ -46,6 +46,10 @@ const SWEEP_ARTIFACTS: &[&str] = &[
     // The retired click per-flag envvar fallback named in the argv doc
     // comment; the console models these inputs as argv only.
     "DEGENBOT_CHUNK_SIZE",
+    // The family wildcard in the crawl admission replay's module doc comment
+    // (the TEST_HARNESS_KEYS set owns the concrete DEGENBOT_CRAWL_EXPECT_*
+    // expectation keys).
+    "DEGENBOT_CRAWL_EXPECT_",
 ];
 
 /// Real static env keys the config crate reads BEFORE/OUTSIDE the schema:

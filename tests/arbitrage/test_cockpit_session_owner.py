@@ -216,16 +216,15 @@ class TestStopFunnel:
 
     async def test_shutdown_and_sigint_share_the_stop_entrypoint(self) -> None:
         calls: list[str] = []
-        runner = _runner(
-            install_sigint=True,
-            stop_engine=lambda: calls.append("stop"),
-        )
+        registry = FakeEngineRegistry(events=calls)
+        runner = _runner(install_sigint=True, engine_registry=registry)
         await runner.start()
 
         await runner.shutdown()
         with pytest.raises(KeyboardInterrupt):
             runner.session._handle_sigint(signal.SIGINT, None)
 
-        assert calls == ["stop", "stop"], (
+        assert calls.count("close") == 2, (
             "shutdown() and the SIGINT handler must both funnel through Session._stop_engine"
         )
+        assert registry.engine.stop_calls == 2

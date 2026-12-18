@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use indexmap::IndexMap;
 
 use super::RegistrationOutcome;
 
@@ -179,8 +179,10 @@ pub struct PipelineReport {
     pub policy_rejected: usize,
     /// Whether the benign registered-path cap was hit (latched).
     pub capped: bool,
-    /// Reason-tagged outcome breakdown.
-    pub skip_reasons: BTreeMap<String, usize>,
+    /// Reason-tagged outcome breakdown, in first-seen order (the map itself
+    /// carries the insertion order, so no parallel ordering index can drift
+    /// from the counts).
+    pub skip_reasons: IndexMap<String, usize>,
 }
 
 impl PipelineReport {

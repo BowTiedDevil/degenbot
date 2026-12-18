@@ -27,6 +27,9 @@
 //! floor/ceil/half-up per the token revision's strategy — which way a deployed
 //! aToken/vToken rounds is a property of its revision, not of the arithmetic.
 //!
+//! `ray_to_wad` narrows ray to wad with a strict `>` against half the ratio,
+//! so an exact half tie rounds down.
+//!
 //! # Overflow
 //!
 //! The contract reverts when `a*b > MAX_UINT256`. This port returns
@@ -57,7 +60,6 @@ pub const HALF_RAY: U256 = U256::from_limbs([0x4fe8401e74000000, 0x19d971e, 0, 0
 #[expect(clippy::unreadable_literal)]
 pub const WAD_RAY_RATIO: U256 = U256::from_limbs([0x3b9aca00, 0, 0, 0]);
 
-/// `MAX_UINT256` (mirrors `degenbot.constants.MAX_UINT256`).
 pub const MAX_UINT256: U256 = U256::MAX;
 
 /// Errors from `WadRayMath` operations.
@@ -217,7 +219,8 @@ pub fn ray_div_ceil(a: U256, b: U256) -> Result<U256, WadRayError> {
     }
 }
 
-/// Cast a ray value down to wad, rounding half up to the nearest wad.
+/// Cast a ray value down to wad, rounding to nearest with ties down (strict
+/// `>` against half the ratio).
 #[must_use]
 pub fn ray_to_wad(a: U256) -> U256 {
     let quotient = a / WAD_RAY_RATIO;
@@ -353,7 +356,7 @@ mod tests {
     // ── ray_to_wad / wad_to_ray ─────────────────────────────────────────────
 
     #[test]
-    fn ray_to_wad_rounds_half_up() {
+    fn ray_to_wad_rounds_to_nearest_with_ties_down() {
         // 1 RAY = 1e27 → 1e18 WAD (exact).
         assert_eq!(ray_to_wad(RAY), WAD);
         // RAY + WAD_RAY_RATIO/2: the remainder is EXACTLY half → does NOT round
@@ -456,11 +459,5 @@ mod tests {
             ray_div_ceil(MAX_UINT256, U256::from(1u8)),
             Err(WadRayError::Overflow)
         );
-    }
-
-    /// Helper: why does the test use `ray_mul_floor` with a literal that should
-    /// truncate? Computes `ray_mul(a, b, Some(Floor))` (= `ray_mul_floor(a, b)`).
-    fn _floor_call(a: U256, b: U256) -> U256 {
-        ray_mul(a, b, Some(RayRounding::Floor)).unwrap()
     }
 }

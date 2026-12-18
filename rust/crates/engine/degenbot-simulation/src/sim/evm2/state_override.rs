@@ -3,8 +3,8 @@
 //! onto a `CacheDB`.
 //!
 //! One behavioral difference is forced by evm2's `CacheDB`: its
-//! `insert_account_storage` writes the cache entry WITHOUT the backing
-//! `load_account` fetch revm's version performs, so the cold-load side effect
+//! `insert_account_storage` writes the cache entry WITHOUT a backing
+//! `load_account` fetch, so the cold-load side effect
 //! (the WETH9/PoolManager code prefetch) does not happen here — those accounts'
 //! code loads on first real read instead.
 //!
@@ -39,9 +39,7 @@ use ::evm2::bytecode::Bytecode;
 use ::evm2::evm::{AccountInfo, CacheDB, DynDatabase};
 
 use crate::sim::capital::{CapitalOverride, CapitalTarget};
-use crate::sim::state_override::{
-    SimulationOverrideParams, EXECUTOR_FUND_ETH, ONE_WEI, OWNER_FUND_ETH,
-};
+use crate::sim::state_override::{SimulationOverrideParams, EXECUTOR_FUND_ETH, OWNER_FUND_ETH};
 
 /// Apply the simulation state-overrides onto an evm2 `CacheDB`.
 ///
@@ -49,14 +47,18 @@ use crate::sim::state_override::{
 /// identities ([`SimulationOverrideParams::settlement`]); a declared code
 /// override installs its runtime at the declaration's own address. The capital
 /// plan's writes apply last, at the account the plan names (see the module doc).
+/// # Errors
+///
+/// The backing database's error when a capital target account cannot be loaded:
+/// the override was NOT applied and the caller must refuse rather than run with
+/// the chain's real balance standing in for the modeled capital.
 pub fn apply_simulation_overrides<ExtDb: DynDatabase>(
     cache_db: &mut CacheDB<ExtDb>,
     params: &SimulationOverrideParams,
-) {
-    cache_db.insert_account_info(
-        &params.owner,
-        AccountInfo::default().with_balance(eth_amount(OWNER_FUND_ETH)),
-    );
+) -> Result<(), ::evm2::DatabaseError> {
+    // Fund the simulated sender without replacing an account the chain already
+    // holds: its nonce and code hash stay the chain's, only the balance is set.
+    fund_owner(cache_db, params.owner)?;
 
     if let Some(code) = &params.code {
         cache_db.insert_account_info(
@@ -68,39 +70,57 @@ pub fn apply_simulation_overrides<ExtDb: DynDatabase>(
     }
 
     if let Some(settlement) = &params.settlement {
-        // The three 1-wei warmup touches (WETH9 balanceOf, PoolManager
-        // ERC6909 weth-id + native-id) — storage only, the executor's
-        // balance survives.
-        cache_db.insert_account_storage(
-            &settlement.weth_address,
-            &settlement.slots.weth_balance,
-            &ONE_WEI,
-        );
-        if let Some(pool_manager) = settlement.pool_manager_address {
-            cache_db.insert_account_storage(
-                &pool_manager,
-                &settlement.slots.erc6909_weth,
-                &ONE_WEI,
-            );
-            cache_db.insert_account_storage(
-                &pool_manager,
-                &settlement.slots.erc6909_native,
-                &ONE_WEI,
-            );
+        // The three warmup slots (WETH9 balanceOf, PoolManager ERC6909
+        // weth-id + native-id) are WARMED, never funded: the write preserves
+        // the chain's own value, so a simulation never sleeves in capital the
+        // executor does not hold. A capital probe that means to install or
+        // clear one of these words declares it in the plan below, which is the
+        // sole authority for simulated capital.
+        let slots = settlement.slots();
+        warm_slot_preserving_value(cache_db, settlement.weth_address(), slots.weth_balance);
+        if let Some(pool_manager) = settlement.pool_manager_address() {
+            warm_slot_preserving_value(cache_db, pool_manager, slots.erc6909_weth);
+            warm_slot_preserving_value(cache_db, pool_manager, slots.erc6909_native);
         }
-
-        // Raise the WETH9 balanceOf slot from the 1-wei touch to the
-        // operational amount for V3 callbacks. A capital plan that names this
-        // account's WETH9 balance overwrites it below — the plan is the
-        // authority for every asset it declares.
-        cache_db.insert_account_storage(
-            &settlement.weth_address,
-            &settlement.slots.weth_balance,
-            &eth_amount(EXECUTOR_FUND_ETH),
-        );
     }
 
-    apply_capital_plan(cache_db, params);
+    apply_capital_plan(cache_db, params)
+}
+
+/// Fund the simulated sender while preserving any account the chain holds.
+///
+/// Materializes the owner from the backing database when it is not cached yet;
+/// an offline async bridge with no ambient runtime refuses that read, in which
+/// case the funding falls back to the historical self-contained account so a
+/// runtime-less dispatch test still gets its gas-funded sender.
+fn fund_owner<ExtDb: DynDatabase>(
+    cache_db: &mut CacheDB<ExtDb>,
+    owner: Address,
+) -> Result<(), ::evm2::DatabaseError> {
+    let balance = eth_amount(OWNER_FUND_ETH);
+    if cache_db.account_info(&owner).is_none() && cache_db.get_account(&owner).is_err() {
+        cache_db.insert_account_info(&owner, AccountInfo::default().with_balance(balance));
+        return Ok(());
+    }
+    set_native_balance(cache_db, owner, balance)
+}
+
+/// Warm one storage slot without changing the state it names.
+///
+/// The read materializes the chain's value in the cache and the write puts
+/// that same value back, so the slot is a cache hit for the frame while the
+/// account's true balance survives. A read failure leaves the slot untouched;
+/// the frame's own read reports the same database error.
+fn warm_slot_preserving_value<ExtDb: DynDatabase>(
+    cache_db: &mut CacheDB<ExtDb>,
+    contract: Address,
+    slot: U256,
+) {
+    if let Ok(value) =
+        <CacheDB<ExtDb> as ::evm2::evm::Database>::get_storage(cache_db, &contract, &slot)
+    {
+        cache_db.insert_account_storage(&contract, &slot, &value);
+    }
 }
 
 /// Apply the composed capital plan: every resolved write, in plan order.
@@ -113,13 +133,14 @@ pub fn apply_simulation_overrides<ExtDb: DynDatabase>(
 fn apply_capital_plan<ExtDb: DynDatabase>(
     cache_db: &mut CacheDB<ExtDb>,
     params: &SimulationOverrideParams,
-) {
+) -> Result<(), ::evm2::DatabaseError> {
     let Some((holder, capital_writes)) = params.capital.writes() else {
-        return;
+        return Ok(());
     };
     for capital_write in capital_writes {
-        apply_capital_override(cache_db, holder, capital_write);
+        apply_capital_override(cache_db, holder, capital_write)?;
     }
+    Ok(())
 }
 
 /// Apply one resolved override at the plan's account.
@@ -127,16 +148,15 @@ fn apply_capital_override<ExtDb: DynDatabase>(
     cache_db: &mut CacheDB<ExtDb>,
     holder: Address,
     capital_write: &CapitalOverride,
-) {
+) -> Result<(), ::evm2::DatabaseError> {
     match capital_write.target() {
         // The balance word, set through the account: a clearing replaces the
         // balance and keeps the code and nonce the arm executes, a funding
         // installs exactly the declared amount.
-        CapitalTarget::NativeBalance => {
-            set_native_balance(cache_db, holder, capital_write.value());
-        }
+        CapitalTarget::NativeBalance => set_native_balance(cache_db, holder, capital_write.value()),
         CapitalTarget::Storage { contract, slot } => {
             cache_db.insert_account_storage(&contract, &slot, &capital_write.value());
+            Ok(())
         }
     }
 }
@@ -149,17 +169,17 @@ fn apply_capital_override<ExtDb: DynDatabase>(
 /// may change.
 ///
 /// A cache that has not materialized the account yet loads it exactly as the
-/// EVM's own first read would; a load failure is left to that read, which fails
-/// at the same account with the same database error rather than letting a
-/// rewritten account shadow it. An account the chain reports absent is simply
-/// created with the requested balance (the EVM would read exactly that).
+/// EVM's own first read would; a load failure propagates immediately, so the
+/// probe fails where the override is applied rather than silently running
+/// against the chain's real balance. An account the chain reports absent is
+/// simply created with the requested balance (the EVM would read exactly that).
 fn set_native_balance<ExtDb: DynDatabase>(
     cache_db: &mut CacheDB<ExtDb>,
     account: Address,
     balance: U256,
-) {
-    if cache_db.account_info(&account).is_none() && cache_db.get_account(&account).is_err() {
-        return;
+) -> Result<(), ::evm2::DatabaseError> {
+    if cache_db.account_info(&account).is_none() {
+        cache_db.get_account(&account)?;
     }
     match cache_db.account_info(&account).cloned() {
         Some(existing) => {
@@ -181,6 +201,7 @@ fn set_native_balance<ExtDb: DynDatabase>(
             cache_db.insert_account_info(&account, AccountInfo::default().with_balance(balance));
         }
     }
+    Ok(())
 }
 
 /// A whole-ETH `U256` balance (`eth * 10**18`).
@@ -310,19 +331,115 @@ mod tests {
         token: Address,
         slot: U256,
     ) -> Option<U256> {
-        db.cache
+        let present = db
+            .cache
             .storage
             .get(&token)
-            .and_then(|storage| storage.slots.get(&slot))
-            .copied()
+            .is_some_and(|storage| storage.slots.contains_key(&slot));
+        present.then(|| {
+            db.cache
+                .storage
+                .get(&token)
+                .and_then(|storage| storage.slots.get(&slot))
+                .copied()
+                .unwrap_or_default()
+        })
     }
 
     fn executor_warmup() -> crate::SettlementWarmup {
-        crate::SettlementWarmup {
-            weth_address: LAB_WETH,
-            pool_manager_address: Some(LAB_POOL_MANAGER),
-            slots: degenbot_executor::compute_simulation_warmup_slots(EXECUTOR, LAB_WETH),
+        crate::SettlementWarmup::new(LAB_WETH, Some(LAB_POOL_MANAGER), EXECUTOR)
+    }
+
+    /// A DB that refuses to load the capital target's account: the override
+    /// must surface the error where it is applied, never silently skip the
+    /// write and run against the chain's real balance.
+    struct FailingAccountDb;
+
+    impl ::evm2::evm::DynDatabase for FailingAccountDb {
+        fn get_account(
+            &mut self,
+            _address: &Address,
+        ) -> Result<Option<AccountInfo>, ::evm2::DatabaseError> {
+            Err(::evm2::DatabaseError::new(
+                std::io::Error::other("backing db unreachable"),
+                true,
+            ))
         }
+        fn get_code_by_hash(
+            &mut self,
+            _code_hash: &alloy::primitives::B256,
+        ) -> Result<::evm2::bytecode::Bytecode, ::evm2::DatabaseError> {
+            Ok(::evm2::bytecode::Bytecode::default())
+        }
+        fn get_storage(
+            &mut self,
+            _address: &Address,
+            _key: &::evm2::interpreter::Word,
+        ) -> Result<::evm2::interpreter::Word, ::evm2::DatabaseError> {
+            Ok(U256::ZERO)
+        }
+        fn get_block_hash(
+            &mut self,
+            _number: &::evm2::interpreter::Word,
+        ) -> Result<alloy::primitives::B256, ::evm2::DatabaseError> {
+            Ok(alloy::primitives::B256::ZERO)
+        }
+    }
+
+    #[test]
+    fn a_capital_target_load_failure_refuses_the_override_instead_of_skipping() {
+        let path = lab_path();
+        let mut db: CacheDB<FailingAccountDb> = CacheDB::new(FailingAccountDb);
+        let error = apply_simulation_overrides(
+            &mut db,
+            &SimulationOverrideParams {
+                owner: OWNER,
+                code: None,
+                settlement: None,
+                capital: plan(ProbeCapital::ZeroBalance, &path, &[]),
+            },
+        )
+        .expect_err("a load failure must surface before the frame runs");
+        assert!(
+            error.to_string().contains("backing db unreachable"),
+            "the DB error is preserved: {error}"
+        );
+        assert!(
+            db.account_info(&EXECUTOR).is_none(),
+            "the override was neither applied nor silently skipped"
+        );
+    }
+
+    /// Owner gas funding must not replace an account the chain already holds:
+    /// the owner's code and nonce survive, only the balance is funded.
+    #[test]
+    fn owner_funding_preserves_code_and_nonce() {
+        let mut db = ::evm2::evm::InMemoryDB::default();
+        let code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x00]));
+        let account = AccountInfo::default()
+            .with_balance(U256::from(5u64))
+            .with_nonce(7)
+            .with_code(code);
+        db.insert_account_info(&OWNER, account.clone());
+        apply_simulation_overrides(
+            &mut db,
+            &SimulationOverrideParams {
+                owner: OWNER,
+                code: None,
+                settlement: None,
+                capital: ProbeCapital::Production
+                    .override_plan(EXECUTOR, &[], &layouts())
+                    .expect("production declares nothing"),
+            },
+        )
+        .expect("the owner funding applies");
+        let funded = db.account_info(&OWNER).expect("owner account exists");
+        assert_eq!(funded.balance, eth_amount(OWNER_FUND_ETH));
+        assert_eq!(funded.nonce, 7, "the owner's nonce survives funding");
+        assert_eq!(
+            funded.code_hash, account.code_hash,
+            "the owner's code hash survives funding"
+        );
     }
 
     #[test]
@@ -371,12 +488,50 @@ mod tests {
                 "the owner's own words are never a capital target"
             );
         }
-        // This path touches no V4 currency, so the warmup's own claim touches
-        // are the only ones present — and they stay warmup facts, never capital.
+        // This path touches no V4 currency, so the warmup's own claim slots
+        // are warmed at their true (absent = zero) chain value — never minted
+        // capital.
         let slots = degenbot_executor::compute_simulation_warmup_slots(EXECUTOR, LAB_WETH);
         for slot in [slots.erc6909_weth, slots.erc6909_native] {
-            assert_eq!(cache_lookup(&db, LAB_POOL_MANAGER, slot), Some(ONE_WEI));
+            assert_eq!(cache_lookup(&db, LAB_POOL_MANAGER, slot), Some(U256::ZERO));
         }
+    }
+
+    /// Regression (INV-T2): a settlement warmup warms the executor's balance
+    /// words without minting capital over the chain's own values.
+    #[test]
+    fn settlement_warmup_preserves_the_chain_weth_balance_and_claims() {
+        let mut db = ::evm2::evm::InMemoryDB::default();
+        let slots = degenbot_executor::compute_simulation_warmup_slots(EXECUTOR, LAB_WETH);
+        db.insert_account_storage(&LAB_WETH, &slots.weth_balance, &eth_amount(5));
+        db.insert_account_storage(&LAB_POOL_MANAGER, &slots.erc6909_weth, &U256::from(7u64));
+        db.insert_account_storage(&LAB_POOL_MANAGER, &slots.erc6909_native, &U256::from(9u64));
+        apply_simulation_overrides(
+            &mut db,
+            &SimulationOverrideParams {
+                owner: OWNER,
+                code: None,
+                settlement: Some(executor_warmup()),
+                capital: ProbeCapital::Production
+                    .override_plan(EXECUTOR, &[], &layouts())
+                    .expect("production declares nothing"),
+            },
+        );
+        assert_eq!(
+            cache_lookup(&db, LAB_WETH, slots.weth_balance),
+            Some(eth_amount(5)),
+            "the warmup leaves the chain's WETH balance word intact"
+        );
+        assert_eq!(
+            cache_lookup(&db, LAB_POOL_MANAGER, slots.erc6909_weth),
+            Some(U256::from(7u64)),
+            "the warmup leaves the WETH claim word intact"
+        );
+        assert_eq!(
+            cache_lookup(&db, LAB_POOL_MANAGER, slots.erc6909_native),
+            Some(U256::from(9u64)),
+            "the warmup leaves the native claim word intact"
+        );
     }
 
     /// PoolManager claim coverage for a V4 path: both currencies' claims are
@@ -428,6 +583,10 @@ mod tests {
             &EXECUTOR,
             AccountInfo::default().with_balance(U256::from(5u64)),
         );
+        let slots = degenbot_executor::compute_simulation_warmup_slots(EXECUTOR, LAB_WETH);
+        db.insert_account_storage(&LAB_WETH, &slots.weth_balance, &eth_amount(5));
+        db.insert_account_storage(&LAB_POOL_MANAGER, &slots.erc6909_weth, &U256::from(7u64));
+        db.insert_account_storage(&LAB_POOL_MANAGER, &slots.erc6909_native, &U256::from(9u64));
         apply_simulation_overrides(
             &mut db,
             &SimulationOverrideParams {
@@ -442,12 +601,20 @@ mod tests {
             Some(U256::from(5u64)),
             "an empty fan-out clears nothing: the executor keeps its own balance"
         );
-        // The warmup raises this word to its operational amount; a zero-balance
-        // clearing would have installed 0 over it.
         assert_eq!(
             cache_lookup(&db, LAB_WETH, slot_for(3, EXECUTOR)),
-            Some(eth_amount(EXECUTOR_FUND_ETH)),
-            "the settlement warmup still lands and the plan writes nothing over it"
+            Some(eth_amount(5)),
+            "the settlement warmup warms the executor's word at the chain value"
+        );
+        assert_eq!(
+            cache_lookup(&db, LAB_POOL_MANAGER, slots.erc6909_weth),
+            Some(U256::from(7u64)),
+            "the warmup preserves the WETH claim word"
+        );
+        assert_eq!(
+            cache_lookup(&db, LAB_POOL_MANAGER, slots.erc6909_native),
+            Some(U256::from(9u64)),
+            "the warmup preserves the native claim word"
         );
         assert_eq!(
             cache_lookup(&db, LAB_TOKEN, slot_for(5, EXECUTOR)),
@@ -459,10 +626,6 @@ mod tests {
             Some(eth_amount(OWNER_FUND_ETH)),
             "owner gas funding survives"
         );
-        let slots = degenbot_executor::compute_simulation_warmup_slots(EXECUTOR, LAB_WETH);
-        for slot in [slots.erc6909_weth, slots.erc6909_native] {
-            assert_eq!(cache_lookup(&db, LAB_POOL_MANAGER, slot), Some(ONE_WEI));
-        }
     }
 
     #[test]
@@ -785,11 +948,11 @@ mod tests {
         let params = SimulationOverrideParams {
             owner: OWNER,
             code: None,
-            settlement: Some(crate::SettlementWarmup {
-                weth_address: LAB_WETH,
-                pool_manager_address: Some(LAB_POOL_MANAGER),
-                slots: owner_slots,
-            }),
+            settlement: Some(crate::SettlementWarmup::new(
+                LAB_WETH,
+                Some(LAB_POOL_MANAGER),
+                OWNER,
+            )),
             capital: plan(ProbeCapital::ZeroBalance, &path, &[]),
         };
         let mut db: CacheDB<::evm2::evm::InMemoryDB> = CacheDB::new(chain());
@@ -802,16 +965,19 @@ mod tests {
         );
         assert_eq!(
             cache_lookup(&db, LAB_WETH, owner_slots.weth_balance),
-            Some(eth_amount(EXECUTOR_FUND_ETH)),
-            "the clearing does not follow the warmup's key"
+            Some(eth_amount(4)),
+            "the clearing does not follow the warmup's key: the owner's chain word survives"
         );
-        for slot in [owner_slots.erc6909_weth, owner_slots.erc6909_native] {
-            assert_eq!(
-                cache_lookup(&db, LAB_POOL_MANAGER, slot),
-                Some(ONE_WEI),
-                "the warmup's claim touches stay warmup touches"
-            );
-        }
+        assert_eq!(
+            cache_lookup(&db, LAB_POOL_MANAGER, owner_slots.erc6909_weth),
+            Some(U256::from(43u64)),
+            "the owner's WETH claim survives at its chain value"
+        );
+        assert_eq!(
+            cache_lookup(&db, LAB_POOL_MANAGER, owner_slots.erc6909_native),
+            Some(U256::from(44u64)),
+            "the owner's native claim survives at its chain value"
+        );
     }
 
     /// The fail-closed boundary: an unverified token refuses the plan, so no

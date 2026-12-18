@@ -37,8 +37,10 @@ class AssemblyVerdict:
     SkipDivergentPool: Final[AssemblyVerdict]
     SkipEmptyHops: Final[AssemblyVerdict]
     SkipFeeOnTransfer: Final[AssemblyVerdict]
+    SkipOverCap: Final[AssemblyVerdict]
     SkipPayloadServed: Final[AssemblyVerdict]
     SkipResolveMiss: Final[AssemblyVerdict]
+    SkipStale: Final[AssemblyVerdict]
     SkipSuppressed: Final[AssemblyVerdict]
     SkipThinMargin: Final[AssemblyVerdict]
     def __int__(self, /) -> int: ...
@@ -952,9 +954,9 @@ class SimulationDeployment:
 @disjoint_base
 class SubmitVerdict:
     """
-    Stage 3 — the submit receipt or typed failure (the core's typed enum; no
-    drain reads inside this slot today — the raw submit-lane records the
-    Python renderers consume ride `BatchOutcomeSet.submit_records`).
+    Stage 3 — the submit receipt or typed failure (the core's typed enum; raw
+    submit-lane records the Python renderers consume ride
+    `BatchOutcomeSet.submit_records`).
     """
     @final
     class Failed(SubmitVerdict):
@@ -1084,9 +1086,8 @@ def build_batch_executor_py(
 
     # Errors
 
-    `ValueError` on malformed addresses/args, an unknown `target_selection` or
-    `capital` spelling, or when the composed registry is refused: a deployment
-    reusing an
+    `ValueError` on malformed addresses/args, an unknown `target_selection`
+    spelling, or when the composed registry is refused: a deployment reusing an
     existing identity (including the built-in
     [`crate::simulation::deployment::builtin_deployment_id`]) makes every
     post-target row ambiguous, and — when `dry_run` is false — a deployment whose
@@ -1230,10 +1231,8 @@ def merge_payload_results_py(
     row (`AssemblyError::DuplicateCandidateId`), so Python reads the identity and
     the row count instead of receiving two submit rows for one candidate.
 
-    The corruption arm's message is the bare `detail` (`payload row carries
-    deployment 2, but this batch executes deployment 1`), exactly as before the
-    error grew a second variant; only the identity refusal renders the crate's
-    `Display`.
+    The corruption arm's message is the bare `detail`; only the identity
+    refusal renders the crate's `Display`.
     """
 
 def quote_execution_probe_py(

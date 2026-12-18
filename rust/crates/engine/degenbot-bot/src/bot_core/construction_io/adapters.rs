@@ -31,7 +31,7 @@ use degenbot_db::rows::{
 };
 use degenbot_rpc::provider::{AlloyProvider, EthBlock};
 
-use super::{DbConstruction, RpcConstruction};
+use super::{DbConstruction, DbPresence, RpcConstruction};
 
 // ───────────────────────────── NoDb ─────────────────────────────
 
@@ -44,6 +44,10 @@ pub struct NoDb;
 
 #[async_trait]
 impl DbConstruction for NoDb {
+    fn db_presence(&self) -> DbPresence {
+        DbPresence::Absent
+    }
+
     async fn fetch_erc20_token(
         &self,
         _chain_id: i64,
@@ -63,7 +67,7 @@ impl DbConstruction for NoDb {
     async fn fetch_pool_kind(
         &self,
         _kind: &str,
-        _pool_id: i64,
+        _pool_id: degenbot_db::PoolRowId,
     ) -> Result<Option<PoolKindRow>, DbError> {
         Ok(None)
     }
@@ -174,7 +178,7 @@ impl DbConstruction for DegenbotDbConstruction {
     async fn fetch_pool_kind(
         &self,
         kind: &str,
-        pool_id: i64,
+        pool_id: degenbot_db::PoolRowId,
     ) -> Result<Option<PoolKindRow>, DbError> {
         self.db.fetch_pool_kind(kind, pool_id)
     }

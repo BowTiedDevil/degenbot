@@ -476,15 +476,18 @@ fn every_registered_family_is_a_canonical_identity() {
 /// A consumer that knows only an address — the shape every address-keyed pool
 /// lookup in the Python facade has — resolves the session's canonical object
 /// through the registry's address index instead of consulting a second map.
-/// The index is an index: it names the object the identity map already holds,
-/// and an unregistered address is a typed refusal, not a miss that invents one.
+/// The index is an index: a unique claimant names the object the identity map
+/// already holds, an unregistered address is a typed refusal, and two families
+/// sharing one address refuse as ambiguous instead of picking a winner by
+/// registration order.
 #[test]
 fn address_index_resolves_the_object_the_identity_map_holds() {
     let registry = SessionObjectRegistry::new(CHAIN_ID);
     assert!(
         matches!(
             registry.resolve_pool_by_address(&make_pool_addr()),
-            Err(ObjectRefusal::UnknownPoolAddress { .. })
+            Err(ObjectRefusal::UnknownPoolAddress { address, candidates })
+                if address == make_pool_addr() && candidates.is_empty()
         ),
         "an address this session does not hold is refused by variant"
     );
@@ -492,32 +495,82 @@ fn address_index_resolves_the_object_the_identity_map_holds() {
     let canonical = registry.get_or_create_pool(PoolIdentity::v3(make_pool_addr()));
     let resolved = registry
         .resolve_pool_by_address(&make_pool_addr())
-        .expect("the address is registered now");
+        .expect("the unique address claimant resolves");
     assert!(
         Arc::ptr_eq(&canonical, &resolved),
         "the address index joins the one canonical object, never a twin"
     );
 
-    // A second family at the same address is a second identity, and the
-    // address view names the first one registered: the index reports which
-    // object an address-only consumer resolves to rather than picking per call.
+    // A second family at the same address is a second identity; the address
+    // index records both claimants and the address-only resolve refuses rather
+    // than silently picking whichever registered first.
     let balancer = registry.get_or_create_pool(
         PoolIdentity::for_address_family("balancer-weighted", make_pool_addr())
             .expect("test setup: balancer-weighted is a canonical family"),
     );
     assert_eq!(registry.pool_count(), 2);
-    assert!(
-        Arc::ptr_eq(
-            &canonical,
-            &registry
-                .resolve_pool_by_address(&make_pool_addr())
-                .expect("the address is registered")
-        ),
-        "the address view stays on the first identity registered for the address"
+    let refusal = registry
+        .resolve_pool_by_address(&make_pool_addr())
+        .expect_err("two families at one address are ambiguous");
+    let ObjectRefusal::UnknownPoolAddress {
+        address,
+        candidates,
+    } = refusal
+    else {
+        panic!("an ambiguous address must refuse through the typed address variant");
+    };
+    assert_eq!(address, make_pool_addr());
+    assert_eq!(
+        candidates,
+        vec![
+            PoolIdentity::v3(make_pool_addr()),
+            PoolIdentity::for_address_family("balancer-weighted", make_pool_addr())
+                .expect("test setup: balancer-weighted is a canonical family"),
+        ],
+        "every claimant is named in registration order, not just the first"
     );
     assert!(
         !Arc::ptr_eq(&balancer, &resolved),
         "the second family is a distinct object even at the same address"
+    );
+}
+
+/// Address-only resolution is order-independent: registering the families in
+/// reverse still reports the same ambiguity, and the all-identities surface
+/// returns both canonical objects instead of choosing one.
+#[test]
+fn address_index_ambiguity_is_independent_of_registration_order() {
+    let registry = SessionObjectRegistry::new(CHAIN_ID);
+    let address = make_pool_addr();
+    let balancer_identity = PoolIdentity::for_address_family("balancer-weighted", address)
+        .expect("test setup: balancer-weighted is a canonical family");
+    let v3_identity = PoolIdentity::v3(address);
+    let balancer = registry.get_or_create_pool(balancer_identity.clone());
+    let v3 = registry.get_or_create_pool(v3_identity.clone());
+
+    assert!(
+        matches!(
+            registry.resolve_pool_by_address(&address),
+            Err(ObjectRefusal::UnknownPoolAddress { candidates, .. })
+                if candidates == vec![balancer_identity, v3_identity]
+        ),
+        "reverse registration still refuses instead of returning the balancer object"
+    );
+    let all = registry
+        .resolve_pools_by_address(&address)
+        .expect("all claimants are returned");
+    assert_eq!(all.len(), 2);
+    assert!(
+        all.iter().any(|object| Arc::ptr_eq(object, &balancer))
+            && all.iter().any(|object| Arc::ptr_eq(object, &v3)),
+        "the all-identities surface returns both canonical objects"
+    );
+    assert!(
+        matches!(
+            registry.resolve_pools_by_address(&make_token0()),
+            Err(ObjectRefusal::UnknownPoolAddress { candidates, .. }) if candidates.is_empty()
+        ),
+        "an unclaimed address refuses with no candidates"
     );
 }
 
@@ -548,8 +601,6 @@ fn v4_pools_are_not_address_indexed() {
 fn two_consumers_share_one_object_and_neither_owns_removal() {
     let registry = SessionObjectRegistry::new(CHAIN_ID);
 
-    // kept alive across the consumers' scope, so the identity check below
-    // compares against an entry that was never removed and re-registered.
     let witness: Arc<TokenObject> =
         registry.get_or_create_token(TokenIdentity::erc20(make_token0()));
 

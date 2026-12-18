@@ -20,9 +20,6 @@ struct ThreadInfo {
     last_span: Option<String>,
     last_span_loc: Option<String>,
     last_span_ns: u128,
-    /// Live `BotState` lock intent, if any — `"wants write(op)"` /
-    /// `"holds read(op)"`. See [`note_state_intent`].
-    state_lock: Option<String>,
 }
 
 impl ThreadInfo {
@@ -36,7 +33,6 @@ impl ThreadInfo {
             last_span: None,
             last_span_loc: None,
             last_span_ns: 0,
-            state_lock: None,
         }
     }
 }
@@ -96,7 +92,22 @@ pub fn dump_to_file() -> Option<std::path::PathBuf> {
         .thread_registry_path
         .to_string_lossy()
         .replace("{pid}", &pid.to_string());
+    #[cfg(feature = "bot")]
+    let holds = degenbot_substrate::state_lock::dump_active_holds();
+    #[cfg(not(feature = "bot"))]
+    let holds = String::new();
+    let holds = (!holds.is_empty()).then_some(holds.as_str());
+    dump_to_path(std::path::Path::new(&path), holds)
+}
 
+/// Write the dump document to `path`, embedding `state_lock_holds` when
+/// supplied. Split from [`dump_to_file`] so a test fixture can choose its own
+/// path and hold-table text without touching the process environment.
+fn dump_to_path(
+    path: &std::path::Path,
+    state_lock_holds: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let pid = std::process::id();
     let mut os_threads: Vec<serde_json::Value> = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
         for entry in entries.flatten() {
@@ -148,7 +159,6 @@ pub fn dump_to_file() -> Option<std::path::PathBuf> {
                     "last_span": info.last_span,
                     "last_span_loc": info.last_span_loc,
                     "idle_ns": mono_ns().saturating_sub(info.last_span_ns),
-                    "state_lock": info.state_lock,
                 })
             })
             .collect()
@@ -163,7 +173,7 @@ pub fn dump_to_file() -> Option<std::path::PathBuf> {
         .find(|t| t["comm"] == "gil-probe")
         .and_then(|t| t["futex_addr"].as_str().map(str::to_owned));
 
-    let doc = serde_json::json!({
+    let mut doc = serde_json::json!({
         "pid": pid,
         "captured_at_ns": mono_ns(),
         "note": "std_thread_id matches the OTel span 'thread.id' tag; join os_threads (what each thread waits on) with span_threads (what each thread last did). likely_gil_futex = the futex the gil-probe thread waits on (GIL waiters share it; the GIL holder is NOT among the waiters).",
@@ -171,21 +181,13 @@ pub fn dump_to_file() -> Option<std::path::PathBuf> {
         "os_threads": os_threads,
         "span_threads": span_threads,
     });
-
-    // Phantom-reader forensics: embed the StateLock
-    // tracker's active holds (thread + #[track_caller] acquire site) so a
-    // dump names a stuck read-guard holder outright.
-    #[cfg(feature = "bot")]
-    let doc = {
-        let mut doc = doc;
-        doc["state_lock_holds"] =
-            serde_json::Value::String(degenbot_substrate::state_lock::dump_active_holds());
-        doc
-    };
+    if let Some(holds) = state_lock_holds {
+        doc["state_lock_holds"] = serde_json::Value::String(holds.to_owned());
+    }
 
     match serde_json::to_string(&doc) {
-        Ok(s) => match std::fs::write(&path, s) {
-            Ok(()) => Some(std::path::PathBuf::from(path)),
+        Ok(s) => match std::fs::write(path, s) {
+            Ok(()) => Some(path.to_path_buf()),
             Err(e) => {
                 op_error!(domain = pump, error = %e, "dump write failed");
                 None
@@ -202,14 +204,19 @@ pub fn dump_to_file() -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
 
-    /// All dump-writing tests share one output path (pid-keyed) — serialize
-    /// them so a concurrent dump/read never sees a truncated file.
-    static DUMP_LOCK: Mutex<()> = Mutex::new(());
+    /// A per-test dump path, so no two tests share one output file.
+    fn fixture_path(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "degenbot-thread-registry-{name}-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
 
     #[test]
     #[expect(clippy::unwrap_used, clippy::expect_used)]
     fn note_then_dump_captures_the_calling_thread() {
-        let _serial = DUMP_LOCK.lock().unwrap();
         note_current_thread("test.span", Some("tests.rs:42"));
         let map = registry().lock().unwrap();
         let entry = map
@@ -224,36 +231,94 @@ mod tests {
         }
     }
 
-    /// the dump carries the likely-GIL futex (the probe's own wait
-    /// address) and, under the `bot` feature, the `StateLock` tracker status —
-    /// phantom-reader forensics without gdb. Hold tracking is gated behind
-    /// `DEGENBOT_STATE_LOCK_DIAG=1` (default OFF), so the dump carries the
-    /// disabled sentinel unless the gate is set.
+    /// The dump names the actual futex a `gil-probe` thread is parked on —
+    /// phantom-reader forensics without gdb.
     #[test]
     #[expect(clippy::expect_used, clippy::unwrap_used)]
-    fn dump_names_gil_futex_and_state_lock_holds() {
-        let _serial = DUMP_LOCK.lock().unwrap();
+    fn dump_names_gil_futex() {
+        let path = fixture_path("futex");
         let dump_json = || {
-            let path = dump_to_file().expect("dump writes");
-            std::fs::read_to_string(&path).expect("dump readable")
+            let written = dump_to_path(&path, None).expect("dump writes");
+            std::fs::read_to_string(&written).expect("dump readable")
         };
         note_current_thread("test.span", Some("tests.rs:7"));
-        let doc = dump_json();
+
+        let release =
+            std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let probe = {
+            let release = std::sync::Arc::clone(&release);
+            std::thread::Builder::new()
+                .name("gil-probe".to_string())
+                .spawn(move || {
+                    let _ = ready_tx.send(());
+                    let (lock, condvar) = &*release;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = condvar.wait(released).unwrap();
+                    }
+                })
+                .expect("spawn gil-probe")
+        };
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("gil-probe started");
+
+        // Poll for the parked probe's /proc futex entry rather than asserting
+        // only that the JSON key exists (the key is always emitted).
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let (doc, observed_futex) = loop {
+            let doc = dump_json();
+            let parsed: serde_json::Value = serde_json::from_str(&doc).expect("dump is valid JSON");
+            let futex = parsed
+                .get("likely_gil_futex")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            if futex.is_some() || Instant::now() >= deadline {
+                break (doc, futex);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        {
+            let (lock, condvar) = &*release;
+            *lock.lock().unwrap() = true;
+            condvar.notify_all();
+        }
+        probe.join().expect("gil-probe joined");
+
+        #[cfg(target_os = "linux")]
+        assert!(
+            observed_futex
+                .as_deref()
+                .is_some_and(|value| !value.is_empty()),
+            "dump must name the parked gil-probe futex; got: {doc}"
+        );
+        #[cfg(not(target_os = "linux"))]
         assert!(
             doc.contains("likely_gil_futex"),
-            "dump must name the likely GIL futex; got: {doc}"
+            "dump must carry the likely GIL futex key; got: {doc}"
         );
-        #[cfg(feature = "bot")]
-        if std::env::var("DEGENBOT_STATE_LOCK_DIAG").is_ok_and(|v| v == "1") {
-            assert!(
-                doc.contains("state-lock active read holds"),
-                "dump must embed the StateLock hold table; got: {doc}"
-            );
-        } else {
-            assert!(
-                doc.contains("state-lock diagnostics disabled"),
-                "dump must carry the disabled sentinel when the diag gate is off; got: {doc}"
-            );
-        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The `bot` feature embeds the caller-supplied StateLock hold table
+    /// verbatim — a deterministic fixture, independent of the ambient
+    /// `DEGENBOT_STATE_LOCK_DIAG` environment.
+    #[cfg(feature = "bot")]
+    #[test]
+    #[expect(clippy::expect_used)]
+    fn dump_embeds_the_state_lock_hold_table() {
+        let path = fixture_path("holds");
+        let holds = "state-lock active read holds:
+  lock 0x1: 1 active read(s)";
+        let written = dump_to_path(&path, Some(holds)).expect("dump writes");
+        let doc = std::fs::read_to_string(&written).expect("dump readable");
+        let parsed: serde_json::Value = serde_json::from_str(&doc).expect("dump is valid JSON");
+        assert_eq!(
+            parsed["state_lock_holds"],
+            serde_json::json!(holds),
+            "the dump embeds the StateLock hold table verbatim"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

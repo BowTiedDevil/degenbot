@@ -830,6 +830,7 @@ fn validate_source_active_record_shapes(source: &Path) -> Result<(), DbError> {
                 "observation_exhausted",
                 "finalized_observation_failed",
                 "anchor_unavailable",
+                "contention_lost",
                 "continuous_reset_required",
                 "target_above_allowed_ceiling",
                 "mode_mismatch",

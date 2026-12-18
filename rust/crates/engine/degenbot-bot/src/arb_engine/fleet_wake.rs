@@ -98,6 +98,26 @@ mod tests {
         deregister(token);
     }
     #[test]
+    fn a_retune_wake_pairs_the_policy_swap_with_the_host_hint() {
+        use degenbot_workers::posture::PosturePolicyPatch;
+
+        let owner = PostureOwner::new(PosturePolicy::doc_defaults());
+        let (tx, rx) = mpsc::channel();
+        let token = register(&tx);
+        let effective = owner.policy().patched_with(PosturePolicyPatch {
+            duty_percent: Some(5.0),
+            ..PosturePolicyPatch::default()
+        });
+
+        owner.retune(effective, wake_hosts);
+        assert!(
+            matches!(rx.try_recv(), Ok(HostMsg::PostureEdge)),
+            "retuning the live policy must wake every registered host"
+        );
+        deregister(token);
+    }
+
+    #[test]
     fn wake_fans_out_to_registered_hosts_and_prunes_retired_ones() {
         let (tx_a, rx_a) = mpsc::channel();
         let (tx_b, rx_b) = mpsc::channel();

@@ -193,8 +193,7 @@ pub(super) fn persist_chunk(
     let apply_started = Instant::now();
     let mut substrate =
         std::mem::replace(&mut resolution.substrate, ChunkSubstrate::lazy(chain_id));
-    crate::run::apply_canonical_deltas(apply, &resolution.deltas, &mut substrate)?;
-    substrate.flush_reserve_data_updates(apply)?;
+    apply_chunk_delta_batch(apply, &resolution.deltas, &mut substrate)?;
     let apply_time = apply_started.elapsed();
     resolution.substrate = substrate;
     Ok(ChunkCoreReport {
@@ -205,6 +204,25 @@ pub(super) fn persist_chunk(
         apply_time,
         verify_time: Duration::ZERO,
     })
+}
+
+/// The shared relational apply body for one delta batch: write the deltas
+/// through the one writer and flush their deferred reserve-data updates. Both
+/// the chunk commit and the recovery replay call this; the chunk gates around
+/// it (verify / cleanup) stay at their callers.
+///
+/// # Errors
+///
+/// Returns [`degenbot_db::DbError`] on any apply failure; the caller drops its
+/// transaction (rollback) on `Err`.
+pub(super) fn apply_chunk_delta_batch(
+    apply: &AaveChunkApply<'_>,
+    deltas: &[crate::projection::CanonicalDelta],
+    substrate: &mut ChunkSubstrate,
+) -> Result<crate::run::CanonicalDeltaWriteReport, DbError> {
+    let writes = crate::run::apply_canonical_deltas(apply, deltas, substrate)?;
+    substrate.flush_reserve_data_updates(apply)?;
+    Ok(writes)
 }
 
 /// The per-chunk core's outcome: the applied event count, the two stage
@@ -269,9 +287,6 @@ pub(super) struct PreparedChunk {
     pub(super) fetch_time: Duration,
     pub(super) resolution: ChunkResolution,
     pub(super) truths: ChunkTruths,
-    /// Whether this chunk's logs carried an endpoint replacement, whose
-    /// committed apply repoints the rows the next chunk fetches from.
-    pub(super) endpoints_dirty: bool,
 }
 
 /// The preparation window every writer kind the chunk pipeline drives states:
@@ -317,9 +332,6 @@ pub(super) struct ChunkStage<'a> {
     /// The loop-carried fetch plan: refreshed in place from the committed rows
     /// this chunk must fetch from.
     pub(super) spec: &'a mut crate::aave_fetch::AaveFetchSpec,
-    /// Whether a PRIOR chunk committed an endpoint replacement, so this chunk's
-    /// fetch plan is re-read from the rows that commit repointed.
-    pub(super) endpoints_dirty: bool,
     pub(super) chain_id: i64,
     pub(super) market_id: i64,
     /// The chunk's first block, inclusive.
@@ -373,7 +385,7 @@ impl ChunkStage<'_> {
         let start = self.start;
         let end = self.end;
         let terminal = self.terminal;
-        let (logs, fetch_time, endpoints_dirty) = self.fetch_logs().await?;
+        let (logs, fetch_time) = self.fetch_logs().await?;
         let pool_address = self.spec.pool_address;
         let tx_groups = group_logs_by_tx(&logs)?;
         if self.fence_terminal {
@@ -432,7 +444,6 @@ impl ChunkStage<'_> {
             fetch_time,
             resolution,
             truths,
-            endpoints_dirty,
         })
     }
 
@@ -485,16 +496,19 @@ impl ChunkStage<'_> {
             .map_err(preparation_error)
     }
 
-    /// The chunk's fetch passes: the main pass, the same-chunk staleness passes
-    /// (a reserve created or a discount token or an endpoint replaced mid-chunk),
-    /// the terminal fence, and the endpoint-replacement observation the NEXT
-    /// chunk's fetch plan depends on.
+    /// The chunk's fetch passes, in order:
+    /// 1. the chunk-start spec refresh (scaled-token set, discount token, and
+    ///    endpoint addresses);
+    /// 2. the main fetch pass;
+    /// 3. same-chunk supplemental passes when the main pass introduces a
+    ///    scaled token, discount token, or endpoint replacement;
+    /// 4. the terminal fence when enabled.
     ///
     /// # Errors
     ///
     /// The fetch refusals, a log set that contradicts its own coordinates, and a
     /// terminal-height log that names another branch.
-    async fn fetch_logs(&mut self) -> Result<(Vec<Log>, Duration, bool), RunError> {
+    async fn fetch_logs(&mut self) -> Result<(Vec<Log>, Duration), RunError> {
         let db = self.db;
         let fetcher = self.fetcher;
         let chain_id = self.chain_id;
@@ -503,27 +517,28 @@ impl ChunkStage<'_> {
         let end = self.end;
         let terminal = self.terminal;
         let spec = &mut *self.spec;
-        // (a) Refresh the scaled-token address set from the DB at the START of
-        //     the chunk: the frozen run-start set misses assets created in
-        //     PRIOR chunks.
-        spec.scaled_token_addresses = db
-            .fetch_aave_scaled_token_addresses(chain_id)?
-            .into_iter()
-            .filter_map(|token| token.parse::<Address>().ok())
-            .collect();
-        // (a)' Refresh the discount token the same way: a cold-boot row whose
-        //      `v_gho_discount_token` is still NULL would otherwise keep every
-        //      later chunk's stkAAVE pass short-circuited.
-        spec.stk_aave_address = db
+        // Refresh the scaled-token address set at chunk start: the frozen
+        // run-start set misses assets created in prior chunks.
+        spec.scaled_token_addresses = db.fetch_aave_scaled_token_addresses(chain_id)?;
+        // Refresh the discount token the same way: a cold-boot row whose
+        // `v_gho_discount_token` is still NULL would otherwise keep every
+        // later chunk's stkAAVE pass short-circuited.
+        spec.stk_aave_address = match db
             .fetch_aave_gho_asset(chain_id)?
             .as_ref()
             .and_then(|gho| gho.v_gho_discount_token.as_deref())
-            .and_then(|token| token.parse().ok());
-        // (a)'' Refresh the four endpoint addresses when a PRIOR chunk
-        //       committed a replacement event, whose apply repointed the rows.
-        if self.endpoints_dirty {
-            super::fetch::refresh_chunk_fetch_spec(db, market_id, spec)?;
-        }
+        {
+            Some(token) => Some(token.parse::<Address>().map_err(|error| {
+                RunError::Db(degenbot_db::DbError::Decode(format!(
+                    "stored v_gho_discount_token {token:?} is not an address: {error}"
+                )))
+            })?),
+            None => None,
+        };
+        // Refresh the four fetch endpoint addresses from the rows this chunk
+        // fetches from; the refresh is owned here on every chunk so a committed
+        // replacement cannot be missed.
+        super::fetch::refresh_chunk_fetch_spec(db, market_id, spec)?;
 
         let fetch_span = tracing::info_span!(
             "degenbot.updater.aave.fetch",
@@ -538,8 +553,8 @@ impl ChunkStage<'_> {
         })?;
         let mut fetch_time = fetch_started.elapsed();
 
-        // (b) Same-chunk staleness: an asset created mid-chunk has its
-        //     scaled-token logs outside the just-refreshed token set.
+        // Supplemental pass: an asset created mid-chunk has its scaled-token
+        // logs outside the just-refreshed token set.
         let new_tokens = introduced_scaled_tokens(spec, &logs);
         if !new_tokens.is_empty() {
             let fetch_started = Instant::now();
@@ -550,8 +565,8 @@ impl ChunkStage<'_> {
             merge_chunk_log_extension(&mut logs, extra)?;
         }
 
-        // (c) Same-chunk staleness for the discount token: every generation the
-        //     chunk introduces has stkAAVE logs the chunk-start plan cannot see.
+        // Supplemental pass: the discount token the chunk introduces has stkAAVE
+        // logs the chunk-start plan cannot see.
         let uncovered_generations = uncovered_discount_generations(spec, &logs);
         if !uncovered_generations.is_empty() {
             let fetch_started = Instant::now();
@@ -566,10 +581,9 @@ impl ChunkStage<'_> {
             merge_chunk_log_extension(&mut logs, extra)?;
         }
 
-        // (d) Same-chunk endpoint replacement: an `AddressSet` rotation or a
-        //     `PriceOracleUpdated` in tx N repoints a fetch endpoint mid-chunk,
-        //     so the replacement endpoint's logs over the range need their own
-        //     pass.
+        // Supplemental pass: an `AddressSet` rotation or a `PriceOracleUpdated`
+        // in tx N repoints a fetch endpoint mid-chunk, so the replacement
+        // endpoint's logs over the range need their own pass.
         let replacements = crate::aave_fetch::chunk_endpoint_replacements(&logs, spec);
         if !replacements.is_empty() {
             let fetch_started = Instant::now();
@@ -588,9 +602,6 @@ impl ChunkStage<'_> {
         if self.fence_terminal {
             guard_terminal_evidence(terminal, &logs)?;
         }
-        let endpoints_dirty = logs
-            .iter()
-            .any(crate::aave_fetch::is_endpoint_replacement_event);
         drop(fetch_guard);
         fetch_span.record(
             "rpc.round_trips",
@@ -598,7 +609,7 @@ impl ChunkStage<'_> {
         );
         fetch_span.record("logs.n", u64::try_from(logs.len()).unwrap_or(u64::MAX));
 
-        Ok((logs, fetch_time, endpoints_dirty))
+        Ok((logs, fetch_time))
     }
 
     /// The verification gates' chain truth, acquired at the chunk's terminal
@@ -829,14 +840,19 @@ pub(super) fn verify_chunk(
 
 /// Delete the chunk's verified zero-balance rows.
 ///
+/// Shared by the chunk commit and the recovery replay: each caller invokes it
+/// once per chunk (recovery's retained frame is one block chunk) so a zeroed
+/// position is removed before a later chunk can recreate the same logical
+/// position under a new identity.
+///
 /// # Errors
 ///
-/// [`RunError::Db`] on a write failure; the caller drops its transaction, so the
+/// [`DbError`] on a write failure; the caller drops its transaction, so the
 /// whole chunk rolls back.
 pub(super) fn cleanup_zero_balances(
     apply: &AaveChunkApply<'_>,
     market_id: i64,
-) -> Result<(), RunError> {
+) -> Result<(), DbError> {
     hotpath::measure_block!("aave.apply.zero_balance_cleanup", {
         apply.delete_zero_balance_positions(market_id)
     })?;
@@ -921,9 +937,10 @@ pub(super) fn report_committed_chunk(
     sink.report_chunk(progress);
 }
 
-/// Deliver a chunk's FAILURE report: the identity, span, fetch time, and the
-/// verify time the chunk accrued before the refusal, with every committed-only
-/// field at its failure default.
+/// Deliver a chunk's FAILURE report after stamping `write_lock_hold_time` and
+/// `rpc_round_trips_in_lock`. The caller supplies `progress` with the
+/// committed-only fields at their failure defaults (e.g.
+/// `AaveChunkProgress::from_chunk`); this fn does not reset them.
 pub(super) fn report_rolled_back_chunk(
     progress: &mut AaveChunkProgress,
     lock_held: Duration,
@@ -1113,6 +1130,36 @@ mod tests {
             }
         );
         assert_eq!(logs.len(), 1, "the held log is untouched");
+    }
+
+    /// One transaction is one transaction inside a block: logs sharing a tx hash
+    /// and block number must also agree on the block hash and transaction index,
+    /// or the group refuses instead of merging contradictory identity.
+    #[test]
+    fn a_transaction_group_refuses_a_foreign_block_hash_or_index() {
+        use crate::updater::aave_fetch::LogIdentityRefusal;
+        use alloy::primitives::B256;
+
+        let tx = [0xaa; 32];
+        let first = make_tx_log(tx, 100, 0);
+        let mut other_index = make_tx_log(tx, 100, 1);
+        other_index.transaction_index = Some(1);
+        assert_eq!(
+            group_logs_by_tx(&[first.clone(), other_index]).unwrap_err(),
+            LogIdentityRefusal::ForeignTransactionInGroup {
+                transaction_hash: B256::from(tx),
+            },
+            "a differing transaction index is a foreign transaction in the group"
+        );
+        let mut other_hash = make_tx_log(tx, 100, 1);
+        other_hash.block_hash = Some(B256::repeat_byte(0xbb));
+        assert_eq!(
+            group_logs_by_tx(&[first, other_hash]).unwrap_err(),
+            LogIdentityRefusal::ForeignTransactionInGroup {
+                transaction_hash: B256::from(tx),
+            },
+            "a differing block hash at the same height is a foreign transaction in the group"
+        );
     }
 
     /// One coordinate holds ONE log: a repeat whose content differs is a second log

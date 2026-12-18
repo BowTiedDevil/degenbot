@@ -253,8 +253,10 @@ impl BlockPump {
         self.drive_finalize(fsm, fsm.context_for(prev, metadata));
     }
 
-    /// Drive the Finalized row: the tombstone boundary catch:
-    /// metadata; terminal publish supersedes the pending quiesce publish).
+    /// Drive the Finalized row from the finalized block's own header metadata:
+    /// stamp the delivery cutoff through `engine.on_finalize`, skipping the row
+    /// while a reorg is in flight over stale state. A finalize refusal logs that
+    /// the boundary was not stamped.
     pub(super) fn drive_finalize(&self, fsm: &StageMachine, ctx: degenbot_substrate::BlockContext) {
         if self.reorg_flying_stale(fsm, &ctx) {
             return;
@@ -280,14 +282,14 @@ impl BlockPump {
         };
 
         if latest_block > fsm.current_block() {
-            if let Err(malformed) = self
+            if let Err(refusal) = self
                 .backfill_range(fsm.current_block() + 1, latest_block, fsm)
                 .await
             {
                 op_error!(
                     domain = pump,
-                    %malformed,
-                    "BlockPump: watchdog backfill refused a malformed log — range not applied"
+                    %refusal,
+                    "BlockPump: watchdog backfill refused — range not applied"
                 );
                 return;
             }

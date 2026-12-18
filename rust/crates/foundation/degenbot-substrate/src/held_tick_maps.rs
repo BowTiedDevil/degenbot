@@ -63,13 +63,14 @@ impl HeldTickMaps {
 }
 
 /// The typed doors fail on the database, or refuse once the cut is closing.
-/// Row reads have no coordination or policy arm, so a non-database error is
-/// rendered into this seam's own error type rather than dropped: the
-/// consumer-facing `TickMapDb` vocabulary has no closed arm.
+/// A closed cut keeps its own [`DbError::HeldReadClosed`] arm, and any other
+/// read-session refusal keeps its message in [`DbError::ReadSession`] instead
+/// of being relabeled as a row-decode failure.
 fn db_cause(error: ReadError) -> DbError {
     match error {
         ReadError::Db(error) => error,
-        other => DbError::Decode(other.to_string()),
+        ReadError::HeldReadClosed => DbError::HeldReadClosed,
+        other => DbError::ReadSession(other.to_string()),
     }
 }
 
@@ -132,13 +133,15 @@ impl TickMapDb for HeldTickMaps {
 }
 
 #[cfg(test)]
-#[expect(clippy::expect_used, clippy::print_stderr)]
+#[expect(clippy::expect_used)]
 mod tests {
     use alloy::primitives::{Address, B256};
 
     use degenbot_db::connection::DegenbotDb;
+    use degenbot_db::error::DbError;
     use degenbot_db::held_read::HeldRead;
     use degenbot_db::read::{ExchangeFamily, FamilyAnchor};
+    use degenbot_db::read_session::ReadError;
     use degenbot_db::snapshot::TickMapDb;
 
     use super::HeldTickMaps;
@@ -150,29 +153,55 @@ mod tests {
 
     /// A writable copy of the parity fixture: a held read takes the database's
     /// shared maintenance participation, which creates a lock file beside the
-    /// file, so the frozen fixture itself is never opened.
-    fn fixture_copy(tag: &str) -> Option<std::path::PathBuf> {
+    /// file, so the frozen fixture itself is never opened. The copy's Drop
+    /// removes it even when a test panics.
+    struct FixtureCopy(std::path::PathBuf);
+
+    impl AsRef<std::path::Path> for FixtureCopy {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl std::ops::Deref for FixtureCopy {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for FixtureCopy {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+        }
+    }
+
+    fn fixture_copy(tag: &str) -> FixtureCopy {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../foundation/degenbot-db/tests/fixtures/parity.db");
-        if !source.exists() {
-            return None;
-        }
+        assert!(
+            source.exists(),
+            "parity fixture missing at {} — the held tick-map seam test cannot run without it",
+            source.display()
+        );
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let copy = std::env::temp_dir().join(format!(
-            "degenbot-held-tick-maps-{}-{tag}.db",
+            "degenbot-held-tick-maps-{}-{tag}-{sequence}.db",
             std::process::id()
         ));
         std::fs::copy(&source, &copy).expect("copy the parity fixture");
-        Some(copy)
+        FixtureCopy(copy)
     }
 
     /// The seam answers exactly the raw tick-map door's values: the typed holder
     /// path and the per-call handle cannot drift.
     #[test]
     fn the_held_seam_answers_the_raw_tick_map_door() {
-        let Some(database) = fixture_copy("ready") else {
-            eprintln!("skipping: parity fixture not present");
-            return;
-        };
+        let database = fixture_copy("ready");
         {
             let conn =
                 rusqlite::Connection::open(&database).expect("open fixture copy for seeding");
@@ -229,7 +258,6 @@ mod tests {
 
         drop(seam);
         held.close().expect("the sole holder releases the cut");
-        std::fs::remove_file(&database).expect("the temp copy is removable");
     }
 
     /// An unproven fixture (the shipped parity fixture's Discovered cursors)
@@ -237,10 +265,7 @@ mod tests {
     /// the caller falls back to a chain cold start rather than stale liquidity.
     #[test]
     fn unproven_fixture_bypasses_maps_and_reports_anchor_states() {
-        let Some(database) = fixture_copy("unproven") else {
-            eprintln!("skipping: parity fixture not present");
-            return;
-        };
+        let database = fixture_copy("unproven");
         let (held, _state) = HeldRead::open(&database).expect("open the held read");
         let seam = HeldTickMaps::new(held.acquire().expect("an open cut admits holders"));
         let v3_pool = Address::parse_checksummed(V3_POOL, None).expect("checksummed");
@@ -281,7 +306,6 @@ mod tests {
 
         drop(seam);
         held.close().expect("the sole holder releases the cut");
-        std::fs::remove_file(&database).expect("the temp copy is removable");
     }
 
     /// B18-Q1: a cached same-pool hit (cached Some or cached None) must refuse
@@ -294,10 +318,7 @@ mod tests {
         let v3_pool = Address::parse_checksummed(V3_POOL, None).expect("checksummed");
         let missing = Address::from([0x99; 20]);
         for (tag, cached_none) in [("cached-some", false), ("cached-none", true)] {
-            let Some(database) = fixture_copy(tag) else {
-                eprintln!("skipping: parity fixture not present");
-                return;
-            };
+            let database = fixture_copy(tag);
             {
                 let conn =
                     rusqlite::Connection::open(&database).expect("open fixture copy for seeding");
@@ -345,15 +366,23 @@ mod tests {
                 .fetch_liquidity_map(target)
                 .expect_err("cached map must refuse after close starts");
             assert!(
-                map_err.to_string().contains("clos"),
-                "cached map refusal must carry the closed error: {map_err:?}"
+                matches!(map_err, DbError::HeldReadClosed),
+                "cached map refusal must carry the closed arm: {map_err:?}"
             );
             let update_err = seam
                 .fetch_liquidity_update_block(target)
                 .expect_err("cached update block must refuse after close starts");
             assert!(
-                update_err.to_string().contains("clos"),
-                "cached update refusal must carry the closed error: {update_err:?}"
+                matches!(update_err, DbError::HeldReadClosed),
+                "cached update refusal must carry the closed arm: {update_err:?}"
+            );
+            let live_target = if cached_none { v3_pool } else { missing };
+            let live_err = seam
+                .fetch_liquidity_map(live_target)
+                .expect_err("a live holder map read must refuse after close starts");
+            assert!(
+                matches!(live_err, DbError::HeldReadClosed),
+                "live holder refusal must carry the closed arm: {live_err:?}"
             );
 
             drop(seam);
@@ -361,7 +390,28 @@ mod tests {
                 .join()
                 .expect("closer thread joins")
                 .expect("close completes once the cached holder drops");
-            std::fs::remove_file(&database).expect("the temp copy is removable");
         }
+    }
+
+    /// The closed-cut refusal maps to its own `DbError` arm instead of being
+    /// relabeled as a row-decode failure; the database arm passes through
+    /// unchanged.
+    #[test]
+    fn closed_cut_keeps_its_own_db_error_arm() {
+        let closed = super::db_cause(ReadError::HeldReadClosed);
+        assert!(
+            matches!(closed, DbError::HeldReadClosed),
+            "a closed cut must map to HeldReadClosed: {closed:?}"
+        );
+        assert!(
+            !closed.to_string().contains("decode"),
+            "a closed cut must not read as a decode failure: {closed}"
+        );
+
+        let db = super::db_cause(ReadError::Db(DbError::MissingRow("pool row".into())));
+        assert!(
+            matches!(db, DbError::MissingRow(_)),
+            "a database refusal must pass through unchanged: {db:?}"
+        );
     }
 }

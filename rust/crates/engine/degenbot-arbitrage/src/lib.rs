@@ -186,6 +186,11 @@ pub mod dispatch;
 /// into execution runs, and the [`DispatchRefusal`] they report.
 pub mod identity;
 
+/// The ordered path-id -> `PathInfo` join index shared by the dispatch leaf
+/// and the batch executor.
+pub mod path_info_index;
+pub use path_info_index::PathInfoIndex;
+
 /// Product-owned development support for the arbitrage dispatch probes and
 /// their behavior pins: the scripted dispatch chain the dispatch suites and the
 /// scaling probe drive, and the controlled same-head dispatch-scaling benchmark
@@ -244,12 +249,12 @@ pub use cmd_executor::{
 /// it through the surface they already use.
 pub use degenbot_rpc::BlockPriorityFees;
 pub use deployment::{
-    DeploymentRegistry, DeploymentRegistryError, FeeSizing, SimulateContext, SimulationBlock,
-    SimulationDeployment,
+    DeploymentCompositionError, DeploymentRegistry, DeploymentRegistryError, FeeSizing,
+    PinnedSettlementWarmup, SimulateContext, SimulationBlock, SimulationDeployment,
 };
 pub use dispatch::{
     candidate_is_stale, dispatch_profitable_results, filter_thin_margin_results, is_gas_profitable,
-    DispatchOutcome, BPS_DENOM, MAX_SIMULATE_CONCURRENT, MIN_PROFIT_NET,
+    DispatchOutcome, StaleRefusal, BPS_DENOM, MAX_SIMULATE_CONCURRENT, MIN_PROFIT_NET,
 };
 /// The executor-runtime artifact loader — the engine's one resolution + read
 /// path for the bytecode the sim injects.

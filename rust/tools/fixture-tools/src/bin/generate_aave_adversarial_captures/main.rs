@@ -23,7 +23,7 @@
 //!    (Perf C's write-overlay contract, adversarial): tx N's ops parser
 //!    creates the user + GHO debt position (the paired Pool `Repay` + vToken
 //!    `Burn` apply), and tx N+1's discount/config path READS that row
-//!    in-chunk. The recorded RPC shape is the QR7QVT rt-gate shape: 6 getLogs
+//!    in-chunk. The recorded RPC shape is the rt-gate shape: 6 getLogs
 //!    passes + exactly ONE `getDiscountPercent` `eth_call` (the first-seen
 //!    user's path-#2 RPC, pinned at tx N's block). The replay must serve 7 —
 //!    a fact phase that consulted the COMMITTED DB instead of the chunk's own
@@ -40,7 +40,7 @@
 //!    counterfactual: the GHO vToken's revision is 1 (< the deprecation
 //!    revision 4), so the discount pre-pass's path-#2 RPC shape is recorded
 //!    end-to-end (a first-seen borrower's `getDiscountPercent`, then the
-//!    in-chunk-created row's DB-cache reuse) and QR7QVT's option-(a) fact-run
+//!    in-chunk-created row's DB-cache reuse) and the option-(a) fact-run
 //!    shape stays executable if the discount path ever revives on the live
 //!    chain. This is a FIXTURE, not live behavior — the provenance source
 //!    string says so.
@@ -208,7 +208,7 @@ fn erc20_transfer_topic() -> B256 {
 /// convention): era-accurate for the discount-era fixture chain.
 const SEED_TOKEN_REVISION: u32 = 1;
 
-/// The seeded POOL contract revision (chain-verified for the QR7QVT corpus
+/// The seeded POOL contract revision (chain-verified for the corpus
 /// era; drives the parser's scaled-amount tolerance gate).
 const SEED_POOL_REVISION: u32 = 11;
 /// The seeded `POOL_CONFIGURATOR` revision (the recorder's seed shape).
@@ -917,6 +917,7 @@ fn scripted_recorder(driver: &mut ScratchDriver) -> (RecordingTransport, AaveFor
         degenbot_core::runtime::get_runtime()
             .block_on(forward::forward_cursor_anchor(
                 &chain.as_alloy_provider(),
+                CHAIN_ID,
                 DEPLOY_BLOCK - 1,
             ))
             .expect("the scripted chain serves the block below its first frame"),
@@ -933,7 +934,7 @@ fn scripted_recorder(driver: &mut ScratchDriver) -> (RecordingTransport, AaveFor
 }
 
 /// Run the REAL forward backfill over the recording transport, one chunk
-/// covering the whole span (the QR7QVT recording shape: the run resolves its
+/// covering the whole span (the recording shape: the run resolves its
 /// window from the seeded cursor, so no ancillary block-tag re-issue).
 fn run_recorded_chunk(
     db_path: &Path,

@@ -232,11 +232,9 @@ fn u256_from_py(value: &Bound<'_, PyAny>) -> PyResult<U256> {
     u256_decimal_text(text.to_str()?)
 }
 
-/// A Python int's string repr as a `U256`, read in ruint's `FromStr` domain —
-/// the old `U256::from_str` this door had: a `0x`/`0X` prefix selects hex,
+/// A Python int's string repr as a `U256`: a `0x`/`0X` prefix selects hex,
 /// `0o`/`0O` octal, `0b`/`0B` binary, and anything else is DECIMAL, over the
-/// text VERBATIM (no trim). A digit-free body refuses — ruint reads "" as zero
-/// and skips `_` separators.
+/// text VERBATIM (no trim). A digit-free body refuses.
 fn u256_decimal_text(text: &str) -> PyResult<U256> {
     degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text).map_err(|e| {
         pyo3::exceptions::PyValueError::new_err(format!("not a uint256 account value: {e}"))
@@ -317,8 +315,8 @@ mod tests {
             alloy::primitives::U256::from(1_000_000u64)
         );
 
-        // The domain is the old `U256::from_str` one — ruint's `FromStr` (0x
-        // hex, 0o octal, 0b binary, else DECIMAL) with NO trim.
+        // The domain is the shared prefixed-quantity grammar (0x hex, 0o octal,
+        // 0b binary, else DECIMAL) with NO trim.
         for (text, expected) in [("0x10", 16u64), ("0o10", 8), ("0b10", 2), ("10", 10)] {
             assert_eq!(
                 u256_decimal_text(text).unwrap(),

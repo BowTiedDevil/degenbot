@@ -278,3 +278,15 @@ interfaces.
 - `.scratch/backrun-v3-sequence-unavailable-handoff.md` — the production
   autopsy this ADR's Context rests on; its D1/D2 cutover is closed by the
   reviewed sequence recorded above.
+
+## Operational notes
+
+Moved from `sim/evm2/storage_view.rs` (2026-12-11): `BotStateDb`'s cache field
+is `storage_view: Option<Arc<dyn StorageView + 'bot>>`, borrowing for the
+wrapper's own lifetime so a view may borrow the session's provider. The
+`with_storage_memo` / `with_storage_memo_opt` constructors keep their
+signatures and install a memo-backed view, and a consumer that read the field
+directly reads `storage_view`. Choosing a representation is a construction-site
+decision (legacy memo vs delta generation), and both coerce to the trait object;
+a view miss is the wrapper's own fallback read, never a hub round, so round
+machinery (single flight and batching) stays on `DeltaHub::read_storage_handle`.

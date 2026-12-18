@@ -1,8 +1,7 @@
 //! Registration verify-lifecycle core ownership (ADR-022).
 //!
 //! Owns the per-pool `quarantine → drain+pin → two-step verify → Live`
-//! sequence (the Python reference is
-//! `src/degenbot/arbitrage/engine_registry.py::register_v3/v4_pool`).
+//! sequence; this module's machine is the sequence authority.
 //!
 //! The sequence is ONE machine ([`run_verify_lifecycle`]) over one pool key
 //! ([`PoolLookup`]): a V3 pool is addressed by contract address, a V4 pool
@@ -51,8 +50,9 @@
 //!
 //! **Lock discipline (preserved exactly):** no guard is held across the
 //! `verify_seed` / `verify_post_drain` `.await`s (take-pin-then-drop); the
-//! drain + pin run under ONE `core.write()` hold (the step-2 rolling-start race
-//! fix); step-1 verifies the pinned snapshot seed @ snapshot block;
+//! drain + pin run under ONE `core.write()` hold, so the drained pair cannot be
+//! observed apart from the map it froze; step-1 verifies the pinned snapshot
+//! seed @ snapshot block;
 //! step-2 verifies the pin's own captured block (never a constant backfill
 //! block).
 
@@ -160,7 +160,8 @@ fn missing_tick_spacing() -> RefusalKind {
 /// No guard is held across the `verify_seed`/`verify_post_drain` `.await`s
 /// (each take runs under a short `core.write()` then drops it), and the drain
 /// (`apply_backfill_buffer` → `apply_pump_buffer`) + pin + take run under ONE
-/// `core.write()` hold — the step-2 rolling-start race fix.
+/// `core.write()` hold, so the pair cannot be observed apart from the map it
+/// froze.
 ///
 /// # Errors
 ///
@@ -256,8 +257,8 @@ where
 
     // Drain + pin + take under a SINGLE `core.write()` hold: backfill buffer,
     // pump buffer, freeze the post-drain `(tick_data, block)` pair atomically
-    // with the drain (the step-2 rolling-start race fix), and take the pair the
-    // pin just minted. Bonding the take to the mint is what makes the pair the
+    // with the drain, and take the pair the pin just minted. Bonding the take
+    // to the mint is what makes the pair the
     // property of THIS call: a `Pinned` verdict cannot be observed without the
     // map it froze, and every arm below leaves the pool's post-drain slot empty.
     let (pin, minted) = {
@@ -739,19 +740,24 @@ mod tests {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 2, "both verify closures must run for Tracked");
         assert_eq!(calls[0].0, "seed");
-        assert_eq!(calls[0].1, 42, "seed verify runs @ snapshot block");
+        assert_eq!(
+            calls[0].1, 42,
+            "seed verify runs @ the snapshot block when the pool clock is unset"
+        );
         assert_eq!(calls[1].0, "post");
-        // post-drain verify runs @ the pin's OWN block (the drain block), NOT
-        // the snapshot block 42 — the rolling-start race fix.
-        assert_ne!(calls[1].1, 42);
+        // post-drain verify runs @ the pin's OWN block (this fixture's pool
+        // clock 0), NOT the snapshot block 42.
+        assert_eq!(
+            calls[1].1, 0,
+            "post-drain verify runs @ the pool's own clock, not the snapshot block"
+        );
     }
 
-    /// the reactivated wrong-block seed-verify regression:
-    /// a DB-seeded (`Tracked`) pool whose liquidity clock (`tick_data_block`,
-    /// stamps the builder at the DB `liquidity_update_block`) trails the
-    /// aggregate snapshot-seed block `S` must have step-1 anchor at the pool's
-    /// OWN clock, NOT `S`. A step-1 anchor at `S` is the failure: it fabricates
-    /// a seed mismatch on any stale-DB pool that moved on-chain in `(own, S]`.
+    /// A DB-seeded (`Tracked`) pool whose liquidity clock (`tick_data_block`,
+    /// stamped by the builder at the DB `liquidity_update_block`) trails the
+    /// aggregate snapshot-seed block `S` must anchor step-1 at the pool's OWN
+    /// clock, NOT `S`. Anchoring at `S` fabricates a seed mismatch on any
+    /// stale-DB pool that moved on-chain in `(own, S]`.
     #[tokio::test]
     async fn tracked_v3_seed_verify_anchors_at_pool_own_liquidity_clock_not_global_s() {
         let core = new_core();
@@ -868,9 +874,9 @@ mod tests {
         );
     }
 
-    /// The drain invariant that moved core-side (the perm-V2-V2-V3 class): a
-    /// backfill Mint/Burn buffered before the pool was registered must be
-    /// drained onto the pool's snapshot seed by the lifecycle. A tracked pool
+    /// The drain invariant: a backfill Mint/Burn buffered before the pool was
+    /// registered must be drained onto the pool's snapshot seed by the
+    /// lifecycle. A tracked pool
     /// (Quarantined) with a buffered Burn: after the lifecycle, the burned
     /// tick's zeroed liquidity is `REMOVED` from `tick_data` (it is not stranded
     /// in the buffer) — exactly what the on-chain verifier reproduces.
@@ -880,8 +886,43 @@ mod tests {
         let addr = Address::from([0x50u8; 20]);
         let pid = {
             let mut c = core.write_at(degenbot_substrate::state_lock::LockSite::Registration);
-            // Seed tick -201000 with gross/net 100 (a snapshot seed).
-            reg_v3(&mut c, addr, PoolTickCoverage::Tracked)
+            // Seed both boundary ticks of the buffered burn's position so the
+            // drain is a valid on-chain state transition (gross >= delta).
+            let mut tick_data = HashMap::new();
+            tick_data.insert(
+                -201_000,
+                TickInfo {
+                    liquidity_gross: U128::from(100),
+                    liquidity_net: 100i128,
+                    block: 0,
+                },
+            );
+            tick_data.insert(
+                -200_990,
+                TickInfo {
+                    liquidity_gross: U128::from(100),
+                    liquidity_net: -100i128,
+                    block: 0,
+                },
+            );
+            c.register_v3_pool(&RegisterV3PoolParams {
+                address: addr,
+                token0: Address::ZERO,
+                token1: Address::from([1u8; 20]),
+                fee: 3000,
+                tick_spacing: 10,
+                factory: Address::ZERO,
+                sqrt_price_x96: U256::from(1u128) << 96,
+                liquidity: 1_000_000,
+                tick: 0,
+                tick_data,
+                update_block: 0,
+                tick_data_block: None,
+                coverage: PoolTickCoverage::Tracked,
+                fetcher: None,
+                ..Default::default()
+            })
+            .expect("test setup: V3 tracked registration")
         };
         // A Burn during backfill, BEFORE the pool is live-registered: the pool
         // is Quarantined (Tracked) so this BUFFERS rather than applies.
@@ -897,7 +938,7 @@ mod tests {
                     .unwrap()
                     .tick_data
                     .len(),
-                1,
+                2,
                 "must be buffered"
             );
         }
@@ -1441,8 +1482,8 @@ mod tests {
     /// Regression for the lock-scope contract: while a tracked pool's verify
     /// is `.await`-ing (its RPC stand-in), a concurrent writer on `BotState`
     /// must NOT deadlock — i.e. the lifecycle holds no core guard across the
-    /// await. The concurrent write is bounded by a timeout so a regression
-    /// (a guard leaked across the await) fails fast instead of hanging.
+    /// await. A non-blocking write acquisition succeeds iff the lock is free at
+    /// that instant, so a leaked guard fails deterministically.
     #[tokio::test]
     async fn no_guard_held_across_verify_await() {
         let core = new_core();
@@ -1474,17 +1515,17 @@ mod tests {
         });
         // Wait until the lifecycle is parked inside the post-drain verify await.
         let _ = started_rx.await;
-        // Concurrent write must complete promptly (no guard held across await).
-        let write = tokio::time::timeout(std::time::Duration::from_millis(500), async {
-            let c = core.write_at(degenbot_substrate::state_lock::LockSite::Registration);
-            let n = c.registered_v4_pool_count();
-            std::hint::black_box(n);
-        })
-        .await;
+        // While the lifecycle waits inside the verify closure it must hold no
+        // core guard: a non-blocking write acquisition succeeds iff the lock is
+        // free at that instant.
+        let write = core.try_write_at(degenbot_substrate::state_lock::LockSite::Registration);
         assert!(
-            write.is_ok(),
+            write.is_some(),
             "no BotState guard may be held across the verify await"
         );
+        if let Some(c) = write {
+            std::hint::black_box(c.registered_v4_pool_count());
+        }
         let _ = release_tx.send(());
         assert!(task.await.is_ok(), "lifecycle must complete Ok");
         // ONE read guard for the whole check: composing two `read_at` calls

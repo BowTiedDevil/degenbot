@@ -182,8 +182,7 @@ impl PyRegistrationLifecycle {
     ///
     /// # Errors
     ///
-    /// `ValueError` if the value carries no policy (the constructor refuses
-    /// that combination, so this is a belt-and-braces arm).
+    /// `ValueError` if the value carries no policy.
     fn core_policy(&self, py: Python<'_>) -> PyResult<degenbot_core::retry::RetryPolicy> {
         self.policy
             .as_ref()

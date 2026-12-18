@@ -10,8 +10,8 @@
 //! factory builds over `rpc_url`, before the database is opened: no RPC runs
 //! inside a `SQLite` transaction, and a query's short-lived `Observe` sessions
 //! reuse that one observation instead of minting one per method. A build with
-//! no `aave-updater` has no adapter to inject and refuses loudly instead of
-//! fabricating a chain head.
+//! no `rpc` feature has no observation adapter to inject and refuses loudly
+//! instead of fabricating a chain head.
 //!
 //! The core owns the joinedload graph materialization; these extract args,
 //! release the GIL via `py.detach()` for the `SQLite` I/O, and wrap the
@@ -27,8 +27,8 @@ use std::path::PathBuf;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use crate::chain_observation::acquire_observation;
 use crate::conversion::alloy::u256_to_py;
-use crate::db::observation::acquire_observation;
 use crate::db::{db_open_err_to_py, read_err_to_py};
 use degenbot_db::aave::{AaveCollateralPositionRecord, AaveDebtPositionRecord, AaveUserRecord};
 use degenbot_db::read_session::{
@@ -64,7 +64,7 @@ impl PyDatabasePositionQuery {
     #[new]
     #[pyo3(signature = (database_path, rpc_url))]
     fn new(py: Python<'_>, database_path: &str, rpc_url: &str) -> PyResult<Self> {
-        let observation = acquire_observation(py, rpc_url)?;
+        let observation = acquire_observation(py, rpc_url)?.into_inner();
         let database = PathBuf::from(database_path);
         let (db, _state) =
             DegenbotDb::open(&database).map_err(|e| db_open_err_to_py(&database, &e))?;

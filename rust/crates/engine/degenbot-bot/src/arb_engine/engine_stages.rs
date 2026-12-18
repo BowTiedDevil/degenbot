@@ -1,31 +1,22 @@
 //! `EngineStages` — the arb engine's `StageHandlers` implementation and the
 //! Published-edge adapter for the delivery-to-Python channels.
 //!
-//! This is the ONE consumers-and-drivers surface that survived the seam
-//! retirement: the dissolved `SolveCoordinator` / `DrainSink` / `Engine`
-//! fan-out and the `EngineHandle` wrapper lock layer collapsed into this
-//! type — the shared engine behind the `Arc<Mutex<ArbitrageEngine>>` the
-//! Python wrapper co-owns, driven by the machine driver (the block pump)
-//! through the stage hooks. There is no drain FIFO, no fan-out vec, no
-//! `drain_lock`: solve/finalize/publish work runs INLINE in the pump task at
-//! the machine's decision points, so the "drain-consistent cursor" problem
-//! dissolves (single-writer by construction) and the stale-epoch drop the
-//! old `DispatchOwner` FIFO needed is a cheap I3 check the driver runs at
+//! This is the ONE consumers-and-drivers surface: the shared engine behind
+//! the `Arc<Mutex<ArbitrageEngine>>` the Python wrapper co-owns, driven by the
+//! machine driver (the block pump) through the stage hooks. Solve/finalize/
+//! publish work runs INLINE in the pump task at the machine's decision points
+//! (single-writer by construction), and the driver's stale-epoch check runs at
 //! each work site (see `block_pump::run_with_stream`).
 //!
 //! Channels survive ONLY at genuine asynchrony boundaries:
 //! - the **block clock** (delivery-to-Python header ticks) — an unbounded
 //!   mpsc send per accepted header, never queued behind solver work;
 //! - the **result batch** channel — the Published edge `on_publish` writes
-//!   the debounced batch into; Python's consumer subscribes there as a
-//!   sink (ADR-027 completion lineage).
+//!   the debounced batch into; Python's consumer subscribes there as a sink.
 //!
-//! The no-progress/strike obligations of the dissolved `DrainerHealth`
-//! map onto the machine's `WatchdogPhase`: header staleness =
-//! a dead `newHeads` arm, log silence = a dead logs arm. A wedge that
-//! stops the driver from executing stage work IS the pump stall the
-//! machine's watchdogs already abort on — there is no separate drainer
-//! task left to go silently dead.
+//! Header staleness = a dead `newHeads` arm, log silence = a dead logs arm.
+//! A wedge that stops the driver from executing stage work IS the pump stall
+//! the machine's watchdogs abort on.
 //!
 //! **Lock order:** engine `Mutex` alone (the driver runs between `BotState`
 //! touches; the engine takes its own core read/write internally). The
@@ -65,9 +56,9 @@ use super::hooked_leg_requote::HookedLegReQuote;
 use super::inline_sim::InlineSimulator;
 use super::lifecycle::{
     flush_event_buffer, last_processed_block, latest_results, path_count, path_dedups,
-    register_and_solve_path, register_path, reserve_pair_pool_count, set_deferred_re_record,
-    set_event_buffer_max_age, set_last_processed_block, set_path_cap, solve_all_paths,
-    v3_pool_count, v4_pool_count,
+    register_and_solve_path_record, register_path_record, reserve_pair_pool_count,
+    set_deferred_re_record, set_event_buffer_max_age, set_last_processed_block, set_path_cap,
+    solve_all_paths, v3_pool_count, v4_pool_count,
 };
 use super::path_info::SessionRelevancePaths;
 use super::path_registry::PathRegistrationError;
@@ -104,9 +95,8 @@ pub struct EngineStages {
     engine: Arc<Mutex<ArbitrageEngine>>,
     /// The epoch ledger the hooks take keys from — the ONE Bot-owned
     /// ledger (`Bot::active_delta`) injected at construction, so log
-    /// application records into the SAME ledger `on_resolve` consumes
-    /// Identity is structural: there is no
-    /// swap surface and no second handle.
+    /// application records into the SAME ledger `on_resolve` consumes.
+    /// Identity is structural: there is no swap surface and no second handle.
     delta: Arc<EpochDelta>,
     /// The session's ordered event source — the producer end the header edge
     /// writes `SessionEvent::Block` into. The delivery edge writes the SAME
@@ -139,20 +129,20 @@ impl EngineStages {
     /// ONE Bot-owned epoch ledger (the wiring layer passes
     /// `Bot::active_delta`).
     ///
-    /// construction is also the installer for the engine's
-    /// deferred-path re-record hook — the ledger carry for
-    /// `paths.deferred_future_price` deferrals. The engine's dispatch maps a
-    /// deferred path's pid to its hop-pool keys and calls the hook with the
-    /// cycle's solve block; the closure re-records them into THIS shared
-    /// ledger, so the next draw re-includes the path through the same
-    /// freshness ordering, admission budget, and retention window (one
+    /// Construction also installs the engine's deferred-path re-record hook —
+    /// the ledger carry for `paths.deferred_future_price` deferrals. The
+    /// engine's dispatch maps a deferred path's pid to its hop-pool keys and
+    /// calls the hook with the cycle's solve block; the closure re-records them
+    /// into THIS shared ledger, so the next draw re-includes the path through
+    /// the same freshness ordering, admission budget, and retention window (one
     /// deferral concept). This is the ONE engine access to the ledger
-    /// (engine-side ownership was deliberately avoided); lock order
-    /// stays engine mutex outer, ledger mutex inner, matching `on_resolve`.
-    /// THE external construction seam : builds the engine
-    /// itself from the shared core + the caller's typed config, so no consumer
-    /// outside `degenbot-bot` ever names the engine type. The deferred-path
-    /// re-record hook installs exactly as in [`Self::new`].
+    /// (engine-side ownership was deliberately avoided); lock order stays
+    /// engine mutex outer, ledger mutex inner, matching `on_resolve`.
+    ///
+    /// THE external construction seam: builds the engine itself from the shared
+    /// core + the caller's typed config, so no consumer outside
+    /// `degenbot-bot` ever names the engine type. The deferred-path re-record
+    /// hook installs exactly as in [`Self::new`].
     #[must_use]
     pub fn with_core_cfg(
         core: Arc<StateLock<BotState>>,
@@ -357,9 +347,8 @@ impl EngineStages {
     /// Propagates the typed registration refusal (invalid hop / full registry).
     pub fn register_path(&self, hops: Vec<PoolHop>) -> Result<(u64, bool), PathRegistrationError> {
         let mut engine = self.engine.lock();
-        let before = path_count(&engine);
-        let path_id = register_path(&mut engine, hops)?;
-        Ok((path_id, path_count(&engine) != before))
+        let registration = register_path_record(&mut engine, hops)?;
+        Ok((registration.path_id, registration.created))
     }
 
     /// Register a path and eagerly solve it (same `(path_id, created)` shape).
@@ -371,9 +360,8 @@ impl EngineStages {
         hops: Vec<PoolHop>,
     ) -> Result<(u64, bool), PathRegistrationError> {
         let mut engine = self.engine.lock();
-        let before = path_count(&engine);
-        let path_id = register_and_solve_path(&mut engine, hops)?;
-        Ok((path_id, path_count(&engine) != before))
+        let registration = register_and_solve_path_record(&mut engine, hops)?;
+        Ok((registration.path_id, registration.created))
     }
 
     /// De-register a path. Returns `true` if it existed.
@@ -674,10 +662,10 @@ impl EngineStages {
         crate::instruments::record(crate::instruments::CensusEvent::SolveCycleDirty);
         cycle_outcome
     }
-    /// if the empty-affected solve path took the parked
-    /// Receiver tradeoff, the sidecar spawn happens here instead.
-    /// THE ONE spawn — the machine owns it (the take-once rides the
-    /// machine; the census/thread/abort body is `spawn_merge_sidecar`).
+    /// Spawn the detached merge sidecar when the empty-affected solve path
+    /// took the parked Receiver tradeoff. THE ONE spawn — the machine owns it
+    /// (the take-once rides the machine; the census/thread/abort body is
+    /// `spawn_merge_sidecar`).
     fn spawn_detached_sidecar_if_pending(&self) {
         let Some(merge_rx) = self.engine.lock().cycle.detached_cycle.take_merge_rx() else {
             return;
@@ -685,25 +673,20 @@ impl EngineStages {
         super::detached_cycle::spawn_merge_sidecar(&self.engine, merge_rx);
     }
 }
-/// One solve cycle under the caller's held engine lock: the pre-cycle
-/// buffered-event expiry (relocated from the deleted
-/// `event_routing.rs::solve_dirty` prologue), the machine's `run_epoch`, and the
-/// processed-cursor stamp.
+/// Run one solve cycle under the caller's held engine lock: expire stale
+/// buffered events first, run the machine's `run_epoch`, and stamp the
+/// processed cursor.
 ///
-/// The expiry core write runs FIRST, ahead of `run_epoch`,
-/// under the SAME engine lock — the engine-then-core nesting is
-/// byte-identical to the retired engine method (never takes the engine lock
-/// while holding the core lock).
+/// The expiry core write runs FIRST, ahead of `run_epoch`, under the SAME
+/// engine lock — the engine-then-core nesting never takes the engine lock
+/// while holding the core lock.
 ///
-/// the cycle ticket arrives from the block's `EpochDelta` (the draw the
-/// stage surface's `on_resolve` hook ran) and the epoch consumes it; no
-/// engine-local dirty-set intake remains.
-///
-/// Carry (the doc that lived on the deleted
-/// `rebuild_and_solve_affected`): re-resolve and re-solve only paths that
-/// contain updated pools, using the `pool_to_paths` reverse index to
-/// identify `affected_path_ids`; unaffected paths carry their previous
-/// results forward.
+/// The cycle ticket arrives from the block's `EpochDelta` (the draw the stage
+/// surface's `on_resolve` hook ran) and the epoch consumes it; no engine-local
+/// dirty-set intake remains. The epoch re-resolves and re-solves only paths
+/// that contain updated pools, using the `pool_to_paths` reverse index to
+/// identify `affected_path_ids`; unaffected paths carry their previous results
+/// forward.
 ///
 /// # Panics
 /// When the merged drain's outcome accounting undercounts (exactness fuse): the cycle thread fails loudly, never silently mis-sizes.
@@ -725,21 +708,13 @@ fn run_engine_cycle(
     engine.cycle.cursor.advance_processed(block_number);
     outcome
 }
-/// Expire stale buffered events in the V3/V4 buffers (ADR-003: both now live
-/// on `BotState`) — the relocation of the retired
-/// `event_routing.rs::solve_dirty` prologue.
+/// Expire stale buffered events in the V3/V4 buffers (ADR-003: both live on
+/// `BotState`).
 ///
-/// these `core.write()` calls ran uninstrumented and own a
-/// ~2.8-3.1s window of every engine mutex hold (`solve_duration` p95
-/// 4.85s vs the rebuild-cycle internal p95 of 0.46s; Jaeger children
-/// sum to <0.5s of a 3.1-3.3s solve span).
-///
-/// With the cockpit default (`max_age=None`) the expiry is a
-/// provable no-op (`expire()` early-returns: "If `max_age` is `None`",
-/// `liquidity_event_buffer.rs`) - and each write still bought a ~2.9s
-/// writer-queue slot under the block-apply stream (lock WAIT p90
-/// 2.76-3.03s, work 0us in 4,298/4,298 samples). Skip lock-free when
-/// expiry is not configured (read from the retune value).
+/// With the cockpit default (`max_age=None`) the expiry is a provable no-op
+/// (`expire()` early-returns: "If `max_age` is `None`",
+/// `liquidity_event_buffer.rs`). Skip the core write lock-free when expiry is
+/// not configured (read from the retune value).
 fn expire_buffered_events(engine: &ArbitrageEngine, block_number: u64) {
     if engine.event_buffer_expiry_enabled {
         let (v3_lock_wait_us, v3_work_us) = expire_buffered_telemetry(engine, "v3", |core| {
@@ -890,8 +865,6 @@ impl StageHandlers for EngineStages {
     /// result batch (delivery/submission/Python are sinks at THIS edge,
     /// not seams in front of the engine).
     fn on_publish(&self, work: &Publish) -> Result<PublishOutcome, StageError> {
-        // The debounced batch flush (the former send_result_batch one-line
-        // delegation, inlined at its ONE stage caller).
         compute_diff_and_send(&mut self.engine.lock(), work.ctx.metadata());
         Ok(PublishOutcome::default())
     }
@@ -1205,10 +1178,6 @@ mod candidate2_seam_pins {
         );
     }
 }
-// ======================================================================
-// Pin for the construction-injected epoch ledger.
-// Written against the TARGET contract; production code is NOT changed.
-// ======================================================================
 #[cfg(test)]
 mod construction_ledger_pins {
     use std::sync::Arc;
@@ -1364,9 +1333,9 @@ mod dissolution_complete {
                 "the solve_cycle module must own {marker:?}"
             );
         }
-        // The detached-merge chain `self.cycle.merge_detached_item(` moved
-        // to its sidecar caller, and the pre-cycle expiry was relocated onto
-        // the stage surface — event_routing.rs is GONE .
+        // The detached-merge chain runs in its sidecar caller, and the
+        // pre-cycle expiry lives on the stage surface: `engine_stages.rs` owns
+        // `run_engine_cycle` and `expire_buffered_events`.
         for marker in ["fn run_engine_cycle(", "fn expire_buffered_events("] {
             assert!(
                 ENGINE_STAGES.contains(marker),

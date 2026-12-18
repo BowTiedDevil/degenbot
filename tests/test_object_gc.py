@@ -94,6 +94,7 @@ def _run_script(
     repo: Path,
     *,
     use_defaults: bool = True,
+    extra_env: dict[str, str] | None = None,
     **overrides: str,
 ) -> subprocess.CompletedProcess[str]:
     env = {
@@ -102,6 +103,8 @@ def _run_script(
     if use_defaults:
         env.update(DEFAULTS)
     env.update(overrides)
+    if extra_env is not None:
+        env.update(extra_env)
     return subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
         [str(SCRIPT)],
         cwd=repo,
@@ -157,6 +160,37 @@ def test_reachable_objects_survive_a_forced_prune(tmp_path: Path) -> None:
     _git(repo, "cat-file", "-e", f"{head}^{{tree}}")
     assert not _git(repo, "status", "--porcelain")
     assert tracked.read_text() == "updated\n"
+
+
+def test_a_missing_count_objects_field_fails_with_a_named_diagnostic(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_git = bin_dir / "git"
+    real_git = _git_executable()
+    fake_git.write_text(
+        "#!/usr/bin/env sh\n"
+        'if [ "$1" = "count-objects" ]; then\n'
+        '  printf "count: not-a-number\\nsize: 12\\ngarbage: 0\\n"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'exec "{real_git}" "$@"\n',
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+
+    result = _run_script(
+        repo,
+        extra_env={"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"},
+    )
+
+    assert result.returncode != 0
+    assert "object-gc" in result.stderr, result.stderr
+    assert "count-objects" in result.stderr, result.stderr
+    assert "not-a-number" in result.stderr, result.stderr
+    assert "integer expression expected" not in result.stderr, result.stderr
 
 
 def test_the_hard_ceiling_names_the_repack_a_human_must_run(tmp_path: Path) -> None:

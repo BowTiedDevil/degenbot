@@ -171,7 +171,12 @@ class CurveStableswapPool(
     StableswapPoolState,
     AbstractLiquidityPool,
 ):
-    """CurveStableswapPool class."""
+    """Curve StableSwap pool handle over the Rust core.
+
+    Pairs the mutable pool state mixin with the abstract pool interface; the
+    state rolls up from the Rust ``Pool`` handle, and the read and swap-math
+    verbs delegate to it.
+    """
 
     type PoolState = CurveStableswapPoolState
 
@@ -392,9 +397,10 @@ class CurveStableswapPool(
     def state(self) -> CurveStableswapPoolState:
         """State.
 
-        Built from one atomic Rust snapshot (``snapshot_curve()`` —
-        ``(balances, block)``) so callers see a coherent tuple (no torn read
-        mid-``external_update``). Mirrors V3/V4's ``snapshot_v3()`` contract.
+        Built from one atomic Rust snapshot (``balance_vector()`` —
+        ``(balances, update_block)``) so callers see a coherent tuple (no torn
+        read mid-``external_update``). Mirrors V3/V4's
+        ``concentrated_liquidity()`` contract.
 
         Raises:
             DegenbotValueError: If the Rust snapshot is absent (the pool is
@@ -515,11 +521,10 @@ class CurveStableswapPool(
         deposit: bool,
         block_identifier: BlockIdentifier | None = None,
     ) -> int:
-        """Simplified method to calculate addition or reduction in token supply at.
+        """Calculate the token-supply change for a deposit or withdrawal.
 
-        deposit or withdrawal without taking fees into account (but looking at
-        slippage).
-        Needed to prevent front-running, not for precise calculations!
+        Ignores fees (but accounts for slippage) and returns the computed
+        integer value.
 
         Returns:
             The computed integer value.
@@ -579,20 +584,12 @@ class CurveStableswapPool(
         block_identifier: BlockIdentifier | None = None,
         override_state: CurveStableswapPoolState | None = None,
     ) -> int:
-        """@notice Calculate the current output dy given input dx.
-
-        @dev Index values can be found via the `coins` public getter method
-        @param i Index value for the coin to send
-        @param j Index value of the coin to recieve
-        @param dx Amount of `i` being exchanged
-        @return Amount of `j` predicted.
-
-        Reference: https://github.com/curveresearch/notes/blob/main/stableswap.pdf
+        """Calculate the current output dy given input dx.
 
         Delegates to the Rust-owned `Pool.curve().get_dy`: the I/O orchestration
         (amp/rates/xp + provider fetches) and the pure dy math both run in the
-        Rust core, so this is a single handle
-        call with no Python provider / cache / calculator on the swap path.
+        Rust core, so this is a single handle call with no Python provider /
+        cache / calculator on the swap path.
 
         Returns:
             The computed integer value.
@@ -641,8 +638,8 @@ class _LazyBasePool:
     Python registry lookup) and memoises the base companion on first use.
     Defers construction so a metapool that never takes the base swap path
     pays zero base-pool cost, and at most one companion across a full calc
-    (ADR-005). Satisfies the ``BasePoolPort`` surface — the six
-    members the ``DyCalculator`` actually calls.
+    (ADR-005). Satisfies the ``BasePoolPort`` surface the Rust base-pool trait
+    object requires.
 
     Defined after ``CurveStableswapPool`` (forward reference); resolved as a
     module global at call time from within ``CurveStableswapPool.from_handle``.

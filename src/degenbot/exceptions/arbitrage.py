@@ -131,6 +131,21 @@ class InsufficientLiquidityError(PathRejectedError):
         super().__init__(message=msg)
 
 
+class LiquidityUnmeasuredError(PathRejectedError):
+    """The configured liquidity floor required a reading the hop did not carry.
+
+    ``pool_id`` names the hop whose liquidity proxy/extractor answered
+    nothing. A configured gate is never silently disabled by a missing
+    measurement.
+    """
+
+    def __init__(self, *, pool_id: int) -> None:
+        """Initialize the instance."""
+        self.pool_id = pool_id
+        msg = f"Pool {pool_id} has no liquidity reading for the configured floor."
+        super().__init__(message=msg)
+
+
 class DuplicatePoolError(PathRejectedError):
     """The same pool appears more than once in the path.
 
@@ -150,28 +165,22 @@ class NoLiquidity(ArbitrageError):
 
 
 class InvalidForwardAmount(ArbitrageError):
-    """InvalidForwardAmount class."""
-
-
-"""InvalidForwardAmount class."""
+    """Raised when a forward amount is invalid for the requested path."""
 
 
 class IncompatiblePoolInvariant(ArbitrageError):
-    """Raised when a pool's invariant type is not supported for.
+    """Raised when a pool's invariant type is not supported for arbitrage path construction.
 
-    arbitrage path construction (e.g. Aerodrome stable pools).
+    For example, Aerodrome stable pools.
     """
 
 
 class Unprofitable(ArbitrageError):
-    """Unprofitable class."""
-
-
-"""Unprofitable class."""
+    """Raised when no profitable arbitrage opportunity is found."""
 
 
 class NoSolverSolution(ArbitrageError):
-    """NoSolverSolution class."""
+    """Raised when the solver cannot converge on a solution."""
 
     def __init__(self, message: str = "Solver failed to converge on a solution.") -> None:
         """Initialize the instance."""
@@ -190,9 +199,9 @@ class NoSolverSolution(ArbitrageError):
 
 
 class OptimizationError(ArbitrageError):
-    """Raised when a solver fails to find a profitable solution,.
+    """Raised when a solver fails to find a profitable solution.
 
-    fails to converge, or receives invalid inputs.
+    The solver either fails to converge or receives invalid inputs.
 
     Attributes
     ----------
@@ -225,7 +234,6 @@ class OptimizationError(ArbitrageError):
             The computed value.
 
         """
-        # Pickling support for multiprocessing
         return (
             self.__class__,
             (self.message,),

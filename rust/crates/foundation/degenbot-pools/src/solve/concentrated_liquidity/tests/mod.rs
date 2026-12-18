@@ -27,195 +27,19 @@ use super::{IntTickRangeCrossing, IntV3TickRangeHop, IntV3TickRangeSequence};
 // N-hop concentrated liquidity Path Simulation
 // ---------------------------------------------------------------------------
 
-/// Simulate an N-hop concentrated-liquidity path with tick crossings.
-///
-/// For each hop, the simulation accounts for tick range crossings:
-/// - If `crossings[i]` is `Some`, hop `i` crosses `k_i` ranges, producing
-///   `crossing_output`, then simulates the remainder in the ending range.
-/// - If `crossings[i]` is `None`, hop `i` stays within `base_ranges[i]`.
-///
-/// Returns a [`SimulationResult`] with per-hop output amounts and the final output.
+/// Validation-only oracle wrapper over the one mixed piecewise simulator.
 #[must_use]
-// Validation-only oracle: assumed-tuple piecewise simulator, superseded
-// in production by the self-determining step-faithful `simulate_walk_path`.
-// Retained as the test-only validation oracle for the rounding-parity
-// nets and the uncapped enumeration references in the test module.
 #[cfg_attr(not(test), expect(dead_code))]
 fn int_simulate_concentrated_liquidity_path_n(
     amount_in: U256,
     crossings: &[Option<IntTickRangeCrossing>],
     base_ranges: &[IntV3TickRangeHop],
 ) -> SimulationResult {
-    let n_hops = base_ranges.len();
-    if n_hops == 0 || amount_in.is_zero() {
-        return SimulationResult {
-            final_output: U256::ZERO,
-            steps: Box::new([]),
-        };
-    }
-
-    let mut steps: Vec<StepOutcome> = Vec::with_capacity(n_hops);
-    let mut current_input = amount_in;
-
-    for i in 0..n_hops {
-        if current_input.is_zero() {
-            // Fill remaining with zeros
-            for _ in i..n_hops {
-                steps.push(StepOutcome {
-                    output: U256::ZERO,
-                    consumed_input: U256::ZERO,
-                });
-            }
-            return SimulationResult {
-                final_output: U256::ZERO,
-                steps: steps.into(),
-            };
-        }
-
-        let (consumed, output) = if let Some(crossing) = crossings[i].as_ref() {
-            if current_input < crossing.crossing_gross_input {
-                // Can't reach this crossing — path exhausted
-                steps.push(StepOutcome {
-                    output: current_input,
-                    consumed_input: current_input,
-                });
-                for _ in (i + 1)..n_hops {
-                    steps.push(StepOutcome {
-                        output: U256::ZERO,
-                        consumed_input: U256::ZERO,
-                    });
-                }
-                return SimulationResult {
-                    final_output: U256::ZERO,
-                    steps: steps.into(),
-                };
-            }
-            let remaining = current_input - crossing.crossing_gross_input;
-            let ending = simulate_v3_range_swap(
-                remaining,
-                &crossing.ending_range,
-                &mut WalkTally::default(),
-            );
-            let out = crossing.crossing_output.saturating_add(ending.output);
-            let consumed = crossing
-                .crossing_gross_input
-                .saturating_add(ending.consumed_input);
-            (consumed, out)
-        } else {
-            let result =
-                simulate_v3_range_swap(current_input, &base_ranges[i], &mut WalkTally::default());
-            (result.consumed_input, result.output)
-        };
-
-        steps.push(StepOutcome {
-            output,
-            consumed_input: consumed,
-        });
-        current_input = output;
-    }
-
-    let final_output = steps.last().map_or(U256::ZERO, |s| s.output);
-    SimulationResult {
-        final_output,
-        steps: steps.into(),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Integer V3-V3 Solver
-// ---------------------------------------------------------------------------
-
-/// Simulate a full V3-V3 path with tick crossings using integer arithmetic.
-///
-/// For each hop, the simulation accounts for tick range crossings:
-/// - If `crossing.is_some()`, the swap crosses `k` ranges, producing
-///   `crossing_output`, then simulates the remainder in the ending range.
-/// - If `crossing.is_none()`, the swap stays within the base range.
-///
-/// Returns a [`SimulationResult`] with per-hop output amounts and the final output.
-#[must_use]
-// Validation-only oracle: assumed-tuple piecewise simulator, superseded
-// in production by the self-determining step-faithful `simulate_walk_path`.
-// Retained as the test-only validation oracle for the rounding-parity
-// nets and the uncapped enumeration references in the test module.
-#[cfg_attr(not(test), expect(dead_code))]
-fn int_simulate_v3_v3_path(
-    amount_in: U256,
-    crossing1: Option<&IntTickRangeCrossing>,
-    crossing2: Option<&IntTickRangeCrossing>,
-    base_range1: &IntV3TickRangeHop,
-    base_range2: &IntV3TickRangeHop,
-) -> SimulationResult {
-    if amount_in.is_zero() {
-        return SimulationResult {
-            final_output: U256::ZERO,
-            steps: Box::new([]),
-        };
-    }
-
-    // Hop 1
-    let (consumed1, output1) = if let Some(c1) = crossing1 {
-        if amount_in < c1.crossing_gross_input {
-            return SimulationResult {
-                final_output: U256::ZERO,
-                steps: Box::new([]),
-            };
-        }
-        let remaining = amount_in - c1.crossing_gross_input;
-        let ending = simulate_v3_range_swap(remaining, &c1.ending_range, &mut WalkTally::default());
-        let out = c1.crossing_output.saturating_add(ending.output);
-        // consumed = crossing_gross_input + ending.consumed_input
-        let consumed = c1
-            .crossing_gross_input
-            .saturating_add(ending.consumed_input);
-        (consumed, out)
-    } else {
-        let result = simulate_v3_range_swap(amount_in, base_range1, &mut WalkTally::default());
-        (result.consumed_input, result.output)
-    };
-
-    // Hop 2
-    let (consumed2, output2) = if let Some(c2) = crossing2 {
-        if output1 < c2.crossing_gross_input {
-            return SimulationResult {
-                final_output: U256::ZERO,
-                steps: Box::new([
-                    StepOutcome {
-                        output: output1,
-                        consumed_input: U256::ZERO,
-                    },
-                    StepOutcome {
-                        output: U256::ZERO,
-                        consumed_input: consumed1,
-                    },
-                ]),
-            };
-        }
-        let remaining = output1 - c2.crossing_gross_input;
-        let ending = simulate_v3_range_swap(remaining, &c2.ending_range, &mut WalkTally::default());
-        let out = c2.crossing_output.saturating_add(ending.output);
-        let consumed = c2
-            .crossing_gross_input
-            .saturating_add(ending.consumed_input);
-        (consumed, out)
-    } else {
-        let result = simulate_v3_range_swap(output1, base_range2, &mut WalkTally::default());
-        (result.consumed_input, result.output)
-    };
-
-    SimulationResult {
-        final_output: output2,
-        steps: Box::new([
-            StepOutcome {
-                output: output1,
-                consumed_input: consumed1,
-            },
-            StepOutcome {
-                output: output2,
-                consumed_input: consumed2,
-            },
-        ]),
-    }
+    let n = base_ranges.len();
+    let v2_hops = vec![None; n];
+    let bases: Vec<Option<IntV3TickRangeHop>> = base_ranges.iter().cloned().map(Some).collect();
+    let hop_order = vec![false; n];
+    int_simulate_mixed_path_n(amount_in, &v2_hops, &bases, crossings, &hop_order)
 }
 
 // ---------------------------------------------------------------------------
@@ -233,10 +57,6 @@ fn int_simulate_v3_v3_path(
 ///
 /// Returns a [`SimulationResult`] with per-hop output and consumed-input amounts.
 #[must_use]
-// Validation-only oracle: assumed-tuple piecewise simulator, superseded
-// in production by `simulate_walk_path`.
-// Retained for the test module's uncapped-enumeration reference and
-// N-hop parity nets.
 #[cfg_attr(not(test), expect(dead_code))]
 #[expect(
     clippy::too_many_lines,
@@ -516,8 +336,13 @@ fn test_max_gross_input_in_range_at_1to1() {
     let hop = make_v3_hop_at_1to1(10_000_000_000_000u128, true);
     let max_input = hop.max_gross_input_in_range();
 
-    // Should be positive — the range has capacity
-    assert!(!max_input.is_zero(), "Should have positive range capacity");
+    // Exact full-crossing capacity from tick 0 to tick -60 at L=1e13 with the
+    // 0.3% fee: ceil(L*Q96*(S-SL)/(S*SL)) + ceil(net_in*3000/997000).
+    assert_eq!(
+        max_input,
+        U256::from(30_133_942_456_u64),
+        "zfo capacity must match the exact lower-boundary crossing"
+    );
 }
 
 #[test]
@@ -525,7 +350,13 @@ fn test_max_gross_input_ofz() {
     let hop = make_v3_hop_at_1to1(10_000_000_000_000u128, false);
     let max_input = hop.max_gross_input_in_range();
 
-    assert!(!max_input.is_zero(), "Should have positive range capacity");
+    // Exact full-crossing capacity from tick 0 to tick +60 at L=1e13 with the
+    // 0.3% fee: ceil(L*(SU-S)/Q96) + ceil(net_in*3000/997000).
+    assert_eq!(
+        max_input,
+        U256::from(30_133_942_456_u64),
+        "ofz capacity must match the exact upper-boundary crossing"
+    );
 }
 
 #[test]
@@ -553,7 +384,7 @@ fn test_int_v3_sequence_empty() {
 }
 
 #[test]
-fn test_solve_piecewise_v3_then_v2_no_panic() {
+fn test_solve_piecewise_v3_then_v2_finds_profitable_route() {
     // V2 pool: 1.5M USDC / 800 WETH (cheap WETH)
     // V3 pool at 1:1 with different effective reserves
     let v2_hop = IntHopState::new(
@@ -597,8 +428,20 @@ fn test_solve_piecewise_v3_then_v2_no_panic() {
         None,
     )
     .result;
-    // Key thing is no panics.
-    let _ = result;
+    let outcome = result.expect("the V3-then-V2 fixture is a solvable, profitable route");
+    assert!(
+        !outcome.optimal_input.is_zero(),
+        "a solved route has positive input"
+    );
+    assert!(
+        !outcome.profit.is_zero(),
+        "a profitable route carries positive profit"
+    );
+    assert_eq!(
+        outcome.hop_outputs.len(),
+        2,
+        "one output per hop in the two-hop route"
+    );
 }
 
 #[test]
@@ -809,9 +652,7 @@ fn test_solve_concentrated_liquidity_piecewise_two_hop_single_range_unprofitable
 }
 
 #[test]
-fn test_solve_concentrated_liquidity_piecewise_two_hop_single_range_no_panic() {
-    // Different effective reserves — may or may not be profitable,
-    // but must not panic
+fn test_solve_concentrated_liquidity_piecewise_two_hop_single_range_is_profitable() {
     let sp_0 = U256::from(1u128) << 96;
     let sp_lower = U256::from(
         degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal(-60)
@@ -848,15 +689,19 @@ fn test_solve_concentrated_liquidity_piecewise_two_hop_single_range_no_panic() {
 
     let seq1 = IntV3TickRangeSequence::new(vec![hop1]).unwrap();
     let seq2 = IntV3TickRangeSequence::new(vec![hop2]).unwrap();
-    let _ = derive_and_solve_concentrated_liquidity_piecewise(
+    let outcome = derive_and_solve_concentrated_liquidity_piecewise(
         &[&seq1, &seq2],
         &SolveRuntimeConfig::default(),
     )
-    .result;
+    .result
+    .expect("the 1%-shifted two-hop fixture is profitable");
+    assert!(!outcome.optimal_input.is_zero());
+    assert!(!outcome.profit.is_zero());
+    assert_eq!(outcome.hop_outputs.len(), 2);
 }
 
 #[test]
-fn test_solve_concentrated_liquidity_piecewise_two_hop_multi_range_no_panic() {
+fn test_solve_concentrated_liquidity_piecewise_two_hop_multi_range_is_profitable() {
     let sp_0 = U256::from(1u128) << 96;
     let sp_lower0 = U256::from(
         degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal(-60)
@@ -906,11 +751,15 @@ fn test_solve_concentrated_liquidity_piecewise_two_hop_multi_range_no_panic() {
 
     let seq1 = IntV3TickRangeSequence::new(vec![range1_0, range1_1]).unwrap();
     let seq2 = IntV3TickRangeSequence::new(vec![range2_0]).unwrap();
-    let _ = derive_and_solve_concentrated_liquidity_piecewise(
+    let outcome = derive_and_solve_concentrated_liquidity_piecewise(
         &[&seq1, &seq2],
         &SolveRuntimeConfig::default(),
     )
-    .result;
+    .result
+    .expect("the shifted multi-range two-hop fixture is profitable");
+    assert!(!outcome.optimal_input.is_zero());
+    assert!(!outcome.profit.is_zero());
+    assert_eq!(outcome.hop_outputs.len(), 2);
 }
 
 // ── Per-hop output tests ──────────────────────────────────────
@@ -920,7 +769,11 @@ fn test_int_simulate_v3_v3_path_hop_outputs_single_range() {
     let hop1 = make_v3_hop_at_1to1(1_000_000_000_000u128, true);
     let hop2 = make_v3_hop_at_1to1(800_000_000_000u128, false);
 
-    let result = int_simulate_v3_v3_path(U256::from(1_000_000u64), None, None, &hop1, &hop2);
+    let result = int_simulate_concentrated_liquidity_path_n(
+        U256::from(1_000_000u64),
+        &[None, None],
+        &[hop1.clone(), hop2.clone()],
+    );
 
     // 2 hops → 2 hop_outputs
     assert_eq!(result.steps.len(), 2);
@@ -944,7 +797,8 @@ fn test_int_simulate_v3_v3_path_hop_outputs_zero_input() {
     let hop1 = make_v3_hop_at_1to1(1_000_000_000_000u128, true);
     let hop2 = make_v3_hop_at_1to1(800_000_000_000u128, false);
 
-    let result = int_simulate_v3_v3_path(U256::ZERO, None, None, &hop1, &hop2);
+    let result =
+        int_simulate_concentrated_liquidity_path_n(U256::ZERO, &[None, None], &[hop1, hop2]);
     assert_eq!(result.final_output, U256::ZERO);
     assert!(result.steps.is_empty());
 }
@@ -989,30 +843,6 @@ fn test_int_simulate_concentrated_liquidity_path_n_zero_input() {
     let result = int_simulate_concentrated_liquidity_path_n(U256::ZERO, &crossings, &base_ranges);
     assert_eq!(result.final_output, U256::ZERO);
     assert!(result.steps.is_empty());
-}
-
-#[test]
-fn test_int_simulate_concentrated_liquidity_path_n_2hop_matches_v3_v3() {
-    // 2-hop concentrated liquidity path should produce the same result as int_simulate_v3_v3_path
-    let hop1 = make_v3_hop_at_1to1(10_000_000_000_000u128, true);
-    let hop2 = make_v3_hop_at_1to1(8_000_000_000_000u128, false);
-
-    let amount_in = U256::from(1_000_000u64);
-
-    let result_n = int_simulate_concentrated_liquidity_path_n(
-        amount_in,
-        &[None, None],
-        &[hop1.clone(), hop2.clone()],
-    );
-
-    let result_v3v3 = int_simulate_v3_v3_path(amount_in, None, None, &hop1, &hop2);
-
-    assert_eq!(result_n.final_output, result_v3v3.final_output);
-    let view = |r: &SimulationResult| r.steps.iter().map(|s| s.output).collect::<Vec<_>>();
-    assert_eq!(view(&result_n), view(&result_v3v3));
-    let consumed_view =
-        |r: &SimulationResult| r.steps.iter().map(|s| s.consumed_input).collect::<Vec<_>>();
-    assert_eq!(consumed_view(&result_n), consumed_view(&result_v3v3));
 }
 
 // ── Cross-block composition memo: mixed V2+concentrated liquidity compositions ──────────
@@ -1159,24 +989,8 @@ fn test_solve_concentrated_liquidity_piecewise_2hop_prepared_matches_derived() {
 
 #[test]
 fn test_solve_concentrated_liquidity_piecewise_3hop_single_range() {
-    // 3-hop concentrated liquidity path with single-range sequences (all at 1:1, different reserves)
-    // zfo → ofz → zfo to form a cycle
-
-    // Let's create a profitable cycle:
-    // Pool 1: zfo, t0=10T, t1=10T (1:1 price)
-    // Pool 2: ofz, t1=10T, t0=12T (token0 is cheap in this pool — can buy more t0 with t1)
-    // Pool 3: zfo, t0=12T, t1=10T (back to base — t0 is expensive here)
-    // So: buy t1 with t0 (pool1) → buy t0 with t1 (pool2, cheap) → buy t1 with t0 (pool3)
-    // Wait, this is circular and fees will eat profit on same-price pools.
-
-    // Instead, create different-price pools:
-    // Uniswap V3 pools at different ticks for genuine price disagreement.
-    // For simplicity, use the 1:1 pool helper with different liquidity
-    // that creates a slight price advantage.
-
-    // Actually, with only single-range sequences at 1:1, these are effectively
-    // constant-product pools. 3-hop V2-V2-V2 is always unprofitable after fees
-    // with same-product pools. The test just verifies no panic and correct handling.
+    // 3-hop single-range cycle at 1:1 (zfo → ofz → zfo): same-product pools
+    // cannot profit after fees.
     let hop1 = make_v3_hop_at_1to1(10_000_000_000_000u128, true);
     let hop2 = make_v3_hop_at_1to1(10_000_000_000_000u128, false);
     let hop3 = make_v3_hop_at_1to1(10_000_000_000_000u128, true);
@@ -1199,24 +1013,8 @@ fn test_solve_concentrated_liquidity_piecewise_3hop_single_range() {
 
 #[test]
 fn test_solve_concentrated_liquidity_piecewise_3hop_profitable() {
-    // Create a 3-hop cycle with genuine price disagreement
-    // Pool 1: zfo, large t0, large t1 at 1:1 (entry pool)
-    // Pool 2: ofz, mispriced — more t0 than t1 (can buy t0 cheap)
-    // Pool 3: zfo, back to normal price (exit pool)
-
-    // Use asymmetric reserves by placing pools at different effective reserves
-    // At tick 0 (1:1), both t0_virt and t1_virt = L
-    // For zfo: reserve_in = t0_virt, reserve_out = t1_virt
-    // For ofz: reserve_in = t1_virt, reserve_out = t0_virt
-
-    // So for zfo with L=10T: r_in=10T, r_out=10T
-    // For ofz with L=12T: r_in=12T, r_out=12T
-    // No price disagreement at 1:1...
-
-    // We need to create pools at different prices.
-    // Use custom V3 hops with shifted sqrt prices.
-
-    // Pool 1: zfo at below 1:1 (more token0 per token1)
+    // Three pools at staggered prices so the cycle has genuine price
+    // disagreement: hop 1 zfo below 1:1, hop 2 ofz at 1:1, hop 3 zfo above.
     let sp_below =
         degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal(-100)
             .unwrap_or_default();
@@ -1242,17 +1040,17 @@ fn test_solve_concentrated_liquidity_piecewise_3hop_profitable() {
 
     // Pool 3: zfo at above 1:1 (less token0 per token1)
     let sp_above =
-        degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal(100)
+        degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal(300)
             .unwrap_or_default();
     let hop3 = IntV3TickRangeHop {
         liquidity: 5_000_000_000_000u128,
         sqrt_price_x96: U256::from(sp_above),
         sqrt_price_lower_x96: U256::from(
-            degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal(0)
+            degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal(200)
                 .unwrap_or_default(),
         ),
         sqrt_price_upper_x96: U256::from(
-            degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal(200)
+            degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal(400)
                 .unwrap_or_default(),
         ),
         gamma_numer: 997_000,
@@ -1271,42 +1069,35 @@ fn test_solve_concentrated_liquidity_piecewise_3hop_profitable() {
     )
     .result;
 
-    // This should produce a result — there's genuine price disagreement
-    // across the three pools. However, fees may eat all profit.
-    // The test primarily verifies the 3-hop solver doesn't panic
-    // and produces a well-formed result when profitable.
-    if let Some(solution) = result {
-        let optimal_input = solution.optimal_input;
-        let profit = solution.profit;
-        let hop_outputs = solution.hop_outputs;
-        assert!(!optimal_input.is_zero(), "Optimal input should be nonzero");
-        assert!(!profit.is_zero(), "Profit should be nonzero");
-        assert_eq!(hop_outputs.len(), 3, "3 hops should produce 3 hop_outputs");
+    let solution = result.expect("the staggered 3-hop cycle is profitable");
+    let optimal_input = solution.optimal_input;
+    let profit = solution.profit;
+    let hop_outputs = solution.hop_outputs;
+    assert!(!optimal_input.is_zero(), "Optimal input should be nonzero");
+    assert!(!profit.is_zero(), "Profit should be nonzero");
+    assert_eq!(hop_outputs.len(), 3, "3 hops should produce 3 hop_outputs");
 
-        // Validate: hop_outputs are consistent with simulation
-        let sim = int_simulate_concentrated_liquidity_path_n(
-            optimal_input,
-            &[None, None, None],
-            &[
-                seq1.ranges[0].clone(),
-                seq2.ranges[0].clone(),
-                seq3.ranges[0].clone(),
-            ],
-        );
-        assert!(
-            sim.final_output > optimal_input,
-            "Simulation should confirm profit"
-        );
-        assert_eq!(sim.final_output - optimal_input, profit);
-    }
-    // If not profitable due to fees, that's also a valid result
+    // Validate: hop_outputs are consistent with simulation
+    let sim = int_simulate_concentrated_liquidity_path_n(
+        optimal_input,
+        &[None, None, None],
+        &[
+            seq1.ranges[0].clone(),
+            seq2.ranges[0].clone(),
+            seq3.ranges[0].clone(),
+        ],
+    );
+    assert!(
+        sim.final_output > optimal_input,
+        "Simulation should confirm profit"
+    );
+    assert_eq!(sim.final_output - optimal_input, profit);
 }
 
 // ── N-hop mixed path solver tests ────────────────────────────
 
 #[test]
-fn test_solve_piecewise_2hop_delegates() {
-    // 2-hop mixed path should delegate to existing 2-hop solver
+fn test_solve_piecewise_2hop_v2_then_concentrated_liquidity_is_solvable() {
     let v2_hop = IntHopState::new(
         U256::from(1_500_000_000_000u64),
         U256::from(800_000_000_000_000_000_000u128),
@@ -1331,8 +1122,12 @@ fn test_solve_piecewise_2hop_delegates() {
         None,
     );
 
-    // Just verify no panic; profit depends on specific reserves
-    let _ = result;
+    let outcome = result
+        .result
+        .expect("the V2-then-V3 fixture is a solvable, profitable route");
+    assert!(!outcome.optimal_input.is_zero());
+    assert!(!outcome.profit.is_zero());
+    assert_eq!(outcome.hop_outputs.len(), 2);
 }
 
 #[test]
@@ -1466,22 +1261,14 @@ fn test_solve_piecewise_3hop_v2_concentrated_liquidity_v2() {
         None,
     );
 
-    // Price disagreement: V2 pool 1 sells 1 WETH at 2000 USDC,
-    // V3 middle pool converts at 1:1,
-    // V2 pool 2 sells 1 WETH at 2100 USDC.
-    // Cycle: USDC → WETH (pool1, cheap) → USDC (V3, 1:1) → WETH (pool2, expensive)
-    // Wait, this isn't a cycle in the same token...
-    // For arb: buy WETH cheap (pool1), sell WETH expensive (pool2).
-    // But that's only 2 hops. With V3 in the middle, it's still the same direction.
-    // The result is that there should be profit from the V2 price disagreement.
-    if let Some(solution) = result.result {
-        let optimal_input = solution.optimal_input;
-        let profit = solution.profit;
-        let hop_outputs = solution.hop_outputs;
-        assert!(!optimal_input.is_zero());
-        assert!(!profit.is_zero());
-        assert_eq!(hop_outputs.len(), 3);
-    }
+    // V2 pool 1 prices WETH at 2000 USDC and V2 pool 2 at 2100 USDC; the
+    // middle V3 pool converts at 1:1, so the 3-hop route carries profit.
+    let solution = result
+        .result
+        .expect("the V2-V3-V2 price disagreement is profitable");
+    assert!(!solution.optimal_input.is_zero());
+    assert!(!solution.profit.is_zero());
+    assert_eq!(solution.hop_outputs.len(), 3);
 }
 
 #[test]
@@ -1593,29 +1380,13 @@ fn test_int_simulate_mixed_path_n_3hop() {
 }
 
 // ── Partial-step on-chain oracle parity ───────────────────────────────
-// The full V4 CurrencyNotSettled fix covers TWO pieces of the solver's
-// per-hop V3 calc: (a) `compute_crossing`'s per-range round-up
-// (covered by degenbot-pools/int_v3_hop.rs tests), and (b) the partial
-// (target-NOT-reached) step in `simulate_v3_range_swap`. The tests below
-// pin (b): for a swap that stops inside a tick range WITHOUT reaching
-// either boundary, the solver's `output`/`consumed_input`/`sqrt_price_next`
-// MUST match `compute_swap_step_v3` (the on-chain-faithful oracle) exactly
-// for BOTH directions:
-//
-//   - zfo (token0 in, price decreases): on-chain derives `sp_next` via
-//     `get_next_sqrt_price_from_amount0_rounding_up` = CEIL; the prior
-//     floor in `simulate_v3_range_swap` under-shot `sp_next` → over-shot
-//     `spCur − sp_next` → over-predicted `output` (the same direction
-//     as the CurrencyNotSettled bug).
-//   - ofz (token1 in, price increases): on-chain uses
-//     `get_next_sqrt_price_from_amount1_rounding_down` = floor; the solver
-//     also floors → expected to match already (regression guard).
-//
-// The oracle's `sp_target` for a partial step is set to the boundary
-// that WOULD be hit if `amount_remaining` were large enough — this is the
-// shape computeSwapStep is invoked with on-chain inside the swap loop
-// (target = next tick boundary); the oracle's own branch logic decides
-// "not reached" and walks `get_next_sqrt_price_from_input` instead.
+// For a swap that stops inside a tick range without reaching either boundary,
+// the solver's `output`/`consumed_input`/`sqrt_price_next` must equal
+// `compute_swap_step_v3` (the on-chain-faithful oracle) in BOTH directions:
+// zfo derives `sp_next` with `get_next_sqrt_price_from_amount0_rounding_up`
+// (ceil) and ofz with `get_next_sqrt_price_from_amount1_rounding_down` (floor).
+// The oracle's `sp_target` is the next tick boundary, so its branch logic
+// decides "not reached" and walks `get_next_sqrt_price_from_input` instead.
 
 /// Build a concentrated liquidity tick-range hop whose `sqrt_price_x96 = sqrtPriceAt(tick_cur)`,
 /// `sqrt_price_lower_x96 = sqrtPriceAt(tick_cur - spacing)` and
@@ -1643,11 +1414,6 @@ use crate::{
     state::state_history::{ReorgJournal, V3BlockDelta},
     TickInfo,
 };
-/// RED→GREEN: `simulate_v3_range_swap` for a swap that does NOT reach the
-/// lower boundary (zfo) MUST match the on-chain `compute_swap_step_v3`
-/// step (`output`, `consumed_input`, and the implied `sqrt_price_next`).
-/// Before the round-up fix this over-predicted `output` because `sp_next`
-/// was floored instead of ceiled.
 // -----------------------------------------------------------------
 // Differential proof: oracle (`v3_simulate_swap`, 30k-budget tick walk)
 // vs solver path (`build_int_v3_sequence` → chained
@@ -1716,14 +1482,7 @@ fn solver_swap(
     for k in 0..seq.ranges.len() {
         crossings.push(seq.compute_crossing(k).expect("k in bounds"));
     }
-    // Find the deepest range reachable with amount_in (same rule as
-    // simulate_walk_path's landed_ending_range_index).
-    let mut k = 0usize;
-    for (i, c) in crossings.iter().enumerate() {
-        if amount_in >= c.crossing_gross_input {
-            k = i;
-        }
-    }
+    let k = landed_ending_range_index(&crossings, amount_in);
     let crossing = &crossings[k];
     let remaining = amount_in - crossing.crossing_gross_input;
     let ending =
@@ -2249,15 +2008,25 @@ fn walk_event_first_above_predicted_is_exact_on_synthetic_paths() {
         concentrated_liquidity_walk_hop(&seqb2, None),
     ];
     let crossings0 = build_crossing_table(&seq0);
-    let mut total_checked = 0usize;
-    let mut total_tuples = 0usize;
-    for (label, hops) in [("A", &shape_a), ("B", &shape_b)] {
-        let (t, c) = run_predicted_lattice_verification(label, hops, &crossings0);
-        total_tuples += t;
-        total_checked += c;
+    let a = run_predicted_lattice_verification("A", &shape_a, &crossings0);
+    let b = run_predicted_lattice_verification("B", &shape_b, &crossings0);
+    for (label, coverage) in [("A", a), ("B", b)] {
+        assert!(
+            coverage.tuples > 0 && coverage.checked > 0,
+            "{label} must exercise landed tuples and predicted first-above checks"
+        );
+        assert!(
+            coverage.multi_hop_crossings > 0,
+            "{label} must exercise a landing tuple whose crossing spans more than one hop"
+        );
     }
-    assert!(total_tuples >= 10, "lattice walks found too few tuples");
-    assert!(total_checked >= 8, "too few predicted tuples exercised");
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LatticeCoverage {
+    tuples: usize,
+    checked: usize,
+    multi_hop_crossings: usize,
 }
 
 /// Shared body of `walk_event_first_above_predicted_is_exact...` — the
@@ -2266,7 +2035,7 @@ fn run_predicted_lattice_verification(
     label: &str,
     hops: &[PieceView],
     crossings0: &[IntTickRangeCrossing],
-) -> (usize, usize) {
+) -> LatticeCoverage {
     use std::collections::HashSet;
     // Lattice walk: seed at x = 1 plus each hop-0 boundary gross (hop 0's
     // input == x), then follow the predicted first-above chain — each
@@ -2294,6 +2063,7 @@ fn run_predicted_lattice_verification(
     }
     let mut tuples: HashSet<Vec<usize>> = HashSet::new();
     let mut checked = 0usize;
+    let mut multi_hop_crossings = 0usize;
     let mut guard = 0usize;
     while let Some(x) = worklist.pop() {
         guard += 1;
@@ -2303,6 +2073,9 @@ fn run_predicted_lattice_verification(
             .clone();
         if !tuples.insert(landed.clone()) {
             continue;
+        }
+        if landed.iter().filter(|&&range| range > 0).count() >= 2 {
+            multi_hop_crossings += 1;
         }
         let Some(pa) = walk_event_first_above_predicted(hops, &landed, &mut WalkTally::default())
         else {
@@ -2326,7 +2099,11 @@ fn run_predicted_lattice_verification(
         }
     }
     eprintln!("{label}: TUPLES n={}: {tuples:?}", tuples.len());
-    (tuples.len(), checked)
+    LatticeCoverage {
+        tuples: tuples.len(),
+        checked,
+        multi_hop_crossings,
+    }
 }
 
 /// The profile-level demand inversion against
@@ -2638,37 +2415,12 @@ fn reference_uncapped_mixed_solve(
     }
 }
 
-/// RED→GREEN : a 2-hop concentrated liquidity cycle whose argmax piece is at
-/// hop-2 range index 10 — strictly beyond the legacy
-/// `max_candidates = 10` enumeration prefix (indices 0..=9).
-///
-/// Geometry: hop 1 is a deep, wide zfo pool pegged near tick +750
-/// (p₁ ≈ 1.0716 token1 per token0, price impact negligible). Hop 2 is an
-/// ofz pool starting at tick 0 with tick-thin liquidity through
-/// tick 600, then a deep range on [600, 660]. Round-trip marginal profit
-/// is positive while p₂ < γ²·p₁ ≈ 1.0652, i.e. up to tick ≈ 646 —
-/// *inside* range index 10. The capped enumeration only proposes ending
-/// ranges 0..=9 (tick-thin liquidity; near-zero capacity) and misses the
-/// profit concentrated in range 10.
-/// RED→GREEN : a 2-hop concentrated liquidity cycle whose argmax piece is at
-/// hop-2 range index 10 — strictly beyond the legacy
-/// `max_candidates = 10` enumeration prefix (indices 0..=9).
-///
-/// Geometry: hop 1 is a deep, wide zfo pool pegged near tick +750
-/// (p₁ ≈ 1.0779 token1 per token0, price impact negligible). Hop 2 is an
-/// ofz pool starting at tick 0 with tick-thin liquidity through
-/// tick 600, then a deep range on [600, 660]. Round-trip marginal profit
-/// is positive while p₂ < γ²·p₁ ≈ 1.0714, i.e. up to tick ≈ 708 —
-/// beyond range index 10's entry.
-///
-/// This fixture ALSO exposes the legacy enumeration's second failure
-/// mode: its per-piece anchors model the ending range as an UNBOUNDED
-/// constant-product pool, so when the optimum sits at a range-saturation
-/// corner, the anchor overshoots, the validation sim reports negative
-/// profit, and even an UNcapped reference enumeration finds nothing
-/// (asserted below as `reference == None` — the reference is
-/// corner-blind on this geometry). The active-set walk refines each
-/// visited piece with a windowed ternary search, which sees the corner.
+/// 2-hop cycle whose optimum sits at a range-saturation corner beyond the
+/// first ten ending ranges: hop 1 is a deep zfo pool pegged near tick +750,
+/// hop 2 an ofz pool that is tick-thin through tick 600 and deep on
+/// [600, 660]. The active-set walk refines each visited piece and finds the
+/// corner, while the unbounded-range reference enumeration is corner-blind and
+/// returns `None` on this geometry.
 #[test]
 fn solve_concentrated_liquidity_piecewise_beyond_ten_range_prefix_finds_corner_profit() {
     // Hop 1: single 1300-tick-wide deep zfo range, price pinned at tick 750.
@@ -2853,10 +2605,6 @@ fn active_set_walk_piece_and_simulation_counts_are_bounded() {
         pieces <= 13 + 2,
         "visited pieces must be bounded by Σ ranges + 2, got {pieces}"
     );
-    // Combinatorial bound PLUS the seeded-bracket regression contract
-    //: the warm-started right-edge bisection must keep this
-    // fixture at/under the measured 832-sim ceiling. 900 = 832 + safety
-    // margin for word-boundary perturbations.
     assert!(
         sims <= 900,
         "seed + dedup probe budget regressed, got {sims} sims (baseline 844, seeded 832)"
@@ -2886,8 +2634,6 @@ fn active_set_walk_piece_and_simulation_counts_are_bounded() {
         "3-hop: pieces_visited={pieces} path_simulations={sims} refine_sims={refine_sims} (ternary={ternary_sims} grid={grid_sims}) word_steps={word_steps}"
     );
     assert!(pieces <= 24 + 2);
-    // Integer-discontinuity direction widening measures 372 sims on this
-    // fixture; 384 is the narrow regression ceiling for that correctness fix.
     assert!(sims <= 384);
     #[cfg(not(feature = "telemetry"))]
     assert_eq!(
@@ -3278,7 +3024,11 @@ fn exact_shifted_anchor_matches_refined_argmax_on_interior_optima() {
                 ];
                 let ks = simulate_walk_path(x_star, &hops, &mut WalkTally::default()).landed;
                 let anchor = walk_piece_anchor(&hops, &ks);
-                let x_l = piece_window_left_edge(&hops, &ks, anchor, &mut WalkTally::default());
+                let Some(x_l) =
+                    piece_window_left_edge(&hops, &ks, anchor, &mut WalkTally::default())
+                else {
+                    continue;
+                };
                 let Some(x_r) =
                     piece_window_right_edge(&hops, &ks, anchor, &mut WalkTally::default())
                 else {

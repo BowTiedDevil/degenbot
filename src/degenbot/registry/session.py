@@ -110,13 +110,14 @@ class SessionObjects:
     def resolve_pool_by_address(self, *, chain_id: int, address: str) -> SessionObject | None:
         """Return the session's canonical pool object at `address`, or `None`.
 
-        The family-agnostic read: it names whichever family registered that
-        address first in this session. A V4 pool is not address-keyed and is
-        never named here.
+        The family-agnostic read: it names the address-keyed identity only when
+        exactly one family claims the address; several claimants refuse and
+        answer None rather than picking by registration order. A V4 pool is
+        not address-keyed and is never named here.
 
         Returns:
-            The object, or None when the session holds no address-keyed pool
-            at that address.
+            The object, or None when the session holds no address-keyed pool at
+            that address or the address is claimed by several families.
 
         """
         return self._py_bot.resolve_session_pool_by_address(chain_id, address)

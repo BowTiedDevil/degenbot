@@ -482,41 +482,28 @@ fn door_refuses_duplicate_aerodrome_as_already_registered() {
 
 #[test]
 fn door_family_tag_covers_every_variant() {
-    let cases: [(PoolRegistration, RegisteredPoolFamily); 7] = [
-        (
-            PoolRegistration::V2(Box::new(make_params(U112::from(1), U112::from(2)))),
-            RegisteredPoolFamily::V2,
-        ),
-        (
-            PoolRegistration::V3(Box::new(v3_params())),
-            RegisteredPoolFamily::V3,
-        ),
-        (
-            PoolRegistration::V4(Box::new(v4_params())),
-            RegisteredPoolFamily::V4,
-        ),
-        (
-            PoolRegistration::Curve(Box::new(curve_params(Address::from([0xc2u8; 20])))),
-            RegisteredPoolFamily::Curve,
-        ),
-        (
-            PoolRegistration::BalancerWeighted(Box::new(balancer_weighted_params(Address::from(
-                [0xb3u8; 20],
-            )))),
-            RegisteredPoolFamily::BalancerWeighted,
-        ),
-        (
-            PoolRegistration::BalancerStable(Box::new(balancer_stable_params(Address::from(
-                [0xb4u8; 20],
-            )))),
-            RegisteredPoolFamily::BalancerStable,
-        ),
-        (
-            PoolRegistration::AerodromeV2(Box::new(aerodrome_params(Address::from([0xaeu8; 20])))),
-            RegisteredPoolFamily::AerodromeV2,
-        ),
-    ];
-    for (registration, family) in cases {
-        assert_eq!(registration.family(), family);
+    fn sample(family: RegisteredPoolFamily) -> PoolRegistration {
+        match family {
+            RegisteredPoolFamily::V2 => {
+                PoolRegistration::V2(Box::new(make_params(U112::from(1), U112::from(2))))
+            }
+            RegisteredPoolFamily::V3 => PoolRegistration::V3(Box::new(v3_params())),
+            RegisteredPoolFamily::V4 => PoolRegistration::V4(Box::new(v4_params())),
+            RegisteredPoolFamily::Curve => {
+                PoolRegistration::Curve(Box::new(curve_params(Address::from([0xc2u8; 20]))))
+            }
+            RegisteredPoolFamily::BalancerWeighted => PoolRegistration::BalancerWeighted(Box::new(
+                balancer_weighted_params(Address::from([0xb3u8; 20])),
+            )),
+            RegisteredPoolFamily::BalancerStable => PoolRegistration::BalancerStable(Box::new(
+                balancer_stable_params(Address::from([0xb4u8; 20])),
+            )),
+            RegisteredPoolFamily::AerodromeV2 => PoolRegistration::AerodromeV2(Box::new(
+                aerodrome_params(Address::from([0xaeu8; 20])),
+            )),
+        }
+    }
+    for family in RegisteredPoolFamily::ALL {
+        assert_eq!(sample(family).family(), family);
     }
 }

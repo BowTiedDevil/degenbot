@@ -39,7 +39,7 @@ use crate::sync::continuous::StopRefusal;
 use crate::sync::continuous::{
     BranchCursor, CheckpointMetadata, CheckpointRecord, ContinuousWriter, StopOutcome,
 };
-use crate::sync::error::SyncError;
+use crate::sync::error::{SyncError, SyncField};
 use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, StopReason};
 use crate::sync::registry::{ContinuousObservation, EvidenceUsage, RunRegistry, StatusUpdate};
 use crate::sync::tx;
@@ -553,7 +553,7 @@ fn commit_baseline(
         projection,
         market_id,
         &expected,
-        column("aave_v3_markets.last_update_block", target.number())?,
+        column(SyncField::AaveMarketsLastUpdateBlock, target.number())?,
         target.hash(),
         CursorOrigin::Continuous,
     )?;
@@ -563,7 +563,7 @@ fn commit_baseline(
         &holder.run,
         &StatusUpdate {
             cursor: Some(column(
-                "aave_v3_markets.last_update_block",
+                SyncField::AaveMarketsLastUpdateBlock,
                 target.number(),
             )?),
             cursor_hash: Some(alloy::hex::encode_prefixed(target.hash())),
@@ -608,7 +608,7 @@ fn eligible(startup: &StartupObservation) -> Result<ContinuousObservation, SyncE
     Ok(ContinuousObservation {
         eligibility: ContinuousEligibility::Eligible,
         observed_finalized: Some(column(
-            "continuous_observed_finalized",
+            SyncField::ContinuousObservedFinalized,
             startup.finalized().number(),
         )?),
         observed_at_ms: Some(startup.observed_at_ms()),
@@ -619,7 +619,7 @@ fn reset_required(startup: &StartupObservation) -> Result<ContinuousObservation,
     Ok(ContinuousObservation {
         eligibility: ContinuousEligibility::ContinuousResetRequired,
         observed_finalized: Some(column(
-            "continuous_observed_finalized",
+            SyncField::ContinuousObservedFinalized,
             startup.finalized().number(),
         )?),
         observed_at_ms: Some(startup.observed_at_ms()),
@@ -652,7 +652,7 @@ fn write_market_eligibility(
     Ok(())
 }
 
-fn column(field: &'static str, value: u64) -> Result<i64, SyncError> {
+fn column(field: SyncField, value: u64) -> Result<i64, SyncError> {
     crate::integer_column::integer_column(value).map_err(|_| SyncError::Unknown {
         field,
         value: value.to_string(),

@@ -709,8 +709,9 @@ impl CapitalOverridePlan {
         self.writes.as_ref().map(|writes| writes.holder)
     }
 
-    /// Every resolved override, in asset order: a `ZeroBalance` plan's clearings
-    /// or a `SelfFund` plan's installations.
+    /// Every resolved override, in first-touch order (native, then each hop's
+    /// currencies as encountered — not sorted by `CapitalAsset`'s `Ord`): a
+    /// `ZeroBalance` plan's clearings or a `SelfFund` plan's installations.
     #[must_use]
     pub fn overrides(&self) -> &[CapitalOverride] {
         self.writes

@@ -84,8 +84,8 @@ class DatabasePositionQuery:
             return None
         return {
             "user": _checksum_user(account["user"]),
-            "collateral": [_checksum_collateral(r) for r in account["collateral"]],
-            "debt": [_checksum_debt(r) for r in account["debt"]],
+            "collateral": [_checksum_underlying(r) for r in account["collateral"]],
+            "debt": [_checksum_underlying(r) for r in account["debt"]],
             "collateral_config": account["collateral_config"],
         }
 
@@ -101,7 +101,7 @@ class OraclePriceFetcher:
     """
 
     def __init__(self, provider: AlloyProvider, oracle_address: ChecksummedAddress) -> None:
-        """Initialize the instance."""
+        """Bind the provider and the market's resolved oracle address."""
         self._provider = provider
         self._oracle_address = oracle_address
 
@@ -109,7 +109,8 @@ class OraclePriceFetcher:
         """Fetch prices for all assets from the Aave oracle.
 
         Returns:
-            The computed value.
+            Mapping from each input asset address to its oracle price; an asset
+            whose read failed is omitted.
 
         """
         py_oracle = AavePriceOracle(
@@ -117,7 +118,7 @@ class OraclePriceFetcher:
             self._provider.to_alloy_provider(),
         )
         # The Rust reader returns EIP-55 checksummed string keys; preserve the
-        # input keys exactly (matching the prior Python shape).
+        # input keys exactly so holdings keep ChecksummedAddress identity.
         fetched = py_oracle.fetch(list(asset_addresses))
         return {addr: fetched[addr] for addr in asset_addresses if addr in fetched}
 
@@ -151,20 +152,16 @@ class PositionAnalysisResult:
         """Liquidatable count."""
         return len(self.liquidatable_users)
 
-    def categorize(
-        self, summary: UserPositionSummary, health_factor_threshold: float = 1.1
-    ) -> None:
-        """Categorize a user summary by health factor.
+    def categorize(self, summary: UserPositionSummary) -> None:
+        """Categorize a user summary through the summary's own risk predicates.
 
         Args:
             summary: A ``UserPositionSummary`` (Rust-built).
-            health_factor_threshold: The at-risk threshold (default 1.1).
 
         """
-        hf = summary.health_factor
-        if hf is not None and hf < 1.0:
+        if summary.is_liquidatable:
             self.liquidatable_users.append(summary)
-        elif hf is not None and hf < health_factor_threshold:
+        elif summary.is_at_risk:
             self.at_risk_users.append(summary)
         else:
             self.safe_users.append(summary)
@@ -172,18 +169,28 @@ class PositionAnalysisResult:
     def sort_by_risk(self) -> None:
         """Sort at-risk + liquidatable users by health factor (lowest first).
 
-        Mirrors the Rust ``PositionAnalysisResult::sort_by_risk`` key: a
-        ``None`` OR falsy (``0.0``) health factor sorts as ``+inf`` (the Python
-        ``or`` treats ``0.0`` as falsy).
+        Mirrors the Rust ``PositionAnalysisResult::sort_by_risk`` order: a
+        present health factor sorts ascending, so ``0.0`` ranks first, while an
+        absent (``None``) health factor ranks last.
         """
-        self.at_risk_users.sort(key=lambda x: x.health_factor or float("inf"))
-        self.liquidatable_users.sort(key=lambda x: x.health_factor or float("inf"))
+        self.at_risk_users.sort(key=_risk_rank_key)
+        self.liquidatable_users.sort(key=_risk_rank_key)
+
+
+def _risk_rank_key(summary: UserPositionSummary) -> float:
+    """Rank a summary so present health factors ascend and absent ranks last.
+
+    Returns:
+        The sort key: the health factor, or ``+inf`` when absent.
+
+    """
+    hf = summary.health_factor
+    return float("inf") if hf is None else hf
 
 
 def analyze_positions_for_market(
     database_path: pathlib.Path,
     market_id: int,
-    health_factor_threshold: float = 1.1,
     limit: int | None = None,
     provider: AlloyProvider | None = None,
 ) -> PositionAnalysisResult:
@@ -198,7 +205,6 @@ def analyze_positions_for_market(
     Args:
         database_path: File-backed SQLite database opened by the Rust reader.
         market_id: The Aave V3 market id.
-        health_factor_threshold: The at-risk threshold (default 1.1).
         limit: Optional cap on the number of users analyzed.
         provider: Optional RPC provider for price fetching. Without one — or
             when the market carries no oracle — the analysis seam refuses every
@@ -254,7 +260,7 @@ def analyze_positions_for_market(
             account["collateral_config"],
             seam_prices,
         )
-        result.categorize(summary, health_factor_threshold)
+        result.categorize(summary)
 
     result.sort_by_risk()
 
@@ -279,19 +285,7 @@ def _checksum_user(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def _checksum_collateral(row: dict[str, Any]) -> dict[str, Any]:
-    """Normalize the underlying address to a ChecksummedAddress.
-
-    Returns:
-        The row with its ``underlying_address`` field EIP-55 checksummed.
-
-    """
-    row = dict(row)
-    row["underlying_address"] = get_checksum_address(row["underlying_address"])
-    return row
-
-
-def _checksum_debt(row: dict[str, Any]) -> dict[str, Any]:
+def _checksum_underlying(row: dict[str, Any]) -> dict[str, Any]:
     """Normalize the underlying address to a ChecksummedAddress.
 
     Returns:

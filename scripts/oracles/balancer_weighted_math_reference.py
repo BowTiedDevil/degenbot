@@ -153,7 +153,10 @@ def _calc_in_given_out(
     exponent = div_up(weight_out, weight_in)
     power = pow_up(base, exponent, version=version)
     # Because the base is larger than one (and the power rounds up), the power should always be
-    # larger than one, so the following subtraction should never revert.
+    # larger than one. On-chain the subtraction reverts if that invariant is violated; refuse here
+    # instead of returning a negative amount-in.
+    if power < ONE:
+        raise EVMRevertError(error="SUB_OVERFLOW")
     ratio = power - ONE
     return mul_up(balance_in, ratio)
 

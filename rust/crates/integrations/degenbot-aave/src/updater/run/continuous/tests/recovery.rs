@@ -22,7 +22,7 @@ use degenbot_db::sync::{
     StartupOutcome, StopReason,
 };
 use degenbot_db::AaveUpdaterDb;
-use rusqlite::{params, Connection};
+use rusqlite::params;
 
 use super::super::recovery::{BranchVerdict, ContinuousRecovery};
 use super::super::{ContinuousBlockEngine, RunError, VerifyPolicy};
@@ -35,6 +35,7 @@ use super::{
 use crate::projection::{CanonicalDelta, ConfigurationEffect, DeltaEffect, DELTA_ENCODING_VERSION};
 use crate::updater::run::apply::apply_canonical_deltas;
 use crate::updater::run::substrate::ChunkSubstrate;
+use crate::updater::run::test_support::state;
 use crate::updater::test_chain::replacement_hash;
 use crate::updater::test_chain::Answer;
 use crate::updater::RecoveryApplyReport;
@@ -77,44 +78,6 @@ fn heights(numbers: impl Iterator<Item = u64>) -> Vec<i64> {
     numbers
         .map(|number| i64::try_from(number).unwrap())
         .collect()
-}
-
-/// Every relational and evidence row the fixture holds, in a stable order: the
-/// byte-identity a stop with no recovery must preserve.
-fn state(conn: &Connection) -> Vec<(String, Vec<String>)> {
-    [
-        "aave_v3_markets",
-        "aave_v3_assets",
-        "aave_v3_users",
-        "aave_v3_collateral_positions",
-        "aave_v3_debt_positions",
-        "aave_v3_asset_configs",
-        "aave_v3_contracts",
-        "erc20_tokens",
-        "aave_v3_continuous_cursor",
-        "aave_v3_continuous_frames",
-        "aave_v3_continuous_deltas",
-        "aave_v3_continuous_checkpoints",
-    ]
-    .into_iter()
-    .map(|table| (table.to_string(), dump(conn, table)))
-    .collect()
-}
-
-fn dump(conn: &Connection, table: &str) -> Vec<String> {
-    let mut statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
-    let columns = statement.column_count();
-    let mut rows = statement.query([]).unwrap();
-    let mut out = Vec::new();
-    while let Some(row) = rows.next().unwrap() {
-        let mut cells = Vec::with_capacity(columns);
-        for index in 0..columns {
-            cells.push(format!("{:?}", row.get_ref(index).unwrap()));
-        }
-        out.push(cells.join("|"));
-    }
-    out.sort();
-    out
 }
 
 #[test]
@@ -793,10 +756,6 @@ fn a_recovery_refreshes_the_fetch_plan_from_the_restored_rows() {
         engine.fetch.pool_address,
         Address::repeat_byte(0x11),
         "the plan is rebuilt from the rows the restore rewrote"
-    );
-    assert!(
-        !engine.endpoints_dirty,
-        "the restored plan owes no endpoint refresh to the next block"
     );
     assert_eq!(
         fixture

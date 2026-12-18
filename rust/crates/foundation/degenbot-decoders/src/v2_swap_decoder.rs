@@ -294,13 +294,10 @@ mod tests {
 
     #[test]
     fn v2_swap_topic_is_known_constant() {
-        // Sanity: the topic0 matches the well-known Uniswap V2 Swap signature
-        // hash (verified against `cast keccak "Swap(address,uint256,uint256,uint256,uint256,address)"`).
         assert_eq!(
             V2_SWAP_TOPIC,
-            alloy::primitives::b256!(
-                "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822"
-            )
+            alloy::primitives::keccak256("Swap(address,uint256,uint256,uint256,uint256,address)"),
+            "the topic constant must be keccak256 of the declared V2 Swap signature"
         );
     }
 

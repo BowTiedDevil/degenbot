@@ -18,7 +18,7 @@ use crate::sync::continuous::{
     terminate, CanonicalRound, ClosedOutcome, DriverError, ObservationRound, RoundOutcome,
     StartingWriter, WriterError, RETRY_DELAY_MS,
 };
-use crate::sync::error::SyncError;
+use crate::sync::error::{SyncError, SyncField};
 use crate::sync::registry::RunRegistry;
 use crate::sync::{
     ContinuousEligibility, CursorOrigin, Lifecycle, Mode, ProjectionId, ProjectionWriterGuard,
@@ -179,7 +179,7 @@ fn a_rolled_back_acquisition_leaves_no_active_record() {
         matches!(
             error,
             SyncError::Unknown {
-                field: "aave_v3_markets.last_update_block",
+                field: SyncField::AaveMarketsLastUpdateBlock,
                 ..
             }
         ),
@@ -229,7 +229,7 @@ fn a_watermark_beyond_the_column_rolls_the_round_back() {
         matches!(
             error,
             WriterError::Sync(SyncError::Unknown {
-                field: "observed_finalized",
+                field: SyncField::ObservedFinalized,
                 ..
             })
         ),

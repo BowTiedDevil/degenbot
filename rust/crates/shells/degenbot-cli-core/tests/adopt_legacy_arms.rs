@@ -25,6 +25,7 @@ use degenbot_db::discovery_coverage::{
     CanonicalVerification, LegacyBaselineSource, LegacySubjectKind,
 };
 use degenbot_db::ops;
+use degenbot_db::schema::RUST_SCHEMA_VERSION;
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -2130,7 +2131,7 @@ fn schema_v24_returns_typed_migration_required_before_rpc() {
     match outcome.error() {
         Some(CliError::MigrationRequired { current, required }) => {
             assert_eq!(*current, 24);
-            assert_eq!(*required, 25);
+            assert_eq!(*required, RUST_SCHEMA_VERSION);
         }
         other => panic!("expected MigrationRequired, got {other:?}"),
     }

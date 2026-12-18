@@ -10,7 +10,7 @@
 //! documented rebuild: stage the table under a temporary name, recreate it from the
 //! head DDL, copy the rows across, drop the stage.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 /// The exact `exchanges` DDL the schema head states: the rebuild recreates the table
 /// from this text, so a rebuilt table and a fresh one are one schema.
@@ -55,16 +55,24 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusq
     Ok(names.iter().any(|name| name == column))
 }
 
-/// Whether `table`'s stored DDL already states `fragment`.
-fn states(conn: &Connection, table: &str, fragment: &str) -> bool {
+/// Whether `table`'s stored DDL already states `fragment`, comparing
+/// whitespace-insensitively so reformatting the head DDL does not retrigger a
+/// rebuild. A query error propagates rather than reading as "column missing"
+/// and taking the destructive rebuild branch.
+fn states(conn: &Connection, table: &str, fragment: &str) -> Result<bool, rusqlite::Error> {
     let sql: Option<String> = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
             params![table],
             |row| row.get(0),
         )
-        .ok();
-    sql.is_some_and(|sql| sql.contains(fragment))
+        .optional()?;
+    let compact = |text: &str| -> String {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
+    Ok(sql.is_some_and(|sql| compact(&sql).contains(&compact(fragment))))
 }
 
 /// Recreate `table` from `ddl` and copy `columns` across, preserving every row.
@@ -104,10 +112,10 @@ pub(crate) fn apply_pool_continuous_step(conn: &Connection) -> Result<(), rusqli
              (substr(last_update_block_hash, 1, 2) = '0x' AND length(last_update_block_hash) = 66));",
         )?;
     }
-    if !states(conn, "exchanges", "'continuous'") {
+    if !states(conn, "exchanges", "'continuous'")? {
         rebuild(conn, "exchanges", EXCHANGES_DDL, EXCHANGES_COLUMNS)?;
     }
-    if !states(conn, "updater_run_registry", "'follow_phase_owed'") {
+    if !states(conn, "updater_run_registry", "'follow_phase_owed'")? {
         rebuild(conn, "updater_run_registry", REGISTRY_DDL, REGISTRY_COLUMNS)?;
     }
     Ok(())
@@ -244,10 +252,15 @@ CREATE TABLE pools (
             "pool_exchange_continuous_deltas",
             "pool_exchange_continuous_checkpoints",
         ] {
-            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap();
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap();
+            assert_eq!(
+                count, 0,
+                "the {table} evidence relation exists and starts empty"
+            );
         }
     }
 
@@ -294,5 +307,16 @@ CREATE TABLE pools (
             first, second,
             "every probe finds its own artefact present, so a replayed step writes nothing"
         );
+    }
+
+    #[test]
+    fn states_is_whitespace_insensitive_and_reports_a_missing_table_as_absent() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(!states(&conn, "absent", "'continuous'").unwrap());
+        conn.execute_batch(
+            "CREATE TABLE exchange_like (cursor_origin TEXT CHECK (cursor_origin IN (\n 'continuous'\n)));",
+        )
+        .unwrap();
+        assert!(states(&conn, "exchange_like", "'continuous'").unwrap());
     }
 }

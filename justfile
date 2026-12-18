@@ -50,6 +50,9 @@ target_dir := env_var_or_default("CARGO_TARGET_DIR", "rust/target")
 set positional-arguments := true
 
 py_run := "uv run --no-sync"
+# The one hand-picked `ty` gate surface (the test tree's 1400+ pre-existing
+# diagnostics are not triaged yet); mutating and check-only lint recipes share it.
+ty_check_paths := "src/ scripts/publish_verify.py scripts/publication_plan.py scripts/tool_catalog_check.py scripts/feature_lane_inventory.py scripts/rust_affected_packages.py scripts/gate_registry.py scripts/just_recipe_index.py scripts/env_surface.py scripts/hooks/*.py tests/test_concurrent_soak_script.py"
 # Root pytest runs through the lock venv like every other Python command.
 pytest_run := "uv run --no-sync pytest"
 
@@ -190,12 +193,13 @@ test-standalone:
 # backstop at the boundary.
 
 # Default gate: workspace lint (fails fast) + the retirement-tripwire ratchet +
-# standalone smoke + cargo workspace + full pytest + the executor contract lane
+# cargo workspace nextest + full pytest + the offline executor contract lane
 # (ordinary Forge tree + trusted production calldata; the live PoolManager
-# parity lane is explicit-only via `just test-executor`). The ratchet is a ~1s
-# source scan (ADR-087 D4), so it rides here as well as at pre-push: a tripwire
-# introduced while iterating fails at `just test`, not only at the push that
-# follows.
+# parity lane is explicit-only via `just test-executor`) + the consumer probes.
+# The standalone smoke belongs to `test-rust-dev`/`test-rust`, not this recipe.
+# The ratchet is a ~1s source scan (ADR-087 D4), so it rides here as well as at
+# pre-push: a tripwire introduced while iterating fails at `just test`, not
+# only at the push that follows.
 test: lint-rust-check lint-tripwire-ratchet test-rust-nextest test-python test-executor-offline check-consumer-probes
 
 # Run the pre-push gates before `git push`. prek.toml's
@@ -361,34 +365,6 @@ test-golden-replay:
 # (`the package 'degenbot-pools' does not contain these features: degenbot-bot/
 # executor-ab-probe, ...`). A selection whose packages own none of them passes
 # no `--features` at all.
-#
-# Why the whole-workspace default over `-p <crate>`: resolver v3 unifies
-# features for `--workspace`, so its artifacts are the one warm, canonical set
-# in `rust/target`. A `-p <crate>` selection unifies features differently
-# (core crates lose the `pyo3` feature the binding layer enables; dep features
-# like tokio's shrink), so cargo stores a second rlib set under different
-# metadata hashes — alternating between the two rebuilds shared dependencies on
-# every shared edit (measured: `-p degenbot-simulation` recompiled 6 just-built
-# crates in ~1m; a leaf crate pays nothing). The workspace run also executes
-# every crate's suite, catching cross-crate fallout (signature changes
-# rippling into dependents, e.g. examples/settlement_bot) that a scoped run
-# never sees.
-#
-# `test-rust-affected` therefore keeps the workspace selection and narrows by
-# nextest's exact `package(=...)` filter, never `-p`, so the pre-push leg reuses
-# the canonical feature graph and warm artifacts.
-#
-# The pre-push test leg: the packages the outgoing diff touches plus every
-# package that depends on them, so a foundation-crate edit re-runs the
-# dependents that consume it. An edit to a workspace-wide build input
-# (`rust/Cargo.toml`, the lockfile, nextest and toolchain config,
-# `.cargo/config.toml`, `pyproject.toml`) invalidates every member instead, as
-# does a deletion no member owns: the tree that owned it may have gone with it,
-# and its former consumers can only declare themselves through their own
-# changed files. The whole workspace suite otherwise stays CI's job, where its
-# legs run as parallel jobs; repeating it serially before every push is what
-# made a session long without telling anyone anything a push could not already
-# prove.
 # Loose-object housekeeping. Not a verdict about the tree, so it is not a gate:
 # it rewrites the object database, and a push hook that mutates the repository
 # is a side effect nobody asked for. Run it when the object DB grows.
@@ -418,6 +394,33 @@ test-pools-telemetry *args: check-toolchain
         --profile ci --no-fail-fast \
         --features degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-pools/telemetry "$@"
 
+# Why the whole-workspace default over `-p <crate>`: resolver v3 unifies
+# features for `--workspace`, so its artifacts are the one warm, canonical set
+# in `rust/target`. A `-p <crate>` selection unifies features differently
+# (core crates lose the `pyo3` feature the binding layer enables; dep features
+# like tokio's shrink), so cargo stores a second rlib set under different
+# metadata hashes — alternating between the two rebuilds shared dependencies on
+# every shared edit (measured: `-p degenbot-simulation` recompiled 6 just-built
+# crates in ~1m; a leaf crate pays nothing). The workspace run also executes
+# every crate's suite, catching cross-crate fallout (signature changes
+# rippling into dependents, e.g. examples/settlement_bot) that a scoped run
+# never sees.
+#
+# `test-rust-affected` therefore keeps the workspace selection and narrows by
+# nextest's exact `package(=...)` filter, never `-p`, so the pre-push leg reuses
+# the canonical feature graph and warm artifacts.
+#
+# The pre-push test leg: the packages the outgoing diff touches plus every
+# package that depends on them, so a foundation-crate edit re-runs the
+# dependents that consume it. An edit to a workspace-wide build input
+# (`rust/Cargo.toml`, the lockfile, nextest and toolchain config,
+# `.cargo/config.toml`, `pyproject.toml`) invalidates every member instead, as
+# does a deletion no member owns: the tree that owned it may have gone with it,
+# and its former consumers can only declare themselves through their own
+# changed files. The whole workspace suite otherwise stays CI's job, where its
+# legs run as parallel jobs; repeating it serially before every push is what
+# made a session long without telling anyone anything a push could not already
+# prove.
 test-rust-nextest *args: check-toolchain
     #!/usr/bin/env bash
     set -euo pipefail
@@ -696,18 +699,19 @@ test-rust-binding-no-default: check-toolchain
 # satisfies both (containerEnv sets http://host.containers.internal:8545/, WS
 # :8546); any reachable archive endpoint works.
 # On demand only: minutes of live-RPC work, never in `test` / pre-push / CI.
-test-fork: dev
+# Resolve and probe the declared archive endpoint, printing only the URI. The
+# one home for every node-backed lane's endpoint check (process env > tests.env):
+# fails closed before any lane runs when the machine declares nothing, the
+# endpoint does not answer eth_chainId, or it is not Ethereum mainnet.
+_declared-history-rpc:
     #!/usr/bin/env bash
     set -euo pipefail
-    # Resolve the probe target through tests/conftest.py's declared layers so
-    # this gate dials exactly what the pytest legs dial.
     rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
     if [ -z "$rpc_uri" ]; then
         echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable Ethereum endpoint" >&2
         echo "       (the devcontainer sets http://host.containers.internal:8545/ for its reth)" >&2
         exit 1
     fi
-    chain_id=""
     chain_id="$(curl -sS -m 10 -X POST -H 'Content-Type: application/json' \
         --data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' "$rpc_uri")" \
         || chain_id=""
@@ -716,7 +720,18 @@ test-fork: dev
         echo "       (eth_chainId response: ${chain_id:-<none>}) — start the node or re-point the URI" >&2
         exit 1
     fi
-    echo "▶ fork lane RPC: $rpc_uri (chain $({{ py_run }} python -c 'import json,sys; print(int(json.load(sys.stdin)["result"], 16))' <<<"$chain_id"))"
+    chain_number="$({{ py_run }} python -c 'import json,sys; print(int(json.load(sys.stdin)["result"], 16))' <<<"$chain_id")"
+    if [ "$chain_number" != "1" ]; then
+        echo "ERROR: the node-backed lanes need Ethereum mainnet (chain 1); $rpc_uri answered chain $chain_number" >&2
+        exit 1
+    fi
+    printf '%s\n' "$rpc_uri"
+
+test-fork: dev
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rpc_uri="$(just _declared-history-rpc)"
+    echo "▶ fork lane RPC: $rpc_uri (chain 1)"
     echo
     echo "▶ pytest fork legs: -m '(online_rpc or base) and not slow and not deployment_verify'"
     pytest_rc=0
@@ -881,11 +896,7 @@ bal-wall-ceiling-probe *ARGS:
 bal-real-coverage-capture *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
-    if [ -z "$rpc_uri" ]; then
-        echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
-        exit 1
-    fi
+    rpc_uri="$(just _declared-history-rpc)"
     cd rust && DEGENBOT_RPC_CHAINID_1="$rpc_uri" BAL_WALL_FIXTURE_CAPTURE=1 cargo run --locked --release -p degenbot-engine-lab --bin bal_wall_ceiling_probe -- {{ ARGS }}
 
 
@@ -901,11 +912,7 @@ bal-real-coverage-capture *ARGS:
 bal-carry-probe *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
-    if [ -z "$rpc_uri" ]; then
-        echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
-        exit 1
-    fi
+    rpc_uri="$(just _declared-history-rpc)"
     cd rust && DEGENBOT_RPC_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_carry_probe -- {{ ARGS }}
 
 
@@ -933,11 +940,7 @@ bal-carry-probe *ARGS:
 bal-real-read-oracle-probe *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
-    if [ -z "$rpc_uri" ]; then
-        echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
-        exit 1
-    fi
+    rpc_uri="$(just _declared-history-rpc)"
     export BAL_READ_ORACLE_TRACE="${BAL_READ_ORACLE_TRACE:-$PWD/logs/bal_postfix_soak_trace.log}"
     cd rust && DEGENBOT_RPC_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_real_read_oracle_probe -- {{ ARGS }}
 
@@ -981,11 +984,7 @@ bal-real-read-oracle-probe *ARGS:
 bal-head-lifecycle-probe *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
-    if [ -z "$rpc_uri" ]; then
-        echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
-        exit 1
-    fi
+    rpc_uri="$(just _declared-history-rpc)"
     cd rust && DEGENBOT_RPC_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_head_lifecycle_probe -- {{ ARGS }}
 
 # The BAL head-lifecycle SUMMARY COMPARATOR: the executable form of the
@@ -1161,11 +1160,7 @@ bal-dispatch-scaling-probe *ARGS:
 bal-live-acquisition-probe *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
-    if [ -z "$rpc_uri" ]; then
-        echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
-        exit 1
-    fi
+    rpc_uri="$(just _declared-history-rpc)"
     cd rust && DEGENBOT_RPC_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_live_acquisition_probe -- {{ ARGS }}
 
 
@@ -1269,7 +1264,7 @@ bench-continuous-evidence *args:
     node="${TEST_ETHEREUM_HISTORY_NODE_URIS:-http://host.containers.internal:8545/}"
     cargo bench --locked --manifest-path rust/Cargo.toml -p degenbot-aave --features measurement --bench continuous_evidence_bench -- --database {{ evidence_db }} --node "$node" "$@"
 
-# Q3DRQE v24 sync-status/migration/index-shape benchmark: checked-in fixture
+# v24 sync-status/migration/index-shape benchmark: checked-in fixture
 # generator/seed, immutable v24-mandatory arm digest, v23 write control, and
 # candidate arm selection recorded into benches/v24_sync_status_benchmark.json.
 bench-v24-sync-status *args:
@@ -1426,9 +1421,9 @@ lint-rust-check: check-toolchain check-publication-plan check-tool-catalog
         cargo clippy --locked --workspace --all-targets --manifest-path rust/Cargo.toml --features {{ gated_features }}
     fi
 
-# Default Rust lint lane: a CI-identical, non-mutating alias of
-# `lint-rust-check`, so a green run here is exactly what CI will accept.
-# Run the default non-mutating Rust Clippy check (alias of `lint-rust-check`).
+# Non-mutating alias of `lint-rust-check`. On the reference toolchain that
+# recipe runs clippy with `--deny warnings`; on other supported toolchains it
+# runs clippy's deny-by-default floor only.
 lint-rust: lint-rust-check
 
 # Check every workspace member with its declared default features. This is the
@@ -1587,10 +1582,6 @@ check-dev-tools *lanes:
 test-hotpath *args:
     cargo test --locked --manifest-path rust/Cargo.toml -p degenbot-bot --features hotpath {{ args }}
 
-# Forbid file-level inner "#![allow]" - clippy's allow_attributes catches only the
-# outer #[allow] form; this closes the historical inner-attribute loophole it
-# misses. One reasoned outer #[allow(..., reason = "...")] remains permitted for
-# the legitimate cross-target conditional suppressions #[expect] cannot express.
 # The MSRV compile check CI runs (the `msrv` job): the whole workspace at the
 # `rust-version` floor, all targets. Local name for the job's raw command.
 check-msrv:
@@ -1619,6 +1610,10 @@ check-msrv:
     exit 1
 
 
+# Forbid file-level inner "#![allow]" - clippy's allow_attributes catches only the
+# outer #[allow] form; this closes the historical inner-attribute loophole it
+# misses. One reasoned outer #[allow(..., reason = "...")] remains permitted for
+# the legitimate cross-target conditional suppressions #[expect] cannot express.
 # live-invariant gate (ADR-087 D2): watches the live `rust/crates` sources for inner `#![allow]` attributes; not tripwire precedent.
 check-no-inner-allow:
     # C7: the gate body lives as a cargo test on the umbrella crate
@@ -1955,25 +1950,7 @@ test-executor-artifacts:
 _executor-archive-rpc:
     #!/usr/bin/env bash
     set -euo pipefail
-    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
-    if [ -z "$rpc_uri" ]; then
-        echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
-        echo "       (the devcontainer's reth: http://host.containers.internal:8545/)" >&2
-        exit 1
-    fi
-    chain_id="$(curl -sS -m 10 -X POST -H 'Content-Type: application/json' \
-        --data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' "$rpc_uri")" \
-        || chain_id=""
-    if [[ ! $chain_id == *'"result"'* ]]; then
-        echo "ERROR: no reachable Ethereum RPC at TEST_ETHEREUM_HISTORY_NODE_URIS=$rpc_uri" >&2
-        echo "       (eth_chainId response: ${chain_id:-<none>}) — start the node or re-point the URI" >&2
-        exit 1
-    fi
-    chain_number="$({{ py_run }} python -c 'import json,sys; print(int(json.load(sys.stdin)["result"], 16))' <<<"$chain_id")"
-    if [ "$chain_number" != "1" ]; then
-        echo "ERROR: the executor lane needs Ethereum mainnet (chain 1); $rpc_uri answered chain $chain_number" >&2
-        exit 1
-    fi
+    rpc_uri="$(just _declared-history-rpc)"
     client_version="$(curl -sS -m 10 -X POST -H 'Content-Type: application/json' \
         --data '{"jsonrpc":"2.0","method":"web3_clientVersion","params":[],"id":1}' "$rpc_uri")" \
         || client_version=""
@@ -2285,9 +2262,9 @@ test-python-no-anvil-spawn-surface kw="" *args: dev
 # repetition is the detector.
 #
 # The feature-lane inventory suite is here for its pure-stdout contract: an
-# engine boot's async log record used to land in the file's capture
-# (tests/test_boot_log_scope.py pins the boot record scope, VTGI4B), and that
-# flake only appears when another suite's boot shares the process.
+# engine boot's async log record can land in the file's capture unless the boot
+# runs as one record scope (tests/test_boot_log_scope.py pins that scope), and
+# that flake only appears when another suite's boot shares the process.
 test-flake-probe:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -2630,7 +2607,7 @@ lint-python:
     {{ py_run }} ruff check --fix src/ examples/ scripts/*.py scripts/hooks/*.py tests/
     # ty runs in the project environment (it resolves third-party imports and the
     # degenbot stubs from the venv), which is where its dev dependency installs it.
-    {{ py_run }} ty check --fix --no-progress src/ scripts/publish_verify.py scripts/publication_plan.py scripts/tool_catalog_check.py scripts/feature_lane_inventory.py scripts/rust_affected_packages.py scripts/gate_registry.py scripts/just_recipe_index.py scripts/env_surface.py scripts/hooks/*.py tests/test_concurrent_soak_script.py
+    {{ py_run }} ty check --fix --no-progress {{ ty_check_paths }}
 
 # The AGENTS.md "Comment Hygiene" gate (docs/comments.md): tracker citations and
 # RED/GREEN gate narration never live in code comments.
@@ -2665,7 +2642,7 @@ lint-tripwire-ratchet:
 # repaired. `lint-python` is the same detectors with the repairs applied.
 lint-python-check:
     {{ py_run }} ruff check src/ examples/ scripts/*.py scripts/hooks/*.py tests/
-    {{ py_run }} ty check --no-progress src/ scripts/publish_verify.py scripts/publication_plan.py scripts/tool_catalog_check.py scripts/feature_lane_inventory.py scripts/rust_affected_packages.py scripts/gate_registry.py scripts/just_recipe_index.py scripts/env_surface.py scripts/hooks/*.py tests/test_concurrent_soak_script.py
+    {{ py_run }} ty check --no-progress {{ ty_check_paths }}
 
 # Dead-code detector (off the gate — output is a triage list). Each hit
 # needs an `rg` call before deletion: vulture is static and can't see
@@ -2693,7 +2670,7 @@ dead-code-deep:
 # carry, so the push sweep and the commit hook can never disagree about a
 # tracked file. Run `just format` to fix.
 fmt-check-python:
-    git ls-files -z '*.py' | xargs -0 -r sh -c 'for path do [ ! -f "$path" ] || printf "%s\\0" "$path"; done' sh | grep -zv '^executor/' | xargs -0 -r {{ py_run }} ruff format --check
+    scripts/tracked-python-files.sh | xargs -0 -r {{ py_run }} ruff format --check
 
 # Lint commit messages across a range (default: everything not yet pushed).
 # Examples: just lint-commits              # @{push}..HEAD
@@ -2721,7 +2698,7 @@ lint: fmt-check fmt-check-python lint-rust lint-python lint-markdown
 
 # Format all code
 format: check-toolchain
-    git ls-files -z '*.py' | xargs -0 -r sh -c 'for path do [ ! -f "$path" ] || printf "%s\\0" "$path"; done' sh | grep -zv '^executor/' | xargs -0 -r {{ py_run }} ruff format
+    scripts/tracked-python-files.sh | xargs -0 -r {{ py_run }} ruff format
     cargo fmt --manifest-path rust/Cargo.toml --all
 
 # ========== Dependency Updates ==========

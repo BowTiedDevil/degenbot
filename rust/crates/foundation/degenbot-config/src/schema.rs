@@ -10,8 +10,11 @@
 //! - `bool`: a flag word (`1`/`true`/`yes`/`on`/`y` vs empty/`0`/`false`/
 //!   `off`/`no`/`n`); `bool_not` inverts the parse (for vars whose `0`
 //!   historically ENABLED a legacy behavior).
-//! - `ms`: a decimal count of milliseconds (validated `> 0` at the call
-//!   sites historically; the schema states the default).
+//! - `ms`: a decimal count of milliseconds; keys that must be non-zero are
+//!   refused by `BotConfig::validate` at load (`pump.pump_debounce_ms`,
+//!   `quiesce_floor_ms`, `quiesce_ceil_ms`), while `0` is the declared off
+//!   posture for keys such as `pump.early_slice_ms` and
+//!   `builders.tick_fetch_min_interval_ms`.
 //! - `u128` (wei) is a decimal integer in env; in TOML quote it as a string
 //!   (TOML integers are i64, wei values exceed that).
 //! - `path`: literal path text; defaults containing `{pid}` are expanded by
@@ -66,9 +69,7 @@ pub enum BaseKind {
 /// every key has a core implementation: a handful are consumed only by the
 /// Python driver shell (CPython-runtime diagnostics, asyncio-loop batching,
 /// deployment policy). Naming that owner is what stops a *core* key from
-/// silently regressing into a shell-only one — the
-/// `builders.tick_fetch_min_interval_ms` and `pathfinding.max_registered_paths`
-/// shapes, where the core declared a key and honoured nothing.
+/// silently regressing into a shell-only one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyOwner {
     /// A core crate reads the key and implements the behaviour it names.
@@ -649,7 +650,7 @@ crate::config_schema! {
 
     simulation SimulationConfig {
         sim_execute_gas [opt u64] = None, env = "DEGENBOT_SIM_EXECUTE_GAS", def = "(unset; EIP-7825 TX_GAS_LIMIT_CAP)",
-            doc = "Override the execute() gas limit (decimal u64; garbage/0 falls back at the site while migrating).";
+            doc = "Override the execute() gas limit (decimal u64; 0 is a sentinel, not a limit — unset or 0 uses the EIP-7825 TX_GAS_LIMIT_CAP).";
         sim_jit [bool] = true, env = "DEGENBOT_SIM_JIT", def = "true",
             doc = "Install the evm2 JIT interpreter runner on the sim engine's sequence EVMs (worker-pool compile mode: a lookup miss interprets and the compiled program takes a later frame). On by default, and it engages only in builds that explicitly enable the `evm2-jit` feature (the Linux wheel/dev extension and consumers opting in; ADR-089). Default/workspace and macOS/Windows builds have no runner to install and the key is inert there — no verdict moves. `DEGENBOT_SIM_JIT=false` is the escape hatch back to the interpreter.";
         inject_executor_code [bool] = false, env = "DEGENBOT_INJECT_EXECUTOR_CODE", def = "false",
@@ -1015,20 +1016,18 @@ fn validate_solve(solve: &SolveConfig, problems: &mut Vec<String>) {
 /// `solve.inline_sim_workers`.
 const INLINE_SIM_WORKERS_MAX: usize = 32;
 
-/// Which transport a `[nodes.*]` key declares, and therefore what one of its
-/// entry values must be able to serve. The transport is a property of the KEY:
-/// a value's capability decides which key may hold it (ADR-062 D3), so the
-/// table it was typed into has to accept the transport or the operator's table
-/// placement is refused instead of silently mis-served. The resolver reads the
-/// same three transports through this one enumeration, so the capability a
-/// value must have and the key it lands in cannot drift apart.
+/// Which transport a `nodes.endpoints` entry value carries, and therefore
+/// what that value must be able to serve. The transport is a property of the
+/// VALUE (ADR-062 D3/D6), so the resolver refuses a value that fits no
+/// transport instead of guessing one. The resolver reads the same three
+/// transports through this one enumeration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeTransport {
-    /// `nodes.http`: request-only.
+    /// HTTP(S): request-only.
     Http,
-    /// `nodes.ws`: subscriptions.
+    /// WS(S): subscriptions.
     Ws,
-    /// `nodes.ipc`: requests and subscriptions over a local socket.
+    /// IPC: requests and subscriptions over a local socket.
     Ipc,
 }
 
@@ -1250,7 +1249,11 @@ mod tests {
     fn an_unset_optional_key_reads_as_absent() {
         let config = BotConfig::default();
         assert_eq!(config.value("session", "chain_id"), None);
-        assert_eq!(config.value("nodes", "ipc"), None);
+        assert_eq!(
+            config.value("runtime", "io_workers"),
+            None,
+            "an unset declared optional key reads as absent"
+        );
         assert_eq!(
             config.value("session", "no_such_key"),
             None,
@@ -2275,6 +2278,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fixture_string_list_setter_rejects_a_non_list_key() {
+        let mut fixture = strmap_vocabulary::BotConfig::default();
+        let result =
+            fixture.assign_string_list_map("http", "queues", &::std::collections::BTreeMap::new());
+        assert!(result.is_err());
     }
 
     /// The generated reader answers the fixture's keys in BOTH positions a

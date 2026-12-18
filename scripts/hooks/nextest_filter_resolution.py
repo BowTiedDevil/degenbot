@@ -34,56 +34,139 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import tomllib
 from pathlib import Path
 
 TEST_SELECTOR = re.compile(r"test\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)")
-FILTER_LINE = re.compile(r"^\s*filter\s*=\s*['\"](.+?)['\"]\s*$", re.MULTILINE)
 UNJUDGED_SELECTOR = re.compile(r"(binary|package|kind|test\(/|deps\()")
 
 
-SLOW_TIMEOUT = re.compile(
-    r"slow-timeout\s*=\s*\{\s*period\s*=\s*\"([0-9.]+)(ms|s)\"\s*,\s*"
-    r"terminate-after\s*=\s*([0-9]+)\s*\}"
-)
-TABLE_HEADER = re.compile(r"^\s*\[\[?profile\.[A-Za-z0-9_-]+(?:\.overrides)?\]?\]?\s*$")
+def _load(config: Path) -> dict:
+    return tomllib.loads(config.read_text(encoding="utf-8"))
 
 
-def _millis(amount: str, unit: str) -> int:
-    return int(float(amount) * (1000 if unit == "s" else 1))
+def _duration_millis(value: object, where: str) -> int:
+    if not isinstance(value, str):
+        msg = f"{where}: expected a duration string, got {value!r}"
+        raise TypeError(msg)
+    if value.endswith("ms"):
+        return int(float(value[:-2]))
+    if value.endswith("s"):
+        return int(float(value[:-1]) * 1000)
+    msg = f"{where}: unsupported duration {value!r}"
+    raise ValueError(msg)
+
+
+def _timeout_millis(table: object, where: str) -> int:
+    if isinstance(table, str):
+        return _duration_millis(table, where)
+    if not isinstance(table, dict):
+        msg = f"{where}: expected a slow-timeout table, got {table!r}"
+        raise TypeError(msg)
+    period = table.get("period")
+    terminate = table.get("terminate-after", 1)
+    if not isinstance(terminate, int) or terminate < 1:
+        msg = f"{where}: invalid terminate-after {terminate!r}"
+        raise ValueError(msg)
+    return _duration_millis(period, f"{where}.period") * terminate
 
 
 def budgets(config: Path) -> tuple[int | None, list[tuple[int, int]]]:
     """The profile default budget, and one (line, budget) per override."""
+    data = _load(config)
     default: int | None = None
     overrides: list[tuple[int, int]] = []
-    in_overrides = False
     text = config.read_text(encoding="utf-8")
-    for number, line in enumerate(text.splitlines(), start=1):
-        stripped = line.strip()
-        if stripped.startswith("[["):
-            in_overrides = "overrides" in stripped
+    timeout_lines = [
+        number for number, line in enumerate(text.splitlines(), start=1) if "slow-timeout" in line
+    ]
+    timeout_cursor = 0
+    profiles = data.get("profile", {})
+    if not isinstance(profiles, dict):
+        msg = f"{config}: [profile] must be a table"
+        raise TypeError(msg)
+    for profile_name, profile in profiles.items():
+        if not isinstance(profile, dict):
             continue
-        if stripped.startswith("[") and not stripped.startswith("[["):
-            in_overrides = False
-            continue
-        found = SLOW_TIMEOUT.search(line)
-        if found:
-            total = _millis(found.group(1), found.group(2)) * int(found.group(3))
-            if in_overrides:
-                overrides.append((number, total))
-            elif default is None:
+        if "slow-timeout" in profile:
+            total = _timeout_millis(profile["slow-timeout"], f"profile.{profile_name}.slow-timeout")
+            if default is None:
                 default = total
+            if timeout_cursor < len(timeout_lines):
+                timeout_cursor += 1
+        overrides_list = profile.get("overrides", [])
+        if not isinstance(overrides_list, list):
+            msg = f"{config}: profile.{profile_name}.overrides must be an array"
+            raise TypeError(msg)
+        for index, override in enumerate(overrides_list):
+            if not isinstance(override, dict):
+                msg = f"{config}: profile.{profile_name}.overrides[{index}] must be a table"
+                raise TypeError(msg)
+            if "slow-timeout" not in override:
+                continue
+            total = _timeout_millis(
+                override["slow-timeout"],
+                f"profile.{profile_name}.overrides[{index}].slow-timeout",
+            )
+            line = timeout_lines[timeout_cursor] if timeout_cursor < len(timeout_lines) else 1
+            timeout_cursor += 1
+            overrides.append((line, total))
     return default, overrides
 
 
 def selectors(config: Path) -> list[tuple[int, str]]:
+    data = _load(config)
+    text_lines = config.read_text(encoding="utf-8").splitlines()
     found: list[tuple[int, str]] = []
-    for match in FILTER_LINE.finditer(config.read_text(encoding="utf-8")):
-        expression = match.group(1)
-        line_of = config.read_text(encoding="utf-8")[: match.start()].count("\n") + 1
+
+    def line_of(name: str) -> int:
+        for number, line in enumerate(text_lines, start=1):
+            if any(match.group(1) == name for match in TEST_SELECTOR.finditer(line)):
+                return number
+        return 1
+
+    def record_expression(expression: object, where: str) -> None:
+        if not isinstance(expression, str):
+            msg = f"{where}: filter must be a string, got {expression!r}"
+            raise TypeError(msg)
         for name in TEST_SELECTOR.findall(expression):
-            found.append((line_of, name))
+            found.append((line_of(name), name))
+
+    profiles = data.get("profile", {})
+    if not isinstance(profiles, dict):
+        msg = f"{config}: [profile] must be a table"
+        raise TypeError(msg)
+    for profile_name, profile in profiles.items():
+        if not isinstance(profile, dict):
+            continue
+        if "filter" in profile:
+            record_expression(profile["filter"], f"profile.{profile_name}.filter")
+        overrides_list = profile.get("overrides", [])
+        if not isinstance(overrides_list, list):
+            msg = f"{config}: profile.{profile_name}.overrides must be an array"
+            raise TypeError(msg)
+        for index, override in enumerate(overrides_list):
+            if not isinstance(override, dict):
+                msg = f"{config}: profile.{profile_name}.overrides[{index}] must be a table"
+                raise TypeError(msg)
+            if "filter" in override:
+                record_expression(
+                    override["filter"],
+                    f"profile.{profile_name}.overrides[{index}].filter",
+                )
     return found
+
+
+def _is_test_attribute(attribute: str) -> bool:
+    inner = attribute.strip().removeprefix("#[").removesuffix("]").strip()
+    path = re.split(r"[\s(]", inner, maxsplit=1)[0]
+    if path.startswith(("cfg", "allow", "expect", "warn", "deny", "doc", "must_use")):
+        return False
+    return (
+        path == "test"
+        or path.endswith("::test")
+        or path in {"rstest", "test_case", "proptest", "quickcheck"}
+    )
 
 
 def defined_tests(src_root: Path) -> set[str]:
@@ -94,10 +177,28 @@ def defined_tests(src_root: Path) -> set[str]:
     for path in src_root.rglob("*.rs"):
         if "target" in path.parts:
             continue
+        pending_attributes: list[str] = []
+        attribute_buffer: str | None = None
         for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.strip()
+            if attribute_buffer is not None:
+                attribute_buffer = f"{attribute_buffer} {stripped}"
+                if stripped.endswith("]"):
+                    pending_attributes.append(attribute_buffer)
+                    attribute_buffer = None
+                continue
+            if stripped.startswith("#["):
+                if stripped.endswith("]"):
+                    pending_attributes.append(stripped)
+                else:
+                    attribute_buffer = stripped
+                continue
+            if not stripped or stripped.startswith("//"):
+                continue
             found = definition.match(line)
-            if found:
+            if found and any(_is_test_attribute(attr) for attr in pending_attributes):
                 names.add(found.group(1))
+            pending_attributes = []
     return names
 
 

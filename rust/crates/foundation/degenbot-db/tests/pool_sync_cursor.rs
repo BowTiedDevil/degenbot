@@ -1,4 +1,4 @@
-//! The family-neutral managed-pool sync store (ADR-119, card 6WGKHX):
+//! The family-neutral managed-pool sync store (ADR-119):
 //! atomic snapshot commits, duplicate delivery, no-event coverage
 //! advancement, pending-batch selection, derived minimum coverage,
 //! partial legacy rows, resnapshot marking, and restart recovery —
@@ -216,7 +216,7 @@ fn a_fresh_head_and_a_v16_upgrade_both_carry_the_sync_relation() {
     assert_eq!(report.min_synced_through(), None);
 }
 
-/// LG5YFP: reading cursors for many known subjects is ONE exchange-scoped
+/// Reading cursors for many known subjects is ONE exchange-scoped
 /// SELECT, never one point query per subject (3.3M legacy cursors at live scale).
 #[test]
 fn cursors_among_reads_exchange_cursors_once_not_per_subject() {
@@ -256,7 +256,7 @@ fn cursors_among_reads_exchange_cursors_once_not_per_subject() {
     );
 }
 
-/// LG5YFP: advancing every live cursor is a constant statement count regardless
+/// Advancing every live cursor is a constant statement count regardless
 /// of cohort size (one validation scan, one receipt prune, one UPDATE), and the
 /// exact moved count and Ready state are preserved.
 #[test]
@@ -319,7 +319,7 @@ fn bulk_coverage_advance_statement_count_is_independent_of_pool_count() {
     );
 }
 
-/// LG5YFP: the bulk path uses the same validation vocabulary as the point
+/// The bulk path uses the same validation vocabulary as the point
 /// door: conflict, regression, missing snapshot, and non-live state all refuse.
 #[test]
 fn bulk_coverage_advance_preserves_point_door_refusals() {

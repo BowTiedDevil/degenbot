@@ -31,7 +31,6 @@ fn observed(encoded: &Result<Vec<u8>, AbiDecodeError>) -> String {
 }
 
 #[test]
-#[ignore = "INV-T4 probe: red until a narrow integer width is validated before encoding; run with --run-ignored ignored-only"]
 fn uint8_value_300_is_refused_before_encoding() {
     let encoded = encode_for_types(
         &[AbiType::Uint(BitWidth::BITS_8)],
@@ -46,7 +45,6 @@ fn uint8_value_300_is_refused_before_encoding() {
 }
 
 #[test]
-#[ignore = "INV-T4 probe: red until a narrow integer width is validated before parsing; run with --run-ignored ignored-only"]
 fn from_str_arg_uint8_300_carries_the_width_unchecked() {
     let parsed = AbiValue::from_str_arg(&AbiType::Uint(BitWidth::BITS_8), "300");
 

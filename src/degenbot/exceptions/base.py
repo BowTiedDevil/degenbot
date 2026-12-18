@@ -35,11 +35,5 @@ class DegenbotValueError(DegenbotError):
     """DegenbotValueError error."""
 
 
-"""DegenbotValueError class."""
-
-
 class DegenbotTypeError(DegenbotError):
     """DegenbotTypeError error."""
-
-
-"""DegenbotTypeError class."""

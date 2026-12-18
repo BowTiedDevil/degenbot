@@ -5,17 +5,16 @@
 //! `EModeCategoryAdded`, `EModeAssetCategoryChanged`,
 //! `AssetCollateralInEModeChanged` — resolve ids against the chunk substrate
 //! and emit their [`ConfigurationEffect`]s. The 2 async RPC resolutions:
-//! [`resolve_reserve_initialized`] (the 3-token ERC20 metadata burst, the
-//! EIP-1967 implementation-slot reads, the context-memoized
-//! `ATOKEN_REVISION()`/`DEBT_TOKEN_REVISION()` reads and `getSourceOfAsset` — folded into ONE
-//! transport pass when 2+ remain pending) and
+//! [`resolve_reserve_initialized`] (`getSourceOfAsset` — its only read) and
 //! [`resolve_collateral_configuration`] (`getConfiguration(address)` fetched
 //! from the Pool at the event block, never trusted from the event fields).
-//! The metadata burst rides the shared `degenbot_rpc::erc20` read.
+//! The metadata burst, EIP-1967 slot pair, and context-memoized revision
+//! reads live in `run::seed::acquire_reserve_facts`.
 //!
 //! Surface table: `tests/fixtures/cassettes/aave_upgrade_spans/UPGRADE-MAP.md` §(A)
 //! row 9 (the per-`ReserveInitialized` EIP-1967 pair + the two impl revision
-//! reads, NOT memoized away) — and the row-6 ordering this feeds: the loop
+//! reads, materialized by `run::seed::acquire_reserve_facts` and memoized per
+//! seed) — and the row-6 ordering this feeds: the loop
 //! applies each emitted `ReserveInitialized` before a later config event in
 //! the same transaction dispatches.
 
@@ -95,9 +94,7 @@ pub(super) fn dispatch_user_e_mode_set(
 }
 
 /// `ReserveUsedAsCollateral{Enabled,Disabled}` →
-/// [`ConfigurationEffect::ReserveUsedAsCollateral`]. Mirrors
-/// `_process_reserve_used_as_collateral_enabled_event` /
-/// `_process_reserve_used_as_collateral_disabled_event`.
+/// [`ConfigurationEffect::ReserveUsedAsCollateral`].
 pub(super) fn dispatch_reserve_used_as_collateral(
     ctx: &mut ChunkContext<'_>,
     reserve: Address,
@@ -181,8 +178,7 @@ pub(super) fn dispatch_asset_source_updated(
 }
 
 /// `EModeCategoryAdded(id, label, ltv, lt, bonus, oracle)` →
-/// [`ConfigurationEffect::EModeCategoryAdded`]. Mirrors
-/// `_process_e_mode_category_added_event`.
+/// [`ConfigurationEffect::EModeCategoryAdded`].
 //
 // Same uniform-arm rationale as `dispatch_price_oracle_updated`.
 #[expect(clippy::unnecessary_wraps)]
@@ -196,16 +192,9 @@ pub(super) fn dispatch_e_mode_category_added(
         ltv: decoded.ltv.to::<u64>(),
         liquidation_threshold: decoded.liquidation_threshold.to::<u64>(),
         liquidation_bonus: decoded.liquidation_bonus.to::<u64>(),
-        // Parity: the Python gold's decode treats the indexed `oracle` event
-        // field as a non-empty HexAddress *string*, whose string-truthiness is
-        // ALWAYS true — even for the zero-address — so the gold stores
-        // `get_checksum_address(Address::ZERO)` = the literal zero-address
-        // checksum string when the event emitted `oracle = Address::ZERO`.
-        // To honor byte-exact gold-parity on `aave_v3_emode_categories
-        // .price_source` (the 16591070 parity gate criterion), unconditionally
-        // checksum the decoded oracle (zero-oracle → the lowercase 42-char
-        // zero-address string). The DB write layer receives
-        // `Some("0x0000...0000")` and stores it as the column text.
+        // Store the decoded oracle as an address value even when it is the
+        // zero address: NULL means "nothing stated", while the event's zero
+        // address is a stated value (the zero-address checksum string).
         price_source: Some(checksum(&decoded.oracle)),
         label: decoded.label.clone(),
     })
@@ -346,9 +335,9 @@ pub(super) async fn resolve_reserve_initialized(
         market_id: ctx.market_id(),
         underlying_asset_id: reserve.underlying_id,
         a_token_id: reserve.a_token_id,
-        a_token_revision: reserve.facts.a_token_revision,
+        a_token_revision: i64::from(reserve.facts.a_token_revision),
         v_token_id: reserve.v_token_id,
-        v_token_revision: reserve.facts.v_token_revision,
+        v_token_revision: i64::from(reserve.facts.v_token_revision),
         price_source: Some(answer.price_source()),
         gho_link_token_id,
     })

@@ -377,9 +377,11 @@ alloy::sol! {
 /// carries, not because a wider word can arrive: [`Self::read`] is the only
 /// production constructor, and it cannot yield a word above `uint112`. A
 /// narrowing projection downstream (`reserve0.to::<U112>()`) relies on exactly
-/// that constructor invariant instead of re-checking the answer — a struct
-/// literal is what would make such a projection panic.
+/// that constructor invariant instead of re-checking the answer. The struct is
+/// non-exhaustive so no consumer can build a literal that bypasses the
+/// validating decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct V2Reserves {
     /// `getReserves()`'s first word, widened from the pair's `uint112` field.
     pub reserve0: U256,
@@ -666,15 +668,20 @@ pub const V3_QUOTER: Address = address!("b27308F9F90D607463bb33eA1BeBb41C27CE5AB
 pub const V4_QUOTER: Address = address!("52F0E24D1c21C8A0cB1e5a5dD6198556BD9E1203");
 
 /// `TickMath.MIN_SQRT_RATIO + 1` — the lowest price a `zeroForOne` swap may
-/// walk to.
-pub const MIN_SQRT_RATIO_PLUS_ONE: U256 = U256::from_limbs([4_295_128_740, 0, 0, 0]);
+/// walk to, derived from the math owner.
+pub const MIN_SQRT_RATIO_PLUS_ONE: U256 = U256::from_limbs([
+    degenbot_math::concentrated_liquidity::tick_math::MIN_SQRT_RATIO.as_limbs()[0] + 1,
+    0,
+    0,
+    0,
+]);
 
 /// `TickMath.MAX_SQRT_RATIO - 1` — the highest price a `oneForZero` swap may
-/// walk to.
+/// walk to, derived from the math owner.
 pub const MAX_SQRT_RATIO_MINUS_ONE: U256 = U256::from_limbs([
-    6_743_328_256_752_651_557,
-    17_280_870_778_742_802_505,
-    4_294_805_859,
+    degenbot_math::concentrated_liquidity::tick_math::MAX_SQRT_RATIO.as_limbs()[0] - 1,
+    degenbot_math::concentrated_liquidity::tick_math::MAX_SQRT_RATIO.as_limbs()[1],
+    degenbot_math::concentrated_liquidity::tick_math::MAX_SQRT_RATIO.as_limbs()[2],
     0,
 ]);
 
@@ -688,26 +695,28 @@ pub const MAX_SQRT_RATIO_MINUS_ONE: U256 = U256::from_limbs([
 /// these words), so a replay transport answers it.
 #[must_use]
 pub fn v3_quote_sqrt_price_limit(zero_for_one: bool) -> U160 {
-    if zero_for_one {
-        U160::from_limbs([4_295_128_740, 0, 0])
+    let limit = if zero_for_one {
+        MIN_SQRT_RATIO_PLUS_ONE
     } else {
-        U160::from_limbs([
-            6_743_328_256_752_651_557,
-            17_280_870_778_742_802_505,
-            4_294_805_859,
-        ])
-    }
+        MAX_SQRT_RATIO_MINUS_ONE
+    };
+    U160::from_limbs([
+        limit.as_limbs()[0],
+        limit.as_limbs()[1],
+        limit.as_limbs()[2],
+    ])
 }
 
-/// One V3 exact-input single-pool quote: the pool's fee tier, the direction's
-/// token pair, and the canonical quoter's answer.
+/// One V3 exact-input single-pool quote: the requested fee tier, the
+/// direction's token pair, and the canonical quoter's answer.
 ///
 /// The amount is the quoter's, never the concentrated-liquidity walk's, so a
 /// ramp of ticks, a fee-tier override, or a pool that the in-process math
 /// models imperfectly all price the way the chain does at that block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct V3Quote {
-    /// The pool's fee tier (hundredths of a bip).
+    /// The fee tier echoed from the request (hundredths of a bip); never read
+    /// from the pool.
     pub fee: u32,
     /// The output amount the quoter reported.
     pub amount_out: U256,
@@ -855,7 +864,7 @@ impl V4Quote {
 /// Widen a signed 24-bit `tick` value (already extracted as `i32`) into
 /// `I256`, preserving sign. The value always fits in `I256`; `expect` is safe.
 fn widen_int24(tick: i32) -> I256 {
-    #[expect(clippy::expect_used)] // int24 -> i128 -> I256 always fits (documented)
+    #[expect(clippy::expect_used)]
     let widened = I256::try_from(i128::from(tick)).expect("int24 value always fits in I256");
     widened
 }
@@ -904,12 +913,10 @@ fn int24(tick: i32) -> ProviderResult<alloy::primitives::aliases::I24> {
 ///
 /// The signature is the canonical Solidity text (`b"decimals()"`,
 /// `b"allowance(address,address)"`), never a pre-computed hex selector.
+/// Delegates to the canonical-signature home in `degenbot-abi`.
 #[must_use]
 pub fn selector(signature: &[u8]) -> [u8; 4] {
-    let hash = alloy::primitives::keccak256(signature);
-    let mut s = [0u8; 4];
-    s.copy_from_slice(&hash[..4]);
-    s
+    degenbot_abi::signature_parser::selector(signature)
 }
 
 /// The decode failure a declared-shape read reports: the signature the caller
@@ -2447,14 +2454,20 @@ mod tests {
             (true, MIN_SQRT_RATIO_PLUS_ONE),
             (false, MAX_SQRT_RATIO_MINUS_ONE),
         ] {
-            // The canned answer is keyed on the calldata the seam produces, so a
-            // green read proves the encoding this case asserts below.
+            // The canned answer is keyed on independently built expected
+            // calldata: the read fails if the seam's encoding diverges, and the
+            // byte-offset assertions below pin the expected fields.
+            let expected_limit = U160::from_limbs([
+                limit.as_limbs()[0],
+                limit.as_limbs()[1],
+                limit.as_limbs()[2],
+            ]);
             let calldata = IUniswapV3Quoter::quoteExactInputSingleCall {
                 tokenIn: token_in,
                 tokenOut: token_out,
                 fee: 3_000u32.try_into().unwrap(),
                 amountIn: U256::from(1_000_000u64),
-                sqrtPriceLimitX96: v3_quote_sqrt_price_limit(zero_for_one),
+                sqrtPriceLimitX96: expected_limit,
             }
             .abi_encode();
             assert_eq!(

@@ -63,6 +63,46 @@ pub struct LiquidityUpdateResult {
     pub liquidity: U128,
 }
 
+/// A liquidity update that would leave the contracts' `uint128` / `int128`
+/// row bounds. The deployed contracts revert on these inputs, so the apply
+/// kernel refuses instead of silently saturating a plausible row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiquidityMappingError {
+    /// The new liquidity gross is negative.
+    GrossUnderflow {
+        /// The signed result that fell below zero.
+        value: I256,
+    },
+    /// The new liquidity gross exceeds `uint128::MAX`.
+    GrossOverflow {
+        /// The signed result that exceeded `uint128::MAX`.
+        value: I256,
+    },
+    /// The new liquidity net does not fit `int128`.
+    NetOverflow {
+        /// The signed result that did not fit `int128`.
+        value: I256,
+    },
+}
+
+impl std::fmt::Display for LiquidityMappingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GrossUnderflow { value } => {
+                write!(f, "liquidity gross underflow: {value}")
+            }
+            Self::GrossOverflow { value } => {
+                write!(f, "liquidity gross exceeds uint128: {value}")
+            }
+            Self::NetOverflow { value } => {
+                write!(f, "liquidity net does not fit int128: {value}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LiquidityMappingError {}
+
 /// Compute the word position and bit position for a tick, accounting for tick
 /// spacing.
 ///
@@ -90,28 +130,24 @@ fn gross_to_i256(gross: U128) -> I256 {
     I256::from_be_bytes::<32>(full)
 }
 
-/// Narrow an `I256` to `U128`, saturating at the contracts' `uint128` bounds.
-///
-/// The apply path is total: a sum below zero saturates to zero and one above
-/// `2^128 - 1` to the maximum, because a caller's buffered delta may sit at the
-/// wire's `int128` boundary on a tick the chain would have reverted for. A
-/// saturated row is therefore the observable mark of an inconsistent feed.
-fn narrow_to_u128(v: I256) -> U128 {
-    if v <= I256::ZERO {
-        return U128::ZERO;
+/// Narrow an `I256` to `U128`, refusing values outside the contracts'
+/// `uint128` bounds instead of saturating them.
+fn narrow_to_u128(v: I256) -> Result<U128, LiquidityMappingError> {
+    if v < I256::ZERO {
+        return Err(LiquidityMappingError::GrossUnderflow { value: v });
     }
     let max_u128 = {
         let mut f = [0u8; 32];
         f[16..32].fill(0xFF);
         I256::from_be_bytes::<32>(f)
     };
-    debug_assert!(v <= max_u128, "liquidity value exceeds uint128");
+    if v > max_u128 {
+        return Err(LiquidityMappingError::GrossOverflow { value: v });
+    }
     let bytes = v.to_be_bytes::<32>();
-    // `bytes[16..32]` is exactly 16 bytes (fixed `[u8; 32]` source), so this
-    // slice→array copy is infallible — no `try_into().expect` needed.
     let mut low = [0u8; 16];
     low.copy_from_slice(&bytes[16..32]);
-    U128::from_be_bytes(low)
+    Ok(U128::from_be_bytes(low))
 }
 
 /// Widen an `i128` net to `I256` by sign-extending its top bit, so the
@@ -123,15 +159,89 @@ fn net_to_i256(net: i128) -> I256 {
     I256::from_be_bytes::<32>(full)
 }
 
-/// Narrow the widened `current_net ± delta` back to the row's `int128` width,
-/// saturating at the contracts' `liquidityNet` bound.
+/// Narrow the widened `current_net ± delta` back to the row's `int128`
+/// width, refusing values that do not fit.
 #[inline]
-fn narrow_to_i128(v: I256) -> i128 {
-    i128::try_from(v).unwrap_or(if v.is_negative() {
-        i128::MIN
-    } else {
-        i128::MAX
-    })
+fn narrow_to_i128(v: I256) -> Result<i128, LiquidityMappingError> {
+    i128::try_from(v).map_err(|_| LiquidityMappingError::NetOverflow { value: v })
+}
+
+/// Compute the update without mutating the map, so validation can run before
+/// the caller's map is consumed.
+fn plan_update(
+    tick_data: &HashMap<i32, LiquidityAtTick>,
+    tick: i32,
+    liquidity: U128,
+    initial_state_block: u64,
+    update_block: u64,
+    tick_lower: i32,
+    tick_upper: i32,
+    liquidity_delta: I256,
+) -> Result<(U128, Vec<(i32, Option<LiquidityAtTick>)>), LiquidityMappingError> {
+    let state_block = update_block;
+    let mut working_liquidity = liquidity;
+
+    if tick_lower <= tick && tick < tick_upper && state_block > initial_state_block {
+        working_liquidity = narrow_to_u128(gross_to_i256(working_liquidity) + liquidity_delta)?;
+    }
+
+    let mut changes = Vec::with_capacity(2);
+    for current_tick in [tick_lower, tick_upper] {
+        let (current_liquidity_net, current_liquidity_gross) = tick_data
+            .get(&current_tick)
+            .map_or((0, U128::ZERO), |info| {
+                (info.liquidity_net, info.liquidity_gross)
+            });
+
+        let new_liquidity_gross =
+            narrow_to_u128(gross_to_i256(current_liquidity_gross) + liquidity_delta)?;
+
+        if new_liquidity_gross == U128::ZERO {
+            changes.push((current_tick, None));
+            continue;
+        }
+
+        let current_net_widened = net_to_i256(current_liquidity_net);
+        let new_liquidity_net = narrow_to_i128(if current_tick == tick_lower {
+            current_net_widened + liquidity_delta
+        } else {
+            current_net_widened - liquidity_delta
+        })?;
+
+        changes.push((
+            current_tick,
+            Some(LiquidityAtTick {
+                liquidity_net: new_liquidity_net,
+                liquidity_gross: new_liquidity_gross,
+                block: state_block,
+            }),
+        ));
+    }
+    Ok((working_liquidity, changes))
+}
+
+/// Validate a liquidity update against a borrowed map without consuming it.
+pub(crate) fn check_liquidity_mapping_update(
+    tick_data: &HashMap<i32, LiquidityAtTick>,
+    tick: i32,
+    liquidity: U128,
+    initial_state_block: u64,
+    update_block: u64,
+    tick_lower: i32,
+    tick_upper: i32,
+    liquidity_delta: I256,
+) -> Result<(), LiquidityMappingError> {
+    plan_update(
+        tick_data,
+        tick,
+        liquidity,
+        initial_state_block,
+        update_block,
+        tick_lower,
+        tick_upper,
+        liquidity_delta,
+    )
+    .map(|_| ())
 }
 
 /// Apply a liquidity-mapping update to the tick-data map.
@@ -142,13 +252,12 @@ fn narrow_to_i128(v: I256) -> i128 {
 /// The input map is consumed
 /// (moved) — the caller passes a clone if it needs to retain the prior state.
 ///
-/// # Totality
+/// # Errors
 ///
-/// Every sum saturates at its row's bound instead of panicking: `uint128` gross
-/// at zero and at `2^128 - 1`, `int128` net at its two ends. The contracts
-/// revert on those inputs, so a saturated row marks a feed that could not have
-/// come from a canonical pool.
-#[must_use = "the updated state must be used"]
+/// Returns [`LiquidityMappingError`] when any resulting gross or net row
+/// would leave the contracts' `uint128` / `int128` bounds. The deployed
+/// contracts revert on those inputs; a saturated row would be a plausible but
+/// wrong liquidity state.
 #[expect(clippy::too_many_arguments)]
 pub fn apply_liquidity_mapping_update(
     mut tick_data: HashMap<i32, LiquidityAtTick>,
@@ -159,57 +268,32 @@ pub fn apply_liquidity_mapping_update(
     tick_lower: i32,
     tick_upper: i32,
     liquidity_delta: I256,
-) -> LiquidityUpdateResult {
-    let state_block = update_block;
-    let mut working_liquidity = liquidity;
-
-    // Adjust in-range liquidity if the modified region includes the active tick.
-    if tick_lower <= tick && tick < tick_upper && state_block > initial_state_block {
-        working_liquidity = narrow_to_u128(gross_to_i256(working_liquidity) + liquidity_delta);
-    }
-
-    for current_tick in [tick_lower, tick_upper] {
-        let (current_liquidity_net, current_liquidity_gross) = {
-            let info = tick_data.entry(current_tick).or_insert(LiquidityAtTick {
-                liquidity_net: 0,
-                liquidity_gross: U128::ZERO,
-                block: state_block,
-            });
-            (info.liquidity_net, info.liquidity_gross)
-        };
-
-        let new_liquidity_gross =
-            narrow_to_u128(gross_to_i256(current_liquidity_gross) + liquidity_delta);
-
-        if new_liquidity_gross == U128::ZERO {
-            // No remaining liquidity references this tick — drop it.
-            tick_data.remove(&current_tick);
-            continue;
+) -> Result<LiquidityUpdateResult, LiquidityMappingError> {
+    let (working_liquidity, changes) = plan_update(
+        &tick_data,
+        tick,
+        liquidity,
+        initial_state_block,
+        update_block,
+        tick_lower,
+        tick_upper,
+        liquidity_delta,
+    )?;
+    for (current_tick, row) in changes {
+        match row {
+            Some(info) => {
+                tick_data.insert(current_tick, info);
+            }
+            None => {
+                tick_data.remove(&current_tick);
+            }
         }
-
-        // Positions include the lower tick but exclude the upper tick: the lower
-        // tick's net gets +delta, the upper tick's net gets -delta.
-        let current_net_widened = net_to_i256(current_liquidity_net);
-        let new_liquidity_net = narrow_to_i128(if current_tick == tick_lower {
-            current_net_widened + liquidity_delta
-        } else {
-            current_net_widened - liquidity_delta
-        });
-
-        tick_data.insert(
-            current_tick,
-            LiquidityAtTick {
-                liquidity_net: new_liquidity_net,
-                liquidity_gross: new_liquidity_gross,
-                block: state_block,
-            },
-        );
     }
 
-    LiquidityUpdateResult {
+    Ok(LiquidityUpdateResult {
         tick_data,
         liquidity: working_liquidity,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -323,7 +407,8 @@ mod tests {
                 -1000,
                 1000,
                 delta,
-            );
+            )
+            .expect("valid liquidity update");
             data = r.tick_data;
             liq = r.liquidity;
         }
@@ -377,7 +462,8 @@ mod tests {
                 tl,
                 tu,
                 delta,
-            );
+            )
+            .expect("valid liquidity update");
             data = r.tick_data;
             liq = r.liquidity;
         }
@@ -415,7 +501,8 @@ mod tests {
                 tl,
                 tu,
                 delta,
-            );
+            )
+            .expect("valid liquidity update");
             data = r.tick_data;
             liq = r.liquidity;
         }
@@ -440,7 +527,8 @@ mod tests {
             -100,
             100,
             I256::try_from(1000u64).unwrap(),
-        );
+        )
+        .expect("valid liquidity update");
         assert_eq!(
             r.liquidity,
             u128_from_json(&expected["liquidity"]),
@@ -473,7 +561,8 @@ mod tests {
                 -100,
                 100,
                 delta,
-            );
+            )
+            .expect("valid liquidity update");
             data = r.tick_data;
             liq = r.liquidity;
         }
@@ -483,6 +572,75 @@ mod tests {
             "chain E active liquidity (in-range residual)"
         );
         assert_tick_data(&data, &expected["tick_data"]);
+    }
+
+    #[test]
+    fn saturating_rows_refuse_instead_of_clamping() {
+        // A negative gross is the contracts' revert class, not zero.
+        let under = apply_liquidity_mapping_update(
+            HashMap::new(),
+            0,
+            U128::ZERO,
+            1,
+            2,
+            -10,
+            10,
+            I256::try_from(-1i64).unwrap(),
+        );
+        assert!(matches!(
+            under,
+            Err(LiquidityMappingError::GrossUnderflow { .. })
+        ));
+
+        // A gross above uint128 is refused, not saturated to U128::MAX.
+        let mut overflow_map = HashMap::new();
+        overflow_map.insert(
+            -10,
+            LiquidityAtTick {
+                liquidity_net: 0,
+                liquidity_gross: U128::MAX,
+                block: 1,
+            },
+        );
+        let over = apply_liquidity_mapping_update(
+            overflow_map,
+            0,
+            U128::ZERO,
+            1,
+            2,
+            -10,
+            10,
+            I256::try_from(1i64).unwrap(),
+        );
+        assert!(matches!(
+            over,
+            Err(LiquidityMappingError::GrossOverflow { .. })
+        ));
+
+        // A net outside int128 is refused, not clamped to i128::MAX.
+        let mut net_map = HashMap::new();
+        net_map.insert(
+            -10,
+            LiquidityAtTick {
+                liquidity_net: i128::MAX,
+                liquidity_gross: U128::from(10u128),
+                block: 1,
+            },
+        );
+        let net = apply_liquidity_mapping_update(
+            net_map,
+            0,
+            U128::ZERO,
+            1,
+            2,
+            -10,
+            10,
+            I256::try_from(1i64).unwrap(),
+        );
+        assert!(matches!(
+            net,
+            Err(LiquidityMappingError::NetOverflow { .. })
+        ));
     }
 
     #[test]
@@ -498,7 +656,8 @@ mod tests {
             -100,
             100,
             I256::try_from(500u64).unwrap(),
-        );
+        )
+        .expect("valid liquidity update");
         assert!(data.is_empty());
         // the result mutated its own copy
         assert!(!r.tick_data.is_empty());

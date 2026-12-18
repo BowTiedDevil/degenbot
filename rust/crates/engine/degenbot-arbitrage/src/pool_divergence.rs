@@ -172,7 +172,8 @@ impl PoolDivergence {
 
     /// The current divergent-pool set (for the FFI getter + the
     /// `[pool-divergence]` rendering). One `(pool_key, last_flagged_block)`
-    /// per divergent pool. Clears entries past the decay window.
+    /// per divergent pool flagged within the decay window; the backing map
+    /// retains past entries until overwritten.
     #[must_use]
     pub fn divergent_pools(&self, current_block: u64) -> Vec<(PoolDivergenceKey, u64)> {
         self.last_flagged

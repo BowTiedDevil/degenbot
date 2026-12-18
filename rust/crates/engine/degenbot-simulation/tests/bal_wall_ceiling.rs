@@ -281,6 +281,35 @@ fn the_eliminated_storage_wait_is_the_cold_wall_share_the_best_policy_removes() 
     );
 }
 
+/// A best policy whose storage bucket exceeds the cold leg's is a broken
+/// measurement, refused rather than reported as zero eliminable wait.
+#[test]
+fn the_eliminable_ceiling_refuses_a_best_policy_above_cold() {
+    let report = |wall, storage| WallReport {
+        wall_ns: wall,
+        buckets: {
+            let mut buckets = [0; 6];
+            buckets[WallBucket::StorageWait.index()] = storage;
+            buckets
+        },
+        gross: {
+            let mut gross = [0; 6];
+            gross[WallBucket::StorageWait.index()] = storage;
+            gross
+        },
+        overlap_ns: 0,
+        covered_ns: storage,
+    };
+    let cold = report(1_000, 100);
+    let carry = report(800, 150);
+    let error = eliminable_ceiling(&cold, &[("carry", carry)])
+        .expect_err("a policy paying more storage wait than cold is inconsistent");
+    assert!(
+        error.contains("exceeds the cold leg"),
+        "the refusal names the contradiction: {error}"
+    );
+}
+
 #[test]
 fn the_ceiling_grows_when_the_storage_wait_bucket_grows() {
     let report = |wall, storage| WallReport {
@@ -334,7 +363,8 @@ fn hit_classification_prefers_the_anchor_s_final_write_hits_over_carried_hits() 
     let mut carried = BTreeSet::new();
     carried.insert(key(0x22));
     carried.insert(key(0x33));
-    let split = classify_hits(&read_calls, &writes, &carried, 12);
+    let split = classify_hits(&read_calls, &writes, &carried, 12)
+        .expect("the classified hits agree with the hub counter");
     assert_eq!(
         split,
         HitSplit {
@@ -348,6 +378,22 @@ fn hit_classification_prefers_the_anchor_s_final_write_hits_over_carried_hits() 
         split.final_write + split.carried,
         10,
         "the two CLASSES are what the hits are; the residual is not one: {split:?}"
+    );
+}
+
+/// A classification that exceeds the hub's memo_hits counter is a refusal, not
+/// an unexplained residual of 0 indistinguishable from a clean run.
+#[test]
+fn hit_classification_refuses_classified_hits_above_the_hub_counter() {
+    let mut read_calls = BTreeMap::new();
+    read_calls.insert(key(0x11), 5);
+    let mut writes = BTreeSet::new();
+    writes.insert(key(0x11));
+    let error = classify_hits(&read_calls, &writes, &BTreeSet::new(), 3)
+        .expect_err("5 classified hits cannot fit a counter of 3");
+    assert!(
+        error.contains("contradicts the counter"),
+        "the refusal names the contradiction: {error}"
     );
 }
 
@@ -576,6 +622,24 @@ fn the_identity_gate_names_the_diverged_candidate_and_refuses_an_empty_replay() 
         )
         .is_empty(),
         "an identical replay is green"
+    );
+}
+
+/// A leg replaying only a strict subset of the baseline's candidates is a
+/// mismatch, not a green subset comparison.
+#[test]
+fn the_identity_gate_names_a_leg_missing_a_baseline_candidate() {
+    let mut baseline = BTreeMap::new();
+    baseline.insert((26_375_033, 0), keccak256(b"one"));
+    baseline.insert((26_375_033, 1), keccak256(b"two"));
+    let mut subset = BTreeMap::new();
+    subset.insert((26_375_033, 0), keccak256(b"one"));
+    let mismatches = identity_gate(&baseline, &[("carry/26375033".to_string(), subset)]);
+    assert_eq!(mismatches.len(), 1, "{mismatches:?}");
+    assert!(
+        mismatches[0].contains("(26375033, 1)") && mismatches[0].contains("missing"),
+        "the gate names the dropped baseline candidate: {}",
+        mismatches[0]
     );
 }
 

@@ -5,16 +5,11 @@ use super::IntV3TickRangeHop;
 use super::hop_sim::V3RangeSwapResult;
 use super::tally::WalkTally;
 
-// ---------------------------------------------------------------------------
-// Event-solver inversion (loop 15)
-// ---------------------------------------------------------------------------
-
 // The floor-cancel lemma: for integer W, `floor(f(x)) >= W  ⟺  f(x) >= W`.
 // Applied per hop, the realized (integer, floor-rounded-at-every-stage)
 // chain inverts EXACTLY by nested exact-out inversions with ceiling at each
-// stage — unlike the loop-14 prefix-composed Möbius inverse, whose single
-// real-domain preimage misses by the accumulated quantizer drift. This
-// section implements that nested inversion.
+// stage — unlike a single real-domain Möbius preimage, which misses by the
+// accumulated quantizer drift.
 
 /// Smallest gross input whose exact-input `compute_swap_step_v3` from
 /// `price` toward `target` produces output >= `w`.

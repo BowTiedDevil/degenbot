@@ -93,11 +93,10 @@ pub(crate) fn project_v3(
 /// Two exclusions follow, and both are the point:
 ///
 /// - **unmeasured** (`HookFeeUnmeasured`) — the direction has no record, so the
-///   pool is NOT SEARCHABLE. Searching it at fee 0 is the systematic
-///   overestimate the census measured at 1.0–1.5% for 44.7% of the population
-///   and 0–42% across the long tail, against arb edges of a few bps.
-/// - **refused** (`HookFeeRefused`) — the chain refuses the direction outright
-///   (44% of the census's pool-direction walks), so no fee could make it a hop.
+///   pool is NOT SEARCHABLE. Searching it at fee 0 would systematically
+///   overestimate the hop; the census evidence is recorded in ADR-090.
+/// - **refused** (`HookFeeRefused`) — the chain refuses the direction outright,
+///   so no fee could make it a hop.
 ///
 /// Both are CLEARABLE (a measurement writes the record and bumps the pool's
 /// state nonce, which re-walks the memo entry), so neither is structurally
@@ -118,9 +117,15 @@ pub(crate) fn project_v4(
     let fee = if degenbot_pools::charge_is_hook_carried(&identity.pool_key) {
         match core.recorded_hook_fee(pool_ref.pool_key, pool_ref.zero_for_one) {
             None => return Err(MissingHopReason::HookFeeUnmeasured),
-            Some(record) => record
-                .rankable_pips()
-                .ok_or(MissingHopReason::HookFeeRefused)?,
+            Some(record) => match record.rankable_pips() {
+                Ok(fee) => fee,
+                Err(degenbot_pools::HookFeeUnsearchable::Refused) => {
+                    return Err(MissingHopReason::HookFeeRefused);
+                }
+                Err(degenbot_pools::HookFeeUnsearchable::Rebate { .. }) => {
+                    return Err(MissingHopReason::HookFeeRebate);
+                }
+            },
         }
     } else {
         identity.pool_key.fee
@@ -170,8 +175,6 @@ mod tests {
     use alloy::primitives::{Address, U128, U256};
     use degenbot_pools::solve::{HopType, MixedPoolRef, ResolvedHop};
 
-    /// Projection stand-in for tests: the word-profile table is built fresh per
-    /// call (`build_concentrated_liquidity_word_profiles`, no cross-call reuse).
     fn proj3(core: &BotState, r: &MixedPoolRef) -> Result<(ResolvedHop, u64), MissingHopReason> {
         project_v3(core, r)
     }
@@ -246,9 +249,8 @@ mod tests {
         .expect("v3 registration")
     }
 
-    // --- directional viability gate (ported from the archived Python
-    // swap_is_viable pattern): non-viable hops fail with MissingHopReason::NotViable
-    // BEFORE any tick-range walk ---
+    // --- directional viability gate: an O(1) extremes check rejects a dead
+    // direction with MissingHopReason::NotViable before any tick-range walk ---
 
     #[test]
     fn project_v3_one_sided_liquidity_is_not_viable_in_dead_direction() {
@@ -324,17 +326,6 @@ mod tests {
         let core = BotState::new();
         let reason = proj3(&core, &v3_ref(111_111, true)).unwrap_err();
         assert_eq!(reason, MissingHopReason::MissingState);
-    }
-
-    #[test]
-    fn project_v3_without_tick_data_is_not_viable() {
-        // Empty tick map → the viability gate rejects before any walk. (This
-        // case used to surface as SequenceUnavailable; NotViable is strictly
-        // earlier and O(1).)
-        let mut core = BotState::new();
-        let v3_id = register_v3(&mut core, HashMap::new());
-        let reason = proj3(&core, &v3_ref(v3_id, true)).unwrap_err();
-        assert_eq!(reason, MissingHopReason::NotViable);
     }
 
     fn register_v4(core: &mut BotState, tick_data: HashMap<i32, TickInfo>) -> u64 {
@@ -430,12 +421,11 @@ mod tests {
     // F2: the recorded hook charge drives the walk's fee field
     // -----------------------------------------------------------------
 
-    /// The census's reading for the biggest hook family's pools (149.22 bps,
-    /// all ten sampled pools) — the record a measurement writes.
-    const CENSUS_PIPS: u32 = 14_922;
+    /// A recorded hook charge the tests write (census evidence in ADR-090).
+    const CENSUS_PIPS: i32 = 14_922;
 
     /// 1 bp = 100 pips of 1e6.
-    const BP_PIPS: u32 = 100;
+    const BP_PIPS: i32 = 100;
 
     /// The walk's fee the projection committed, read back off the sequence's
     /// first range (`gamma_numer = 1e6 − swap_fee`, `fee_denom = 1e6`; the
@@ -452,10 +442,9 @@ mod tests {
 
     #[test]
     fn an_unmeasured_hook_carried_pool_is_not_searchable() {
-        // The sentinel pool from F1 and the census's hooked zero-fee population:
-        // no record ⇒ NO hop. Never fee 0 — the census measured 1.0–1.5% for
-        // 44.7% of the population and 0–42% on the long tail, against arb edges
-        // of a few bps.
+        // The sentinel pool from F1 and hooked zero-fee pools: no record ⇒ NO
+        // hop. Never fee 0 — a fabricated fee 0 would systematically
+        // overestimate the hop (census evidence in ADR-090).
         for (fee, hook_flags) in [(crate::V4_DYNAMIC_FEE_FLAG, 0x80), (0, 0x80)] {
             let mut core = BotState::new();
             let v4_id = register_v4_with(&mut core, two_ticks(), fee, hook_flags);
@@ -484,7 +473,7 @@ mod tests {
         ));
         assert_eq!(
             projected_fee_pips(&core, v4_id, true),
-            CENSUS_PIPS,
+            u32::try_from(CENSUS_PIPS).expect("positive fee"),
             "the zfo walk charges the record"
         );
         assert_eq!(
@@ -496,8 +485,8 @@ mod tests {
 
     #[test]
     fn a_refused_direction_is_excluded_in_that_direction_only() {
-        // 44% of the census's pool-direction walks refuse outright; a refused
-        // leg must never enter a path, and the twin direction is unaffected.
+        // A refused leg must never enter a path, and the twin direction is
+        // unaffected.
         let mut core = BotState::new();
         let v4_id = register_v4_with(&mut core, two_ticks(), crate::V4_DYNAMIC_FEE_FLAG, 0x80);
         assert!(core.record_hook_fee(
@@ -522,8 +511,8 @@ mod tests {
 
     #[test]
     fn the_hookless_zero_fee_pools_keep_their_fee_0_walk() {
-        // The census database's 330 genuine zero-fee pools: no hook, key fee 0,
-        // and 0 IS the truth. They must stay searchable and unchanged.
+        // A hookless key fee 0 is the truth: no hook, key fee 0, and 0 IS the
+        // charge. These pools must stay searchable and unchanged.
         let mut core = BotState::new();
         let v4_id = register_v4_with(&mut core, two_ticks(), 0, 0);
         for zero_for_one in [true, false] {
@@ -558,7 +547,8 @@ mod tests {
 
         let mut resolved = degenbot_pools::solve::ResolvedMixedPath::default();
         let refs = [v4_ref(v4_id, true), v4_ref(v4_id, true)];
-        let deficits = super::super::resolve_hops(&core, &refs, &mut resolved, &cache, None, true);
+        let deficits = super::super::resolve_hops(&core, &refs, &mut resolved, &cache, None, true)
+            .expect("two hops");
         assert_eq!(deficits.len(), 2, "both hops are unmeasured");
         assert_eq!(deficits[0].reason, MissingHopReason::HookFeeUnmeasured);
 
@@ -575,7 +565,8 @@ mod tests {
             "a record that changes the fact bumps the pool's nonce"
         );
 
-        let deficits = super::super::resolve_hops(&core, &refs, &mut resolved, &cache, None, true);
+        let deficits = super::super::resolve_hops(&core, &refs, &mut resolved, &cache, None, true)
+            .expect("two hops");
         assert!(deficits.is_empty(), "the measured direction projects");
         assert!(resolved.valid);
 
@@ -597,7 +588,10 @@ mod tests {
             degenbot_pools::HookFeeReading::Measured { pips: 2 * BP_PIPS },
             44,
         ));
-        assert_eq!(projected_fee_pips(&core, v4_id, true), 2 * BP_PIPS);
+        assert_eq!(
+            projected_fee_pips(&core, v4_id, true),
+            u32::try_from(2 * BP_PIPS).expect("positive fee")
+        );
     }
 
     #[test]

@@ -124,6 +124,9 @@ pub struct TxpoolFeedStatus {
     /// The tx mined before its hash could be fetched (`null` by-hash result).
     pub mine_misses: u64,
     pub reconnects: u64,
+    /// Terminal dial failures: the configured endpoint URL could not be parsed,
+    /// so the pump stopped before ever connecting.
+    pub invalid_url: u64,
     pub last_event_unix_ms: u64,
 }
 
@@ -137,6 +140,7 @@ impl From<PumpCounters> for TxpoolFeedStatus {
             rejected_parse: c.rejected_parse,
             mine_misses: c.mine_misses,
             reconnects: c.reconnects,
+            invalid_url: c.invalid_url,
             last_event_unix_ms: c.last_event_unix_ms,
         }
     }
@@ -837,11 +841,8 @@ mod tests {
     }
 
     /// `input` and `data` are one fact under two spellings, and `input` SHADOWS
-    /// `data` when present. The old `v.get("input").or_else(|| v.get("data"))`
-    /// chain sunk an unreadable `input` into the shadowed `data` — or into empty
-    /// calldata when no `data` came with it — so a frame whose calldata the wire
-    /// spelled unreadably was captured as a plain transfer, or as bytes the
-    /// calldata field never carried.
+    /// `data` when present: a present but unreadable `input` is a parse reject,
+    /// never satisfied by the shadowed `data` or read as empty calldata.
     #[test]
     #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
     fn a_present_but_unreadable_input_is_rejected_and_never_falls_back_to_data() {
@@ -953,10 +954,8 @@ mod tests {
         }
     }
 
-    /// `value` is a negotiated quantity: a present spelling must read. The old
-    /// `and_then(Json::as_str).map_or_default(hex_u256).unwrap_or_default()`
-    /// chain folded every unreadable spelling into native value ZERO — a plain
-    /// transfer the wire never sent.
+    /// `value` is a negotiated quantity: a present spelling must read, and an
+    /// unreadable spelling is a parse reject rather than native value zero.
     #[test]
     #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
     fn a_present_but_unreadable_value_is_rejected_not_zero() {
@@ -1015,10 +1014,10 @@ mod tests {
         assert_eq!(ev.value, U256::from(0x1a));
     }
 
-    /// Every remaining quantity keeps that same split, the EIP-2718 `type`
-    /// included: `unwrap_or_default()` answered 0 for every unreadable spelling,
-    /// so a gas limit, nonce or type the wire never stated reached the frame as
-    /// a default. A type wider than its byte is a malformed frame, not legacy 0.
+    /// Every remaining quantity keeps the same split, the EIP-2718 `type`
+    /// included: a present but unreadable `chainId`, `gas`, `nonce`, or `type`
+    /// is a parse reject, never a default. A type wider than its byte is a
+    /// malformed frame, not legacy 0.
     #[test]
     #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
     fn a_present_but_unreadable_quantity_is_rejected_not_a_default() {
@@ -1086,12 +1085,10 @@ mod tests {
         assert_eq!(readable.counters().rejected_parse, 0);
     }
 
-    /// The legacy fee shape STAYS: a pre-1559 (legacy or access-list) body
+    /// The legacy fee shape stays: a pre-1559 (legacy or access-list) body
     /// states no cap at all, so `gasPrice` IS the effective fee and fills both.
-    /// A cap the wire DID spell and that does not read is a different fact, and
-    /// the paired arm folded it into that fallback — one field's spelling
-    /// replaced by another field's value, so a frame whose fee the wire spelled
-    /// unreadably was captured at a price it never stated.
+    /// A cap the wire spelled but that does not read is a parse reject, never
+    /// replaced by `gasPrice`.
     #[test]
     #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
     fn a_present_but_unreadable_fee_cap_is_rejected_and_never_falls_back_to_gas_price() {

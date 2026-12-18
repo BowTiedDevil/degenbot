@@ -136,9 +136,10 @@ impl WallLedger {
         u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    /// Record a span of a MODELED duration starting now (the driver sleeps it
-    /// right after), so the bucket holds the model's number, not the sleep's
-    /// overshoot.
+    /// Record a span of a MODELED duration starting now: the span covers
+    /// `[now, now + duration]` on the ledger timeline. A caller that spends the
+    /// modeled wall sleeps `duration` after this call; a caller recording an
+    /// already-spent phase uses [`Self::record_since`] instead.
     pub fn record_fixed(&self, bucket: WallBucket, duration: Duration) {
         let start_ns = self.offset();
         self.record_at(bucket, start_ns, duration);
@@ -293,13 +294,18 @@ pub fn reconcile(spans: &[Span], wall_ns: u64) -> Result<WallReport, String> {
         buckets[5] = buckets[5].saturating_add(wall_ns - cursor);
         cursor = wall_ns;
     }
-    let covered_ns = buckets[..5].iter().sum();
+    let covered_ns: u64 = buckets[..5].iter().sum();
     let gross_sum: u64 = gross.iter().sum();
+    if covered_ns > gross_sum {
+        return Err(format!(
+            "partitioned covered time {covered_ns}ns exceeds the span gross {gross_sum}ns: overlapping spans double-count"
+        ));
+    }
     Ok(WallReport {
         wall_ns: cursor,
         buckets,
         gross,
-        overlap_ns: gross_sum.saturating_sub(covered_ns),
+        overlap_ns: gross_sum - covered_ns,
         covered_ns,
     })
 }

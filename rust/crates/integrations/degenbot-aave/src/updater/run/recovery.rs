@@ -12,11 +12,19 @@
 //! and re-encoded before the base is restored, so a malformed generation, source,
 //! market, or version refuses before the first relational write — the whole
 //! recovery then rolls back with the row set it began with.
+//!
+//! After the restore, the substrate seeds the restored market families over the
+//! recovery apply transaction (the recovered rows are the preparation source in
+//! the absence of a separate preparation window). Each retained frame is one
+//! block chunk: its deltas apply through the shared chunk helper and its
+//! zero-balance rows clean once per frame, so a later frame's recreation always
+//! sees the deleted natural key.
 
 use degenbot_db::sync::{CheckpointError, ContinuousRecoveryApply, RecoveryRefusal, StopReason};
 use degenbot_db::DbError;
 
-use super::apply::{apply_canonical_deltas, CanonicalDeltaWriteReport};
+use super::apply::CanonicalDeltaWriteReport;
+use super::process::{apply_chunk_delta_batch, cleanup_zero_balances};
 use super::substrate::ChunkSubstrate;
 use crate::projection::{CanonicalDelta, ContinuousDeltaRow, ProjectionError};
 
@@ -47,8 +55,7 @@ impl RecoveryRefusal for RecoveryApplyError {
     ///
     /// A delta that states another encoding version is the one exception: its
     /// ids predate the identity-evidence vocabulary and cannot name one logical
-    /// row, so no retry replays it and the run takes the typed reset outcome
-    /// (card LPRXIO).
+    /// row, so no retry replays it and the run takes the typed reset outcome.
     fn stop_reason(&self) -> StopReason {
         match self {
             Self::Apply(error) => error.stop_reason(),
@@ -128,17 +135,36 @@ pub fn apply_continuous_recovery(
     let mut creations = 0_usize;
     let mut replayed_deltas = 0_usize;
     let mut writes = CanonicalDeltaWriteReport::default();
-    let mut substrate =
-        ChunkSubstrate::lazy(i64::try_from(recovery.chain_id()).unwrap_or(i64::MAX));
+    let recovery_chain = i64::try_from(recovery.chain_id()).map_err(|_| {
+        DbError::Decode(format!(
+            "recovery chain id {} does not fit the signed 64-bit column",
+            recovery.chain_id()
+        ))
+    })?;
+    // Recovery has no separate preparation window: the restored snapshot is the
+    // starting market state, and the recovery apply transaction is the
+    // preparation-capable surface its substrate seeds from. Re-seeding after a
+    // frame's identity creations keeps assets recreated before their deltas
+    // visible to the revision overlay.
+    let mut substrate = ChunkSubstrate::lazy(recovery_chain);
+    substrate.load_market_families(&**recovery, market_id, recovery_chain)?;
     for (frame, deltas) in recovery.frames().iter().zip(decoded) {
         for creation in frame.creations() {
             recovery.replay_identity_creation(creation)?;
             creations = creations.saturating_add(1);
         }
+        if !frame.creations().is_empty() {
+            substrate.load_market_families(&**recovery, market_id, recovery_chain)?;
+        }
         replayed_deltas = replayed_deltas.saturating_add(deltas.len());
-        writes.add(apply_canonical_deltas(recovery, &deltas, &mut substrate)?);
-        substrate.flush_reserve_data_updates(recovery)?;
-        recovery.delete_zero_balance_positions(market_id)?;
+        writes.add(apply_chunk_delta_batch(recovery, &deltas, &mut substrate)?);
+        // Each retained frame is one block chunk, so the shared chunk cleanup
+        // runs once per frame: a zeroed position from this frame must be
+        // deleted before a later frame recreates the same logical position (the
+        // recreated identity is a NEW row). One cleanup for the whole recovery
+        // span would leave the dead row's natural key occupied for the later
+        // frame's recreation.
+        cleanup_zero_balances(recovery, market_id)?;
     }
     Ok(RecoveryApplyReport {
         frames,

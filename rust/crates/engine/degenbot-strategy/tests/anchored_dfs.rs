@@ -37,6 +37,9 @@ fn edge(pool_id: u64, t0: u64, t1: u64, addr_seed: u8) -> V2Edge {
         token1_id: t1,
         address: Address::new([addr_seed; 20]),
         fees: v2_fee_pair(),
+        variant: degenbot_pools::DexVariant::UniswapV2,
+        factory: alloy::primitives::Address::ZERO,
+        stable_swap: false,
     }
 }
 

@@ -9,3 +9,9 @@ pub mod bit_width;
 
 #[path = "narrow_uint_width_probe.rs"]
 pub mod narrow_uint_width_probe;
+
+#[path = "width_range_parity.rs"]
+pub mod width_range_parity;
+
+#[path = "empty_types_rule_parity.rs"]
+pub mod empty_types_rule_parity;

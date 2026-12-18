@@ -1,6 +1,6 @@
 """State mixin for Aerodrome V2 pools.
 
-Holds all data attributes (immutable and mutable) and their properties.
+Holds the immutable construction data and its properties.
 Different from V2PoolState: Aerodrome has a unidirectional fee and a stable flag
 instead of directional fees.
 
@@ -24,7 +24,6 @@ class AerodromeV2PoolState:
     - token0, token1: the paired ERC-20 tokens (immutable)
     - fee: unidirectional swap fee (immutable)
     - stable: whether the pool uses the Solidly stable invariant (immutable)
-    - reserves_token0, reserves_token1: current reserves (mutable via external_update)
     """
 
     # Immutable — set once at construction
@@ -35,17 +34,17 @@ class AerodromeV2PoolState:
 
     @property
     def token0(self) -> Erc20Token | NativeToken:
-        """Token0."""
+        """The pool's token0."""
         return self._token0
 
     @property
     def token1(self) -> Erc20Token | NativeToken:
-        """Token1."""
+        """The pool's token1."""
         return self._token1
 
     @property
     def fee(self) -> Fraction:
-        """Fee."""
+        """The pool's unidirectional swap fee."""
         return self._fee
 
     @property
@@ -60,10 +59,10 @@ class AerodromeV2PoolState:
 
     @property
     def stable(self) -> bool:
-        """Determine stable."""
+        """Whether the pool uses the Solidly stable invariant."""
         return self._stable
 
     @property
     def tokens(self) -> tuple[Erc20Token | NativeToken, Erc20Token | NativeToken]:
-        """Tokens."""
+        """The pool's ``(token0, token1)`` pair."""
         return self._token0, self._token1

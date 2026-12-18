@@ -52,4 +52,11 @@ fn a_newer_header_replaces_the_state_anchor_and_a_rewound_one_may_too() {
         Some(rewritten),
         "a same-height replacement names the new branch, not the old one"
     );
+    let rewound = anchor(99, 0x40);
+    core.set_state_anchor(rewound);
+    assert_eq!(
+        core.state_anchor(),
+        Some(rewound),
+        "a rewound header is stored verbatim as the latest anchor"
+    );
 }

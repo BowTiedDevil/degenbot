@@ -1,17 +1,13 @@
-//! The evm2 pilot engine — an opt-in parallel implementation behind the
-//! `evm2` feature.
+//! The evm2 engine — the in-process EVM execution core.
 //!
 //! Scope is deliberately thin: a constructor over evm2's in-memory DB plus
 //! the spec pin. The differential gates are the parity harnesses: engine
-//! and chain must agree on status/gas/output/storage writes, to the wei. Every later migration stage — the `BotStateDb` storage
-//! forwarding, the warm code cache, the async RPC cold-miss fallback
-//! (`evm2::evm::AsyncDatabase` is the async seam `BlockingAsyncDb` adapts),
-//! and the inspector surface — builds on this seam and must keep that gate
-//! green.
+//! and chain must agree on status/gas/output/storage writes, to the wei. The
+//! layered stack (`BotStateDb`, the warm code cache, the async RPC cold-miss
+//! fallback and the inspector surface) keeps that gate green.
 //!
 //! evm2 settles a run as `transact` → resolve (`commit` / `discard` /
-//! `detach`), the same shape as the revm engine's `transact_one` + `finalize`
-//! discipline: `discard` is the finalize-never-commit equivalent, so a pilot
+//! `detach`): `discard` is the finalize-never-commit equivalent, so a pilot
 //! run leaves no writes in the shared read cache.
 //!
 //! The read lane has two leaves with the same anchoring contract: the
@@ -91,9 +87,9 @@ use ::evm2::{BaseEvmTypes, Evm, EvmFeatures, ExecutionConfig, Precompiles, SpecI
 
 use alloy::primitives::U256;
 
-/// The hardfork both engines are pinned to in the parity gate. The opcodes
-/// the pilot exercises are stable since Shanghai, so one mid-range spec keeps
-/// the comparison exact; production spec wiring follows the block's fork.
+/// The hardfork [`build_pilot_evm`] runs under. The opcodes the pilot
+/// exercises are stable since Shanghai; production execution pins
+/// `handle::EVM2_PRODUCTION_SPEC`.
 pub const PILOT_SPEC: SpecId = SpecId::CANCUN;
 
 /// The pilot's database — evm2's in-memory cache over an empty backing.
@@ -125,26 +121,15 @@ pub fn handle_block_env(
     }
 }
 
-/// Build a production-policy evm2 EVM over `db` — the `build_block_evm`
-/// analog: [`handle::EVM2_PRODUCTION_SPEC`], the nonce check disabled
-/// (each bundle call is `eth_call`-shaped — parity with the node's lenient
-/// simulate), the block env pinned from the pump's primitives, and the
-/// composite capture inspector baked in. The per-block handle uses this
-/// policy too (its own construction predates the extractor — both must
-/// stay in lockstep).
-#[must_use]
-pub fn build_block_evm2<'a>(
+/// The ONE production-policy evm2 builder: [`handle::EVM2_PRODUCTION_SPEC`],
+/// nonce check disabled (each bundle call is `eth_call`-shaped), the pinned
+/// block env, and the composite capture inspector baked in. Both
+/// [`build_block_evm2`] and the per-block handle construct through here so the
+/// policy cannot fork into two copies.
+pub(crate) fn build_production_evm<'a>(
     db: impl ::evm2::evm::DynDatabase + 'a,
-    base_fee_next: u128,
-    current_block: u64,
-    block_timestamp: u64,
+    block_env: BlockEnvExt,
 ) -> Evm<'a, BaseEvmTypes> {
-    let block_env = BlockEnvExt {
-        basefee: U256::from(base_fee_next),
-        number: U256::from(current_block),
-        timestamp: U256::from(block_timestamp),
-        ..Default::default()
-    };
     let mut version = Version::new(handle::EVM2_PRODUCTION_SPEC);
     version.features.remove(EvmFeatures::NONCE_CHECK);
     let mut evm = Evm::new_with_execution_config(
@@ -157,6 +142,22 @@ pub fn build_block_evm2<'a>(
     );
     evm.set_inspector(inspectors::Evm2SimInspector::default());
     evm
+}
+
+/// Build a production-policy evm2 EVM over `db` — the `build_block_evm`
+/// analog. Both this and the per-block handle construct through
+/// [`build_production_evm`].
+#[must_use]
+pub fn build_block_evm2<'a>(
+    db: impl ::evm2::evm::DynDatabase + 'a,
+    base_fee_next: u128,
+    current_block: u64,
+    block_timestamp: u64,
+) -> Evm<'a, BaseEvmTypes> {
+    build_production_evm(
+        db,
+        handle_block_env(base_fee_next, current_block, block_timestamp),
+    )
 }
 
 /// Build an evm2 mainnet EVM over `db` at [`PILOT_SPEC`]. Generic over the

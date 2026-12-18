@@ -6,7 +6,8 @@
 //! predicates partition the evidence: a prune removes exactly the rows a recovery
 //! keeps below the anchor and a recovery removes exactly the rows a prune keeps
 //! above it, so no frame, delta, or identity creation is removed twice or left
-//! behind by both. `tests` proves that partition row by row.
+//! behind by both. `tests` proves the partition over frames and deltas and for
+//! the identity-creation rows it constructs.
 //!
 //! Both sides are one bound inside a caller's transaction: nothing here selects a
 //! position, validates coverage, or commits.

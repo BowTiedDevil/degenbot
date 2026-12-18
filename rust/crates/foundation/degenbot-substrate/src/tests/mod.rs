@@ -26,8 +26,8 @@ mod sparse_apply_gate;
 mod state_anchor;
 mod word_fetch;
 
-/// Exact-input read through the swap-simulation gate (ADR-037) — the
-/// replacement for the deleted `calculate_tokens_out_miss_aware` seam.
+/// Exact-input read through the swap-simulation gate (ADR-037): a signed
+/// request in, `delivered_unsigned` out; panics on a typed refusal.
 fn tokens_out(core: &mut BotState, pool_id: u64, zero_for_one: bool, amount_in: U256) -> U256 {
     match core.swap_simulation(
         0,
@@ -94,6 +94,60 @@ fn make_params(r0: U112, r1: U112) -> RegisterV2PoolParams {
         update_block: 0,
         variant: degenbot_uniswap::dex_identity::DexVariant::UniswapV2,
         stable_swap: false,
+    }
+}
+
+/// Canonical V4 registration params for the crate's test fixtures. Suites pass
+/// only the knobs their case cares about, so a new required field is added once
+/// here instead of in every builder.
+fn v4_pool_params(
+    pool_manager: Address,
+    pool_id: [u8; 32],
+    fee: u32,
+    tick_spacing: i32,
+    update_block: u64,
+    coverage: PoolTickCoverage,
+    tick_data: HashMap<i32, TickInfo>,
+) -> RegisterV4PoolParams {
+    RegisterV4PoolParams {
+        pool_manager,
+        pool_id,
+        pool_key: V4PoolKey {
+            currency0: Address::ZERO,
+            currency1: Address::from([1u8; 20]),
+            fee,
+            tick_spacing,
+            hooks: Address::ZERO,
+        },
+        state_view: Address::ZERO,
+        protocol_fee: 0,
+        sqrt_price_x96: U256::from(1u128) << 96,
+        liquidity: 1_000_000,
+        tick: 0,
+        tick_data,
+        update_block,
+        tick_data_block: None,
+        coverage,
+        fetcher: None,
+        known_bitmap_words: Vec::new(),
+    }
+}
+
+/// Canonical Aerodrome V2 params shared by the identity/registration suites.
+fn aerodrome_pool_params(address: Address, update_block: u64) -> RegisterAerodromeV2PoolParams {
+    RegisterAerodromeV2PoolParams {
+        address,
+        token0: make_token0(),
+        token1: make_token1(),
+        factory: make_factory(),
+        variant: degenbot_uniswap::dex_identity::DexVariant::AerodromeV2Volatile,
+        fee: FEE_FRACTION_03,
+        token0_decimals: 18,
+        token1_decimals: 18,
+        reserve0: U112::from(1_000),
+        reserve1: U112::from(2_000),
+        update_block,
+        stable: false,
     }
 }
 

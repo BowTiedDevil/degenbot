@@ -114,11 +114,7 @@ impl FunctionSignature {
 
     /// Calculate function selector (4-byte keccak256 hash).
     fn calculate_selector(input: &str) -> [u8; 4] {
-        use alloy::primitives::keccak256;
-        let hash = keccak256(input.as_bytes());
-        let mut selector = [0u8; 4];
-        selector.copy_from_slice(&hash[..4]);
-        selector
+        signature_parser::selector(input.as_bytes())
     }
 
     /// Get the pre-built input cache for encoding.
@@ -136,15 +132,9 @@ impl FunctionSignature {
     }
 }
 
-/// Encode arguments for an ABI function call.
-///
-/// Uses `encode_for_types` to avoid string parsing overhead when we already
-/// have `AbiType` instances.
-///
-/// # Errors
-///
-/// Returns `ContractError` if argument count mismatch or encoding fails.
-pub fn encode_arguments(types: &[AbiType], args: &[String]) -> ContractResult<Bytes> {
+/// The one argument check + string-to-`AbiValue` coercion shared by both
+/// encode entry points.
+fn coerce_arguments(types: &[AbiType], args: &[String]) -> ContractResult<Vec<AbiValue>> {
     if types.len() != args.len() {
         return Err(ContractError::InvalidAbi {
             message: format!(
@@ -155,16 +145,25 @@ pub fn encode_arguments(types: &[AbiType], args: &[String]) -> ContractResult<By
         });
     }
 
-    // Convert string arguments to AbiValues
-    let values: Vec<AbiValue> = types
+    types
         .iter()
         .zip(args.iter())
         .map(|(ty, arg)| AbiValue::from_str_arg(ty, arg))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
 
-    // Use encode_for_types to avoid string parsing
+/// Encode arguments for an ABI function call.
+///
+/// Uses `encode_for_types` to avoid string parsing overhead when we already
+/// have `AbiType` instances.
+///
+/// # Errors
+///
+/// Returns `ContractError` if argument count mismatch or encoding fails.
+pub fn encode_arguments(types: &[AbiType], args: &[String]) -> ContractResult<Bytes> {
+    let values = coerce_arguments(types, args)?;
     let encoded = degenbot_abi::encoder::encode_for_types(types, &values)?;
-
     Ok(Bytes::from(encoded))
 }
 
@@ -181,26 +180,25 @@ pub fn encode_arguments_cached(
     types: &[AbiType],
     args: &[String],
 ) -> ContractResult<Bytes> {
-    if types.len() != args.len() {
-        return Err(ContractError::InvalidAbi {
-            message: format!(
-                "Argument count mismatch: expected {}, got {}",
-                types.len(),
-                args.len()
-            ),
+    let values = coerce_arguments(types, args)?;
+    let encoded = cached.encode(&values)?;
+    Ok(Bytes::from(encoded))
+}
+
+/// The one return-value admission + decode wrapper shared by every decode
+/// entry point; the empty-types rule itself is owned by `degenbot-abi`.
+fn decode_return_values(
+    types: &[AbiType],
+    data: &[u8],
+    decode: impl FnOnce(&[u8]) -> Result<Vec<AbiValue>, degenbot_core::errors::AbiDecodeError>,
+) -> ContractResult<Vec<AbiValue>> {
+    degenbot_abi::empty_types::guard_empty_types(true, types.len())?;
+    if data.is_empty() {
+        return Err(ContractError::DecodingError {
+            message: "Expected return data but got empty response".to_string(),
         });
     }
-
-    // Convert string arguments to AbiValues
-    let values: Vec<AbiValue> = types
-        .iter()
-        .zip(args.iter())
-        .map(|(ty, arg)| AbiValue::from_str_arg(ty, arg))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let encoded = cached.encode(&values)?;
-
-    Ok(Bytes::from(encoded))
+    decode(data).map_err(Into::into)
 }
 
 /// Decode return data based on expected ABI types.
@@ -213,20 +211,9 @@ pub fn encode_arguments_cached(
 /// Returns `ContractError` if decoding fails or if data is empty when return
 /// types are expected.
 pub fn decode_return_data(data: &[u8], types: &[AbiType]) -> ContractResult<Vec<String>> {
-    if types.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    if data.is_empty() {
-        return Err(ContractError::DecodingError {
-            message: "Expected return data but got empty response".to_string(),
-        });
-    }
-
-    // Use decode_for_types to avoid string parsing
-    let decoded = degenbot_abi::decoder::decode_for_types(types, data)?;
-
-    // Convert AbiValues back to strings
+    let decoded = decode_return_values(types, data, |bytes| {
+        degenbot_abi::decoder::decode_for_types(types, bytes)
+    })?;
     Ok(decoded.iter().map(AbiValue::to_contract_string).collect())
 }
 
@@ -244,19 +231,7 @@ pub fn decode_return_data_cached(
     data: &[u8],
     types: &[AbiType],
 ) -> ContractResult<Vec<String>> {
-    if types.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    if data.is_empty() {
-        return Err(ContractError::DecodingError {
-            message: "Expected return data but got empty response".to_string(),
-        });
-    }
-
-    let decoded = cached.decode(data)?;
-
-    // Convert AbiValues back to strings
+    let decoded = decode_return_values(types, data, |bytes| cached.decode(bytes))?;
     Ok(decoded.iter().map(AbiValue::to_contract_string).collect())
 }
 
@@ -270,17 +245,9 @@ pub fn decode_return_data_cached(
 /// Returns `ContractError` if decoding fails or if data is empty when return
 /// types are expected.
 pub fn decode_return_data_typed(types: &[AbiType], data: &[u8]) -> ContractResult<Vec<AbiValue>> {
-    if types.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    if data.is_empty() {
-        return Err(ContractError::DecodingError {
-            message: "Expected return data but got empty response".to_string(),
-        });
-    }
-
-    degenbot_abi::decoder::decode_for_types(types, data).map_err(Into::into)
+    decode_return_values(types, data, |bytes| {
+        degenbot_abi::decoder::decode_for_types(types, bytes)
+    })
 }
 
 /// Contract interface for calling contract functions.
@@ -341,7 +308,12 @@ impl Contract {
             .call(self.address, calldata, block_number)
             .await?;
 
-        // Decode return values (use cached types when available)
+        // A no-output function's return data is ignored — the empty-outputs
+        // shape is caller-level, not a decode admission (which rejects empty
+        // type lists).
+        if func.outputs.is_empty() {
+            return Ok(Vec::new());
+        }
         func.output_cache().map_or_else(
             || decode_return_data(&result, &func.outputs).map_err(Into::into),
             |cached| decode_return_data_cached(cached, &result, &func.outputs).map_err(Into::into),
@@ -388,27 +360,10 @@ impl Contract {
             .call(self.address, calldata, block_number)
             .await?;
 
-        // Decode into typed values
-        func.output_cache().map_or_else(
-            || decode_return_data_typed(&func.outputs, &result).map_err(Into::into),
-            |cached| {
-                if func.outputs.is_empty() {
-                    return Ok(Vec::new());
-                }
-                if result.is_empty() {
-                    return Err(ContractError::DecodingError {
-                        message: "Expected return data but got empty response".to_string(),
-                    }
-                    .into());
-                }
-                cached
-                    .decode(&result)
-                    .map_err(|e| ContractError::DecodingError {
-                        message: e.to_string(),
-                    })
-                    .map_err(Into::into)
-            },
-        )
+        if func.outputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        decode_return_data_typed(&func.outputs, &result).map_err(Into::into)
     }
 
     /// The declared-shape intake's shared first half: parse the signature, then
@@ -1118,10 +1073,19 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_return_data_empty_types_returns_empty() {
-        // When no types are expected, empty data is fine
+    fn decode_return_data_empty_types_delegates_to_abi_rule() {
+        // The empty-types rule lives in degenbot-abi: every decode entry point
+        // rejects an empty type list, including the rpc wrappers.
         let result = decode_return_data(&[], &[]);
-        assert_eq!(result.unwrap(), Vec::<String>::new());
+        assert!(
+            matches!(&result, Err(ContractError::DecodingError { message }) if message.contains("Types list cannot be empty")),
+            "unexpected result: {result:?}"
+        );
+        let typed = decode_return_data_typed(&[], &[]);
+        assert!(
+            matches!(&typed, Err(ContractError::DecodingError { message }) if message.contains("Types list cannot be empty")),
+            "unexpected result: {typed:?}"
+        );
     }
 
     // =========================================================================

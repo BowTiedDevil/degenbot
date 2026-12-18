@@ -647,17 +647,67 @@ mod tests {
 
     #[tokio::test]
     async fn submitter_preserves_arrival_order_despite_sim_completion_order() {
+        struct GatedByWorkSim {
+            entered: Arc<AtomicUsize>,
+            all_entered: Arc<tokio::sync::Notify>,
+            releases: Arc<Vec<Arc<tokio::sync::Notify>>>,
+            completed: Arc<AtomicUsize>,
+            progress: Arc<tokio::sync::Notify>,
+        }
+
+        impl SimLeaf<TestWork, u64> for GatedByWorkSim {
+            fn simulate<'a>(&'a self, work: &'a TestWork) -> SimFuture<'a, u64> {
+                Box::pin(async move {
+                    let index = usize::try_from(work.id - 10).expect("fixture ids are 10..=13");
+                    let seen = self.entered.fetch_add(1, Ordering::SeqCst) + 1;
+                    if seen == self.releases.len() {
+                        self.all_entered.notify_one();
+                    }
+                    self.releases[index].notified().await;
+                    self.completed.fetch_add(1, Ordering::SeqCst);
+                    self.progress.notify_one();
+                    Ok(Some(work.id))
+                })
+            }
+        }
+
         let order = Arc::new(Mutex::new(Vec::new()));
-        let sim = mock(None);
+        let entered = Arc::new(AtomicUsize::new(0));
+        let all_entered = Arc::new(tokio::sync::Notify::new());
+        let releases: Vec<Arc<tokio::sync::Notify>> = (0..4)
+            .map(|_| Arc::new(tokio::sync::Notify::new()))
+            .collect();
+        let completed = Arc::new(AtomicUsize::new(0));
+        let progress = Arc::new(tokio::sync::Notify::new());
+        let sim = Arc::new(GatedByWorkSim {
+            entered,
+            all_entered: Arc::clone(&all_entered),
+            releases: Arc::new(releases.clone()),
+            completed: Arc::clone(&completed),
+            progress: Arc::clone(&progress),
+        });
         let submit = Arc::new(RecordingSubmit {
             order: Arc::clone(&order),
             fail_id: None,
         });
         let pipeline = SimSubmitPipeline::new(4, sim, submit);
-        // Later batches sleep longer, so sim completion order disagrees with
-        // arrival order; FIFO must still hold.
-        for (id, sleep_ms) in [(10_u64, 1), (11, 5), (12, 10), (13, 20)] {
-            accepted(pipeline.enqueue(TestWork { id, sleep_ms }));
+        for id in [10_u64, 11, 12, 13] {
+            accepted(pipeline.enqueue(TestWork { id, sleep_ms: 0 }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), all_entered.notified())
+            .await
+            .expect("all four sims entered their gates");
+        // Complete the sims in reverse arrival order and wait for each
+        // completion, so completion order provably disagrees with arrival.
+        for (slot, expected) in releases.iter().rev().zip(1..=4_u64) {
+            slot.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while (completed.load(Ordering::SeqCst) as u64) < expected {
+                    progress.notified().await;
+                }
+            })
+            .await
+            .expect("the released sim completed");
         }
         pipeline.shutdown().await.unwrap();
         assert_eq!(*order.lock().unwrap(), vec![10, 11, 12, 13]);
@@ -761,14 +811,11 @@ mod tests {
             let pipeline = Arc::clone(&pipeline);
             tokio::spawn(async move { pipeline.shutdown().await })
         };
-        // The lifecycle's own report is the signal that the drain began.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while pipeline.state() != PipelineState::Closing(None) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the shutdown started");
+        // The submit leaf's entry is the signal that the drain began.
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the submitter entered the drain");
+        assert_eq!(pipeline.state(), PipelineState::Closing(None));
 
         assert_eq!(
             pipeline.enqueue(TestWork { id: 2, sleep_ms: 0 }),

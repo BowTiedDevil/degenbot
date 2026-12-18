@@ -322,13 +322,29 @@ impl ConsumerSlot {
         Ok(consumer)
     }
 
-    /// Put `resume`'s consumer back, with the origin it left behind.
-    fn restore(&mut self, consumer: SessionConsumer) {
-        let Self::Running(origin) = std::mem::replace(self, Self::Spent) else {
-            debug_assert!(false, "a restore follows its own take");
-            return;
-        };
-        *self = Self::Fresh(consumer, origin);
+    /// Put `resume`'s consumer back, with the origin it left behind. An
+    /// invariant breach preserves the slot's existing state and returns the
+    /// refusal instead of silently leaving it spent with a misleading cause.
+    ///
+    /// # Errors
+    ///
+    /// The mismatch message when the slot was not `Running`.
+    fn restore(&mut self, consumer: SessionConsumer) -> Result<(), String> {
+        let held = std::mem::replace(self, Self::Spent);
+        match held {
+            Self::Running(origin) => {
+                *self = Self::Fresh(consumer, origin);
+                Ok(())
+            }
+            other => {
+                let message = format!(
+                    "the session consumer slot cannot restore a resume: it is {}, not running",
+                    other.state()
+                );
+                *self = other;
+                Err(message)
+            }
+        }
     }
 
     /// Take the consumer AND its origin for the terminal `run`.
@@ -390,20 +406,31 @@ impl PySessionConsumer {
     fn fee_history(
         provider: Option<&PyAsyncAlloyProvider>,
         block_count: u64,
-    ) -> Option<FeeHistoryPolicy> {
-        provider.map(|provider| FeeHistoryPolicy {
-            provider: provider.provider_arc(),
-            block_count,
-            percentiles: Self::core_percentiles(),
-        })
+    ) -> PyResult<Option<FeeHistoryPolicy>> {
+        match provider {
+            Some(provider) => Ok(Some(FeeHistoryPolicy {
+                provider: provider.provider_arc(),
+                block_count,
+                percentiles: Self::core_percentiles()?,
+            })),
+            None => Ok(None),
+        }
     }
 
     /// The advisory sample's reward percentiles: the foundation pair, read at
-    /// build time so no cached or mirrored pair can redirect the sample.
-    fn core_percentiles() -> Vec<f64> {
+    /// build time so no cached or mirrored pair can redirect the sample. A
+    /// percentile outside the wire's u32 domain refuses instead of becoming
+    /// u32::MAX.
+    fn core_percentiles() -> PyResult<Vec<f64>> {
         degenbot_core::fee_percentiles::PRIORITY_FEE_PERCENTILES
             .iter()
-            .map(|percentile| f64::from(u32::try_from(*percentile).unwrap_or(u32::MAX)))
+            .map(|percentile| {
+                u32::try_from(*percentile).map(f64::from).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "priority fee percentile {percentile} exceeds the u32 domain"
+                    ))
+                })
+            })
             .collect()
     }
 }
@@ -415,26 +442,21 @@ mod tests {
 
     /// The fee policy's pair is the foundation pair at build time - a
     /// hardcoded or cached pair at this seam would silently redirect every
-    /// `eth_feeHistory` sample away from the declared pair.
+    /// `eth_feeHistory` sample away from the declared pair. The expectation
+    /// is literal so it cannot drift with the expression under test.
     #[test]
     fn the_fee_policy_reads_the_core_percentile_pair() {
-        let expected: Vec<f64> = degenbot_core::fee_percentiles::PRIORITY_FEE_PERCENTILES
-            .iter()
-            .map(|percentile| f64::from(u32::try_from(*percentile).unwrap_or(u32::MAX)))
-            .collect();
-        assert_eq!(PySessionConsumer::core_percentiles(), expected);
+        assert_eq!(
+            PySessionConsumer::core_percentiles().expect("the declared pair converts"),
+            vec![10.0, 50.0]
+        );
+        assert_eq!(
+            degenbot_core::fee_percentiles::PRIORITY_FEE_PERCENTILES,
+            [10, 50]
+        );
     }
 
-    /// The three non-list spellings every list slot refuses: a dict, a string
-    /// and empty bytes all iterate to nothing, so a door that accepts any
-    /// iterable reads malformed input as a measured-empty sequence.
-    fn not_lists(py: Python<'_>) -> [Bound<'_, PyAny>; 3] {
-        [
-            PyDict::new(py).into_any(),
-            pyo3::types::PyString::new(py, "").into_any(),
-            pyo3::types::PyBytes::new(py, &[]).into_any(),
-        ]
-    }
+    use crate::prelude::not_lists;
 
     /// One engine six-tuple row, with `hop_outputs` and `state_nonces` spelled
     /// by the caller so a test can hand an inner slot a non-sequence shape.
@@ -499,6 +521,39 @@ mod tests {
                 empty_rows.is_empty(),
                 "an empty container is no rows: {empty_rows:?}"
             );
+        });
+    }
+
+    /// A scripted batch must state timestamp, gas_used, and gas_limit: an absent
+    /// field is an ingress error, not a measured zero.
+    #[test]
+    fn a_scripted_batch_refuses_absent_gas_and_timestamp_fields() {
+        Python::attach(|py| {
+            for missing in ["timestamp", "gas_used", "gas_limit"] {
+                let batch = PyDict::new(py);
+                batch.set_item("kind", "batch").expect("kind");
+                batch.set_item("solve_block", 1u64).expect("block");
+                for field in ["timestamp", "gas_used", "gas_limit"] {
+                    if field != missing {
+                        batch.set_item(field, 0u64).expect("field");
+                    }
+                }
+                let err = session_event_from_py(batch.as_any())
+                    .expect_err("an absent required batch field refuses");
+                assert!(err.to_string().contains(missing), "{err}");
+            }
+        });
+    }
+
+    /// A scripted payload without a declared hop_count is an ingress refusal,
+    /// never a zero-hop path rebuilt from absence.
+    #[test]
+    fn a_scripted_payload_refuses_an_absent_hop_count() {
+        Python::attach(|py| {
+            let row = PyDict::new(py);
+            let err =
+                simulated_path_result_from_dict(&row).expect_err("an absent hop_count refuses");
+            assert!(err.to_string().contains("hop_count"), "{err}");
         });
     }
 
@@ -571,13 +626,13 @@ impl PySessionConsumer {
         allow_quiet_end: bool,
         fee_history_provider: Option<&PyAsyncAlloyProvider>,
         fee_history_blocks: u64,
-    ) -> Self {
-        Self::build(
+    ) -> PyResult<Self> {
+        Ok(Self::build(
             executor,
             EventOrigin::Pending,
             allow_quiet_end,
-            Self::fee_history(fee_history_provider, fee_history_blocks),
-        )
+            Self::fee_history(fee_history_provider, fee_history_blocks)?,
+        ))
     }
 
     /// Build the consumer over a scripted event sequence (the shared oracle).
@@ -716,7 +771,11 @@ impl PySessionConsumer {
                 }
             };
             let outcome = consumer.resume().await;
-            slot.lock().restore(consumer);
+            if let Err(message) = slot.lock().restore(consumer) {
+                return Err(Python::attach(|py| {
+                    abort_error(py, None, &message, 0, ReportView::default())
+                }));
+            }
             match outcome {
                 Ok(()) => Ok(()),
                 Err(failure) => Err(Python::attach(|py| {
@@ -847,10 +906,10 @@ fn session_event_from_py(event: &Bound<'_, PyAny>) -> PyResult<SessionEvent> {
             let mut batch = ResultBatch {
                 solve_block,
                 solve_anchor,
-                timestamp: optional_u64(dict, "timestamp")?.unwrap_or_default(),
+                timestamp: field_u64(dict, "timestamp")?,
                 base_fee_per_gas: optional_u64(dict, "base_fee_per_gas")?,
-                gas_used: optional_u64(dict, "gas_used")?.unwrap_or_default(),
-                gas_limit: optional_u64(dict, "gas_limit")?.unwrap_or_default(),
+                gas_used: field_u64(dict, "gas_used")?,
+                gas_limit: field_u64(dict, "gas_limit")?,
                 fresh: rows_from_py(dict, "fresh")?,
                 updated: rows_from_py(dict, "updated")?,
                 expired: id_list(dict, "expired")?,
@@ -1079,10 +1138,12 @@ fn optional_u64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<u64>> {
 /// exactly as a live one does, and the field list has one home instead of a
 /// copy on each side of the boundary.
 fn simulated_path_result_from_dict(row: &Bound<'_, PyDict>) -> PyResult<SimulatedPathResult> {
-    let hop_count = optional_u64(row, "hop_count")?;
+    let raw_hop_count = field_u64(row, "hop_count")?;
+    let hop_count = usize::try_from(raw_hop_count).map_err(|_| {
+        PyValueError::new_err(format!(
+            "scripted payload hop_count {raw_hop_count} exceeds the usize domain"
+        ))
+    })?;
     let payload = payload_row_from_dict(row)?;
-    Ok(simulated_path(
-        &payload,
-        usize::try_from(hop_count.unwrap_or_default()).unwrap_or_default(),
-    ))
+    Ok(simulated_path(&payload, hop_count))
 }

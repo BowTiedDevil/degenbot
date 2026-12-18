@@ -116,7 +116,7 @@ pub use degenbot_simulation::ProbeCapital;
 
 /// The injected runtime handles: everything the resolved verdict CANNOT name
 /// (the session arcs, identity addresses, relay posture, the driver's
-/// run-mode stance, and the values with no declared key yet). A driver
+/// run-mode stance, and the runtime-only values with no config key). A driver
 /// constructs this beside the verdict and hands both to
 /// [`crate::executor::ExecutorConfig::from_verdict`]; nothing else assembles
 /// the config.
@@ -125,7 +125,7 @@ pub struct ExecutorRuntime {
     /// the boundary so the drop happens once, where the dropped rows are
     /// known).
     pub max_candidates: usize,
-    /// The v4-batch encode axis (no declared key yet — a runtime value).
+    /// The v4-batch encode axis (a runtime value with no config key).
     pub use_v4_batch: bool,
     /// Capital posture for an explicit dry-run execution probe.
     pub probe_capital: ProbeCapital,

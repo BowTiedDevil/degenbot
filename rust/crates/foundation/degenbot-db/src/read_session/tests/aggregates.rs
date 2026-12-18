@@ -150,6 +150,33 @@ fn pool_snapshot_v3_matches_the_raw_reads() {
 }
 
 #[test]
+fn pool_snapshot_refuses_a_nonempty_map_without_an_update_stamp() {
+    let dir = TempDir::new().unwrap();
+    let database = fixture_copy(dir.path(), "parity.db");
+    {
+        let conn = Connection::open(&database).unwrap();
+        conn.execute(
+            "UPDATE uniswap_v3_pools SET liquidity_update_block = NULL WHERE pool_id = 1",
+            [],
+        )
+        .unwrap();
+    }
+    let db = read_only(&database);
+    let address =
+        Address::parse_checksummed("0x7b8c1d2E3f4a5b6c7d8E9f0A1b2C3D4E5f6a7b8c", None).unwrap();
+    let scope = pool_scope(&database, CHAIN, 1);
+    let err = db
+        .observe_at(&scope, observation(CURSOR), NOW_MS, |session| {
+            session.pool_snapshot(&PoolRef::v3(address))
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, ReadError::Db(crate::DbError::Decode(_))),
+        "a non-empty map with no stamp must refuse, got {err:?}"
+    );
+}
+
+#[test]
 fn pool_snapshot_v4_matches_the_raw_reads() {
     let dir = TempDir::new().unwrap();
     let database = fixture_copy(dir.path(), "parity.db");
@@ -221,6 +248,13 @@ fn token_catalog_matches_the_raw_token_reads() {
             catalog.token_id(&address),
             raw.get(&address).copied(),
             "the catalog's address index is the raw batch resolution"
+        );
+    }
+    for row in catalog.tokens() {
+        assert_eq!(
+            catalog.token_id(&row.address),
+            Some(u64::try_from(row.id).expect("fixture token ids fit u64")),
+            "every row in the catalog resolves through the address index"
         );
     }
     assert_eq!(catalog.token_id(&Address::repeat_byte(0xAB)), None);
@@ -917,9 +951,9 @@ fn requiring_current_still_fails_closed_while_a_set_observes_the_scope() {
 }
 
 /// The M1.6 strategy-policy boundary: a `RequireCurrent` gate over an Aave
-/// market scope has no status to admit it — the run registry records lifecycles
-/// for pool exchanges, and a market scope is not one — so the door stays
-/// fail-closed instead of demanding an observation nothing produces.
+/// market scope with no admitted run record has no status to admit it, so the
+/// door stays fail-closed instead of demanding an observation nothing
+/// produces.
 #[test]
 fn requiring_current_on_an_aave_market_scope_fails_closed() {
     let dir = TempDir::new().unwrap();

@@ -1,4 +1,4 @@
-//! Profit-envelope soundness tests .
+//! Profit-envelope soundness tests.
 //!
 //! The bound is load-bearing for skips: every test here exists to catch an
 //! envelope that ever dips BELOW a true output curve. The oracle is an
@@ -688,17 +688,16 @@ fn prefix_cache_chains_through_v2_hops() {
 }
 
 // ---------------------------------------------------------------------------
-// T1 probe (INV 676HC6): profit-envelope prefix-cache key SCOPE.
+// T1 probe (INV-CONF1): profit-envelope prefix-cache key SCOPE.
 //
-// `compose_path_bound` clears its content-key chain whenever a hop is
-// non-chainable (only `HopMath::V2` and `ConcentratedLiquidity` produce a
-// `HopCacheKey`; weighted/stable/curve/reserve-cap fall into `_ => None`), but
-// the value it stores under the surviving SUFFIX key is the hull composed over
-// EVERY hop `0..=k`. Two paths that share only the chainable suffix therefore
-// share an entry composed over a different PREFIX. The probes below drive one
-// shared `PrefixCache` at one epoch with `A = [Weighted, V2(R)]` and then
-// `B = [Weighted, V2(R)]`: the weighted hop sits in the key chain's blind spot,
-// so B's V2 tail carries the same content key as A's tail.
+// Only `HopMath::V2` and `ConcentratedLiquidity` produce a `HopCacheKey`
+// (weighted/stable/curve/reserve-cap fall into `_ => None`). A non-chainable
+// hop therefore breaks the content-key chain; the cache may only serve a hull
+// under a key that covers every hop the hull was composed from. A suffix-only
+// match must never hit: it would serve a hull composed over a different
+// PREFIX. The probes below drive one shared `PrefixCache` at one epoch with
+// `A = [Weighted, V2(R)]` and then `B = [Weighted, V2(R)]`: the weighted hops
+// differ, the V2 tail matches, and B must not inherit A's prefix hull.
 // ---------------------------------------------------------------------------
 
 /// The probe's input ladder: `x` values inside the weighted leaf's
@@ -875,12 +874,11 @@ fn probe_suffix_key_outcome() -> ProbeSuffixKeyOutcome {
     }
 }
 
-/// Characterization of CURRENT behavior: the suffix-keyed hit really does
-/// serve a hull composed over a different prefix, and that hull under-cuts the
-/// true path output. This test PINS the defect — fixing the key scope (SP-4)
-/// must update it deliberately.
+/// Prefix-hit semantics: a suffix-only content match must never be a cache
+/// hit. The key must cover exactly the hops the stored hull was composed from,
+/// so B's shared V2 tail gets no hit and B's bound is its own cacheless bound.
 #[test]
-fn probe_prefix_cache_suffix_key_leaks_prefix_current_behavior() {
+fn probe_prefix_cache_suffix_key_never_serves_foreign_prefix() {
     let o = probe_suffix_key_outcome();
     eprintln!(
         "T1 probe: cold_a={} warm_a={} cold_b={} warm_b={} suffix_hits={} \
@@ -892,12 +890,13 @@ true_b_profit={} x_best={} oracle_at_best={}",
         "populating the store must not move A's own bound"
     );
     assert_eq!(
-        o.suffix_hits, 1,
-        "B's V2 tail must hit the suffix key A's tail populated"
+        o.suffix_hits, 0,
+        "B's V2 tail must not hit a suffix key: a suffix hit may only serve a \
+suffix-relative bound, and the stored hulls are prefix-composed"
     );
-    assert_ne!(
+    assert_eq!(
         o.warm_b, o.cold_b,
-        "the shared store must move B's bound (cache-observable behavior)"
+        "the shared store must not move B's bound when the prefix differs"
     );
     assert!(
         o.cold_b >= o.true_b,
@@ -905,44 +904,37 @@ true_b_profit={} x_best={} oracle_at_best={}",
         o.cold_b,
         o.true_b
     );
-    // CURRENT behavior (the defect under probe): A's prefix hull is served to
-    // B, so B's bound sits BELOW B's own true profit and below the value the
-    // path's own hull yields at the oracle's argmax.
     assert!(
-        o.warm_b < o.true_b,
-        "characterization: warm_b={} must under-cut true_b={}",
+        o.warm_b >= o.true_b,
+        "the warm bound must dominate B's true profit: warm={} true={}",
         o.warm_b,
         o.true_b
     );
     assert!(
-        o.warm_b < o.oracle_at_best,
-        "characterization: warm_b={} must sit below B's own hull at x={}: {}",
-        o.warm_b,
+        o.warm_b >= o.oracle_at_best,
+        "the warm bound must sit at or above B's own hull at x={}: warm={} oracle={}",
         o.x_best,
+        o.warm_b,
         o.oracle_at_best
     );
-    // ...and it is A's hull verbatim, not merely a looser B hull.
-    assert_eq!(
+    assert_ne!(
         o.warm_b, o.cold_a,
-        "characterization: B's warm bound reproduces A's bound, i.e. A's composed \
-prefix hull was served"
+        "B must never be served A's prefix-composed hull"
     );
-    // The skip decision that follows: a min-profit floor between the leaked
-    // bound and the true profit skips a path that clears the floor.
+    // The false skip from the probe is gone: a floor below B's true profit is
+    // not above B's bound, so the path is not skipped.
     let floor = U256::from(10u64).pow(U256::from(18u64));
     assert!(
-        o.warm_b < floor && floor <= o.true_b,
-        "characterization: a floor of {floor} sits between the leaked bound {} and the \
-true profit {} — that path is FALSELY skipped",
+        floor <= o.true_b && floor <= o.warm_b,
+        "floor {floor} must not sit above the warm bound {} (true profit {})",
         o.warm_b,
         o.true_b
     );
 }
 
-/// The invariant the gate's contract owes (and that the suffix-keyed hit
-/// breaks): the bound must dominate the true path output under a shared cache.
+/// The invariant the gate's contract owes: the bound must dominate the true
+/// path output under a shared cache.
 #[test]
-#[ignore = "T1 probe invariant: fails until the prefix key covers the composed prefix (SP-4)"]
 fn probe_prefix_bound_dominates_true_profit_under_shared_cache() {
     let o = probe_suffix_key_outcome();
     eprintln!(
@@ -956,6 +948,91 @@ fn probe_prefix_bound_dominates_true_profit_under_shared_cache() {
         o.true_b,
         o.x_best
     );
+}
+
+/// Dominance property over shared-cache paths: every warm bound must dominate
+/// the pointwise path-output bound minus input at every x in the sweep, for
+/// every path and every cache-population order. Paths include a pure V2 prefix
+/// that populates the same content key as the mixed paths' V2 suffix, so a
+/// suffix-keyed serve would surface here as an under-cut.
+#[test]
+fn shared_cache_paths_dominate_pointwise_output_bound() {
+    use degenbot_math::balancer::constants::ONE;
+    use degenbot_pools::solve::gate::{path_profit_bound_with_stats, PrefixCache};
+
+    let cfg = SolveRuntimeConfig::default();
+    let half = ONE / U256::from(2u64);
+    let balance_in = U256::from(10u64).pow(U256::from(15u64));
+    let a_out = U256::from(10u64).pow(U256::from(18u64));
+    let b_out = U256::from(10u64).pow(U256::from(24u64));
+    let v2 = IntHopState::new(
+        U256::from(10u64).pow(U256::from(24u64)),
+        U256::from(10u64).pow(U256::from(24u64)),
+        997,
+        1000,
+    );
+    let cl_seq = mk_seq(vec![mk_range(
+        1e12 as u128,
+        p_at_tick(-10),
+        p_at_tick(-40),
+        p_at_tick(30),
+    )]);
+
+    let weighted = |balance_out: U256| HopMath::Weighted {
+        balance_in,
+        balance_out,
+        weight_in: half,
+        weight_out: half,
+        scaling_in: U256::ONE,
+        scaling_out: U256::ONE,
+    };
+    let paths: Vec<Vec<Option<HopMath<'_>>>> = vec![
+        vec![Some(HopMath::V2(&v2))],
+        vec![
+            Some(HopMath::V2(&v2)),
+            Some(HopMath::concentrated_liquidity_derived(&cl_seq)),
+        ],
+        vec![Some(weighted(a_out)), Some(HopMath::V2(&v2))],
+        vec![Some(weighted(b_out)), Some(HopMath::V2(&v2))],
+        vec![
+            Some(weighted(a_out)),
+            Some(HopMath::V2(&v2)),
+            Some(HopMath::concentrated_liquidity_derived(&cl_seq)),
+        ],
+        vec![
+            Some(weighted(b_out)),
+            Some(HopMath::V2(&v2)),
+            Some(HopMath::concentrated_liquidity_derived(&cl_seq)),
+        ],
+    ];
+    let orders: [[usize; 6]; 2] = [[0, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0]];
+    for (round, order) in orders.iter().enumerate() {
+        let store = PrefixCache::new();
+        let epoch = 11 + round as u64;
+        for &idx in order {
+            let views = &paths[idx];
+            let (env, _stats) = path_profit_bound_with_stats(
+                views,
+                &GateDeps::per_block(epoch, &store, None, None, cfg),
+            );
+            let bound = match env {
+                Envelope::Bound(b) => Some(b),
+                Envelope::Unsupported(_) => None,
+            }
+            .expect("shared-cache path must derive a bound");
+            for &x in &PROBE_PROFIT_X_LADDER {
+                let x = U256::from(x);
+                let point = path_output_bound_at(views, &x, &cfg)
+                    .expect("pointwise path-output bound derives");
+                assert!(
+                    bound >= point.saturating_sub(x),
+                    "shared-cache bound {bound} < pointwise profit bound {} at x={x} \
+for path {idx} in order {order:?}",
+                    point.saturating_sub(x)
+                );
+            }
+        }
+    }
 }
 
 #[test]

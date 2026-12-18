@@ -102,11 +102,11 @@ def as_utc(raw: str) -> datetime | None:
 def fetch_releases(name: str) -> list[tuple[str, str]]:
     """[(upload_time, version)] for every non-empty PyPI release of the name."""
     lookup = _NAME_NORM.sub("-", name).lower()
-    request = urllib.request.Request(  # ruff: ignore[suspicious-url-open-usage] -- crates.io https over TLS
+    request = urllib.request.Request(  # ruff: ignore[suspicious-url-open-usage] -- PyPI https over TLS
         PYPI_JSON.format(name=lookup), headers={"User-Agent": "degenbot-dep-bump"}
     )
     try:
-        with urllib.request.urlopen(request, timeout=30) as resp:  # ruff: ignore[suspicious-url-open-usage] -- crates.io https over TLS
+        with urllib.request.urlopen(request, timeout=30) as resp:  # ruff: ignore[suspicious-url-open-usage] -- PyPI https over TLS
             payload = json.load(resp)
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
         die(f"PyPI lookup for '{lookup}' failed: {exc}")

@@ -7,9 +7,9 @@
 //! The GIL is held during computation — the Solidly math operations are cheap
 //! and never block on I/O.
 //!
-//! Wraps the nine Solidly / Aerodrome / Camelot stable-pool math functions
-//! exposed as the pre-baked orchestration (`calc_exact_in_stable_solidly` /
-//! `calc_exact_in_stable_camelot`), one per (`k_func`, `get_y_func`) pair the
-//! Aerodrome / Camelot companions use.
+//! Wraps the eleven Solidly / Aerodrome / Camelot math functions: the core
+//! invariant and get-y leaves, the volatile and stable exact-in/out
+//! entrypoints, and the pre-baked stable orchestration helpers the companions
+//! use.
 
 pub mod lib;

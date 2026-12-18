@@ -3,9 +3,9 @@
 //!
 //! A bot that starts while a continuous pool updater is active loads the
 //! liquidity maps from the freshest committed state and closes only the blocks
-//! the tip advanced between that commit and its own subscribe boundary
-//! (measured: a two-block span, NDG2TR). The negative half of that promise is
-//! what this module states: a boot whose span is NOT small is a RECOVERY
+//! the tip advanced between that commit and its own subscribe boundary (the
+//! measured warm-start span is two blocks). The negative half of that promise
+//! is what this module states: a boot whose span is NOT small is a RECOVERY
 //! wearing a warm start's face, and it must say so before it spends the span.
 //!
 //! The seam is the seed/backfill boundary — the one place holding both the

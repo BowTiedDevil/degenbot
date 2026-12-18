@@ -2,10 +2,11 @@
 //! which must satisfy the same top-K contract as `ScanTopK`.
 
 #![cfg(feature = "envelope")]
+#![expect(clippy::expect_used)]
 use alloy_primitives::{I256, U256};
 use proptest::prelude::*;
 
-use degenbot_order_index::{EnvelopeIndex, OrderIndex};
+use degenbot_order_index::{EnvelopeIndex, OrderIndex, OrderIndexError};
 
 mod common;
 use common::{brute_top_k, check_topk_and_best, point, Cand};
@@ -28,18 +29,20 @@ proptest! {
         let unique = common::dedup(&points);
         let mut inc = EnvelopeIndex::<u64>::default();
         for c in &unique {
-            inc.insert(c.id, c.gas, c.gross);
+            inc.insert(c.id, c.gas, c.gross)
+                .expect("point within seam guard");
         }
         let mut rbd = EnvelopeIndex::<u64>::default();
         for c in &unique {
-            rbd.insert(c.id, c.gas, c.gross);
+            rbd.insert(c.id, c.gas, c.gross)
+                .expect("point within seam guard");
             rbd.rebuild(); // force tightening step after each insert
         }
         prop_assert_eq!(inc.hull_len(), rbd.hull_len(), "incremental hull size must match rebuild");
         for x in [0u64, 50_000_000_000, 200_000_000_000, 2_000_000_000_000] {
             let x = U256::from(x);
-            prop_assert_eq!(inc.best(x), rbd.best(x), "argmax mismatch at x={}", x);
-            prop_assert_eq!(inc.top_k(x, 3), rbd.top_k(x, 3), "top-3 mismatch at x={}", x);
+            prop_assert_eq!(inc.best(x).expect("query in guard"), rbd.best(x).expect("query in guard"), "argmax mismatch at x={}", x);
+            prop_assert_eq!(inc.top_k(x, 3).expect("query in guard"), rbd.top_k(x, 3).expect("query in guard"), "top-3 mismatch at x={}", x);
         }
     }
 }
@@ -62,7 +65,8 @@ fn pruning_shrinks_hot_set_for_dominated_data() {
 
     let mut idx = EnvelopeIndex::<u64>::default();
     for (id, gas, gross) in frontier {
-        idx.insert(id, U256::from(gas), U256::from(gross));
+        idx.insert(id, U256::from(gas), U256::from(gross))
+            .expect("point within seam guard");
     }
     // Hundreds of interior points tucked far below the low-gas edge.
     let mut id = 100u64;
@@ -72,7 +76,8 @@ fn pruning_shrinks_hot_set_for_dominated_data() {
                 id,
                 U256::from(gas),
                 U256::from(1_000_000_000_000_000_000u128),
-            );
+            )
+            .expect("point within seam guard");
             id += 1;
         }
     }
@@ -80,7 +85,7 @@ fn pruning_shrinks_hot_set_for_dominated_data() {
     assert!(total > 1000, "expected >1000 points, got {total}");
     assert_eq!(idx.hull_len(), 5, "hull must stay the 5 frontier vertices");
 
-    let hot = idx.hot_len(x, k);
+    let hot = idx.hot_len(x, k).expect("query within seam guard");
     assert!(
         hot * 10 < total,
         "x={x}: hot={hot} should be << total={total} (dominance pruning)"
@@ -95,10 +100,10 @@ fn s1_extreme_magnitudes_no_panic() {
     let gas = U256::from(1u64) << 26;
     let x = U256::from(1u64) << 60;
     let mut idx = EnvelopeIndex::<u64>::default();
-    idx.insert(0, gas, gross);
-    let top = idx.top_k(x, 1);
+    idx.insert(0, gas, gross).expect("point within seam guard");
+    let top = idx.top_k(x, 1).expect("query within seam guard");
     assert_eq!(top, vec![0]);
-    assert_eq!(idx.best(x), Some(0));
+    assert_eq!(idx.best(x).expect("query within seam guard"), Some(0));
     assert_eq!(idx.len(), 1);
 }
 
@@ -131,10 +136,11 @@ fn envelope_matches_scan_topk() {
     let want = brute_top_k(&points, x, 3);
     let mut env = EnvelopeIndex::<u64>::default();
     for c in &points {
-        env.insert(c.id, c.gas, c.gross);
+        env.insert(c.id, c.gas, c.gross)
+            .expect("point within seam guard");
     }
-    assert_eq!(env.top_k(x, 3), want);
-    assert_eq!(env.best(x), Some(want[0]));
+    assert_eq!(env.top_k(x, 3).expect("query within seam guard"), want);
+    assert_eq!(env.best(x).expect("query within seam guard"), Some(want[0]));
     // sanity: brute_top_k is our reference, cross-check directly
     assert_invariant::<EnvelopeIndex<u64>>(&points, x, 3);
 }
@@ -168,19 +174,19 @@ proptest! {
         for op in ops {
             match op {
                 Op::Insert(id, gas, gross) => {
-                    env.insert(id, gas, gross);
-                    scan.insert(id, gas, gross);
+                    env.insert(id, gas, gross).expect("point within seam guard");
+                    scan.insert(id, gas, gross).expect("point within seam guard");
                 }
                 Op::Update(id, gas, gross) => {
-                    prop_assert_eq!(env.update(id, gas, gross), scan.update(id, gas, gross));
+                    prop_assert_eq!(env.update(id, gas, gross).expect("point within seam guard"), scan.update(id, gas, gross).expect("point within seam guard"));
                 }
                 Op::Remove(id) => {
                     prop_assert_eq!(env.remove(&id), scan.remove(&id));
                 }
             }
             prop_assert_eq!(env.len(), scan.len());
-            prop_assert_eq!(env.top_k(x, k), scan.top_k(x, k), "top_k diverged after op {:?}", op);
-            prop_assert_eq!(env.best(x), scan.best(x), "best diverged after op {:?}", op);
+            prop_assert_eq!(env.top_k(x, k).expect("query in guard"), scan.top_k(x, k).expect("query in guard"), "top_k diverged after op {:?}", op);
+            prop_assert_eq!(env.best(x).expect("query in guard"), scan.best(x).expect("query in guard"), "best diverged after op {:?}", op);
         }
     }
 }
@@ -234,9 +240,9 @@ proptest! {
 
         let mut env = EnvelopeIndex::<u64>::default();
         let mut scan = ScanTopK::<u64>::default();
-        for c in &unique { env.insert(c.id, c.gas, c.gross); scan.insert(c.id, c.gas, c.gross); }
-        prop_assert!(env.top_k_floor(x, k, min_net) == want, "envelope floor mismatch");
-        prop_assert!(scan.top_k_floor(x, k, min_net) == want, "scan floor mismatch");
+        for c in &unique { env.insert(c.id, c.gas, c.gross).expect("point in guard"); scan.insert(c.id, c.gas, c.gross).expect("point in guard"); }
+        prop_assert!(env.top_k_floor(x, k, min_net).expect("query in guard") == want, "envelope floor mismatch");
+        prop_assert!(scan.top_k_floor(x, k, min_net).expect("query in guard") == want, "scan floor mismatch");
     }
 }
 
@@ -257,11 +263,11 @@ proptest! {
         for op in &ops {
             match op {
                 Op::Insert(id, gas, gross) => {
-                    env.insert(*id, *gas, *gross);
-                    scan.insert(*id, *gas, *gross);
+                    env.insert(*id, *gas, *gross).expect("point within seam guard");
+                    scan.insert(*id, *gas, *gross).expect("point within seam guard");
                 }
                 Op::Update(id, gas, gross) => {
-                    prop_assert_eq!(env.update(*id, *gas, *gross), scan.update(*id, *gas, *gross));
+                    prop_assert_eq!(env.update(*id, *gas, *gross).expect("point within seam guard"), scan.update(*id, *gas, *gross).expect("point within seam guard"));
                 }
                 Op::Remove(id) => {
                     prop_assert_eq!(env.remove(id), scan.remove(id));
@@ -269,22 +275,86 @@ proptest! {
             }
             for x in &xs {
                 let x = U256::from(*x);
-                prop_assert_eq!(env.top_k(x, k), scan.top_k(x, k), "top_k diverged at x={} after op {:?}", x, op);
-                prop_assert_eq!(env.best(x), scan.best(x), "best diverged at x={} after op {:?}", x, op);
+                prop_assert_eq!(env.top_k(x, k).expect("query in guard"), scan.top_k(x, k).expect("query in guard"), "top_k diverged at x={} after op {:?}", x, op);
+                prop_assert_eq!(env.best(x).expect("query in guard"), scan.best(x).expect("query in guard"), "best diverged at x={} after op {:?}", x, op);
                 // Floor at a fraction of the current max net exercises the
                 // floor filter across the same X sweep.
                 // The zero floor exercises the floor-filter path across the
                 // same X sweep (negative-net points must drop out).
                 let min_net = I256::ZERO;
                 prop_assert_eq!(
-                    env.top_k_floor(x, k, min_net),
-                    scan.top_k_floor(x, k, min_net),
+                    env.top_k_floor(x, k, min_net).expect("query in guard"),
+                    scan.top_k_floor(x, k, min_net).expect("query in guard"),
                     "top_k_floor diverged at x={} after op {:?}",
                     x,
                     op
                 );
             }
         }
+    }
+}
+
+#[test]
+fn seam_guard_refuses_out_of_range_points_and_queries() {
+    use degenbot_order_index::{GAS_CAP, GROSS_CAP, X_CAP};
+    let mut idx = EnvelopeIndex::<u64>::default();
+    assert!(matches!(
+        idx.insert(0, GAS_CAP + U256::from(1u64), U256::ZERO),
+        Err(OrderIndexError::GasExceedsCap { .. })
+    ));
+    assert!(matches!(
+        idx.insert(1, U256::ZERO, GROSS_CAP + U256::from(1u64)),
+        Err(OrderIndexError::GrossExceedsCap { .. })
+    ));
+    let above = GROSS_CAP + U256::from(1u64);
+    let above_again = GROSS_CAP + U256::from(2u64);
+    assert!(idx.insert(2, U256::ZERO, above).is_err());
+    assert!(idx.insert(3, U256::ZERO, above_again).is_err());
+    assert_eq!(
+        idx.len(),
+        0,
+        "refused points must not collapse into a clamped key"
+    );
+    assert!(matches!(
+        idx.top_k(X_CAP + U256::from(1u64), 1),
+        Err(OrderIndexError::GasPriceExceedsCap { .. })
+    ));
+    assert!(matches!(
+        idx.best(X_CAP + U256::from(1u64)),
+        Err(OrderIndexError::GasPriceExceedsCap { .. })
+    ));
+    assert!(matches!(
+        idx.hot_len(X_CAP + U256::from(1u64), 1),
+        Err(OrderIndexError::GasPriceExceedsCap { .. })
+    ));
+}
+
+#[test]
+fn top_k_never_silently_drops_ids_across_gas_moves() {
+    let mut idx = EnvelopeIndex::<u64>::default();
+    for id in 0u64..8 {
+        idx.insert(
+            id,
+            U256::from(21_000u64 + id * 1_000),
+            U256::from(1_000_000u64),
+        )
+        .expect("point within seam guard");
+    }
+    for id in 0u64..8 {
+        idx.update(
+            id,
+            U256::from(21_000u64 + ((id * 3) % 8) * 1_000),
+            U256::from(1_000_000u64 + id),
+        )
+        .expect("update within seam guard");
+        let ranked = idx
+            .top_k(U256::from(1u64), 8)
+            .expect("query within seam guard");
+        assert_eq!(
+            ranked.len(),
+            idx.len(),
+            "lossless top-k must retain every live id after gas-bucket moves"
+        );
     }
 }
 

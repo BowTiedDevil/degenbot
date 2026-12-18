@@ -1,4 +1,4 @@
-//! Shared fixtures for the per-shape walk probes .
+//! Shared fixtures for the per-shape walk probes.
 //!
 //! Mirrors `tests/command_stream_bytepin.rs` (addresses, hop builders, amount sets,
 //! option matrix, FNV-1a hash) so each shape file pins the same stream space
@@ -15,6 +15,7 @@
 )]
 
 use crate::composers::{encode_cmd_stream, EncodeContext, EncodeOptions, EncodeRequest};
+use crate::grammar_ledger::Prot;
 use alloy::primitives::{address, Address};
 use degenbot_execution::{HopInfo, PathInfo, V2HopInfo, V3HopInfo, V4HopInfo};
 
@@ -117,15 +118,15 @@ pub fn opts() -> Vec<(&'static str, EncodeOptions)> {
 }
 
 /// Build the token-cycle hops for a protocol combo (WETH→USDC→WBTC).
-pub fn build_hops(combo: &[&str]) -> Vec<HopInfo> {
+pub fn build_hops(combo: &[Prot]) -> Vec<HopInfo> {
     let cycle = [WETH, USDC, WBTC];
     (0..combo.len())
         .map(|i| {
             let (in_t, out_t) = (cycle[i % 3], cycle[(i + 1) % 3]);
             match combo[i] {
-                "V2" => v2(in_t, out_t, i as u8),
-                "V3" => v3(in_t, out_t, i as u8),
-                _ => v4(in_t, out_t, i as u8),
+                Prot::V2 => v2(in_t, out_t, i as u8),
+                Prot::V3 => v3(in_t, out_t, i as u8),
+                Prot::V4 => v4(in_t, out_t, i as u8),
             }
         })
         .collect()
@@ -151,6 +152,44 @@ pub fn entry_line(
     match std::panic::catch_unwind(call) {
         Ok(Some(b)) => format!("{family}_{label}_{ci} {:016x}", fnv1a(&b)),
         Ok(None) => format!("{family}_{label}_{ci} None"),
-        Err(_) => format!("{family}_{label}_{ci} Reject"),
+        Err(payload) if is_validator_reject(&payload) => {
+            format!("{family}_{label}_{ci} Reject")
+        }
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// Whether a caught panic is ADR-030's fatal validator Reject, whose payload
+/// the encoder states verbatim. Any other panic is a walker/arithmetic/fixture
+/// regression that the golden harness must let fail instead of pinning as
+/// `Reject`.
+fn is_validator_reject(payload: &Box<dyn std::any::Any + Send>) -> bool {
+    const REJECT_PREFIX: &str = "executor derivation REJECT (a latent bug, ADR-030)";
+    payload
+        .downcast_ref::<&str>()
+        .is_some_and(|text| text.starts_with(REJECT_PREFIX))
+        || payload
+            .downcast_ref::<String>()
+            .is_some_and(|text| text.starts_with(REJECT_PREFIX))
+}
+
+#[cfg(test)]
+#[expect(clippy::panic, clippy::unwrap_used)]
+mod tests {
+    use super::is_validator_reject;
+
+    #[test]
+    fn only_the_validator_reject_panic_is_pinned_as_reject() {
+        let validator = std::panic::catch_unwind(|| {
+            panic!("executor derivation REJECT (a latent bug, ADR-030): boom")
+        })
+        .unwrap_err();
+        assert!(is_validator_reject(&validator));
+
+        let walker = std::panic::catch_unwind(|| panic!("index out of bounds")).unwrap_err();
+        assert!(
+            !is_validator_reject(&walker),
+            "a walker panic must propagate, never be pinned as Reject"
+        );
     }
 }

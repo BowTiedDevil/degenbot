@@ -1,12 +1,12 @@
 //! Uniswap V2/V3/V4 `PoolCreated` event decoders.
 //!
-//! The chunk-loop fetcher  decodes `PoolCreated` events from
-//! a block range to discover pools for the DB write seams. This module is
-//! the pure-Rust decode leaf — alloy-only, no `pyo3`/`tokio`/`degenbot-core`/
-//! `degenbot-abi` (the same constraint as [`crate::v3_mint_burn_decoder`] +
-//! [`crate::v4_modify_liquidity_decoder`]). Each decoder hand-slices the EVM
-//! log bytes + returns a plain `Option<Event>` struct, independently
-//! testable + reusable in non-Python Rust code.
+//! The chunk-loop fetcher decodes `PoolCreated` events from a block range to
+//! discover pools for the DB write seams. This module is the pure-Rust decode
+//! leaf — alloy-only, no `pyo3`/`tokio`/`degenbot-core`/`degenbot-abi` (the
+//! same constraint as [`crate::v3_mint_burn_decoder`] +
+//! [`crate::v4_modify_liquidity_decoder`]). Each decoder returns a plain
+//! `Option<Event>` struct, independently testable and reusable in non-Python
+//! Rust code.
 //!
 //! The returned structs are decoder-native (NOT the `degenbot-db`
 //! `V2/V3/V4PoolRowInput` row-input types — those carry DB-specific concerns
@@ -681,9 +681,6 @@ mod tests {
 
     #[test]
     fn v3_pool_created_negative_tick_spacing() {
-        // tick_spacing is signed (int24); some chains use negatives? No —
-        // Uniswap V3 tick spacings are always positive, but the wire format
-        // is int24, so a negative must decode correctly. Use -60.
         let mut data = vec![0u8; 64];
         data[0..32].copy_from_slice(&int24_word(-60).0);
         let log = make_log(

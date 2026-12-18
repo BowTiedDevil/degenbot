@@ -1,10 +1,6 @@
 //! Foundational utilities shared across all degenbot Rust crates.
 //!
 //! This crate is the foundational leaf every other degenbot crate builds on.
-//! Its only non-ecosystem dependencies are `degenbot-config` (the typed
-//! `BotConfig` schema the CPU-budget sizing keys live in) and `parking_lot`.
-//! The one C entry point it calls (`process_exit`'s `atexit` / `_exit`) is
-//! declared at that module's boundary rather than added as a crate dependency.
 //! It has **no `pyo3` dependency under
 //! default features** — the optional `pyo3` feature enables `From<Error> for PyErr`
 //! conversions co-located with the error types (the orphan rule forbids putting

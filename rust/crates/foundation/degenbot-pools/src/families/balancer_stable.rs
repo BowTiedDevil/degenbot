@@ -139,6 +139,9 @@ pub fn read_swap(
     identity: &BalancerStablePoolIdentity,
     request: SwapReadRequest<'_>,
 ) -> ReadOutcome {
+    if request.is_zero_input() {
+        return ReadOutcome::ZeroInput;
+    }
     let read = match request {
         SwapReadRequest::ExactIn {
             zero_for_one,
@@ -179,7 +182,11 @@ pub fn read_swap(
         ),
         // A variant this family doesn't answer (an exact-output read over the
         // token0/1 pair, the concentrated liquidity canonical request) is a typed refusal.
-        _ => return ReadOutcome::NotComputable,
+        _ => {
+            return ReadOutcome::Refused(super::door::SwapReadRefusal::UnsupportedRequest(
+                request.kind_name(),
+            ))
+        }
     };
     ReadOutcome::simple(read)
 }
@@ -526,7 +533,10 @@ pub(crate) mod solve {
     use crate::solve::gate::{GateDeps, GateStats, HopMath, Line, PathBoundLines, PrefixCache};
     use crate::solve::runtime::SolveRuntimeConfig;
     use crate::solve::solve_golden_section_path_int;
-    use crate::solve::{MixedPathError, ResolvedHop, ResolvedMixedPath, SolvePathResult};
+    use crate::solve::{
+        HopType, MixedPathError, MixedPathErrorKind, ResolvedHop, ResolvedMixedPath,
+        SolvePathResult,
+    };
 
     /// Resolved state for a Balancer V2 stable pool hop (`StableSwap` invariant),
     /// ready for the stable solve branch.
@@ -614,10 +624,24 @@ pub(crate) mod solve {
 
         solve_golden_section_path_int(
             &v2_equiv,
-            // The stable leaf is total, so this arm has no pricing failure of
-            // its own to report.
-            &|x| Ok::<U256, MixedPathError>(simulate_balancer_stable_path(x, hops)),
-            &|x| Ok::<Vec<U256>, MixedPathError>(simulate_balancer_stable_path_outputs(x, hops)),
+            &|x| simulate_balancer_stable_path(x, hops),
+            &|x| simulate_balancer_stable_path_outputs(x, hops),
+            HopType::BalancerStable,
+            &|error| {
+                matches!(
+                    error.kind,
+                    MixedPathErrorKind::V2(degenbot_math::v2::HopSwapError::Overflow)
+                        | MixedPathErrorKind::Balancer(
+                            degenbot_math::balancer::BalancerMathError::SubOverflow
+                                | degenbot_math::balancer::BalancerMathError::MaxInRatio
+                                | degenbot_math::balancer::BalancerMathError::MaxOutRatio
+                                | degenbot_math::balancer::BalancerMathError::MulOverflow
+                                | degenbot_math::balancer::BalancerMathError::AddOverflow
+                                | degenbot_math::balancer::BalancerMathError::StableInvariantDidntConverge
+                                | degenbot_math::balancer::BalancerMathError::StableGetBalanceDidntConverge
+                        )
+                )
+            },
         )
     }
 
@@ -630,7 +654,7 @@ pub(crate) mod solve {
             ResolvedHop::V2 { state } => Some(state.clone()),
             ResolvedHop::BalancerStable { state } => {
                 let one_e18 = U256::from(10u64).pow(U256::from(18u64));
-                let gamma = one_e18.saturating_sub(state.swap_fee);
+                let gamma = one_e18.checked_sub(state.swap_fee)?;
                 let gn: u64 = gamma.try_into().ok()?;
                 let fd: u64 = one_e18.try_into().ok()?;
                 Some(IntHopState::new(
@@ -645,60 +669,94 @@ pub(crate) mod solve {
     }
 
     /// Simulate the full path and return the final output.
-    fn simulate_balancer_stable_path(x: U256, hops: &[ResolvedHop]) -> U256 {
-        let outputs = simulate_balancer_stable_path_outputs(x, hops);
-        outputs.last().copied().unwrap_or(U256::ZERO)
+    fn simulate_balancer_stable_path(
+        x: U256,
+        hops: &[ResolvedHop],
+    ) -> Result<U256, MixedPathError> {
+        let outputs = simulate_balancer_stable_path_outputs(x, hops)?;
+        outputs.last().copied().ok_or(MixedPathError::at(
+            MixedPathErrorKind::EmptyPath,
+            0,
+            HopType::BalancerStable,
+        ))
     }
 
     /// Simulate the full path and return each hop's output.
-    fn simulate_balancer_stable_path_outputs(x: U256, hops: &[ResolvedHop]) -> Vec<U256> {
+    fn simulate_balancer_stable_path_outputs(
+        x: U256,
+        hops: &[ResolvedHop],
+    ) -> Result<Vec<U256>, MixedPathError> {
         let mut amount = x;
         let mut outputs = Vec::with_capacity(hops.len());
-        for hop in hops {
+        for (hop_index, hop) in hops.iter().enumerate() {
             if amount.is_zero() {
                 outputs.push(U256::ZERO);
                 continue;
             }
             let out = match hop {
-                ResolvedHop::V2 { state } => state.swap(amount).unwrap_or(U256::ZERO),
+                ResolvedHop::V2 { state } => state.swap(amount).map_err(|error| {
+                    MixedPathError::at(
+                        MixedPathErrorKind::V2(error),
+                        hop_index,
+                        HopType::BalancerStable,
+                    )
+                })?,
                 ResolvedHop::BalancerStable { state } => {
-                    simulate_balancer_stable_hop(amount, state)
+                    simulate_balancer_stable_hop(amount, state).map_err(|kind| {
+                        MixedPathError::at(kind, hop_index, HopType::BalancerStable)
+                    })?
                 }
-                _ => U256::ZERO,
+                other => {
+                    return Err(MixedPathError::at(
+                        MixedPathErrorKind::UnexpectedHop {
+                            hop_type: other.hop_type(),
+                        },
+                        hop_index,
+                        HopType::BalancerStable,
+                    ))
+                }
             };
             outputs.push(out);
             amount = out;
         }
-        outputs
+        Ok(outputs)
     }
 
     /// Simulate a single Balancer stable hop (upscaling, fee, math,
-    /// downscaling).
-    fn simulate_balancer_stable_hop(amount_in: U256, hop: &BalancerStableHopState) -> U256 {
+    /// downscaling). Every failure is a typed hop error, never a zero quote.
+    fn simulate_balancer_stable_hop(
+        amount_in: U256,
+        hop: &BalancerStableHopState,
+    ) -> Result<U256, MixedPathErrorKind> {
         use degenbot_math::balancer::fixed_point::mul_up;
         use degenbot_math::balancer::stable_math::calc_out_given_in;
+        use degenbot_math::balancer::BalancerMathError;
         if amount_in.is_zero() {
-            return U256::ZERO;
+            return Ok(U256::ZERO);
         }
-        let amount_in_upscaled = amount_in.saturating_mul(hop.scaling_factor_in);
-        let Ok(fee_amount) = mul_up(amount_in_upscaled, hop.swap_fee) else {
-            return U256::ZERO;
-        };
-        let amount_in_after_fee = amount_in_upscaled.saturating_sub(fee_amount);
-        let Ok(amount_out_upscaled) = calc_out_given_in(
+        let amount_in_upscaled = amount_in
+            .checked_mul(hop.scaling_factor_in)
+            .ok_or(MixedPathErrorKind::Balancer(BalancerMathError::MulOverflow))?;
+        let fee_amount =
+            mul_up(amount_in_upscaled, hop.swap_fee).map_err(MixedPathErrorKind::Balancer)?;
+        let amount_in_after_fee = amount_in_upscaled
+            .checked_sub(fee_amount)
+            .ok_or(MixedPathErrorKind::Balancer(BalancerMathError::SubOverflow))?;
+        let amount_out_upscaled = calc_out_given_in(
             hop.amp,
             &hop.balances,
             hop.token_index_in,
             hop.token_index_out,
             amount_in_after_fee,
             hop.invariant,
-        ) else {
-            return U256::ZERO;
-        };
+        )
+        .map_err(MixedPathErrorKind::Balancer)?;
         if hop.scaling_factor_out.is_zero() {
-            return U256::ZERO;
+            return Err(MixedPathErrorKind::Balancer(
+                BalancerMathError::ZeroDivision,
+            ));
         }
-        amount_out_upscaled / hop.scaling_factor_out
+        Ok(amount_out_upscaled / hop.scaling_factor_out)
     }
 
     /// The Balancer-stable family's line builder.
@@ -990,6 +1048,39 @@ pub(crate) mod solve {
         use super::*;
 
         use degenbot_math::balancer::stable_math::calculate_invariant;
+
+        #[test]
+        fn stable_hop_refuses_overflow_and_zero_scaling_instead_of_zero_quote() {
+            let mut hop = BalancerStableHopState {
+                amp: U256::from(2_000u64),
+                balances: vec![U256::from(1_000_000u64), U256::from(1_000_000u64)],
+                token_index_in: 0,
+                token_index_out: 1,
+                invariant: calculate_invariant(
+                    U256::from(2_000u64),
+                    &[U256::from(1_000_000u64), U256::from(1_000_000u64)],
+                )
+                .expect("invariant converges"),
+                swap_fee: U256::ZERO,
+                scaling_factor_in: U256::MAX,
+                scaling_factor_out: U256::ONE,
+            };
+            assert!(matches!(
+                simulate_balancer_stable_hop(U256::from(2u64), &hop),
+                Err(MixedPathErrorKind::Balancer(
+                    degenbot_math::balancer::BalancerMathError::MulOverflow
+                ))
+            ));
+            hop.scaling_factor_in = U256::ONE;
+            hop.scaling_factor_out = U256::ZERO;
+            assert!(
+                matches!(
+                    simulate_balancer_stable_hop(U256::from(1u64), &hop),
+                    Err(MixedPathErrorKind::Balancer(_))
+                ),
+                "a zero output scaling factor must be a typed error, not a zero quote"
+            );
+        }
 
         /// `10^exp` as a `U256` (saturating).
         fn pow10_u256(exp: u32) -> U256 {

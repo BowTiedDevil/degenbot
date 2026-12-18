@@ -61,15 +61,11 @@ use super::executor::LaneOutcome;
 use super::ArbitrageEngine;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-/// Design-locked in-flight depth safety valve (~8). this is NO
-/// longer a runtime cap verdict (the in-cycle degrade it gated is retired);
-/// it survives only as the default + construction clamp for
-/// `solve.admission_target_depth`. The admission draw
-/// (`budget = max(0, admission_target_depth − in-flight)`) is now the sole
-/// backpressure, and `admission_target_depth` is itself clamped to this
-/// value so an operator can never raise the pipe depth past the design cap.
-/// (the cap consult moved into the machine; the consult
-/// retired with the arm.)
+/// Design-locked in-flight depth safety valve (~8): the default + construction
+/// clamp for `solve.admission_target_depth`. The admission draw
+/// (`budget = max(0, admission_target_depth − in-flight)`) is the sole
+/// backpressure, and `admission_target_depth` is clamped to this value so an
+/// operator can never raise the pipe depth past the design cap.
 pub(crate) const DETACHED_INFLIGHT_CAP: u64 = 8;
 /// The merge pipe's lifecycle state — the payload-free view the diagnostics and
 /// the conformance walk read.
@@ -265,6 +261,10 @@ pub(crate) struct DetachedCycle {
     /// window (`head − W`) — the machine's counter behind
     /// `degenbot.detached.leads_expired`.
     pub(crate) leads_expired: std::sync::atomic::AtomicU64,
+    /// Monotone count of every terminal disposition, published on a watch so a
+    /// caller can await the fan-in completion fact instead of polling counters
+    /// on a deadline.
+    disposition_tx: tokio::sync::watch::Sender<u64>,
 }
 impl Default for DetachedCycle {
     fn default() -> Self {
@@ -287,7 +287,22 @@ impl DetachedCycle {
             dropped_deregistered: std::sync::atomic::AtomicU64::new(0),
             shed_cycles: std::sync::atomic::AtomicU64::new(0),
             leads_expired: std::sync::atomic::AtomicU64::new(0),
+            disposition_tx: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    /// A receiver over the cumulative terminal-disposition count: the
+    /// sidecar's fan-in completion fact a driver/test can await.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "driver/test observability seam; production polls metrics"
+        )
+    )]
+    #[must_use]
+    pub(crate) fn disposition_receiver(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.disposition_tx.subscribe()
     }
     /// The merge pipe's current state — the production verb reads it to keep a
     /// dead pipe's continued loss visible, and the conformance walk drives it.
@@ -420,6 +435,7 @@ impl DetachedCycle {
                 self.duplicate_outcomes.fetch_add(1, Ordering::Relaxed);
             }
         }
+        self.disposition_tx.send_modify(|count| *count += 1);
     }
     /// THE one ledger door: the machine drives the ledger — every
     /// arm's claim runs through here with the machine-issued seq half.
@@ -480,34 +496,26 @@ pub(crate) fn merge_sidecar_census_entry() -> degenbot_core::worker_census::Work
 // ---------------------------------------------------------------------------
 // DETACHED SOLVE CYCLE
 // ---------------------------------------------------------------------------
-// DETACH-ALWAYS (design locked 2026-09-02; the cutover retired the
-// in-cycle arm so this is now the unconditional shape): the whole solve
-// cycle RETURNS at ENQUEUE end — every result then flows through an
-// UNBOUNDED mpsc to the merge sidecar, a plain `std::thread` (see the
-// DEADLOCK note: a JOINING scope (a scoped rayon install of old, or
-// against a held `parking_lot` guard; `std::thread` cannot deadlock with
-// impatient pool) would starve against the Mutex; the sidecar cannot. The Q1a stale policy
-// (apply-if-unchanged / drop-on-touched) makes the enqueue-time per-hop
-// `update_block` snapshot a complete staleness oracle: a price-neutral
-// liquidity event (V3 Mint/Burn, V4 ModifyLiquidity) advances the pool
-// clock AND re-solves the path, so any stamp mismatch at merge time means
-// the straggler's intake is stale and the result is DROPPED, never applied.
-// This gate is now the SOLE staleness guard on the solve path (the ADR-021
-// in-process solver-state tripwire is retired; only the upstream
-// RPC-disagreement check survives at the Published edge). The in-flight
-// cap constant lives with the cap consult in the one detached-cycle
-// machine — `detached_cycle::DETACHED_INFLIGHT_CAP`.
-// The detached-merge CARRIER is `executor::LaneOutcome`:
-// the former single-variant enum folded into the unified
-// `LaneOutcome::Solved(SolveOutcome)` — the typed `Solved`/`Suppressed`/
-// `Failed` records both solve arms deliver (the sidecar's
-// pipe now also carries the lane witness's `Failed` panic records). The
-// exactness ledger age moved with it (`executor::outcome_ledger::LEDGER_AGE`,
-// carried unchanged).
+// DETACH-ALWAYS: the whole solve cycle RETURNS at ENQUEUE end — every result
+// then flows through an UNBOUNDED mpsc to the merge sidecar, a plain
+// `std::thread`. A scoped rayon install or a held `parking_lot` guard would
+// starve against the Mutex; `std::thread` cannot deadlock with the impatient
+// pool. The Q1a stale policy (apply-if-unchanged / drop-on-touched) makes the
+// enqueue-time per-hop `update_block` snapshot a complete staleness oracle: a
+// price-neutral liquidity event (V3 Mint/Burn, V4 ModifyLiquidity) advances
+// the pool clock AND re-solves the path, so any stamp mismatch at merge time
+// means the straggler's intake is stale and the result is DROPPED, never
+// applied. This gate is the SOLE staleness guard on the solve path (only the
+// upstream RPC-disagreement check survives at the Published edge). The
+// in-flight cap constant lives in this module (`DETACHED_INFLIGHT_CAP`).
+// The detached-merge CARRIER is `executor::LaneOutcome::Solved(SolveOutcome)`,
+// the typed `Solved`/`Suppressed`/`Failed` records the sidecar pipe also
+// carries for lane-witness `Failed` panic records. The exactness ledger age is
+// `executor::outcome_ledger::LEDGER_AGE`.
 /// The detached-merge SIDECAR thread body: owns the
 /// unbounded mpsc `Receiver` of the merge pipe and applies each item under
-/// the engine Mutex — Q1a stale gate + the SAME merge/emit path as the
-/// in-cycle drain (`merge_one_result`, which carries the streaming
+/// the engine Mutex — Q1a stale gate + the merge/emit path
+/// (`merge_one_result`, which carries the streaming
 /// delivery emission). Spawned by `EngineStages::run_solve_cycle` at the FIRST
 /// detached enqueue; runs until every `Sender` drops (engine teardown),
 /// so the pipe never strands items across the engine's lifetime. Whatever ends

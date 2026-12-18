@@ -1,31 +1,28 @@
-//! The sim-vs-engine divergence observer — the env-gated, pure-observation
-//! hook the in-process sim runs inside `BotStateDb::storage_ref`.
+//! The sim-vs-engine divergence observer — the pure-observation hook the
+//! in-process sim runs inside `BotStateDb::get_storage`.
 //!
-//! When the sim SLOADs a storage slot, [`observe_storage_read`] compares the
+//! When the sim reads a storage slot, [`observe_storage_read`] compares the
 //! engine's packed typed pool state (via [`BotState::probe_tracked_storage_slot`])
 //! against the RPC-served value the fallback just returned, logs a
 //! `[sim-divergence]` line when the tracked fields disagree, and accumulates
 //! a running tally. This is **observation only** — the RPC value is returned
-//! unchanged, so the sim's behavior is identical whether the probe is on or
-//! off (zero LOK/K risk — the probe never serves; the reverted-bug serve is
-//! NOT re-introduced).
+//! unchanged, so the sim's behavior is identical whether the probe is armed or
+//! not.
 //!
-//! # Env gate (zero cost when off)
+//! # Gating
 //!
-//! Gated by `arm the sim-divergence probe` (set at launch). Default OFF → a
-//! single atomic load per `storage_ref` (the `OnceLock<bool>` init reads the
-//! env once), zero per-SLOAD work otherwise. Same discipline as the
-//! `hotpath` runtime gate — opt-in, off by default, no rebuild to toggle.
+//! This module has no environment gate: `BotStateDb::get_storage` calls the
+//! observer on every tracked-pool slot it reads. `BotStateDb::with_divergence_probe`
+//! selects the on-demand entry point (`observe_storage_read_forced`), which
+//! carries the same comparison and tally contract as `observe_storage_read`.
 //!
-//! # What it captures (the spike checkpoint answer)
+//! # What it captures
 //!
 //! Per divergent slot, one `[sim-divergence]` line:
 //! `pool=0x.. slot=0x.. kind=V3Slot0 engine=0x.. rpc=0x.. update_block=N`
 //! — the engine's packed word (untracked bits zeroed) vs the RPC word
 //! (masked to the tracked-bit range), plus the engine's `update_block` (the
-//! lag signal: does the engine trail the sim block?). The probe reads
-//! these to pick fix path A (engine missing whole slot classes) / B
-//! (shadow-RPC at sim block) / C (gated serve when caught up).
+//! lag signal: does the engine trail the sim block?).
 //!
 //! A process-wide [`DivergenceTally`] is accumulated (slots compared,
 //! divergent count, distinct divergent pools) and exposed via
@@ -100,15 +97,6 @@ impl DivergenceTallyAccum {
     }
 }
 
-/// A caller-owned divergence accumulator — the injection handle.
-///
-/// The process-global tally is the production default: an observation site
-/// handed no handle accumulates there. A caller that must read the counts of
-/// ITS OWN reads (a test, or a driver measuring one block) constructs a
-/// handle, hands it to `BotStateDb::with_divergence_tally`, and reads it back
-/// through [`Self::snapshot`]. A [`Clone`] shares this handle's accumulator —
-/// one block's fan-outs land in one tally — while independent handles share
-/// nothing, so a tap needs no serialization against other taps.
 /// A tally read from an accumulator whose lock is poisoned. The counts it holds
 /// may be mid-update, so they are not a measurement: reporting zero divergence
 /// there claims a clean block nobody measured.
@@ -123,6 +111,15 @@ impl std::fmt::Display for TallyUnreadable {
 
 impl std::error::Error for TallyUnreadable {}
 
+/// A caller-owned divergence accumulator — the injection handle.
+///
+/// The process-global tally is the production default: an observation site
+/// handed no handle accumulates there. A caller that must read the counts of
+/// ITS OWN reads (a test, or a driver measuring one block) constructs a
+/// handle, hands it to `BotStateDb::with_divergence_tally`, and reads it back
+/// through [`Self::snapshot`]. A [`Clone`] shares this handle's accumulator —
+/// one block's fan-outs land in one tally — while independent handles share
+/// nothing, so a tap needs no serialization against other taps.
 #[derive(Debug, Default, Clone)]
 pub struct DivergenceTallyHandle {
     accum: Arc<Mutex<DivergenceTallyAccum>>,
@@ -438,12 +435,13 @@ mod tests {
         // compared; but the probe must NOT change the returned value either way
         // (regardless of the arm — observation only).
         let rpc_word = rpc_slot0_with_tick(U256::from(1u128) << 96, 5010);
-        let tally = DivergenceTallyHandle::new();
 
-        // BOTH observation arms: the ambient one and the armed one.
+        // BOTH observation arms return the RPC value unchanged; the armed arm
+        // is the one whose tally count is the contract.
         for armed in [false, true] {
             let mut db = FixedStorageDb::default();
             db.slots.insert((V3_ADDR, U256::ZERO), rpc_word);
+            let tally = DivergenceTallyHandle::new();
             let mut bot_db = BotStateDb::new(&anchor, db)
                 .with_divergence_probe(armed)
                 .with_divergence_tally(tally.clone());
@@ -454,12 +452,14 @@ mod tests {
                 got, rpc_word,
                 "rpc value returned unchanged (armed={armed})"
             );
+            if armed {
+                assert_eq!(
+                    tally.snapshot().slots_compared,
+                    1,
+                    "the armed arm observes through the tally it was handed"
+                );
+            }
         }
-        assert_eq!(
-            tally.snapshot().slots_compared,
-            2,
-            "each arm observes through the tally it was handed"
-        );
     }
 
     #[test]

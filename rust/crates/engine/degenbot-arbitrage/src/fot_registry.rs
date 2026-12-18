@@ -8,7 +8,7 @@
 //! |--------|------------------|------------------------|-----------------|
 //! | V3     | `swap()` IIA check `balance_before + amount_owed <= balance_after` | `IIA` (selector `0x49494100`) | root `execute()` reverts — `captured_swaps` EMPTY |
 //! | V4     | `settle()` delta accounting comes up short | `CurrencyNotSettled` (selector `0x5212cba1`) | root `execute()` reverts — `captured_swaps` EMPTY |
-//! | V2     | **often does NOT revert** — K-invariant over final balances may still hold with the fee-included balance; the captured `Swap` output differs from `hop_outputs[i]` | (none — the existing `is_solver_calc_failure` mismatch path) | non-reverting — `captured_swaps` POPULATED |
+//! | V2     | `swap()` K-invariant check (`x*y < k` over final balances) | `UniswapV2: K` (Error(string)) | root `execute()` reverts — `captured_swaps` EMPTY |
 //!
 //! This prototype leaf answers the spike's first question: can a `SimFailure`
 //! plus the path's `HopInfo` list attribute the failure to a SPECIFIC token
@@ -33,9 +33,9 @@
 //! Gas-unprofitable results (EVM `execute()` succeeded, every hop's swap
 //! committed, just unprofitable after gas) are actionable valid transactions
 //! — out of scope for FoT attribution. Only genuine execution-level failures
-//! feed this classifier: `reverting_frame`-bearing failures (V3/V4 IIA /
-//! CurrencyNotSettled) + captured-swap-mismatch failures (the V2 non-reverting
-//! case). The dispatch feedback iterates the batch's failure rows only.
+//! feed this classifier: `reverting_frame`-bearing failures (V3 IIA, V4
+//! CurrencyNotSettled, V2 `UniswapV2: K`). The dispatch feedback iterates the
+//! batch's failure rows only.
 
 use std::collections::{HashMap, HashSet};
 
@@ -455,8 +455,8 @@ impl FeeOnTransferRegistry {
     }
 
     /// The current confirmed-FoT token set (for the FFI getter + the
-    /// `[fot]` rendering). One `(token, &record)` per confirmed-FoT token.
-    /// Clears entries past the decay window.
+    /// `[fot]` rendering). One `(token, &record)` per token confirmed as of
+    /// `current_block`; `records` retains every token ever flagged.
     #[must_use]
     pub fn fot_tokens(&self, current_block: u64) -> Vec<(Address, &FotTokenRecord)> {
         self.records

@@ -58,17 +58,6 @@ pub fn parse_address_str(s: &str) -> Result<Address, RefusalKind> {
     })
 }
 
-/// Parse a list of address strings (the shell extracts the `Vec<String>`
-/// from the Python list, keeping its per-item "token address must be a str"
-/// surface and per-item error precedence).
-///
-/// # Errors
-/// [`RefusalKind::MalformedInput`] for the first unparseable entry.
-#[cfg_attr(not(test), expect(dead_code))]
-pub fn parse_address_list(items: &[String]) -> Result<Vec<Address>, RefusalKind> {
-    items.iter().map(|s| parse_address_str(s)).collect()
-}
-
 /// Normalize assembled ticks into the dict-row shape the shell marshals into
 /// a Python `{tick: (gross, net, block)}` dict, in the map's own iteration
 /// order (the historical dict ordering — no sort is introduced).
@@ -90,10 +79,6 @@ pub fn tick_rows(ticks: &hashbrown::HashMap<i32, TickInfo>) -> Vec<TickRow> {
 }
 
 /// What one registration established.
-///
-/// The pool id alone is what a consumer used to receive, so the standing the
-/// address guard minted was dropped at the verb: a caller could not tell an
-/// ASSUMED identity from a VERIFIED one. The answer carries both.
 ///
 /// [`Self::standing`] is `None` only for a family whose declared identity is
 /// not address-derived (V4's pool-manager key, Curve/Balancer metadata). No
@@ -124,12 +109,6 @@ impl RegisteredPool {
 }
 
 impl Bot {
-    // === Registration cluster (moved from the PyO3 shell): ===
-    // === the shell keeps only arg parsing + PyErr mapping; the CREATE2    ===
-    // === verification, deployer/init-hash resolution, params assembly,   ===
-    // === and the lock discipline live here so the standalone-Rust path   ===
-    // === gets the same registrations.                                    ===
-
     /// The ONE registration verb on the engine `Bot` (ADR-078 D3 step 3): the
     /// FFI shell translates Python kwargs into one [`PoolRegistration`] and
     /// dispatches here — a new family adds a variant arm, never a pymethod.
@@ -1312,11 +1291,6 @@ mod tests {
         assert!(bot.has_pool(stable_id));
     }
 
-    /// `resolve_v4_identity` requires an attached `ConstructionIo` — the
-    /// typed `NoConstructionIo` arm the shell maps to its historical
-    /// "<method>: no `ConstructionIo` attached" `RuntimeError` — the V4
-    /// twin retired with the identity-verb fold (the door's io requirement
-    /// is pinned at the seam's V4 flight test).
     /// The assemble entry points keep the Db→Chain precedence contract: with
     /// no Db handle and no Chain transport, a miss is `Ok(None)` (the
     /// cold-start path the shell's `None` return preserves).
@@ -1384,23 +1358,20 @@ mod tests {
         }
     }
 
-    /// The string-list address parse keeps the shell's historical message
-    /// vocabulary byte-identically (`Invalid address '<input>': <source>`).
+    /// Address parsing keeps the shell's historical message vocabulary
+    /// byte-identically (`Invalid address '<input>': <source>`).
     #[test]
-    fn parse_address_list_keeps_the_historical_message_vocabulary() {
-        let parsed =
-            super::parse_address_list(&["0x0101010101010101010101010101010101010101".to_string()])
-                .expect("a valid list parses");
-        assert_eq!(parsed, vec![Address::from([0x01u8; 20])]);
+    fn parse_address_str_keeps_the_historical_message_vocabulary() {
+        let parsed = super::parse_address_str("0x0101010101010101010101010101010101010101")
+            .expect("a valid address parses");
+        assert_eq!(parsed, Address::from([0x01u8; 20]));
 
-        let err = super::parse_address_list(&["zz".to_string()]).expect_err("invalid entry");
+        let err = super::parse_address_str("zz").expect_err("invalid entry");
         let message = malformed_detail(&err);
         assert!(
             message.starts_with("Invalid address 'zz': "),
             "historical vocabulary preserved: {message}"
         );
-        let single = super::parse_address_str("zz").expect_err("invalid single");
-        assert_eq!(malformed_detail(&single), message);
     }
 
     /// A V4 registration fixture: pool key over the fixture tokens with the

@@ -134,6 +134,14 @@ impl AbiValue {
                         message: format!("Invalid uint value '{arg}': {e}"),
                     }
                 })?;
+                let max = max_uint_for_bits(bits.get());
+                if uint_val > max {
+                    return Err(ContractError::InvalidAbi {
+                        message: format!(
+                            "Value '{arg}' is out of range for uint{bits}: must be bounded between [0, {max}]"
+                        ),
+                    });
+                }
                 Ok(Self::Uint(uint_val, *bits))
             }
             AbiType::Int(bits) => {
@@ -142,6 +150,14 @@ impl AbiValue {
                         message: format!("Invalid int value '{arg}': {e}"),
                     }
                 })?;
+                let (min, max) = int_bounds_for_bits(bits.get());
+                if int_val < min || int_val > max {
+                    return Err(ContractError::InvalidAbi {
+                        message: format!(
+                            "Value '{arg}' is out of range for int{bits}: must be bounded between [{min}, {max}]"
+                        ),
+                    });
+                }
                 Ok(Self::Int(int_val, *bits))
             }
             AbiType::FixedBytes(size) => {
@@ -212,6 +228,29 @@ impl AbiValue {
                 format!("[{}]", elements.join(", "))
             }
         }
+    }
+}
+
+/// Largest magnitude representable by a `uint<bits>` target.
+pub(crate) fn max_uint_for_bits(bits: usize) -> U256 {
+    if bits >= 256 {
+        U256::MAX
+    } else if bits == 0 {
+        U256::ZERO
+    } else {
+        (U256::from(1u8) << bits) - U256::from(1u8)
+    }
+}
+
+/// Inclusive `(min, max)` bounds for an `int<bits>` target.
+pub(crate) fn int_bounds_for_bits(bits: usize) -> (I256, I256) {
+    if bits >= 256 {
+        (I256::MIN, I256::MAX)
+    } else if bits == 0 {
+        (I256::ZERO, I256::ZERO)
+    } else {
+        let half = I256::from_raw(U256::from(1u8) << (bits - 1));
+        (-half, half - I256::from_raw(U256::from(1u8)))
     }
 }
 
@@ -843,12 +882,10 @@ mod proptests {
         );
     }
 
-    /// The int256 door's domain is the one `I256::from_str` had: an optional
-    /// sign immediately followed by digits, with ruint's prefix dispatch
-    /// (`0x` hex, `0o` octal, `0b` binary, otherwise decimal). The strict
-    /// rewrite NARROWED it (`"0b1"`, `"0o7"`, `"+0x1"` refused) and WIDENED it
-    /// elsewhere (`"- 1"`, `"+ 1"` parsed, because the sign-stripped body was
-    /// re-trimmed by the reader).
+    /// The int256 door's domain: an optional sign immediately followed by
+    /// digits, with ruint's prefix dispatch (`0x` hex, `0o` octal, `0b`
+    /// binary, otherwise decimal). A sign is never re-trimmed: `"- 1"` and
+    /// `"+ 1"` refuse.
     #[test]
     fn the_int256_door_keeps_its_sign_and_prefix_domain() {
         let signed = |value: i64| I256::try_from(value).expect("an i64 fits an I256");

@@ -36,6 +36,7 @@ pub(super) struct WalkCursor {
     prev_right_edge: Cell<Option<U256>>,
     right_bracket: Cell<Option<(U256, U256)>>,
     anchor_reentry_active: bool,
+    terminal: Option<TerminalKind>,
 }
 
 impl WalkCursor {
@@ -46,6 +47,7 @@ impl WalkCursor {
             prev_right_edge: Cell::new(None),
             right_bracket: Cell::new(None),
             anchor_reentry_active: false,
+            terminal: None,
         }
     }
 
@@ -82,6 +84,10 @@ impl WalkCursor {
         self.visited.contains(landed)
     }
 
+    pub(super) fn terminal(&self) -> Option<TerminalKind> {
+        self.terminal
+    }
+
     pub(super) fn apply(&mut self, transition: WalkTransition) {
         match transition {
             WalkTransition::Advance { next } => self.ks = next,
@@ -95,7 +101,11 @@ impl WalkCursor {
                 self.right_bracket.set(None);
                 self.anchor_reentry_active = true;
             }
-            WalkTransition::Terminal(_) => {}
+            WalkTransition::Terminal(kind) => {
+                if self.terminal.is_none() {
+                    self.terminal = Some(kind);
+                }
+            }
         }
     }
 }
@@ -149,6 +159,14 @@ mod tests {
         assert_eq!(cursor.begin_piece(), Err(TerminalKind::VisitedDuplicate));
         cursor.apply(WalkTransition::Advance { next: vec![1, 0] });
         assert_eq!(cursor.begin_piece(), Ok(()));
+    }
+
+    #[test]
+    fn terminal_transition_is_recorded_and_not_overwritten_by_the_cap_tail() {
+        let mut cursor = WalkCursor::new(2);
+        cursor.apply(WalkTransition::Terminal(TerminalKind::DegenerateNoRefine));
+        cursor.apply(WalkTransition::Terminal(TerminalKind::CapExhausted));
+        assert_eq!(cursor.terminal(), Some(TerminalKind::DegenerateNoRefine));
     }
 
     #[test]

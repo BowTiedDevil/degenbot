@@ -429,9 +429,6 @@ impl DegenbotDb {
 // SAME SQL as the per-call `DegenbotDb` reads: a held read
 // (`crate::held_read::HeldRead`) freezes the DB view across `build_paths`, and
 // a closure-scoped session reads its one transaction through them.
-//
-// The raw production surface around these bodies — `DegenbotDb::lock()`, the
-// per-call `_on_conn` doors, and the writer handles — is later M1.8 work.
 
 /// The chain a pool-identity lookup is restricted to: `None` is the raw door's
 /// address-only spelling, `Some(chain_id)` the chain-scoped one.
@@ -467,19 +464,35 @@ fn v3_pool_row_on_conn(
     pool_address: Address,
 ) -> Result<Option<(i64, String)>, DbError> {
     let address = pool_address.to_checksum(None);
-    let row = match chain {
-        Some(chain_id) => conn.query_row(
-            "SELECT id, kind FROM pools WHERE address = ?1 AND chain = ?2 LIMIT 1",
-            rusqlite::params![address, chain_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ),
-        None => conn.query_row(
-            "SELECT id, kind FROM pools WHERE address = ?1 LIMIT 1",
-            rusqlite::params![address],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ),
-    };
-    optional_row(row)
+    match chain {
+        Some(chain_id) => {
+            let row = conn.query_row(
+                "SELECT id, kind FROM pools WHERE address = ?1 AND chain = ?2 LIMIT 1",
+                rusqlite::params![address, chain_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            );
+            optional_row(row)
+        }
+        None => {
+            let mut stmt =
+                conn.prepare("SELECT id, kind FROM pools WHERE address = ?1 ORDER BY id LIMIT 2")?;
+            let mut rows = stmt.query(rusqlite::params![address])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let first: (i64, String) = (row.get(0)?, row.get(1)?);
+            if rows.next()?.is_some() {
+                return Err(DbError::IdentityAmbiguity {
+                    table: String::from("pools"),
+                    id: first.0,
+                    detail: format!(
+                        "address {address} matches pools on multiple chains; use the chain-scoped read"
+                    ),
+                });
+            }
+            Ok(Some(first))
+        }
+    }
 }
 
 /// Resolve a V4 managed pool's id by (manager address, pool hash), restricted to
@@ -730,8 +743,9 @@ fn liquidity_update_block_on_conn(
         // Not a V3-family pool (e.g. a V2 kind) → no V3 liquidity clock.
         return Ok(None);
     };
-    // `table` is a hardcoded constant produced by the kind match — never user
-    // input, so interpolating it into the SQL is safe.
+    // `table` comes from the static embedded species manifest via
+    // `v3_kind_liquidity_table`, never operator input, so interpolating it into
+    // the SQL is safe.
     let sql = format!("SELECT liquidity_update_block FROM {table} WHERE pool_id = ?1");
     let block: Option<i64> = match conn.query_row(&sql, rusqlite::params![pool_id], |r| r.get(0)) {
         Ok(b) => b,
@@ -800,24 +814,31 @@ fn v4_update_block_on_conn(
 /// `HeldTickMaps` is the production implementation, owning one tracked holder
 /// of a held read so every call answers from that cut's typed `pool_snapshot`
 /// door, and pool assembly's tests implement it over canned maps. No database
-/// handle implements it: the raw per-call and held-transaction implementations
-/// were retired at M1.8a.
+/// handle implements it; production drives it through `HeldTickMaps` over a
+/// held read.
 ///
 /// `fetch_family_anchor` is included so the snapshot-seed block `S` reads
 /// through the same seam as the per-pool data (so `S` matches the data);
 /// `fetch_newest_update_block` remains the legacy `Option` projection.
+///
+/// Every door answers [`DbError`]; a held-read seam whose frozen cut is closing
+/// or released returns [`DbError::HeldReadClosed`] rather than relabeling the
+/// refusal as a decode failure, and any other read-session refusal returns
+/// [`DbError::ReadSession`].
 pub trait TickMapDb: Send + Sync {
     /// The V3 [`LiquidityMap`] for `pool_address` (mirrors
     /// `DatabaseSnapshot.get_liquidity_map`).
     ///
     /// # Errors
-    /// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
+    /// [`DbError::Sqlite`] on a query failure, [`DbError::Decode`] on a malformed
+    /// column, or [`DbError::HeldReadClosed`] when the held-read cut is closing.
     fn fetch_liquidity_map(&self, pool_address: Address) -> Result<Option<LiquidityMap>, DbError>;
 
     /// The V4 [`LiquidityMap`] for `(pool_manager, pool_id_hash)`.
     ///
     /// # Errors
-    /// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
+    /// [`DbError::Sqlite`] on a query failure, [`DbError::Decode`] on a malformed
+    /// column, or [`DbError::HeldReadClosed`] when the held-read cut is closing.
     fn fetch_liquidity_map_v4(
         &self,
         pool_manager: Address,
@@ -834,7 +855,8 @@ pub trait TickMapDb: Send + Sync {
     /// for existing callers and maps both non-proven states to `None`.
     ///
     /// # Errors
-    /// [`DbError::Sqlite`] on a query failure.
+    /// [`DbError::Sqlite`] on a query failure, or [`DbError::HeldReadClosed`] when
+    /// the held-read cut is closing.
     fn fetch_newest_update_block(
         &self,
         chain: i64,
@@ -852,7 +874,8 @@ pub trait TickMapDb: Send + Sync {
     /// `HeldTickMaps` overrides it with the exact three-state cursor query.
     ///
     /// # Errors
-    /// [`DbError::Sqlite`] on a query failure.
+    /// [`DbError::Sqlite`] on a query failure, or [`DbError::HeldReadClosed`] when
+    /// the held-read cut is closing.
     fn fetch_family_anchor(
         &self,
         chain: i64,
@@ -866,16 +889,18 @@ pub trait TickMapDb: Send + Sync {
     /// The V3 pool's `liquidity_update_block` (the block its DB liquidity map
     /// is exact at). Used as the authoritative liquidity clock of a DB-seeded
     /// `Tracked` pool so seed verification anchors at the pool's OWN block
-    /// rather than the aggregate `S` .
+    /// rather than the aggregate `S`.
     ///
     /// # Errors
-    /// [`DbError::Sqlite`] on a query failure.
+    /// [`DbError::Sqlite`] on a query failure, or [`DbError::HeldReadClosed`] when
+    /// the held-read cut is closing.
     fn fetch_liquidity_update_block(&self, pool_address: Address) -> Result<Option<i64>, DbError>;
 
     /// V4 twin of [`Self::fetch_liquidity_update_block`].
     ///
     /// # Errors
-    /// [`DbError::Sqlite`] on a query failure.
+    /// [`DbError::Sqlite`] on a query failure, or [`DbError::HeldReadClosed`] when
+    /// the held-read cut is closing.
     fn fetch_liquidity_update_block_v4(
         &self,
         pool_manager: Address,
@@ -905,4 +930,38 @@ pub fn seed_block(v3: Option<i64>, v4: Option<i64>) -> Result<Option<u64>, DbErr
             u64::try_from(block).map_err(|_| DbError::Decode("negative block number".into()))
         })
         .transpose()
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "tests assert on known-valid fixtures")]
+mod tests {
+    use super::*;
+    use crate::fixture::FixtureDb;
+
+    /// Regression (SP-4): the unscoped address lookup refuses an address
+    /// that maps to pools on more than one chain instead of picking a row by
+    /// scan order.
+    #[test]
+    fn unscoped_address_lookup_refuses_a_cross_chain_collision() {
+        let (db, _state) = FixtureDb::open_in_memory_for_writes().expect("fixture db");
+        let address = Address::repeat_byte(0xab);
+        let checksummed = address.to_checksum(None);
+        let conn = db.lock();
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .expect("disable foreign keys for raw seed");
+        conn.execute(
+            "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+                 VALUES (1, ?1, 1, 'uniswap_v3', 1, 2, 1), (2, ?1, 2, 'uniswap_v3', 1, 2, 1)",
+            rusqlite::params![checksummed],
+        )
+        .expect("seed colliding pools");
+        drop(conn);
+        let error = db
+            .fetch_liquidity_map(address)
+            .expect_err("an ambiguous unscoped lookup must refuse");
+        assert!(
+            matches!(error, DbError::IdentityAmbiguity { .. }),
+            "got {error:?}"
+        );
+    }
 }

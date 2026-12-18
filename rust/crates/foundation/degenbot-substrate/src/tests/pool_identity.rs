@@ -37,20 +37,7 @@ fn v3_params(address: Address) -> RegisterV3PoolParams {
 }
 
 fn aerodrome_params(address: Address) -> RegisterAerodromeV2PoolParams {
-    RegisterAerodromeV2PoolParams {
-        address,
-        token0: make_token0(),
-        token1: make_token1(),
-        reserve0: U112::from(1000),
-        reserve1: U112::from(2000),
-        factory: make_factory(),
-        variant: degenbot_uniswap::dex_identity::DexVariant::AerodromeV2Volatile,
-        fee: FEE_FRACTION_03,
-        token0_decimals: 18,
-        token1_decimals: 18,
-        update_block: 0,
-        stable: false,
-    }
+    aerodrome_pool_params(address, 0)
 }
 
 /// The address-keyed families answer from the address index: registering a

@@ -5,12 +5,12 @@ Forks Ethereum mainnet at ``--block`` via the archive URI (``tests.env`` /
 ``TEST_ETHEREUM_HISTORY_NODE_URIS``), builds the pool through the production
 ``Bot.build_pool`` path, and serializes the pool's constructor inputs into the
 cassette schema loaded by ``tests.curve.test_curve_onchain_parity``
-(``_build_curve_io_free``). The recorded cassette lets
-``tests/curve/test_curve_stableswap_pool.py::test_a_ramping`` replay offline.
+(``_build_curve_io_free``). The recorded cassette lets that module's A-ramp
+regression replay offline; the live replay pins ``curve_tripool_block_24407242.json``.
 
 The cassette is only re-recorded when the pinned regression block changes:
 
-    uv run --no-sync python scripts/record_curve_tripool_cassette.py --block 14900000
+    uv run --no-sync python scripts/record_curve_tripool_cassette.py --block 24407242
 
 writes ``tests/fixtures/chain_data/1/curve_tripool_block_<block>.json``.
 

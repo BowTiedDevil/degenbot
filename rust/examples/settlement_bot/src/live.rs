@@ -129,7 +129,7 @@ pub async fn run_live(
                 }
             }
             seq += 1;
-            // INN6TK: the time-throttled summary fires even when nothing
+            // The time-throttled summary fires even when nothing
             // registers, so a discovery-heavy skip-fest stays visible.
             if progress.due(Instant::now()) {
                 println!("{}", progress_line(&report));

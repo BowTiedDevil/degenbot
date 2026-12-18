@@ -198,10 +198,7 @@ fn liquidity_update_in_range_mint_adjusts_active_liquidity_and_restores_on_both_
 
 fn liquidity_update_in_range_burn_reduces_active_liquidity<F: ClStateFixture>(tag: &str) {
     // What: an IN-RANGE Burn (negative delta) removes the magnitude from
-    // the ACTIVE `liquidity` scalar — the exact case that historically
-    // left the solver's scalar too high on mainnet (desync manifesting as
-    // an on-chain-vs-solver liquidity mismatch with byte-identical
-    // sqrt_price/tick).
+    // the ACTIVE `liquidity` scalar while sqrt_price/tick stay identical.
     let liq = 1_000_000u128;
     let mut state = F::with_position(liq); // current tick 0 ∈ [-60, 60)
     let pre_liq = WalkHost::liquidity(&state);
@@ -224,14 +221,12 @@ fn liquidity_update_in_range_burn_reduces_active_liquidity_on_both_adapters() {
 fn liquidity_update_replay_at_or_before_seed_block_does_not_adjust_scalar<F: ClStateFixture>(
     tag: &str,
 ) {
-    // (historical-replay guard, Python `_initial_state_block` twin):
-    // a pool seeded against head already reflects in its `liquidity` scalar
-    // every on-chain in-range Mint/Burn at or before the seed block.
-    // Replaying one such event after seed (e.g. a backfilled Burn applied
-    // after registration) must NOT adjust the active-liquidity scalar — it
-    // would subtract a removal the seed already contains, leaving the
-    // solver exactly one in-range position-net BELOW on-chain with
-    // identical sqrt/tick (the observed mainnet desync).
+    // A pool seeded against head already reflects in its `liquidity` scalar
+    // every on-chain in-range Mint/Burn at or before the seed block. Replaying
+    // one such event after seed (e.g. a backfilled Burn applied after
+    // registration) must NOT adjust the active-liquidity scalar — the seed
+    // already contains that change, and subtracting it again would leave the
+    // scalar one in-range position-net below on-chain with identical sqrt/tick.
     let liq = 1_000_000u128;
     // Seed against head at block 100: scalar already reflects events <= 100.
     let mut state = F::with_position(liq); // tick 0 ∈ [-60, 60)
@@ -873,7 +868,7 @@ fn double_rollback_equals_a_single_rollback_to_the_earlier_target_on_both_adapte
     double_rollback_equals_a_single_rollback_to_the_earlier_target::<V4PoolState>("V4");
 }
 
-/// (h) An empty journal is the registration boundary: the rewind reports the
+/// An empty journal is the registration boundary: the rewind reports the
 /// journal's typed `NoStatePriorToBlock` refusal — the same error the
 /// full-state families return for the same condition — and mutates nothing.
 #[test]

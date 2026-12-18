@@ -85,7 +85,7 @@ hooks = [
   # matcher on those classes misfires on live present-tense prose.
   #
   # live-invariant gate (ADR-087 D2): watches the live comment surface under AGENTS.md "Comment Hygiene"; not tripwire precedent.
-  { id = "comment-hygiene", name = "Comment hygiene gate", language = "system", entry = "just lint-comment-hygiene", files = '\.py$|\.rs$|\.pyi$|\.toml$|\.yml$|\.yaml$|\.sh$|\.sol$|(^|/)justfile$', stages = ["pre-commit"], pass_filenames = false },
+  { id = "comment-hygiene", name = "Comment hygiene gate", language = "system", entry = "just lint-comment-hygiene", files = '\.py$|\.rs$|\.pyi$|\.toml$|\.yml$|\.yaml$|\.sh$|\.sol$|(^|/)justfile$|^scripts/hooks/comment-hygiene-ratchet\.txt$', stages = ["pre-commit"], pass_filenames = false },
 
   # The tool catalog (rust/tools/README.md) is reconciled against Cargo
   # metadata and the justfile in both directions: every cataloged public
@@ -188,6 +188,15 @@ hooks = [
   # it a fallback carries a `// fact-fallback: <reason>` line at the site, and a
   # module outside the zone is unrestricted.
   { id = "fact-minting-fallback", name = "Fact-minting fabricated default", language = "system", entry = "scripts/hooks/fact_minting_fallback_gate.py", files = '\.rs$|^scripts/hooks/fact_minting_fallback_gate\.py$|^scripts/hooks/fact-minting-zone\.txt$|^tests/test_fact_minting_fallback_gate\.py$', stages = ["pre-commit"], pass_filenames = false },
+
+
+  # The valuation masked-default boundary (docs/gates.md 11): a fallible
+  # provider, price, clock, or identity read in a named valuation path must not
+  # fold its absence or overflow into a default. The path list
+  # (scripts/hooks/valuation-paths.txt) names the modules; inside it unwrap_or
+  # is banned and a saturating operation carries a `// valuation-saturating:
+  # <why>` line at the site.
+  { id = "valuation-masked-default", name = "Valuation masked default", language = "system", entry = "scripts/hooks/valuation_masked_fallback_gate.py", files = '\.rs$|^scripts/hooks/valuation_masked_fallback_gate\.py$|^scripts/hooks/valuation-paths\.txt$|^tests/test_valuation_masked_fallback_gate\.py$', stages = ["pre-commit"], pass_filenames = false },
 
   # --- commit-msg -----------------------------------------------------------
   # The @commitlint/cli version is pinned to `just lint-commits`'s rule set, the

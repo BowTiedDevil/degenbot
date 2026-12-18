@@ -13,7 +13,7 @@ use degenbot_rpc::provider::EthBlock;
 
 use super::block_selector::BlockSelector;
 use super::tick_pace::TickFetchPace;
-use super::{DbConstruction, ReadMemo, RpcConstruction};
+use super::{DbConstruction, DbPresence, ReadMemo, RpcConstruction};
 
 /// The composite construction-I/O handle, held by `Bot` (ADR-003).
 ///
@@ -74,6 +74,14 @@ impl ConstructionIo {
         &self.read_memo
     }
 
+    /// Whether the DB half is backed by a real database or the explicit no-DB
+    /// adapter. A caller that needs the distinction asks here instead of
+    /// treating an empty DB answer as an absent row.
+    #[must_use]
+    pub fn db_presence(&self) -> DbPresence {
+        self.db.db_presence()
+    }
+
     /// Override the pace — the construction-time test knob.
     #[must_use]
     pub fn with_tick_fetch_pace(mut self, pace: TickFetchPace) -> Self {
@@ -111,7 +119,7 @@ impl ConstructionIo {
     pub async fn fetch_pool_kind(
         &self,
         kind: &str,
-        pool_id: i64,
+        pool_id: degenbot_db::PoolRowId,
     ) -> Result<Option<PoolKindRow>, DbError> {
         self.db.fetch_pool_kind(kind, pool_id).await
     }

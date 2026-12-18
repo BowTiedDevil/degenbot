@@ -390,6 +390,10 @@ pub enum CliError {
     /// fences, or a guarded clear (ADR-112 D5-D10). A wrapped database failure
     /// keeps its own typed class through `From<SyncError>`.
     Sync(SyncError),
+    /// A read-session refusal outside the database and coordination classes (a
+    /// frozen-cut closure, a scope refusal): it keeps its own class instead of
+    /// being reported as a database decode failure.
+    ReadSession(String),
     /// A command arm that `block_on`s the process-wide shared runtime was invoked
     /// from inside an existing `tokio` runtime. `the pool coordinator`/`run_aave_update`
     /// ride `get_runtime()` and must not nest; the arms hold the same
@@ -500,6 +504,7 @@ impl CliError {
                 message,
             } => format!("Aave market {market_id} continuous sync failed: {message} ({reason})."),
             Self::Sync(err) => err.to_string(),
+            Self::ReadSession(reason) => reason.clone(),
             Self::MigratePoolSync { exchange, reason } => {
                 format!("migrating exchange {exchange}'s per-pool sync rows failed: {reason}")
             }
@@ -568,6 +573,20 @@ impl From<SyncError> for CliError {
 impl From<ConfigError> for CliError {
     fn from(err: ConfigError) -> Self {
         Self::Config(err)
+    }
+}
+
+/// Map a read-session refusal onto its typed console failure: the database
+/// keeps its own class, a coordination refusal keeps the substrate's typed
+/// answer, and every remaining session refusal keeps its own message rather
+/// than being re-encoded as a decode failure.
+impl From<degenbot_db::read_session::ReadError> for CliError {
+    fn from(err: degenbot_db::read_session::ReadError) -> Self {
+        match err {
+            degenbot_db::read_session::ReadError::Db(error) => Self::from(error),
+            degenbot_db::read_session::ReadError::Sync(error) => Self::from(error),
+            other => Self::ReadSession(other.to_string()),
+        }
     }
 }
 
@@ -651,6 +670,7 @@ impl CliError {
                 Some(TerminalDisposition::OperatorActionRequired)
             }
             Self::Sync(err) => sync_disposition(err),
+            Self::ReadSession(_) => None,
             Self::PoolUpdate(_) => None,
             Self::AaveUpdate(err) => Some(err.stop_reason().disposition()),
             Self::AaveSync { reason, .. } => Some(reason.disposition()),
@@ -895,5 +915,21 @@ mod tests {
             ExitCode::Unavailable,
             "the writer wrapper does not stop a lost fence's class"
         );
+    }
+
+    /// A read-session refusal that is neither the database's nor
+    /// coordination's keeps its own class instead of being re-encoded as a
+    /// decode failure; a coordination refusal keeps the substrate class.
+    #[test]
+    fn a_read_session_refusal_keeps_its_own_class() {
+        let closed = CliError::from(degenbot_db::read_session::ReadError::HeldReadClosed);
+        assert!(matches!(closed, CliError::ReadSession(_)), "{closed:?}");
+        let sync = CliError::from(degenbot_db::read_session::ReadError::Sync(
+            SyncError::MarketHeld {
+                projection: "aave-market:1".to_string(),
+                lock_path: "market.lock".to_string(),
+            },
+        ));
+        assert!(matches!(sync, CliError::Sync(_)), "{sync:?}");
     }
 }

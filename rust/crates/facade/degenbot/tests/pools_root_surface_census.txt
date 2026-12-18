@@ -5,7 +5,7 @@
 #
 # The pin is review-required: `architecture_gates.rs::pools_root_surface_is_pinned`
 # fails when a module is added, removed, or re-homed without a review of this
-# file, and the root `pub` name count (1122) is asserted so untracked surface
+# file, and the root `pub` name count (1133) is asserted so untracked surface
 # growth fails loudly. The tick-word merge policy (the `sim::tick_fetch`
 # capability's `policy` half) is the review that moved 966 -> 1012: every new
 # door name has a named consumer outside the capability crate (substrate, bot,
@@ -195,8 +195,70 @@
 # bot's builder and the substrate ingress (both re-export it, so no pools-side
 # call site changed).
 #
+# The 1122 -> 1123 review adds `Identity::dex` — the identity's resolved DEX
+# deployment name accessor — so the shell's `Pool.dex_name` reads the owning
+# identity type instead of duplicating a match over the taxonomy's variants.
+# Its out-of-crate consumer is the Python driver's pool getter; no new pool
+# family or mapper surface enters.
+#
+# The 1123 -> 1131 review is the SP-1 named-verdict / masked-value sweep's
+# new typed outcomes across the capability modules, plus the retirement of one
+# lossy aggregate projection. Nine counted additions across eight names —
+# `HookFeeUnsearchable` counts twice, as its `state::v4_hook_fee` declaration
+# and its root door re-export — and one removal net to +8:
+# `SwapReadRequest::is_zero_input` and `SwapReadRequest::kind_name` are the
+# public request-kind helpers on the door's request vocabulary, used by the
+# family doors to answer `ReadOutcome::ZeroInput` and
+# `SwapReadRefusal::UnsupportedRequest(kind)` instead of collapsing a zero
+# request or an unsupported variant into a bare "not computable";
+# `HookFeeUnsearchable` (`state::v4_hook_fee` + root door) keeps a refused
+# direction distinct from a negative-pip rebate for its out-of-crate consumer,
+# the substrate's `resolve::concentrated_liquidity` match;
+# `FetchedTickWord::bitmap_provenance` is the accessor that lets the
+# substrate tick-assembly and bot pool-builder consumers refuse a chain hit
+# carrying no bitmap instead of defaulting to an all-zero word;
+# `solve::basket::BasketError` is the typed shape refusal of the public
+# `solve_balancer_weighted` entry, consumed by the Python driver's
+# `solvers_basket` shell to raise `ValueError` rather than return an empty
+# result; `solve::golden_gate::ReplayProfit` keeps a replay loss distinct from
+# break-even for the solver-lab replay and golden-regen consumers;
+# `solve::mobius_int_anchor::AnchorState` types the
+# evaluated / not-profitable / unrepresentable anchor outcome (its module is
+# `pub(crate)`, so the text census counts the declaration without exporting it
+# at the root); `state::tick_bitmap::TickRangesError` is the typed walk/bounds
+# refusal of `compute_tick_ranges`, consumed by `state_walk` and the
+# `dead_pool_tick_ranges` integration test. The removal is
+# `IntV3TickRangeSequence::to_int_hop_state`, the saturating-add aggregate hop
+# projection (no consumer remains; the per-range hop is the only exact shape).
+#
+# The 1131 -> 1133 review adds two solve-door names. `solve::WalkRefusal` is
+# re-exported at the solve door so a consumer naming the `SolveOutcome::refusal`
+# field's type (the bot's N-hop path test) names the item at the door instead of
+# the `solve::concentrated_liquidity` implementation module; it is the closure
+# of the door item's public field type under ADR-084 D2(a) and its out-of-crate
+# consumer is the `degenbot-bot` arb-engine path test. `solve::golden_gate::
+# under_shoot_tolerance` is the relative under-shoot tolerance the golden gate
+# classifies with, and its out-of-crate consumer is the `degenbot-pools`
+# `concentrated_liquidity_golden_replay` integration test, which reads the same
+# tolerance to construct its under-shoot boundary case. The companion
+# `UNDER_SHOOT_RELATIVE_DENOM` constant is narrowed to `pub(crate)` (no
+# out-of-crate consumer; only the helper divides by it), so it does not count.
+# No other solve declaration changed.
+#
+# The 1133 -> 1131 review is the SP-4 placeholder bin-liquidity taxonomy
+# retirement: the `sim::pool` bin-liquidity variant enum is deleted (no tier
+# ever admitted the placeholder family), so the declaration and its root door
+# re-export leave the surface together — exactly the two names. No new pool
+# capability enters.
+#
+# The 1131 -> 1133 review is the SP-2 sparse liquidity write gate:
+# `families::concentrated_liquidity::state_mutation::UnknownBoundaryWord` is
+# returned by the checked `apply_liquidity_update` door and its root re-export
+# is consumed by `degenbot-substrate` orchestration to backfill and retry; the
+# declaration and re-export are the two names.
+#
 # Regenerate: rg -n '^pub mod' rust/crates/foundation/degenbot-pools/src/lib.rs
-# plus the name count from `count_pub_items` in the gate.
+# plus the name count from `pub_name_counts` in the gate.
 #
 # Format: <module> <capability-role>
 families families

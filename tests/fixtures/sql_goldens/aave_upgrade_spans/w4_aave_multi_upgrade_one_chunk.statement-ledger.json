@@ -77,6 +77,11 @@
       "sql": "SELECT g.id, g.token_id, g.v_token_id, g.v_gho_discount_rate_strategy, g.v_gho_discount_token, et_gho.chain, et_gho.address, et_v.address FROM aave_gho_tokens g LEFT JOIN erc20_tokens et_gho ON et_gho.id = g.token_id LEFT JOIN erc20_tokens et_v ON et_v.id = g.v_token_id"
     },
     {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT id, market_id, name, address, revision FROM aave_v3_contracts WHERE market_id = ?"
+    },
+    {
       "arg_count": 0,
       "rows_changed": 0,
       "sql": "BEGIN IMMEDIATE"
@@ -127,6 +132,11 @@
       "sql": "SELECT cc.user_id, cc.asset_id, cc.id FROM aave_v3_user_collateral_configs cc JOIN aave_v3_users u ON u.id = cc.user_id WHERE u.market_id = ? AND u.address IN (?, ?)"
     },
     {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM aave_v3_users WHERE market_id = ? AND address = ?"
+    },
+    {
       "arg_count": 1,
       "rows_changed": 1,
       "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM aave_v3_users)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM aave_v3_users))"
@@ -137,7 +147,7 @@
       "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
     },
     {
-      "arg_count": 3,
+      "arg_count": 4,
       "rows_changed": 1,
       "sql": "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, stk_aave_balance, isolation_mode_collateral_asset_id, isolation_mode_debt) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)"
     },
@@ -152,6 +162,11 @@
       "sql": "SELECT c.block_hash FROM aave_v3_markets m JOIN aave_v3_continuous_cursor c ON c.market_id = m.id WHERE m.id = ? AND m.cursor_origin = ?"
     },
     {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM aave_v3_users WHERE market_id = ? AND address = ?"
+    },
+    {
       "arg_count": 1,
       "rows_changed": 1,
       "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM aave_v3_users)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM aave_v3_users))"
@@ -162,7 +177,7 @@
       "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
     },
     {
-      "arg_count": 3,
+      "arg_count": 4,
       "rows_changed": 1,
       "sql": "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, stk_aave_balance, isolation_mode_collateral_asset_id, isolation_mode_debt) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)"
     },
@@ -1022,6 +1037,11 @@
       "sql": "SELECT g.id, g.token_id, g.v_token_id, g.v_gho_discount_rate_strategy, g.v_gho_discount_token, et_gho.chain, et_gho.address, et_v.address FROM aave_gho_tokens g LEFT JOIN erc20_tokens et_gho ON et_gho.id = g.token_id LEFT JOIN erc20_tokens et_v ON et_v.id = g.v_token_id"
     },
     {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT id, market_id, name, address, revision FROM aave_v3_contracts WHERE market_id = ?"
+    },
+    {
       "arg_count": 0,
       "rows_changed": 0,
       "sql": "BEGIN IMMEDIATE"
@@ -1072,6 +1092,11 @@
       "sql": "SELECT cc.user_id, cc.asset_id, cc.id FROM aave_v3_user_collateral_configs cc JOIN aave_v3_users u ON u.id = cc.user_id WHERE u.market_id = ? AND u.address IN (?, ?)"
     },
     {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM aave_v3_users WHERE market_id = ? AND address = ?"
+    },
+    {
       "arg_count": 1,
       "rows_changed": 1,
       "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM aave_v3_users)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM aave_v3_users))"
@@ -1082,7 +1107,7 @@
       "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
     },
     {
-      "arg_count": 3,
+      "arg_count": 4,
       "rows_changed": 1,
       "sql": "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, stk_aave_balance, isolation_mode_collateral_asset_id, isolation_mode_debt) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)"
     },
@@ -1097,6 +1122,11 @@
       "sql": "SELECT c.block_hash FROM aave_v3_markets m JOIN aave_v3_continuous_cursor c ON c.market_id = m.id WHERE m.id = ? AND m.cursor_origin = ?"
     },
     {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM aave_v3_users WHERE market_id = ? AND address = ?"
+    },
+    {
       "arg_count": 1,
       "rows_changed": 1,
       "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM aave_v3_users)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM aave_v3_users))"
@@ -1107,7 +1137,7 @@
       "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
     },
     {
-      "arg_count": 3,
+      "arg_count": 4,
       "rows_changed": 1,
       "sql": "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, stk_aave_balance, isolation_mode_collateral_asset_id, isolation_mode_debt) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)"
     },

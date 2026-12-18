@@ -1,11 +1,11 @@
-//! The block-pump investigation telemetry seam (`PumpTelemetry`).
+//! The block-pump telemetry seam (`PumpTelemetry`).
 //!
 //! One module owns the block pump's **diagnostic/instrumentation** concern — the
-//! `DIAG` header-stall counters, the periodic freeze-probe stats, and the
-//! live-stream liveness signals that a long-running freeze/de-sync investigation
-//!  left woven into the hot loop. The decision maker
+//! `DIAG` header-stall counters, the periodic stats/freeze-probe emission, and
+//! the live-stream liveness signals. The decision maker
 //! (`BlockPump::run_with_stream`) calls a tiny API (`on_header` / `on_log` /
-//! `maybe_stats`); all counters, intervals, and stats emission live here.
+//! `note_apply` / `maybe_stats`); all counters, intervals, and stats emission
+//! live here.
 //!
 //! This is a **pure telemetry seam** — no provider, no `Bot` handle, no bot
 //! state. `maybe_stats` takes the pool-state head as data so the module stays
@@ -14,16 +14,7 @@
 //! Because every diagnostic is behind one interface, the *deletion test*
 //! applies cleanly in the intended direction: removing the whole seam means
 //! deleting this one module — not surgically carving interleaved `DIAG`
-//! sites out of the decision loop. The env-gated solver-state diagnostics
-//! retired separately: the
-//! solve-anchor probe was deleted; the dispatch trace was superseded by
-//! always-on WARN/DEBUG telemetry in `log_dispatcher.rs`.
-//!
-//! Psst — naming: this seals the *block-pump* telemetry. The ADR-021
-//! solver-state tripwire is retired (its upstream
-//! RPC-disagreement check lives in `block_pump::assert_ws_block_complete`,
-//! driven by `CompletenessDecision::Verify`), and is not part of the pump's
-//! hot loop.
+//! sites out of the decision loop.
 
 use degenbot_core::{op_info, op_warn};
 use std::time::Duration;
@@ -102,7 +93,7 @@ impl PumpTelemetry {
 
     /// Stamp "a log was just applied to engine state" - the `seconds_since_apply`
     /// freeze gauge reference. Called by the pump after each forward/backfill
-    /// log apply (alongside `fsm.on_log_applied`).
+    /// log apply.
     pub fn note_apply(&mut self) {
         self.last_apply_at = Instant::now();
     }
@@ -110,7 +101,7 @@ impl PumpTelemetry {
     /// Emit the periodic `DIAG stats`/freeze-probe log at most once per
     /// `stats_interval`. `current_block` is the pump's engine clock, and
     /// `pool_state_head` the max pool `update_block` — the two fields whose
-    /// divergence is the post-backfill drain-freeze signature .
+    /// divergence is the post-backfill drain-freeze signature.
     pub fn maybe_stats(&mut self, current_block: u64, pool_state_head: u64) {
         if self.last_stats_at.elapsed() < self.stats_interval {
             return;
@@ -153,7 +144,7 @@ impl PumpTelemetry {
             last_header_secs = last_header_secs,
             current_block,
             pool_state_head,
-            "BlockPump: [DIAG] stats (fsm.clock vs pool-state freeze probe)"
+            "BlockPump: [DIAG] stats (current_block vs pool_state_head)"
         );
         self.last_stats_at = Instant::now();
     }
@@ -191,15 +182,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn on_header_increments_and_first_gap_is_zero() {
+    fn on_header_increments_the_header_counter() {
         let mut t = PumpTelemetry::new();
         assert_eq!(t.header_count(), 0);
         t.on_header(101);
         assert_eq!(t.header_count(), 1);
         t.on_header(102);
         assert_eq!(t.header_count(), 2);
-        // The gap for the first header is 0 regardless of construction.
-        // (We only assert the counter here; the gap is a log field.)
     }
 
     #[test]

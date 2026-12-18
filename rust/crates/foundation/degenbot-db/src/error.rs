@@ -28,6 +28,17 @@ pub enum DbError {
     #[error("decode error: {0}")]
     Decode(String),
 
+    /// A held read's frozen cut is closing or released, so the door refuses
+    /// instead of reading live unfenced state.
+    #[error("the held read is closed")]
+    HeldReadClosed,
+
+    /// A held-read seam refusal that is neither a database failure nor a closed
+    /// cut (a session-policy or scope refusal), kept distinct from
+    /// [`DbError::Decode`] so an operational refusal never reports corrupt rows.
+    #[error("held-read refusal: {0}")]
+    ReadSession(String),
+
     /// A fact that has no SQLite `INTEGER` representation, refused rather than
     /// stored as a stand-in number.
     #[error("integer column out of range: {0}")]
@@ -381,7 +392,7 @@ impl DbError {
     #[must_use]
     pub const fn stop_reason(&self) -> StopReason {
         match self {
-            Self::Sqlite(_) | Self::Io(_) | Self::MaintenanceHeld { .. } => {
+            Self::Sqlite(_) | Self::Io(_) | Self::MaintenanceHeld { .. } | Self::HeldReadClosed => {
                 StopReason::AnchorUnavailable
             }
             Self::CursorResetRequired { .. } | Self::IdentityAmbiguity { .. } => {
@@ -391,6 +402,7 @@ impl DbError {
             Self::LedgerArmed
             | Self::IntegerColumn(_)
             | Self::Decode(_)
+            | Self::ReadSession(_)
             | Self::LiquidityMap(_)
             | Self::MissingRow(_)
             | Self::UnfencedLiquidityWrite { .. }
@@ -467,6 +479,11 @@ mod tests {
                 StopReason::AnchorUnavailable,
                 Retryable,
             ),
+            (
+                DbError::HeldReadClosed,
+                StopReason::AnchorUnavailable,
+                Retryable,
+            ),
         ]
     }
 
@@ -506,6 +523,11 @@ mod tests {
             ),
             (
                 DbError::Decode(String::from("malformed VARCHAR(78) big-int")),
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::ReadSession(String::from("a read-session policy refusal")),
                 StopReason::InternalFailure,
                 InterventionRequired,
             ),

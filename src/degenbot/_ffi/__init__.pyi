@@ -263,29 +263,6 @@ class ArbitrageEngine:
     machinery behind it).
     """
     def __new__(cls, /, py_bot: Bot | None = None) -> ArbitrageEngine: ...
-    def apply_buffer_v3(self, /, pool_address: str) -> None:
-        """
-        Apply all buffered **backfill** V3 Mint/Burn events for a pool address
-        on top of the snapshot-seeded tick data.
-
-        Under the shared-BotState design (ADR-006) V3 pools enter `BotState` via
-        the bot builders (`py_bot.register_v3_pool`, tick data seeded inline),
-        NOT via the engine's verify-gated `register_v3_pool`. That builder path
-        seeds the snapshot tick map but never drains the backfill/pump buffer —
-        so Mint/Burn events that fired during the backfill window (before
-        the pool was registered) sit undrained, leaving phantom/missing
-        liquidity that fails on-chain verification. This drains both the
-        backfill and the pump buffer in order (backfill first, then pump).
-        Safe to call on
-        an already-registered pool; a no-op if the pool is unregistered or has no
-        buffered events.
-        """
-    def apply_buffer_v4(self, /, pool_manager: str, pool_id_hex: str) -> None:
-        """
-        Apply all buffered **backfill** V4 `ModifyLiquidity` events for a pool
-        on top of the snapshot-seeded tick data. V4 analogue of
-        [`apply_buffer_v3`][Self::apply_buffer_v3].
-        """
     def begin_crawl(self, /, config: Any, bot: Bot | None = None) -> CrawlSession:
         """
         Configure and boot the engine's crawl.
@@ -341,8 +318,15 @@ class ArbitrageEngine:
         Debug/test seam: buffer a V3 backfill liquidity update (Mint/Burn) for
         a pool address WITHOUT applying it. If the pool is already registered it
         is applied directly (mirroring `BotState::buffer_backfill_v3_liquidity_update`);
-        otherwise it is buffered for a later [`apply_buffer_v3`] drain. Used to
-        test `apply_buffer_v3` against a primed buffer without an RPC backfill.
+        otherwise it is buffered for the registration lifecycle's drain. Used to
+        prime the buffer without an RPC backfill.
+        """
+    def debug_release_all_v3_v4_quarantined(self, /) -> None:
+        """
+        Debug/test seam: batch-release every pool still `Quarantined` (explicit
+        orphan sweep). Production does not drive this: the crawl's clean-run
+        resolution releases orphaned quarantined pools itself, and per-path
+        registration runs the core-owned verify lifecycle.
         """
     def debug_v3_buffer_count(self, /, pool_address: str) -> int:
         """
@@ -422,21 +406,21 @@ class ArbitrageEngine:
         Inspect a registered path by ID.
 
         Returns a dict with:
-          - "`path_id"`: int
+          - "`path_id`": int
           - "hops": list of dicts, each with:
             - "type": the hop's internal family tag (`"v2"` / `"v3"` / `"v4"` /
               `"aerodrome-v2"` / `"balancer-weighted"` / `"balancer-stable"` /
               `"curve"` — `HopType::as_tag`)
             - "address": str (the identity's own contract address — V2 / V3 /
               Solidly — or V4's `pool_manager`)
-            - "`pool_id"`: str (V4 only — the pool ID hex)
-            - "`zero_for_one"`: bool
+            - "`pool_id`": str (V4 only — the pool ID hex)
+            - "`zero_for_one`": bool
             - "fee": int (V2: retained `gamma_numer`; V3: pool fee; V4: pool
               fee; Solidly, whichever identity it registered under: the
               direction-selected CHARGED numerator — an Aerodrome identity
               carries the fee fraction, a Camelot `stable_swap` V2 identity a
               retained gamma, so this is V2's gamma complement)
-            - "`tick_spacing"`: int (V3/V4 only)
+            - "`tick_spacing`": int (V3/V4 only)
           Returns None if the `path_id` is not found.
         """
     def install_inline_simulator(self, /, context: SimulateContext) -> None:
@@ -520,14 +504,6 @@ class ArbitrageEngine:
         Each entry is a (`pool_id`, `zero_for_one`) pair: the engine pool id of
         a registered pool and the hop's trade direction.
         """
-    def release_all_v3_v4_quarantined(self, /) -> None:
-        """
-        Batch-release every pool still `Quarantined` (orphan sweep).
-        With Tracked pools now registering `Quarantined` by default, call once
-        after `build_paths` finishes so a Tracked pool built but never reached
-        by `register_v3/v4_pool` (path skipped before registration) is released
-        to `Live` instead of deferring events to its buffer indefinitely.
-        """
     def reserve_pair_pool_count(self, /) -> int:
         """
         Number of pools the V2 solve lane admits (the reserve-pair family's
@@ -591,45 +567,14 @@ class ArbitrageEngine:
         Only paths with `profit > min_profit` and `profit <= max_profit`
         appear in batch `fresh` / `updated` entries.
 
-        Both bounds accept full `uint256`-scale Python integers (matching the
-        `U256` profits the solver produces); the previous `u64` signature
-        silently dropped any profit above `u64::MAX` (~1.84e19), which is
-        reachable for 18-decimal tokens with large reserves and within the
-        V4 `int128` guard's `2^127-1` ceiling.
+        Both bounds accept full `uint256`-scale Python integers, matching the
+        `U256` profits the solver produces (including values above `u64::MAX`
+        and within the V4 `int128` guard's `2^127-1` ceiling).
 
         `max_profit` defaults to `None`, which means "no upper cap"
         (`U256::MAX`) — the only safe unbounded setting. Callers should prefer
         `max_profit=None` over passing `0`, since `max_profit == 0` excludes
         every non-negative profit under the inclusive (`<=`) bound.
-        """
-    def set_v3_pool_live(self, /, pool_address: str) -> None:
-        """
-        Transition a V3 pool from `Quarantined` to `Live`: flush the
-        retained in-progress-block pump tail via the unguarded `drain_pump`
-        in insertion order, then mark `Live`. Call after the post-drain
-        verification passes. No-op for unregistered / already-`Live` pools.
-        """
-    def set_v3_pool_quarantined(self, /, pool_address: str) -> None:
-        """
-        Set a V3 pool's registration lifecycle to `Quarantined`. The
-        live pump then defers the pool's Swap/Mint/Burn events to the pump
-        buffer until [`set_v3_pool_live`] transitions it back. Call at the
-        start of `register_v3_pool` (before the first RPC await) so a live
-        event landing during the drain+pin+verify window cannot advance
-        `update_block` past `last_complete_block` (the live direct-apply gap
-        the `drain_pump_completed` buffer gate does NOT cover). No-op for
-        unregistered pools.
-        """
-    def set_v4_pool_live(self, /, pool_manager: str, pool_id_hex: str) -> None:
-        """
-        Transition a V4 pool from `Quarantined` to `Live`. V4 twin
-        of [`set_v3_pool_live`]. Call after the post-drain verification passes.
-        """
-    def set_v4_pool_quarantined(self, /, pool_manager: str, pool_id_hex: str) -> None:
-        """
-        Set a V4 pool's registration lifecycle to `Quarantined`. V4
-        twin of [`set_v3_pool_quarantined`]. Call at the start of
-        `register_v4_pool` (before the first RPC await).
         """
     def set_verify_rpc_url(self, /, rpc_url: str) -> None:
         """
@@ -1669,7 +1614,7 @@ class Bot:
         pump events always land on top of the seed and are never overwritten.
 
         `tick_data` is ``{tick: (liquidity_gross, liquidity_net, block)}``
-        (symmetric with ``PyLiquidityPool.tick_data_snapshot``).
+        (symmetric with ``PyLiquidityPool.concentrated_liquidity()``).
         `coverage` is ``"tracked"`` (complete DB snapshot) or ``"sparse"``
         (RPC-fetched active word only / no snapshot).
 
@@ -1765,11 +1710,12 @@ class Bot:
     ) -> SessionObject | None:
         """
         The session's canonical pool object at `address`, or `None` when no
-        address-keyed identity in this session claims it.
+        address-keyed identity in this session claims it or several families do.
 
         The read surface for a caller that knows a pool's address but not its
-        family. It names the identity that registered the address first; a V4
-        pool is never named here (a `PoolManager` is not a pool address).
+        family. A unique claimant resolves; an ambiguous address is refused
+        instead of resolved by registration order. A V4 pool is never named here
+        (a `PoolManager` is not a pool address).
         """
     def resolve_session_token(
         self, /, chain_id: SupportsIndex, address: str
@@ -1912,16 +1858,15 @@ class Bot:
 @final
 class BotIo:
     """
-    The Rust `#[pyclass]` I/O façade pool builders receive in place of the
-    Python `SyncPoolIO` adapter — delegates the 7-method `PoolIO` surface
-    through the core `ConstructionIo` handle (see module docs). Exposed to
-    Python as `degenbot._ffi.BotIo`.
+    The Rust `#[pyclass]` I/O façade pool builders receive — delegates the
+    RPC and DB helpers through the core `degenbot_bot::bot_core::ConstructionIo`
+    handle (see module docs). Exposed to Python as `degenbot._ffi.BotIo`.
 
     Construct with an existing `ProviderAdapter` (the `Bot.provider`):
     ```python
     io = PyBotIo(provider=bot.provider, database_path=str(bot.database_path))
     ```
-    then pass `io` where a builder expects an `io: PoolIO`.
+    then pass `io` where a builder expects the construction-I/O handle.
     """
     def __new__(cls, /, provider: Any, database_path: str | None = None) -> BotIo:
         """
@@ -1969,8 +1914,8 @@ class BotIo:
         Fetch a Balancer pool's amplification parameter via
         `getAmplificationParameter()`.
 
-        Mirrors `balancer_builder_base.py::_fetch_amp`. The full struct is
-        `(uint256, bool, uint256)`; we only need the first word (amp value).
+        The full struct is `(uint256, bool, uint256)`; we only need the first
+        word (amp value).
 
         Errors propagate.
         """
@@ -1978,10 +1923,8 @@ class BotIo:
         """
         Fetch a single Balancer rate provider's rate via `getRate()`.
 
-        Mirrors the per-provider loop body of `balancer_builder_base.py::
-        _fetch_rates`. Each rate provider exposes a `getRate()` no-arg call
-        returning `uint256`. The sentinel check (zero address → `ONE`) stays
-        Python-side.
+        Each rate provider exposes a `getRate()` no-arg call returning
+        `uint256`. The sentinel check (zero address → `ONE`) stays Python-side.
 
         Errors propagate.
         """
@@ -1989,10 +1932,8 @@ class BotIo:
         """
         Fetch a Balancer pool's rate providers via `getRateProviders()`.
 
-        Mirrors `balancer_builder_base.py::_fetch_rate_providers`. Returns
-        `address[]` as a Python list of lowercase hex strings. Reverts propagate
-        (the Python caller's `except (Web3Exception, DecodingError): return []`
-        handles `WeightedPool2Tokens` / `MetaStablePools` that don't expose this).
+        Returns `address[]` as a Python list of lowercase hex strings. Reverts
+        propagate; pools that do not expose this getter refuse loudly.
 
         Errors propagate.
         """
@@ -2000,7 +1941,7 @@ class BotIo:
         """
         Fetch a Balancer pool's swap fee via `getSwapFeePercentage()`.
 
-        Mirrors `balancer_builder_base.py::_fetch_swap_fee`. Returns `uint256`.
+        Returns `uint256`.
 
         Errors propagate.
         """
@@ -2011,8 +1952,7 @@ class BotIo:
         Fetch a Balancer vault's pool tokens + balances via `getPoolTokens(
         bytes32)` on the vault contract.
 
-        Mirrors `balancer_builder_base.py::_fetch_vault_tokens`. The hardest
-        Balancer decode: an ABI-encoded tuple `(address[], uint256[], uint256)`
+        An ABI-encoded tuple `(address[], uint256[], uint256)`
         — a tuple with TWO nested dynamic arrays and one static field. We only
         return the first two members (tokens, balances); the third (last
         block number) is dropped because the Python caller ignores it.
@@ -2027,8 +1967,8 @@ class BotIo:
         Fetch a Balancer weighted pool's normalized weights via
         `getNormalizedWeights()`.
 
-        Mirrors `balancer_builder_base.py::_fetch_weights`. Returns `uint256[]`
-        as a Python list of ints. New decode pattern: ABI-encoded dynamic array
+        Returns `uint256[]` as a Python list of ints. Decode pattern:
+        ABI-encoded dynamic array
         = offset (32) + length (32) + N 32-byte elements.
 
         Errors propagate.
@@ -2039,7 +1979,6 @@ class BotIo:
         """
         Fetch all Curve pool balances via `balances(uint256)` in a loop.
 
-        Mirrors `curve_pool_builder.py::_fetch_balances`'s snapshot-update loop.
         Issues `count` RPCs, indexing 0..count, gathering `uint256` results into
         a Python list. New pattern: unsigned-integer-arg encoding (the index is
         ABI-encoded as a 32-byte big-endian `uint256` word).
@@ -2053,9 +1992,8 @@ class BotIo:
 
         Returns a [`PyErc20TokenRow`] with `(id, chain, address, name, symbol,
         decimals)`, or `None` when the row is absent. Returns `None` (no error)
-        when no `database_path` is configured — the session declared no DB,
-        the shape the caller's `contextlib.suppress(Exception)` arm expects.
-        DB failures propagate as `ValueError`.
+        when no `database_path` is configured — the session declared no DB.
+        DB failures propagate as typed `DbError` Python conversions.
         """
     def fetch_exchange(self, /, exchange_id: SupportsIndex) -> ExchangeRow | None:
         """
@@ -2108,7 +2046,6 @@ class BotIo:
         Fetch a V2-style pool's reserves via `getReserves()`, performing the
         encode -> call -> decode choreography in Rust.
 
-        Mirrors the reserves-RPC block of `V2BuilderBase._fetch_v2_common_data`.
         Selector `0x0902f1ac`; no args; ABI-decodes a `(uint256, uint256)` tuple.
         Returns `(reserves0, reserves1)` as Python ints (preserved through
         [`crate::conversion::alloy::u256_to_py`] — large values stay exact).
@@ -2122,10 +2059,9 @@ class BotIo:
         Fetch a V3-style pool's `slot0()` + `liquidity()` state — the 2-call
         encode -> call -> decode choreography in Rust.
 
-        Mirrors `V3PoolBuilder.build`'s slot0+liquidity RPC block. `slot0()`
-        returns `(uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, uint8,
-        bool)` — only the first two values are needed (the rest are ignored,
-        matching Python `decode_slot0`). `liquidity()` returns `uint128`.
+        `slot0()` returns `(uint160 sqrtPriceX96, int24 tick, uint16, uint16,
+        uint16, uint8, bool)` — only the first two values are needed (the rest
+        are ignored). `liquidity()` returns `uint128`.
 
         Returns `(sqrt_price_x96, tick, liquidity)`: sqrtPriceX96 + liquidity as
         Python ints (via [`crate::conversion::alloy::u256_to_py`] —> large values
@@ -2141,14 +2077,13 @@ class BotIo:
         Fetch a V4 pool's slot0 + liquidity via `getSlot0(bytes32)` +
         `getLiquidity(bytes32)` on the state-view contract.
 
-        Mirrors `degenbot/builders/v4_pool_builder.py`'s slot0/liquidity RPC
-        block in `_build_pool`. V4 differs from V3 in two ways:
+        V4 differs from V3 in two ways:
         1. Methods take a `bytes32 pool_id` prefix argument (like the V4 tick
            RPCs).
         2. `getSlot0` returns `(uint160 sqrtPriceX96, int24 tick, uint24
            protocolFee, uint24 lpFee)` — 4 fields, not 6. The protocolFee word
            packs two uint12 fees; we return the raw `uint24` and leave that
-           interpretation to Python's `decode_slot0` callers.
+           interpretation to the caller.
 
         Returns a 5-tuple `(sqrtPriceX96, tick, protocolFee, lpFee, liquidity)`.
 
@@ -3007,8 +2942,10 @@ class CrawlSession:
         """
         Trigger ONE bounded discovery sweep (the operator surface).
 
-        Returns the number of candidates the sweep processed (`0` when the
-        structural edition is unchanged since the last natural completion).
+        Returns `(kind, processed, latched)`: `kind` is `"already_covered"`
+        when the latched edition matches the probe and no sweep ran (with
+        `processed == 0`, `latched == true`), or `"swept"` with the sweep's
+        processed count and whether natural completion landed the edition latch.
 
         # Errors
 
@@ -3303,10 +3240,8 @@ class Erc20Token:
 class Erc20TokenRow:
     """
     A typed ERC-20 token DB row returned by [`PyBotIo::fetch_erc20_token`].
-    Mirrors the `SQLAlchemy` `Erc20TokenTable` ORM object's
-    attributes (`.id` / `.chain` / `.address` / `.name` / `.symbol` /
-    `.decimals`) so the builder's downstream attribute reads stay unchanged
-    in place of the `session.scalar(select(Erc20TokenTable)...)` read.
+    Carries the columns `degenbot-db` returns: `id`, `chain`, `address`,
+    `name`, `symbol`, and `decimals`.
     """
     @property
     def address(self, /) -> str: ...
@@ -3431,7 +3366,8 @@ class PathCompositionView:
         Returns None when the path passes every enabled rule, or the core's
         refusal rendered as a dict keyed by `kind` (`hop-count-insufficient`,
         `hop-count-exceeded`, `token-denylisted`, `duplicate-pool`,
-        `insufficient-liquidity`) with that rule's own payload.
+        `insufficient-liquidity`, `liquidity-unmeasured`) with that rule's own
+        payload.
 
         # Errors
 
@@ -3446,7 +3382,8 @@ class PathCompositionView:
         family tag, its duplicate-guard identity (`address` for the
         address-keyed families, `v4_pool_id` for a V4 pool), its
         `zero_for_one` orientation with the pool's `token0`/`token1` wire
-        spellings, and its `liquidity` reading (or None).
+        spellings, and its `liquidity` reading (or None, which is a
+        [`LiquidityReading::Missing`] reading a configured floor refuses).
 
         # Errors
 
@@ -3859,8 +3796,9 @@ class Pool:
         `"balancer-stable"`). Raises if unregistered.
         This is the uniform family-guard primitive every `from_handle`
         seam asserts against — dispatches on the `PoolEntry` variant
-        directly, so it is correct for every registered family (unlike
-        `variant`, which is V2-only and returns `""` for non-V2).
+        directly, so it is correct for every registered family. `variant` is
+        the reserve-pair discriminator (V2 and AerodromeV2) and returns `""`
+        for families with no string variant.
         """
     @property
     def pool_id(self, /) -> bytes:
@@ -4604,7 +4542,8 @@ class SessionObject:
     @property
     def family(self, /) -> str:
         """
-        The family tag: a pool's registration family, or `"erc20"` for a token.
+        The family tag: a pool's registration family, `"erc20"` for an ERC-20
+        token, or `"native"` for the chain's native token.
         """
     @property
     def key(self, /) -> str:
@@ -4796,8 +4735,7 @@ def build_path_graph(
     answers the candidate-token set (`degree` ≥ 2 for a token to anchor a
     cycle) and the bulk edge + address list from the session's one transaction,
     so a candidate filter cannot be applied to edges read at another instant —
-    then the candidate-token edge filter (mirrors Python `_prepare_graph`'s
-    inline `candidate_tokens` intersection). The filtered edge list is ready to
+    then the candidate-token edge filter. The filtered edge list is ready to
     pass to `find_paths_rust`; the typed edge families and address maps
     reconstruct `PathStep`s through `PathStepBuilder`.
 
@@ -4905,9 +4843,6 @@ def classify_pool_kind(kind: Any) -> PoolKind:
     """
     Validate and return one typed Python [`PoolKind`] value.
 
-    Unsupported values retain the driver's `ValueError` contract without
-    consulting model metadata.
-
     # Errors
 
     Returns `DegenbotValueError` when `kind` is not a supported `PoolKind`.
@@ -4951,8 +4886,7 @@ def compute_aerodrome_v2_pool_address(
     Compute an Aerodrome V2-style EIP-1167 clone pool address (CREATE2).
 
     Thin binding over the pure-Rust `degenbot_uniswap::create2::
-    compute_aerodrome_v2_address` — byte-exact parity with the Python
-    `aerodrome.functions.generate_aerodrome_v2_pool_address`.
+    compute_aerodrome_v2_address`.
 
     The salt is `keccak256(abi.encodePacked(token0_sorted, token1_sorted,
     stable))` and the pool is the EIP-1167 minimal-proxy clone of
@@ -4975,8 +4909,7 @@ def compute_aerodrome_v3_pool_address(
     Compute an Aerodrome V3 (Slipstream)-style EIP-1167 clone pool address.
 
     Thin binding over the pure-Rust `degenbot_uniswap::create2::
-    compute_aerodrome_v3_address` — byte-exact parity with the Python
-    `aerodrome.functions.generate_aerodrome_v3_pool_address`.
+    compute_aerodrome_v3_address`.
 
     The salt is `keccak256(abi.encode(token0_sorted, token1_sorted,
     tick_spacing))` and the pool is the EIP-1167 minimal-proxy clone of
@@ -5000,8 +4933,9 @@ def convert_pool_type_filter(pool_type_per_depth: Any | None) -> list[set[PoolKi
 
     # Errors
 
-    Returns `PyValueError` when any declared type has no known pool family, or
-    when either level is not one of the declared shapes.
+    Returns `DegenbotValueError` when any declared type has no known pool
+    family, and `PyValueError` when either level is not one of the declared
+    shapes.
     """
 
 def create2_address(deployer_address: str, salt: str, init_code_hash: str) -> str:
@@ -5017,7 +4951,19 @@ def create2_address(deployer_address: str, salt: str, init_code_hash: str) -> st
     `PyValueError` on a bad hex address or a non-32-byte salt/init hash.
     """
 
-def driver_boot() -> None: ...
+def driver_boot() -> None:
+    """
+    Install the long-running-driver stack: the ONE shared runtime bound to
+    pyo3-async, the tracing subscriber + Rust→Python log drainer, the metrics
+    scrape thread, the panic hook, and the worker-census boot dump.
+
+    Idempotent — each piece guards its own once-registration, so a second call
+    reallocates nothing. The async seams additionally call
+    [`ambient_runtime::ensure_async_runtime_bound`] themselves, so a driver
+    that forgets this call degrades to a deterministic first-use boot rather
+    than a missing subscriber.
+    """
+
 def event_topic(event_abi: dict) -> bytes:
     """
     Keccak256 of the canonical event signature — the standard `topic0`.
@@ -5134,8 +5080,7 @@ def generate_v2_pool_address(
     deployer_address: str, token0: str, token1: str, init_hash: str
 ) -> str:
     """
-    Compute a Uniswap V2-style CREATE2 pool address — byte-exact counterpart
-    of the Python `degenbot.uniswap.v2_functions.generate_v2_pool_address`.
+    Compute a Uniswap V2-style CREATE2 pool address.
 
     `salt = keccak256(abi.encodePacked(token0_sorted, token1_sorted))`.
 
@@ -5148,8 +5093,7 @@ def generate_v3_pool_address(
     deployer_address: str, token0: str, token1: str, fee: SupportsIndex, init_hash: str
 ) -> str:
     """
-    Compute a Uniswap V3-style CREATE2 pool address — byte-exact counterpart
-    of the Python `degenbot.uniswap.v3_functions.generate_v3_pool_address`.
+    Compute a Uniswap V3-style CREATE2 pool address.
 
     `salt = keccak256(abi.encode(token0_sorted, token1_sorted, fee))` — the
     token addresses may be passed in any order (sorted internally).
@@ -5398,12 +5342,13 @@ def session_phase_next(current: str, operation: str) -> str | None:
 
 def shutdown_log_drainer() -> None:
     """
-    `PyO3` function: signal the drainer thread to shut down and flush
-    remaining records.
+    `PyO3` function: signal the drainer thread to shut down, wait for its
+    final flush attempt, and flush telemetry.
 
-    This is idempotent: calling it multiple times is safe. The drainer
-    thread is not joined — it exits on its own after the shutdown flag +
-    final flush.
+    This is idempotent: calling it multiple times is safe (the handle is taken
+    once). The caller holds the GIL, so the join runs with the GIL released;
+    otherwise a drainer parked in `try_attach` for its tail flush could never
+    finish while shutdown waited on it.
     """
 
 def solve_balancer_weighted_basket(
@@ -5468,14 +5413,10 @@ def to_checksum_address(address: Any) -> str:
 
     # Example
 
-    ```
-    use degenbot_rs::address_utils::to_checksum_address_str;
+    ```python
+    from degenbot._rs import to_checksum_address
 
-    let result = to_checksum_address_str("0x66f9664f97f2b50f62d13ea064982f936de76657");
-    match result {
-        Ok(checksummed) => println!("Checksummed: {}", checksummed),
-        Err(e) => eprintln!("Error: {}", e),
-    }
+    to_checksum_address("0x66f9664f97f2b50f62d13ea064982f936de76657")
     ```
     """
 

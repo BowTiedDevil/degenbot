@@ -196,9 +196,7 @@ class Bot(AccountQueryMixin):
             # its per-pool DB maps so the resume is a genuine chain cold start;
             # legacy exchange markers are never consulted. ``None`` (no pools or
             # an unproven snapshot) is NOT an error. The DB snapshot is the sole
-            # S source on both real paths: the injected ``load_*_from_py`` seam is
-            # retired (P2b), so no separate file/memory snapshot path remains to
-            # load.
+            # S source on both real paths.
             # The DB file may not exist yet (the Rust database owner creates it on first
             # write). A missing file is a cold-start: no snapshot pools to load,
             # `S = None`. The store stays empty; pool registration falls back to
@@ -219,13 +217,8 @@ class Bot(AccountQueryMixin):
             self._py_bot = py_bot
 
         if py_bot is None:
-            # Architecture review 2025-07-18 / candidate 1: attach the core
-            # `ConstructionIo` handle to the `Bot` engine (built from the extracted
-            # `AlloyProvider` + an optional held `DegenbotDb`). The 7 generic RPC
-            # + 12 DB atomic methods on `BotIo` delegate through this; the 27
-            # choreography wrappers stay on `BotIo` for now (deleted with the
-            # builder-choreography port). Alloy-only — a non-alloy provider raises
-            # `RuntimeError`.
+            # Attach the core `ConstructionIo` handle (Alloy-only — a non-alloy
+            # provider raises `RuntimeError`).
             self._py_bot.attach_construction_io(
                 provider=self._provider,
                 database_path=str(self.database_path),
@@ -236,16 +229,15 @@ class Bot(AccountQueryMixin):
             # the default-constructed BotIo only.
             self._io = io
         else:
-            # The single I/O seam for this Bot (architecture review candidate #2):
-            # built once here and reused by every build/update/balance method instead
-            # of reconstructing BotIo per call. Swapping the I/O seam (fork tests,
-            # a different executor) changes one site, not eight.
+            # One BotIo per Bot: built once here and reused by every
+            # build/update/balance method; swapping the I/O seam (fork tests,
+            # a different executor) changes one site.
             self._io = BotIo(
                 provider=self._provider,
                 database_path=str(self.database_path),
             )
             # Wire the `ConstructionIo` handle attached above onto `BotIo` so its
-            # 12 DB + 7 generic RPC methods delegate through the core trait objects.
+            # RPC/DB methods delegate through the core trait objects.
             self._io.attach_construction_io(self._py_bot)
         # Identity for the session's pools and tokens is the Rust session
         # registry's; these three are the Python companion side of it. The V4
@@ -312,6 +304,15 @@ class Bot(AccountQueryMixin):
     def provider(self) -> AlloyProvider:
         """The single RPC provider for this Bot's chain."""
         return cast("AlloyProvider", self._provider)
+
+    def close_snapshot_tx(self) -> None:
+        """Close the snapshot read transaction opened at Bot construction, if any.
+
+        The trim calls this through the session actor record instead of probing
+        the private engine handle by duck typing.
+        """
+        if self._py_bot is not None:
+            self._py_bot.close_snapshot_tx()
 
     def release_python_state(self) -> None:
         """Drop Python-side pool/token caches once Rust owns canonical state.

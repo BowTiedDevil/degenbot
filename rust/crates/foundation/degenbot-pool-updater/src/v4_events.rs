@@ -1280,7 +1280,7 @@ mod tests {
         assert!(V4PoolEvents::validate_bounds(60, 120, -120).is_err());
     }
 
-    /// LG5YFP/HOJWVZ: a node result-cap error must stay an ordinary scan
+    /// A node result-cap error must stay an ordinary scan
     /// failure so the coordinator never mass-resnapshots live pools for a
     /// request the `LogFetcher` can split.
     #[test]

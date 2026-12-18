@@ -121,8 +121,8 @@ fn v4v2_native_input_plan_byte_parity_validates_and_executes() {
         "[v4_v2 native-input] Plan bytes != proven emitter"
     );
     let ops = plan_to_ledger_ops(&plan);
-    let mut v = LedgerValidator::default();
-    v.validate_full(&ops)
+    LedgerValidator::default()
+        .validate_full(&ops)
         .unwrap_or_else(|e| panic!("[v4_v2 native-input] Plan must validate clean: {e:?}"));
     let result = h
         .run_raw_payload(&hops, &plan_bytes, optimal_input, 8_000_000)
@@ -198,8 +198,8 @@ fn v4v2_native_output_plan_byte_parity_validates_and_executes() {
         "[v4_v2 native-output] Plan bytes != proven emitter"
     );
     let ops = plan_to_ledger_ops(&plan);
-    let mut v = LedgerValidator::default();
-    v.validate_full(&ops)
+    LedgerValidator::default()
+        .validate_full(&ops)
         .unwrap_or_else(|e| panic!("[v4_v2 native-output] Plan must validate clean: {e:?}"));
     // The terminal profit is `tok` (the V2 output) minus the V4 input settle
     // (optimal_input) — the currency cycle: the V2 credits `tok`, the V4 settle
@@ -291,8 +291,8 @@ fn v2v4_native_input_plan_byte_parity_validates_and_executes() {
         "[v2_v4 native-input] Plan bytes != proven emitter"
     );
     let ops = plan_to_ledger_ops(&plan);
-    let mut v = LedgerValidator::default();
-    v.validate_full(&ops)
+    LedgerValidator::default()
+        .validate_full(&ops)
         .unwrap_or_else(|e| panic!("[v2_v4 native-input] Plan must validate clean: {e:?}"));
     // Provision: the executor holds `tok` (SelfFund entry capital) + WETH
     // backing (the V2 flash credits WETH to the executor during the callback,
@@ -376,8 +376,8 @@ fn v2v4_native_output_plan_byte_parity_validates_and_executes() {
         "[v2_v4 native-output] Plan bytes != proven emitter"
     );
     let ops = plan_to_ledger_ops(&plan);
-    let mut v = LedgerValidator::default();
-    v.validate_full(&ops)
+    LedgerValidator::default()
+        .validate_full(&ops)
         .unwrap_or_else(|e| panic!("[v2_v4 native-output] Plan must validate clean: {e:?}"));
     // The captured native is wrapped to WETH and repays the V2 flash — the
     // profit remains in WETH (weth_out − optimal_input), so assert_profitable's
@@ -478,8 +478,8 @@ fn v3v4_native_input_plan_byte_parity_validates_and_executes() {
         "[v3_v4 native-input] Plan bytes != proven emitter"
     );
     let ops = plan_to_ledger_ops(&plan);
-    let mut v = LedgerValidator::default();
-    v.validate_full(&ops)
+    LedgerValidator::default()
+        .validate_full(&ops)
         .unwrap_or_else(|e| panic!("[v3_v4 native-input] Plan must validate clean: {e:?}"));
     // Provision: the executor holds `tok` (SelfFund entry capital) + WETH (the
     // V3 flash credits WETH, but the WETH9.withdraw needs the balance present).
@@ -561,8 +561,8 @@ fn v3v4_native_output_plan_byte_parity_validates_and_executes() {
         "[v3_v4 native-output] Plan bytes != proven emitter"
     );
     let ops = plan_to_ledger_ops(&plan);
-    let mut v = LedgerValidator::default();
-    v.validate_full(&ops)
+    LedgerValidator::default()
+        .validate_full(&ops)
         .unwrap_or_else(|e| panic!("[v3_v4 native-output] Plan must validate clean: {e:?}"));
     // The terminal profit is NATIVE (the V4's native output captured to SELF).
     // The executor self-funds WETH (SelfFund) to repay the V3 flash, so WETH
@@ -669,8 +669,8 @@ fn v4v3_native_input_plan_byte_parity_validates_and_executes() {
         "[v4_v3 native-input] Plan bytes != proven emitter"
     );
     let ops = plan_to_ledger_ops(&plan);
-    let mut v = LedgerValidator::default();
-    v.validate_full(&ops)
+    LedgerValidator::default()
+        .validate_full(&ops)
         .unwrap_or_else(|e| panic!("[v4_v3 native-input] Plan must validate clean: {e:?}"));
     let result = h
         .run_raw_payload(&hops, &plan_bytes, optimal_input, 8_000_000)
@@ -750,8 +750,8 @@ fn v4v3_native_output_plan_byte_parity_validates_and_executes() {
         "[v4_v3 native-output] Plan bytes != proven emitter"
     );
     let ops = plan_to_ledger_ops(&plan);
-    let mut v = LedgerValidator::default();
-    v.validate_full(&ops)
+    LedgerValidator::default()
+        .validate_full(&ops)
         .unwrap_or_else(|e| panic!("[v4_v3 native-output] Plan must validate clean: {e:?}"));
     // The terminal profit is `tok` (the V3 output) minus the V4 input settle
     // (optimal_input) — the currency cycle: the V3 credits `tok`, the V4 settle

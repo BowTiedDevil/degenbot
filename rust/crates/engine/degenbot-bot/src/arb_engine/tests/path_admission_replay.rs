@@ -60,11 +60,11 @@ fn charged_fee() -> degenbot_core::fee::V2Fee {
     degenbot_core::fee::fee_fraction(3, 1000)
 }
 
-/// One corpus row: the route, and the family of each of its hops.
+/// One corpus row: the route as one hop-per-family pairing so the family and
+/// pool identity of a hop cannot drift apart.
 struct Row {
     name: &'static str,
-    hops: Vec<PoolHop>,
-    families: Vec<HopType>,
+    hops: Vec<(PoolHop, HopType)>,
 }
 
 struct Corpus {
@@ -155,7 +155,12 @@ fn v4_pool(engine: &ArbitrageEngine, pool_id: [u8; 32]) -> u64 {
             tick: 0,
             tick_data: cl_tick_data(CL_LIQUIDITY),
             coverage: PoolTickCoverage::Tracked,
-            ..Default::default()
+            state_view: alloy::primitives::Address::ZERO,
+            protocol_fee: 0,
+            update_block: 0,
+            tick_data_block: None,
+            fetcher: None,
+            known_bitmap_words: Vec::new(),
         })
         .expect("corpus: V4 registration")
 }
@@ -276,11 +281,14 @@ fn curve_pool(engine: &ArbitrageEngine, address: Address, balance0: u64, balance
         .expect("corpus: Curve registration")
 }
 
-fn hop(pool_id: u64, zero_for_one: bool) -> PoolHop {
-    PoolHop {
-        pool_id,
-        zero_for_one,
-    }
+fn hop(pool_id: u64, zero_for_one: bool, family: HopType) -> (PoolHop, HopType) {
+    (
+        PoolHop {
+            pool_id,
+            zero_for_one,
+        },
+        family,
+    )
 }
 
 fn corpus() -> Corpus {
@@ -309,63 +317,68 @@ fn corpus() -> Corpus {
     let rows = vec![
         Row {
             name: "solidly_2hop",
-            hops: vec![hop(aero_a, true), hop(aero_b, false)],
-            families: vec![HopType::SolidlyStable, HopType::SolidlyStable],
+            hops: vec![
+                hop(aero_a, true, HopType::SolidlyStable),
+                hop(aero_b, false, HopType::SolidlyStable),
+            ],
         },
         Row {
             name: "balancer_weighted_2hop",
-            hops: vec![hop(weighted_a, true), hop(weighted_b, false)],
-            families: vec![HopType::BalancerWeighted, HopType::BalancerWeighted],
+            hops: vec![
+                hop(weighted_a, true, HopType::BalancerWeighted),
+                hop(weighted_b, false, HopType::BalancerWeighted),
+            ],
         },
         Row {
             name: "balancer_stable_2hop",
-            hops: vec![hop(stable_a, true), hop(stable_b, false)],
-            families: vec![HopType::BalancerStable, HopType::BalancerStable],
+            hops: vec![
+                hop(stable_a, true, HopType::BalancerStable),
+                hop(stable_b, false, HopType::BalancerStable),
+            ],
         },
         Row {
             name: "curve_2hop",
-            hops: vec![hop(curve_a, true), hop(curve_b, false)],
-            families: vec![HopType::CurveStableswap, HopType::CurveStableswap],
+            hops: vec![
+                hop(curve_a, true, HopType::CurveStableswap),
+                hop(curve_b, false, HopType::CurveStableswap),
+            ],
         },
         Row {
             name: "solidly_v3_mixed",
-            hops: vec![hop(aero_a, true), hop(v3_a, false)],
-            families: vec![HopType::SolidlyStable, HopType::V3],
+            hops: vec![
+                hop(aero_a, true, HopType::SolidlyStable),
+                hop(v3_a, false, HopType::V3),
+            ],
         },
         Row {
             name: "v2_v3_4hop_out_of_shape",
             hops: vec![
-                hop(v2_a, true),
-                hop(v3_a, false),
-                hop(v2_c, true),
-                hop(v3_b, false),
+                hop(v2_a, true, HopType::V2),
+                hop(v3_a, false, HopType::V3),
+                hop(v2_c, true, HopType::V2),
+                hop(v3_b, false, HopType::V3),
             ],
-            families: vec![HopType::V2, HopType::V3, HopType::V2, HopType::V3],
         },
         Row {
             name: "v2_v3_heterogeneous_2hop",
-            hops: vec![hop(v2_a, true), hop(v3_a, false)],
-            families: vec![HopType::V2, HopType::V3],
+            hops: vec![hop(v2_a, true, HopType::V2), hop(v3_a, false, HopType::V3)],
         },
         Row {
             name: "v2_v4_heterogeneous_2hop",
-            hops: vec![hop(v2_a, true), hop(v4_a, false)],
-            families: vec![HopType::V2, HopType::V4],
+            hops: vec![hop(v2_a, true, HopType::V2), hop(v4_a, false, HopType::V4)],
         },
         Row {
             name: "v2_all_4hop",
             hops: vec![
-                hop(v2_a, true),
-                hop(v2_b, false),
-                hop(v2_c, true),
-                hop(v2_d, false),
+                hop(v2_a, true, HopType::V2),
+                hop(v2_b, false, HopType::V2),
+                hop(v2_c, true, HopType::V2),
+                hop(v2_d, false, HopType::V2),
             ],
-            families: vec![HopType::V2; 4],
         },
         Row {
             name: "v2_compose_capable_2hop",
-            hops: vec![hop(v2_c, true), hop(v2_d, false)],
-            families: vec![HopType::V2, HopType::V2],
+            hops: vec![hop(v2_c, true, HopType::V2), hop(v2_d, false, HopType::V2)],
         },
     ];
     let pools = vec![
@@ -414,15 +427,18 @@ fn route_has_producer(hops: &[MixedPoolRef]) -> bool {
 }
 
 impl InlineSimulator for ReplayHook {
-    fn simulate_path(&self, request: InlineSimRequest) -> Option<SimulatedPathResult> {
+    fn simulate_path(
+        &self,
+        request: InlineSimRequest,
+    ) -> Result<SimulatedPathResult, crate::arb_engine::InlineSimRefusal> {
         if self.refuse.contains(&request.path_id)
             || request.hops.iter().any(|hop| !encodable(hop.hop_type))
             || !route_has_producer(&request.hops)
         {
-            return None;
+            return Err(crate::arb_engine::InlineSimRefusal::HookRefused);
         }
         let output = request.hop_outputs.last().copied().unwrap_or_default();
-        Some(SimulatedPathResult {
+        Ok(SimulatedPathResult {
             path_id: request.path_id,
             gross_profit: output,
             net_profit: output,
@@ -461,38 +477,43 @@ fn scrape(addr: std::net::SocketAddr) -> String {
     }
 }
 
-fn default_expectation(key: &str) -> &'static str {
-    match key {
-        "DEGENBOT_REPLAY_EXPECT_REGISTERED_PATHS"
-        | "DEGENBOT_REPLAY_EXPECT_INLINE_CANDIDATES"
-        | "DEGENBOT_REPLAY_EXPECT_SOLVE_EVALUATIONS" => "4",
-        "DEGENBOT_REPLAY_EXPECT_UNSUPPORTED_ADMISSIONS" => "6",
-        "DEGENBOT_REPLAY_EXPECT_HOOK_REFUSED" => "1",
-        "DEGENBOT_REPLAY_EXPECT_NO_ENCODER_ARM" => "0",
-        other => panic!("{other} has no default expectation"),
-    }
-}
+const EXPECT_REGISTERED_PATHS: usize = 4;
+const EXPECT_UNSUPPORTED_ADMISSIONS: usize = 6;
+const EXPECT_INLINE_CANDIDATES: usize = 4;
+const EXPECT_HOOK_REFUSED: usize = 1;
+const EXPECT_NO_ENCODER_ARM: usize = 0;
+const EXPECT_SOLVE_EVALUATIONS: usize = 4;
 
-fn env_usize(key: &str) -> usize {
-    let raw = std::env::var(key).unwrap_or_else(|_| default_expectation(key).to_owned());
-    raw.parse()
-        .unwrap_or_else(|_| panic!("{key} must parse as an integer"))
-}
-
-/// Sum every sample of `family` whose line satisfies `keep`. A family with no
-/// matching line sums to 0 — the absent-series case, which the expected-value
-/// environment variable still distinguishes from a real measurement.
-fn series_sum(text: &str, family: &str, keep: impl Fn(&str) -> bool) -> usize {
-    text.lines()
-        .filter(|line| line.starts_with(family) && keep(line))
-        .map(|line| {
-            line.rsplit(' ')
+/// Sum every sample of `family` whose line satisfies `keep`, or `None` when
+/// the family produced no matching line at all: an absent metric is not zero.
+fn series_sum(text: &str, family: &str, keep: impl Fn(&str) -> bool) -> Option<usize> {
+    let mut seen = false;
+    let mut sum = 0usize;
+    for line in text.lines() {
+        if line.starts_with(family) && keep(line) {
+            seen = true;
+            sum += line
+                .rsplit(' ')
                 .next()
-                .unwrap_or("0")
+                .expect("a counter line carries a value")
                 .parse::<usize>()
-                .expect("a counter sample is an integer")
-        })
-        .sum()
+                .expect("a counter sample is an integer");
+        }
+    }
+    seen.then_some(sum)
+}
+
+/// Compare a scraped series against its expected count. Prometheus does not
+/// emit an unobserved labelled series, so an absent series matches only a zero
+/// expectation; a nonzero expectation still requires the series to be present.
+fn assert_series_eq(label: &str, measured: Option<usize>, expected: usize) {
+    match measured {
+        Some(actual) => assert_eq!(actual, expected, "{label}"),
+        None => assert_eq!(
+            expected, 0,
+            "{label}: series is absent but expected {expected}"
+        ),
+    }
 }
 
 /// The four supported rows' golden solves: `(row, optimal_input, profit,
@@ -570,9 +591,17 @@ fn replay_test_name() -> String {
 
 fn run_isolated_replay() {
     let name = replay_test_name();
+    let report = std::env::temp_dir().join(format!(
+        "degenbot-admission-replay-{}-{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
     let output = replay_binary()
         .args(["--exact", name.as_str(), "--nocapture", "--test-threads=1"])
         .env(REPLAY_MODE_ENV, REPLAY_MODE_ISOLATED)
+        .env("DEGENBOT_ADMISSION_REPLAY_OUT", &report)
         .output()
         .expect("the isolated replay process runs");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -582,11 +611,12 @@ fn run_isolated_replay() {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
+    let written = std::fs::read_to_string(&report).unwrap_or_default();
+    let _ = std::fs::remove_file(&report);
     assert!(
-        stdout.contains("1 passed"),
-        "the isolated process ran no replay test: {stdout}"
+        written.contains("--- scrape ---"),
+        "the isolated process did not reach the replay report write: {stdout}"
     );
-    println!("{stdout}");
 }
 
 /// The watched families must describe the replay alone. This control assembles
@@ -601,7 +631,8 @@ fn path_admission_capture_fixture_is_process_global_contamination_free() {
     let addr = init_replay_metrics();
     record_co_runner_solve_samples();
     assert!(
-        series_sum(&scrape(addr), SOLVE_EVALUATIONS_SERIES, |_| true) >= CO_RUNNER_SOLVE_SAMPLES,
+        series_sum(&scrape(addr), SOLVE_EVALUATIONS_SERIES, |_| true)
+            .is_some_and(|sum| sum >= CO_RUNNER_SOLVE_SAMPLES),
         "the co-runner samples never reached the process-global registry"
     );
 
@@ -631,7 +662,8 @@ fn path_admission_replay_body() {
     let mut out: Vec<String> = Vec::new();
     let mut admitted: Vec<(&'static str, u64, Vec<MixedPoolRef>)> = Vec::new();
     for row in &corpus.rows {
-        match register_path(&mut corpus.engine, row.hops.clone()) {
+        let route: Vec<PoolHop> = row.hops.iter().map(|(hop, _)| hop.clone()).collect();
+        match register_path(&mut corpus.engine, route) {
             Ok(path_id) => {
                 out.push(format!(
                     "row={} admission=registered path_id={path_id}",
@@ -640,9 +672,8 @@ fn path_admission_replay_body() {
                 let refs = row
                     .hops
                     .iter()
-                    .zip(row.families.iter())
-                    .map(|(hop, &hop_type)| MixedPoolRef {
-                        hop_type,
+                    .map(|(hop, hop_type)| MixedPoolRef {
+                        hop_type: *hop_type,
                         pool_key: hop.pool_id,
                         zero_for_one: hop.zero_for_one,
                     })
@@ -728,50 +759,37 @@ fn path_admission_replay_body() {
     ));
 
     let registered = path_count(&corpus.engine);
-    assert_eq!(
-        registered,
-        env_usize("DEGENBOT_REPLAY_EXPECT_REGISTERED_PATHS"),
-        "registered paths"
-    );
+    assert_eq!(registered, EXPECT_REGISTERED_PATHS, "registered paths");
     let unsupported = corpus
         .rows
         .iter()
         .filter(|row| !admitted.iter().any(|(name, ..)| *name == row.name))
         .count();
     assert_eq!(
-        unsupported,
-        env_usize("DEGENBOT_REPLAY_EXPECT_UNSUPPORTED_ADMISSIONS"),
+        unsupported, EXPECT_UNSUPPORTED_ADMISSIONS,
         "unsupported admissions refused at the door"
     );
     let inline = series_sum(&text, "degenbot_candidates_found_total", |line| {
         line.contains("arm=\"inline\"")
     });
-    assert_eq!(
-        inline,
-        env_usize("DEGENBOT_REPLAY_EXPECT_INLINE_CANDIDATES"),
-        "inline-arm candidates"
-    );
+    assert_series_eq("inline-arm candidates", inline, EXPECT_INLINE_CANDIDATES);
     let hook_refused = series_sum(&text, "degenbot_sim_degrades_total", |line| {
         line.contains("reason=\"hook_refused\"") || !line.contains("reason=")
     });
-    assert_eq!(
-        hook_refused,
-        env_usize("DEGENBOT_REPLAY_EXPECT_HOOK_REFUSED"),
-        "hook_refused degrades"
-    );
+    assert_series_eq("hook_refused degrades", hook_refused, EXPECT_HOOK_REFUSED);
     let no_encoder = series_sum(&text, "degenbot_sim_degrades_total", |line| {
         line.contains("reason=\"no_encoder_arm\"")
     });
-    assert_eq!(
+    assert_series_eq(
+        "no_encoder_arm degrades (0 means the series is absent)",
         no_encoder,
-        env_usize("DEGENBOT_REPLAY_EXPECT_NO_ENCODER_ARM"),
-        "no_encoder_arm degrades (0 means the series is absent)"
+        EXPECT_NO_ENCODER_ARM,
     );
     let solve_evaluations = series_sum(&text, SOLVE_EVALUATIONS_SERIES, |_| true);
-    assert_eq!(
+    assert_series_eq(
+        "per-path solve gate evaluations",
         solve_evaluations,
-        env_usize("DEGENBOT_REPLAY_EXPECT_SOLVE_EVALUATIONS"),
-        "per-path solve gate evaluations"
+        EXPECT_SOLVE_EVALUATIONS,
     );
     for (row, optimal_input, profit, hop_outputs, payload) in GOLDEN_SUPPORTED {
         let solved = out

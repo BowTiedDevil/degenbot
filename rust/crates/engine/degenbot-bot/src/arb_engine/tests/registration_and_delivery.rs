@@ -327,15 +327,10 @@ fn process_updates_applies_both_types() {
 }
 #[test]
 fn quiet_pool_that_swapped_11_blocks_ago_is_still_solved() {
-    // A pool that swapped once (update_block = 100) then
-    // went quiet has stored reserves byte-identical to on-chain (V2 semantics:
-    // unchanged until the next Sync). Solving it at block 111 is therefore
-    // legitimate — it is "quiet-but-current", NOT stale. The
-    // `hop_is_too_stale` pre-gate defers the whole path on any co-hop trailing
-    // > MAX_SOLVE_STALENESS(10) blocks — the quiet-pool false positive
-    // proved live (3,550 defers, gap 11-16, 0 genuine) while the gate
-    // existed. The gate is deleted with the fix; the ADR-021 verifier is
-    // the sole chain/solver-mismatch guard.
+    // A V2 pool that swapped once (update_block = 100) then went quiet has
+    // stored reserves byte-identical to on-chain (unchanged until the next
+    // Sync), so solving it at block 111 is legitimate — quiet-but-current,
+    // not stale.
     let mut engine = ArbitrageEngine::new();
     let v2_addr_a = Address::from([0x21u8; 20]);
     let v2_fwd_a = engine.register_v2_pool(
@@ -570,6 +565,9 @@ fn deferred_cycle_keeps_the_cleared_path_retryable() {
 
     // Cycle 1: the empty V3 dirties while the deferral override suppresses the
     // path's resolve.
+    engine.cycle.deferred_re_record = Some(std::sync::Arc::new(
+        |_keys: &[degenbot_pools::AffectedKey], _block: u64| {},
+    ));
     engine.cycle.force_deferred = Some(HashSet::from([path_id]));
     engine.cycle.path_resolved.clear();
     let deferred = engine.cycle.run_epoch(
@@ -698,8 +696,9 @@ fn register_path_refuses_new_paths_at_the_cap() {
         FEE_DENOM_03,
     );
     set_path_cap(&mut engine, Some(1));
-    // Two-hop path (usdc→weth then weth→usdc), per the dedicated
-    // reversed-direction registration test above.
+    // Two-hop path (usdc→weth then weth→usdc); the reversed direction of the
+    // same pools is a distinct path (see `register_path_reversed_direction_is_distinct`
+    // below).
     let hops = vec![
         PoolHop {
             pool_id: v2_fwd,
@@ -1030,7 +1029,7 @@ fn solve_all_paths_does_not_advance_delivered_without_channel() {
     assert!(!solve_result.profit.is_zero());
     // Delivered untouched — Python has not received anything.
     assert!(
-        engine.delivery.delivered.is_empty(),
+        engine.delivery.delivered_count() == 0,
         "solve_all_paths must not advance `delivered` without a channel"
     );
 }
@@ -1107,7 +1106,7 @@ fn solve_does_not_send_result_batch_only_send_does() {
         .expect("solve should populate a profitable result");
     assert!(!solve_result.profit.is_zero());
     assert!(
-        engine.delivery.delivered.is_empty(),
+        engine.delivery.delivered_count() == 0,
         "solve must not advance `delivered` (Python has received nothing)"
     );
     // Only the explicit send drives the channel.
@@ -1187,12 +1186,12 @@ fn send_result_batch_advances_delivered_to_above_threshold() {
     );
     // `delivered` now equals the above-threshold subset of `results`.
     assert_eq!(
-        engine.delivery.delivered.len(),
+        engine.delivery.delivered_count(),
         1,
         "delivered should contain exactly the one above-threshold path"
     );
     assert!(
-        engine.delivery.delivered.contains_key(&path_id),
+        engine.delivery.delivered_contains(path_id),
         "delivered should include the just-sent profitable path"
     );
 }
@@ -1266,7 +1265,7 @@ fn set_solve_anchor_seeds_cold_start_results_for_immediate_delivery() {
         batch.fresh.iter().any(|(id, _)| *id == path_id),
         "capturable cold-start candidate must be delivered at the settled anchor"
     );
-    assert!(engine.delivery.delivered.contains_key(&path_id));
+    assert!(engine.delivery.delivered_contains(path_id));
     // Never regress a real solve anchor: a later seed must not lower it.
     engine.cycle.cursor.set_results_block_for_test(900);
     engine
@@ -1351,7 +1350,7 @@ fn profit_threshold_includes_results_above_u64_max_when_unbounded() {
         "a result with profit > u64::MAX must appear in fresh when the cap is unbounded"
     );
     assert!(
-        engine.delivery.delivered.contains_key(&path_id),
+        engine.delivery.delivered_contains(path_id),
         "a result with profit > u64::MAX must be delivered"
     );
 }
@@ -1421,7 +1420,10 @@ fn profit_threshold_min_bound_is_exclusive() {
             ClampStatus::Exact,
         ),
     );
-    compute_diff_and_send(&mut engine, &BlockMetadata::default());
+    // Anchor the solve at a real block (solve-anchor delivery guard — see
+    // `diff_and_send_with_zero_anchor_defers_candidates_and_does_not_commit`).
+    engine.cycle.cursor.set_results_block_for_test(100);
+    compute_diff_and_send(&mut engine, &metered());
     let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
         .expect("compute_diff_and_send should deliver a batch");
     assert!(
@@ -1429,7 +1431,7 @@ fn profit_threshold_min_bound_is_exclusive() {
         "a result with profit == min_profit must be excluded under the strict (`>`) min bound"
     );
     assert!(
-        !engine.delivery.delivered.contains_key(&path_id),
+        !engine.delivery.delivered_contains(path_id),
         "a result with profit == min_profit must not be delivered"
     );
 }

@@ -109,8 +109,10 @@ impl TxSigner {
     }
 
     /// Sign an arbitrary message per EIP-191 `personal_sign` and return the
-    /// 65-byte `r||s||v` (legacy y-parity, `27 + v`) — the `X-Flashbots-Signature`
-    /// payload format the builder relays verify over the EXACT request body.
+    /// 65-byte `r||s||v` signature as unprefixed lowercase hex (legacy
+    /// y-parity, `27 + v`) — the payload appended after `0x` in the
+    /// `X-Flashbots-Signature` format the builder relays verify over the EXACT
+    /// request body.
     ///
     /// Synchronous CPU-bound signing, mirroring [`sign_eip1559`](Self::sign_eip1559).
     ///
@@ -175,8 +177,9 @@ impl TxSigner {
     ///
     /// # Errors
     ///
-    /// Returns [`SubmissionError::Sign`] if the bytes do not decode as a
-    /// typed transaction or the signature does not recover.
+    /// Returns [`SubmissionError::Decode`] when the bytes do not decode as a
+    /// typed transaction, or [`SubmissionError::Recovery`] when the signature
+    /// does not recover.
     pub fn recover_sender(raw_signed: &[u8]) -> SubmissionResult<Address> {
         let envelope = TxEnvelope::decode_2718(&mut &raw_signed[..])?;
         Ok(envelope.recover_signer()?)

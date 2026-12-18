@@ -57,15 +57,10 @@ impl CancelHandle {
         self.flag.store(true, Ordering::Release);
     }
 
-    /// Whether cancellation was requested. Useful for tests + for a CLI
-    /// driver that wants to observe whether its own SIGINT handler fired.
     fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::Acquire)
     }
 
-    /// Reset the flag to `false` (reuse the handle for a fresh run).
-    /// Not normally needed (construct a fresh handle per run), but offered
-    /// for the test harness + the "run, observe, re-run" CLI shell.
     fn reset(&self) {
         self.flag.store(false, Ordering::Release);
     }

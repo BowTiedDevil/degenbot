@@ -1167,20 +1167,14 @@ fn status(
 }
 
 fn pool_status_failure(error: ReadError) -> CliError {
-    match error {
-        ReadError::Db(error) => CliError::from(error),
-        ReadError::Sync(error) => CliError::Sync(error),
-        other => CliError::from(degenbot_db::DbError::Decode(other.to_string())),
-    }
+    CliError::from(error)
 }
 
-/// The console mapping for a chain-scoped read session's refusal: the database's
-/// own failure keeps its class, and any other refusal is the read surface's.
+/// The console mapping for a chain-scoped read session's refusal (the one
+/// `From<ReadError>` classification): a coordination refusal keeps the
+/// substrate's class, and other session faults stay distinct from a decode.
 fn session_failure(error: ReadError) -> CliError {
-    match error {
-        ReadError::Db(error) => CliError::from(error),
-        other => CliError::from(degenbot_db::DbError::Decode(other.to_string())),
-    }
+    CliError::from(error)
 }
 
 /// The console mapping for the lifecycle capability's refusal: the database's

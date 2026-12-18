@@ -49,17 +49,57 @@ use super::{
 /// with a `pool_event` sort by its `logIndex`; operations without (the phase-4
 /// post-loop appends — InterestAccrual/MintToTreasury/BalanceTransfer/
 /// `DeficitCoverage`) sort by their minimum `scaled_event` `logIndex`.
-fn operation_sort_key(op: &Operation) -> u64 {
+fn resolve_gho_prev_index(
+    prev_balance: U256,
+    prev_index: Option<U256>,
+    current_index: U256,
+    position_id: i64,
+) -> Result<U256, ProcessTxError> {
+    match prev_index {
+        Some(index) => Ok(index),
+        None if prev_balance == U256::ZERO => Ok(current_index),
+        None => Err(ProcessTxError::InvalidOperation(format!(
+            "GHO debt position id={position_id} holds balance {prev_balance} with no last_index; its accrual basis is unknown"
+        ))),
+    }
+}
+
+fn required_index(ev: &ScaledTokenEvent<'_>, context: &str) -> Result<U256, ProcessTxError> {
+    ev.index.ok_or_else(|| {
+        ProcessTxError::InvalidOperation(format!(
+            "{context}: {:?} event at log {} carries no index",
+            ev.event_type, ev.log_index
+        ))
+    })
+}
+
+fn required_balance_increase(
+    ev: &ScaledTokenEvent<'_>,
+    context: &str,
+) -> Result<U256, ProcessTxError> {
+    ev.balance_increase.ok_or_else(|| {
+        ProcessTxError::InvalidOperation(format!(
+            "{context}: {:?} event at log {} carries no balance_increase",
+            ev.event_type, ev.log_index
+        ))
+    })
+}
+
+fn operation_sort_key(op: &Operation) -> Result<u64, ProcessTxError> {
     if let Some(pool_event) = op.pool_event {
-        log_idx_value(pool_event)
-    } else if !op.scaled_events.is_empty() {
+        Ok(log_idx_value(pool_event)?)
+    } else if op.scaled_events.is_empty() {
+        Ok(0)
+    } else {
         op.scaled_events
             .iter()
             .map(|e| e.log_index)
             .min()
-            .unwrap_or(0)
-    } else {
-        0
+            .ok_or_else(|| {
+                ProcessTxError::InvalidOperation(
+                    "operation has no pool_event and no scaled event to position it".to_string(),
+                )
+            })
     }
 }
 
@@ -142,7 +182,7 @@ impl<'a> OperationReducer<'a> {
             self.discounts,
             self.market.gho_vtoken_address,
             self.market.pool_address,
-        );
+        )?;
         // The per-tx liquidation-pattern context (the port of
         // `_preprocess_liquidation_aggregates` → `detect_liquidation_patterns`)
         // drives the COMBINED_BURN aggregated-burn + Mint-skip behavior: N
@@ -151,11 +191,14 @@ impl<'a> OperationReducer<'a> {
         // Sort the parsed operations by pool_event logIndex (or the minimum
         // scaled_event log_index for the no-pool-event appends — InterestAccrual /
         // MintToTreasury) — the order the DB rows are stamped in.
-        let mut sorted_ops: Vec<&Operation> = parsed.operations.iter().collect();
-        sorted_ops.sort_by_key(|op| operation_sort_key(op));
+        let mut sorted_ops: Vec<(&Operation, u64)> = Vec::with_capacity(parsed.operations.len());
+        for op in &parsed.operations {
+            sorted_ops.push((op, operation_sort_key(op)?));
+        }
+        sorted_ops.sort_by_key(|(_, position)| *position);
         let mut next_configuration = 0;
-        for op in &sorted_ops {
-            let position = operation_sort_key(op);
+        for (op, position) in &sorted_ops {
+            let position = *position;
             self.begin_operation(position)?;
             while let Some(delta) = configuration_deltas.get(next_configuration) {
                 if delta.source().index() > position {
@@ -238,15 +281,18 @@ impl OperationReducer<'_> {
     /// their vToken emitter (`ev.token_address`), which equals the
     /// `LiquidationCall`'s resolved vToken — so burns attach to the same group.
     ///
-    /// Non-liquidation ops + liquidation ops whose reserve the seed proved absent
-    /// are skipped; a seed HOLE refuses the transaction instead of degrading to the
-    /// per-op path, because a silently skipped aggregation would dispatch N
-    /// liquidations where the chain emitted one aggregated burn (ADR-105 D4).
+    /// Non-liquidation ops are skipped. A liquidation op whose anchor lacks its
+    /// four indexed topics, whose debt reserve the seed cannot resolve, or whose
+    /// asset row carries an unparseable vToken address refuses the transaction
+    /// instead of degrading to the per-op path, because a silently skipped
+    /// aggregation would dispatch N liquidations where the chain emitted one
+    /// aggregated burn (ADR-105 D4).
     ///
     /// # Errors
     ///
-    /// A seed hole refuses with the typed incomplete-seed error for the
-    /// liquidation's debt reserve.
+    /// A missing seed fact refuses with the typed incomplete-seed error; a
+    /// malformed anchor or asset row refuses as an invalid operation or a
+    /// decode error naming the row.
     pub(super) fn build_liquidation_patterns(
         &mut self,
         operations: &[Operation<'_>],
@@ -262,30 +308,49 @@ impl OperationReducer<'_> {
                 continue;
             }
             let Some(pool_event) = op.pool_event else {
-                continue;
+                return Err(ProcessTxError::InvalidOperation(format!(
+                    "liquidation op {:?} has no pool_event (LiquidationCall missing)",
+                    op.operation_type
+                )));
             };
             let topics = pool_event.topics();
             if topics.len() < 4 {
-                continue;
+                return Err(ProcessTxError::InvalidOperation(format!(
+                    "liquidation op {:?} carries {} topics (need 4 indexed LiquidationCall topics)",
+                    op.operation_type,
+                    topics.len()
+                )));
             }
             let user = Address::from_word(topics[3]);
             let debt_asset = Address::from_word(topics[2]);
-            let Some(row) = self
-                .substrate
-                .lookup_asset_row("underlying", &addr_to_hex(debt_asset))?
-            else {
-                continue;
+            let debt_hex = addr_to_hex(debt_asset);
+            let Some(row) = self.substrate.lookup_asset_row("underlying", &debt_hex)? else {
+                return Err(ProcessTxError::Substrate(degenbot_db::DbError::Decode(
+                    format!(
+                        "no underlying asset for liquidation debt asset {debt_hex} in market {}",
+                        self.market.market_id
+                    ),
+                )));
             };
             let Some(v_token) = parse_address(&row.v_token_address) else {
-                continue;
+                return Err(ProcessTxError::Substrate(degenbot_db::DbError::Decode(
+                    format!(
+                        "asset id={} v_token_address {:?} does not parse as an address",
+                        row.id, row.v_token_address
+                    ),
+                )));
             };
             let key = (user, v_token);
             let group = ctx.groups.entry(key).or_default();
-            group.liquidations.push((
-                op.operation_id,
-                op.debt_to_cover.unwrap_or(U256::ZERO),
-                log_idx_value(pool_event),
-            ));
+            let Some(debt_to_cover) = op.debt_to_cover else {
+                return Err(ProcessTxError::InvalidOperation(format!(
+                    "liquidation op {} ({:?}) carries no debt_to_cover (LiquidationCall debtToCover missing)",
+                    op.operation_id, op.operation_type
+                )));
+            };
+            group
+                .liquidations
+                .push((op.operation_id, debt_to_cover, log_idx_value(pool_event)?));
             // 2. Attach the debt movements carried by THIS op's `scaled_events`
             //    (the parser already matched them via `collect_debt_movements`;
             //    the movement's vToken emitter IS the group's `debt_v_token`).
@@ -378,8 +443,8 @@ impl OperationReducer<'_> {
             // Use the per-event-type raw-amount extractor (the standard path
             // resolves to word 0; the liquidation path, handled in
             // `dispatch_liquidation`, resolves per event type).
-            let ev_raw = extract_raw_amount_for_event(pool_event, ev, op);
-            let resolved = self.build_scaled_event_chunk_event(ev, op, ev_raw)?;
+            let ev_raw = extract_raw_amount_for_event(pool_event, ev, op)?;
+            let resolved = self.build_scaled_event_chunk_event(ev, op, ev_raw, None)?;
             self.emit(resolved)?;
         }
         Ok(())
@@ -397,7 +462,14 @@ impl OperationReducer<'_> {
         ev: &ScaledTokenEvent,
         op: &Operation<'_>,
         raw_amount: U256,
+        paired_index: Option<U256>,
     ) -> Result<ResolvedDelta, ProcessTxError> {
+        let missing_field = |field: &str| {
+            ProcessTxError::InvalidOperation(format!(
+                "{field} missing on {:?} event at log {}",
+                ev.event_type, ev.log_index
+            ))
+        };
         let market_id = self.market.market_id;
         // Resolve the emitter's AssetRow (id + revisions + sibling addresses).
         let token_addr_str = addr_to_hex(ev.token_address);
@@ -428,14 +500,10 @@ impl OperationReducer<'_> {
                 )))
             })?;
 
-        let balance_increase = ev.balance_increase.unwrap_or_default();
-        let index = ev.index.unwrap_or_default();
-
-        // DEBUG: per-event trace (env-gated). Emits the dispatch inputs so the
-        // Mint-vs-Burn variant + the enriched `raw_amount` (+ `value`,
-        // `balance_increase`, `index`) can be audited per event — narrows the
-        // exact rounding/raw_amount site for a divergent position. Keys via
-        // `log_index` (cross-ref the per-tx balance trace).
+        // Per-event diagnostic trace: emits the dispatch inputs so the
+        // Mint-vs-Burn variant and the enriched `raw_amount` (`value`,
+        // `balance_increase`, `index`) can be compared per event, keyed by
+        // `log_index` to the per-tx balance trace.
         degenbot_core::diag!(
             domain = aave,
             li = ev.log_index,
@@ -444,8 +512,8 @@ impl OperationReducer<'_> {
             user = %alloy::hex::encode(ev.user_address),
             raw = %raw_amount,
             value = %ev.amount,
-            balinc = %balance_increase,
-            idx = %index,
+            balinc = ?ev.balance_increase,
+            idx = ?ev.index,
             "AAVE-EVTRACE"
         );
 
@@ -481,6 +549,10 @@ impl OperationReducer<'_> {
             ScaledTokenEventType::CollateralMint
             | ScaledTokenEventType::DebtMint
             | ScaledTokenEventType::GhoDebtMint => {
+                let balance_increase = ev
+                    .balance_increase
+                    .ok_or_else(|| missing_field("balance_increase"))?;
+                let index = ev.index.ok_or_else(|| missing_field("index"))?;
                 // DEBT-REPAY interest-exceeds edge: a `DebtMint` event inside a
                 // `Repay`/`RepayWithAtokens` op where accrued interest >
                 // repayAmount — the vToken contract emits a Mint whose NET effect
@@ -590,8 +662,7 @@ impl OperationReducer<'_> {
                     // The collateral-mint row is FLOOR at rev ≥ 4 (Pool rev_9
                     // `getATokenMintScaledAmount = rayDivFloor`), so a shared
                     // mint/burn `HALF_UP` division lands +1 wei above chain whenever
-                    // `(raw_amount * RAY) % index > index // 2` — the pos-173339
-                    // divergence at block 23_089_231.
+                    // `(raw_amount * RAY) % index > index // 2`.
                     let enricher_mode = if token_type == "v_token" {
                         enricher_debt_mint(asset.v_token_revision)
                     } else {
@@ -625,6 +696,10 @@ impl OperationReducer<'_> {
             ScaledTokenEventType::CollateralBurn
             | ScaledTokenEventType::DebtBurn
             | ScaledTokenEventType::GhoDebtBurn => {
+                let balance_increase = ev
+                    .balance_increase
+                    .ok_or_else(|| missing_field("balance_increase"))?;
+                let index = ev.index.ok_or_else(|| missing_field("index"))?;
                 // Each side negates the enriched amount, so the arm only selects
                 // which TokenMath row computed it: the debt-burn row divides FLOOR
                 // (`get_debt_burn_scaled_amount`) and the collateral-burn row CEIL
@@ -677,8 +752,16 @@ impl OperationReducer<'_> {
                 // (`Transfer(from=user, to=0x0, amount)` = dust from a direct
                 // aToken `transfer()` drop to the burn address) must NOT create
                 // a 0x0 collateral row.
-                let from_addr = ev.from_address.unwrap_or(ev.user_address);
-                let to_addr = ev.target_address.unwrap_or_default();
+                let from_addr = ev
+                    .from_address
+                    .ok_or_else(|| missing_field("from_address"))?;
+                let to_addr = ev
+                    .target_address
+                    .ok_or_else(|| missing_field("target_address"))?;
+                let index = ev
+                    .index
+                    .or(paired_index)
+                    .ok_or_else(|| missing_field("index"))?;
                 let from_position_id =
                     self.resolve_position_id(ScaledTokenPosition::Collateral, from_addr, asset.id)?;
                 let to_position_id = if to_addr == Address::ZERO {
@@ -717,7 +800,10 @@ impl OperationReducer<'_> {
     /// the ERC20's UNDERLYING amount with `transfer_index=0` debits more than the
     /// credited scaled balance whenever the liquidity index is not 1, and the
     /// uint128-negative guard rejects it.
-    fn dispatch_balance_transfer(&mut self, op: &Operation<'_>) -> Result<(), ProcessTxError> {
+    pub(super) fn dispatch_balance_transfer(
+        &mut self,
+        op: &Operation<'_>,
+    ) -> Result<(), ProcessTxError> {
         let mut scaled: Vec<&ScaledTokenEvent> = op.scaled_events.iter().collect();
         scaled.sort_by_key(|e| e.log_index);
         for ev in &scaled {
@@ -725,26 +811,39 @@ impl OperationReducer<'_> {
             // (matched by token address + from + to — mirrors
             // `_match_paired_balance_transfer`). `create_transfer_operations` pairs
             // at most one BT per ERC20, so the first match wins.
+            let from_addr = ev.from_address.ok_or_else(|| {
+                ProcessTxError::InvalidOperation(format!(
+                    "standalone BalanceTransfer op {} log {} carries no from_address",
+                    op.operation_id, ev.log_index
+                ))
+            })?;
+            let to_addr = ev.target_address.ok_or_else(|| {
+                ProcessTxError::InvalidOperation(format!(
+                    "standalone BalanceTransfer op {} log {} carries no target_address",
+                    op.operation_id, ev.log_index
+                ))
+            })?;
             let bt_pair = op.balance_transfer_events.iter().find_map(|bt_log| {
                 match decode_balance_transfer_log(bt_log) {
                     Some((bt_from, bt_to, bt_token, bt_value, bt_index))
                         if bt_token == ev.token_address
-                            && bt_from == ev.from_address.unwrap_or(ev.user_address)
-                            && bt_to == ev.target_address.unwrap_or_default() =>
+                            && bt_from == from_addr
+                            && bt_to == to_addr =>
                     {
                         Some((bt_value, bt_index))
                     }
                     _ => None,
                 }
             });
-            let raw_amount = ev.amount;
-            let transfer_index = match bt_pair {
-                Some((_, idx)) => idx,
-                None => ev.index.unwrap_or_default(),
+            let Some((scaled_amount, index)) = bt_pair else {
+                return Err(ProcessTxError::InvalidOperation(format!(
+                    "standalone BalanceTransfer op {} carries ERC20 transfer log {} with no paired BalanceTransfer event",
+                    op.operation_id, ev.log_index
+                )));
             };
-            let resolved = self.build_scaled_event_chunk_event(ev, op, raw_amount)?;
-            let resolved =
-                override_transfer_with_paired_bt(resolved, bt_pair, raw_amount, transfer_index);
+            let raw_amount = ev.amount;
+            let resolved = self.build_scaled_event_chunk_event(ev, op, raw_amount, Some(index))?;
+            let resolved = override_transfer_with_paired_bt(resolved, scaled_amount, index);
             self.emit(resolved)?;
         }
         Ok(())
@@ -818,8 +917,8 @@ impl OperationReducer<'_> {
                         "no asset for token {token_addr_str} ({token_type}) in market {market_id}"
                     )))
                 })?;
-            let index = ev.index.unwrap_or_default();
-            let balance_increase = ev.balance_increase.unwrap_or_default();
+            let index = required_index(ev, "interest accrual")?;
+            let balance_increase = required_balance_increase(ev, "interest accrual")?;
             let event_data = ScaledTokenEventData {
                 value: ev.amount,
                 balance_increase,
@@ -892,8 +991,11 @@ impl OperationReducer<'_> {
             if !is_gho {
                 // A non-GHO scaled event within a GHO operation (e.g. the
                 // collateral leg of a GHO FlashLoan) → standard builder.
-                let raw = pool_event.map_or(ev.amount, extract_pool_amount_word0);
-                let resolved = self.build_scaled_event_chunk_event(ev, op, raw)?;
+                let raw = match pool_event {
+                    Some(pool_event) => extract_pool_amount_word0(pool_event)?,
+                    None => ev.amount,
+                };
+                let resolved = self.build_scaled_event_chunk_event(ev, op, raw, None)?;
                 self.emit(resolved)?;
                 continue;
             }
@@ -927,9 +1029,7 @@ impl OperationReducer<'_> {
         })
     }
 
-    /// Dispatch the GHO `LiquidationCall`. Mirrors the GHO branch of
-    /// `_process_debt_burn_with_match` (the bad-debt override) + the GHO branch of
-    /// `_process_debt_mint_with_match`. The collateral leg goes through the
+    /// Dispatch the GHO `LiquidationCall`: the collateral leg goes through the
     /// standard builder (aToken); each GHO debt report goes through
     /// [`UnifiedGhoProcessor`] sized from its own `LiquidationCall`'s
     /// `debtToCover` — a leg's interest-exceeds `Mint` is a movement like any
@@ -975,7 +1075,7 @@ impl OperationReducer<'_> {
                     )?;
                     self.emit_bad_debt_reset(
                         position_id,
-                        ev.index.unwrap_or_default(),
+                        required_index(ev, "bad-debt reset")?,
                         scaled_token_generation(
                             asset.id,
                             ScaledTokenPosition::Debt,
@@ -994,16 +1094,12 @@ impl OperationReducer<'_> {
             } else {
                 // Non-GHO event within a GHO liquidation: either the aToken
                 // collateral leg, OR a stranded non-GHO vToken `DebtBurn` (the
-                // `is_gho` guard above excludes only the GHO vToken). Mirror
-                // `dispatch_liquidation`'s bad-debt seam: a stranded non-GHO
-                // debt burn whose user had a `DEFICIT_CREATED` in this tx is a
-                // bad-debt write-off → the contract burns the ENTIRE remaining
-                // debt; zero the position + advance `last_index` (Python's
-                // `_process_debt_burn_with_match` bad-debt override). This guard
-                // MUST precede `build_scaled_event_chunk_event` so the debt-burn
-                // BURN arm's `Some(scaled_delta)` (the enriched `debtToCover`)
-                // never reaches a bad-debt position — that sentinel `debtToCover`
-                // over-burn was the GhoLiquidation crash.
+                // `is_gho` guard above excludes only the GHO vToken). A stranded
+                // non-GHO debt burn whose user had a `DEFICIT_CREATED` in this tx
+                // is a bad-debt write-off: the contract burns the ENTIRE remaining
+                // debt, so reset the position to zero and advance `last_index`
+                // before `build_scaled_event_chunk_event` can size a DebtBurn from
+                // the enriched `debtToCover` sentinel.
                 let is_debt = matches!(
                     ev.event_type,
                     ScaledTokenEventType::DebtBurn
@@ -1027,7 +1123,7 @@ impl OperationReducer<'_> {
                     )?;
                     self.emit_bad_debt_reset(
                         position_id,
-                        ev.index.unwrap_or_default(),
+                        required_index(ev, "bad-debt reset")?,
                         scaled_token_generation(
                             asset.id,
                             ScaledTokenPosition::Debt,
@@ -1039,8 +1135,8 @@ impl OperationReducer<'_> {
                 }
                 // The collateral leg (or a non-bad-debt stranded debt burn) →
                 // standard builder.
-                let ev_raw = extract_raw_amount_for_event(pool_event, ev, op);
-                let resolved = self.build_scaled_event_chunk_event(ev, op, ev_raw)?;
+                let ev_raw = extract_raw_amount_for_event(pool_event, ev, op)?;
+                let resolved = self.build_scaled_event_chunk_event(ev, op, ev_raw, None)?;
                 self.emit(resolved)?;
             }
         }
@@ -1063,8 +1159,8 @@ impl OperationReducer<'_> {
     ) -> Result<(ResolvedDelta, Option<RefreshTrigger>), ProcessTxError> {
         let asset = self.lookup_gho_debt_asset(ev)?;
         let processor = UnifiedGhoProcessor::new(asset.v_token_revision);
-        let balance_increase = ev.balance_increase.unwrap_or_default();
-        let index = ev.index.unwrap_or_default();
+        let balance_increase = required_balance_increase(ev, "GHO event")?;
+        let index = required_index(ev, "GHO event")?;
         // The enricher's `scaled_amount`. For pool-event ops (Borrow/Repay/
         // Liquidation) `None` → compute `ray_div(raw_amount, index, strategy)`
         // (the strategy is the per-revision GHO mint/burn rounding). For
@@ -1074,8 +1170,10 @@ impl OperationReducer<'_> {
         let scaled_amount = if let Some(s) = scaled_amount_override {
             Some(s)
         } else {
-            let raw_amount =
-                pool_event.map_or(ev.amount, |pe| extract_raw_amount_for_event(pe, ev, op));
+            let raw_amount = match pool_event {
+                Some(pe) => extract_raw_amount_for_event(pe, ev, op)?,
+                None => ev.amount,
+            };
             let strat = crate::gho_processor::gho_strategy(asset.v_token_revision);
             // The rounding mode derives from the operation's shape, never from
             // the event magnitudes:
@@ -1124,9 +1222,10 @@ impl OperationReducer<'_> {
         // a scaled repayment derived from the event's fields can sit one scaled
         // unit below what the contract burned.
         let actual_repay_amount = match op.operation_type {
-            OperationType::GhoRepay | OperationType::GhoLiquidation => {
-                pool_event.map(extract_pool_amount_word0)
-            }
+            OperationType::GhoRepay | OperationType::GhoLiquidation => match pool_event {
+                Some(pool_event) => Some(extract_pool_amount_word0(pool_event)?),
+                None => None,
+            },
             _ => None,
         };
         let position_id =
@@ -1153,10 +1252,8 @@ impl OperationReducer<'_> {
         // stale `prev_index`. The view holds exactly the state the earlier events
         // of this transaction established (including a bad-debt reset's zeroed
         // balance), and the reduction below reads it.
-        let (prev_balance, prev_index) = {
-            let (balance, index_opt) = self.position_facts(subject)?;
-            (balance, index_opt.unwrap_or(index))
-        };
+        let (prev_balance, index_opt) = self.position_facts(subject)?;
+        let prev_index = resolve_gho_prev_index(prev_balance, index_opt, index, position_id)?;
         let effective_discount =
             gho_ctx.effective_discount(ev.user_address, ev.log_index, asset.v_token_revision);
         let refresh = |position_id, index| RefreshTrigger {
@@ -1271,17 +1368,13 @@ impl OperationReducer<'_> {
         for ev in &scaled {
             // The bad-debt check applies only to debt events (the collateral leg
             // is unaffected — bad-debt writes off the DEBT, not the collateral).
-            // The bad-debt reset applies to both GHO and non-GHO tokens for ANY
-            // debt burn in a Liquidation/GhoLiquidation op. A GHO debt burn attached to a
-            // NON-GHO LiquidationCall (the parser's `collect_debt_movements`
-            // single-liquidation branch attaches ALL of the user's debt burns) MUST
-            // be reset here: it never reaches `dispatch_gho_liquidation` (the op
-            // is `Liquidation`, not `GhoLiquidation`), so there is no GHO-path
-            // double-apply to guard against. An `is_gho` guard plus omitting
-            // `GhoDebtBurn` from `is_debt` lets the GHO burn fall through to
-            // `build_scaled_event_chunk_event` with `raw_amount` = the non-GHO
-            // LiquidationCall's `debtToCover` (a dust value) → a wrongly-sized
-            // burn that leaves the 1.28e15 GHO debt un-burnt.
+            // The bad-debt reset applies to every debt burn in a
+            // Liquidation/GhoLiquidation op, including `GhoDebtBurn`: a GHO debt
+            // burn attached to a NON-GHO LiquidationCall (the parser's
+            // `collect_debt_movements` single-liquidation branch attaches ALL of
+            // the user's debt burns) never reaches `dispatch_gho_liquidation`, so
+            // omitting it here would size it from the non-GHO LiquidationCall's
+            // `debtToCover` instead of resetting the position.
             let is_debt = matches!(
                 ev.event_type,
                 ScaledTokenEventType::DebtBurn
@@ -1304,7 +1397,7 @@ impl OperationReducer<'_> {
                     self.resolve_position_id(ScaledTokenPosition::Debt, ev.user_address, asset.id)?;
                 self.emit_bad_debt_reset(
                     position_id,
-                    ev.index.unwrap_or_default(),
+                    required_index(ev, "bad-debt reset")?,
                     scaled_token_generation(
                         asset.id,
                         ScaledTokenPosition::Debt,
@@ -1316,7 +1409,7 @@ impl OperationReducer<'_> {
             }
             // The per-event-type raw-amount extractor resolves debt movement/transfer
             // → word 0, collateral burn/transfer → word 1.
-            let ev_raw = extract_raw_amount_for_event(pool_event, ev, op);
+            let ev_raw = extract_raw_amount_for_event(pool_event, ev, op)?;
             // `CombinedBurn` means the group emitted fewer debt movements than it
             // has legs, so its movements report the whole group rather than one
             // leg each: the chain's `_burnDebtTokens` runs once per leg, every leg
@@ -1348,13 +1441,14 @@ impl OperationReducer<'_> {
                 if let Some(legs) = legs {
                     self.liq_patterns.mark_processed(user, debt_v_token);
                     for leg_raw in legs.into_iter().filter(|leg_raw| !leg_raw.is_zero()) {
-                        let resolved = self.build_scaled_event_chunk_event(ev, op, leg_raw)?;
+                        let resolved =
+                            self.build_scaled_event_chunk_event(ev, op, leg_raw, None)?;
                         self.emit(resolved)?;
                     }
                     continue;
                 }
             }
-            let resolved = self.build_scaled_event_chunk_event(ev, op, ev_raw)?;
+            let resolved = self.build_scaled_event_chunk_event(ev, op, ev_raw, None)?;
             self.emit(resolved)?;
         }
         Ok(())
@@ -1415,26 +1509,40 @@ impl OperationReducer<'_> {
                 // as `dispatch_balance_transfer`'s `find_map` lookup — `bt_token +
                 // bt_from + bt_to`; the BT log is the DeficitCoverage's
                 // middle-inserted paired BT).
+                let from_addr = ev.from_address.ok_or_else(|| {
+                    ProcessTxError::InvalidOperation(format!(
+                        "DeficitCoverage op {} log {} carries no from_address",
+                        op.operation_id, ev.log_index
+                    ))
+                })?;
+                let to_addr = ev.target_address.ok_or_else(|| {
+                    ProcessTxError::InvalidOperation(format!(
+                        "DeficitCoverage op {} log {} carries no target_address",
+                        op.operation_id, ev.log_index
+                    ))
+                })?;
                 let bt_pair = op.balance_transfer_events.iter().find_map(|bt_log| {
                     match decode_balance_transfer_log(bt_log) {
                         Some((bt_from, bt_to, bt_token, bt_value, bt_index))
                             if bt_token == ev.token_address
-                                && bt_from == ev.from_address.unwrap_or(ev.user_address)
-                                && bt_to == ev.target_address.unwrap_or_default() =>
+                                && bt_from == from_addr
+                                && bt_to == to_addr =>
                         {
                             Some((bt_value, bt_index))
                         }
                         _ => None,
                     }
                 });
-                let raw_amount = ev.amount;
-                let transfer_index = match bt_pair {
-                    Some((_, idx)) => idx,
-                    None => ev.index.unwrap_or_default(),
+                let Some((scaled_amount, index)) = bt_pair else {
+                    return Err(ProcessTxError::InvalidOperation(format!(
+                        "DeficitCoverage op {} carries ERC20 transfer log {} with no paired BalanceTransfer event",
+                        op.operation_id, ev.log_index
+                    )));
                 };
-                let resolved = self.build_scaled_event_chunk_event(ev, op, raw_amount)?;
+                let raw_amount = ev.amount;
                 let resolved =
-                    override_transfer_with_paired_bt(resolved, bt_pair, raw_amount, transfer_index);
+                    self.build_scaled_event_chunk_event(ev, op, raw_amount, Some(index))?;
+                let resolved = override_transfer_with_paired_bt(resolved, scaled_amount, index);
                 self.emit(resolved)?;
             }
         }
@@ -1444,7 +1552,7 @@ impl OperationReducer<'_> {
                 // the burn's `amount` (the raw value) + `index` (the collateral-burn
                 // strategy). Skip enrichment validation — the burn includes interest
                 // accrued between the transfer + the burn.
-                let resolved = self.build_scaled_event_chunk_event(ev, op, ev.amount)?;
+                let resolved = self.build_scaled_event_chunk_event(ev, op, ev.amount, None)?;
                 self.emit(resolved)?;
             }
         }
@@ -1479,8 +1587,8 @@ impl OperationReducer<'_> {
                         "no aToken asset for {token_addr_str} in market {market_id}"
                     )))
                 })?;
-            let index = ev.index.unwrap_or_default();
-            let balance_increase = ev.balance_increase.unwrap_or_default();
+            let index = required_index(ev, "mint to treasury")?;
+            let balance_increase = required_balance_increase(ev, "mint to treasury")?;
             // The revision split: a flooring Pool revision → CEIL, before it →
             // HALF_UP.
             let scaled_amount =
@@ -1554,6 +1662,7 @@ impl OperationReducer<'_> {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "fixture assertions fail loudly")]
 mod tests {
     use super::*;
 
@@ -1586,6 +1695,28 @@ mod tests {
             debt_to_cover: None,
             validation_errors: Vec::new(),
         };
-        assert_eq!(operation_sort_key(&op_with_pool), 5);
+        assert_eq!(
+            operation_sort_key(&op_with_pool).expect("the event carries an index"),
+            5
+        );
+    }
+
+    /// A GHO position with a nonzero balance and a NULL `last_index` has no
+    /// accrual basis: refusing beats treating it as already carrying the
+    /// current index and silently zeroing accrual. A brand-new zero balance has
+    /// nothing to accrue, so the current index is a valid basis.
+    #[test]
+    fn a_nonzero_gho_position_with_no_last_index_refuses_accrual() {
+        let error = resolve_gho_prev_index(U256::from(10u64), None, U256::from(21u64), 7)
+            .expect_err("a nonzero NULL-last_index position refuses");
+        assert!(
+            matches!(error, ProcessTxError::InvalidOperation(ref message) if message.contains("no last_index")),
+            "got {error:?}"
+        );
+        assert_eq!(
+            resolve_gho_prev_index(U256::ZERO, None, U256::from(21u64), 7)
+                .expect("a fresh zero balance has no accrual"),
+            U256::from(21u64)
+        );
     }
 }

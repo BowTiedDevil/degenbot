@@ -1360,6 +1360,33 @@ fn verify_render_names_each_divergence() {
     );
 }
 
+#[test]
+fn verify_render_names_a_missing_truth_divergence() {
+    let divergence = degenbot_aave::verify::VerificationDivergence::StkAaveTruthMissing {
+        user_id: 4,
+        user_address: Address::repeat_byte(0x11),
+        token_address: Address::repeat_byte(0x22),
+        block_number: 100,
+        expected: alloy::primitives::U256::from(7u64),
+    };
+    let report = AaveReport::Verified {
+        chain_id: 1,
+        market_id: 7,
+        market_name: "Aave Ethereum Market".to_string(),
+        block_number: 100,
+        positions: 1,
+        stk_aave: 1,
+        gho_discount: 0,
+        divergences: vec![divergence],
+    };
+    let lines = report.render_lines();
+    assert_eq!(lines.len(), 2, "the header plus one fact: {lines:?}");
+    assert!(
+        lines[1].contains("stkAAVE balance truth missing") && lines[1].contains("expected=7"),
+        "the missing-truth fact is named exactly: {lines:?}"
+    );
+}
+
 /// The arm is READ-ONLY: a seeded market plus an unreachable endpoint fails at
 /// the chain binding, and the database it opened read-only keeps every row and
 /// every committed cursor it held.

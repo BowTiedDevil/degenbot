@@ -16,11 +16,9 @@
 //!
 //! ## The float boundary
 //!
-//! [`compute_max_fee`] computes `(1.5 * base_fee_next as f64) as u128` — one
+//! `compute_max_fee` computes `(1.5 * base_fee_next as f64) as u128` — one
 //! IEEE-754 double multiply, then a toward-zero truncate. The 1.5 factor is the
 //! reason for the float; the truncate keeps the fee a whole wei value.
-//!
-//! ## The float boundary (documented)
 //!
 //! `base_fee_next` is a `u128` wei value. For realistic mainnet base fees
 //! (~1e10–1e11 wei, i.e. 10–100 gwei), `1.5 * base_fee_next` is well under

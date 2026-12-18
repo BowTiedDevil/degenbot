@@ -33,7 +33,8 @@ const INVARIANT_TOLERANCE: f64 = 1e-6;
 /// Search radius for the integer brute-force in [`refine_to_integer`].
 const SEARCH_RADIUS: i64 = 3;
 
-/// Maximum combinations before [`refine_to_integer`] falls back to no-search.
+/// Maximum combinations before [`refine_to_integer`] skips the search and
+/// reports [`MultiTokenArbitrageResult::refinement_limited`].
 const MAX_COMBINATIONS: usize = 1000;
 
 // ---------------------------------------------------------------------------
@@ -108,6 +109,42 @@ impl BalancerMultiTokenState {
     }
 }
 
+/// Invalid basket-solver input — refused at the signature instead of being
+/// reported as a no-opportunity result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BasketError {
+    /// `market_prices` length disagrees with the reserve count.
+    PricesLenMismatch { tokens: usize, prices: usize },
+    /// `weights` length disagrees with the reserve count.
+    WeightsLenMismatch { tokens: usize, weights: usize },
+    /// Non-empty `decimals` length disagrees with the reserve count.
+    DecimalsLenMismatch { tokens: usize, decimals: usize },
+    /// `fee_denom` is zero, so the fee fraction is undefined.
+    ZeroFeeDenominator,
+}
+
+impl std::fmt::Display for BasketError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PricesLenMismatch { tokens, prices } => write!(
+                f,
+                "market_prices length {prices} does not match reserve count {tokens}"
+            ),
+            Self::WeightsLenMismatch { tokens, weights } => write!(
+                f,
+                "weights length {weights} does not match reserve count {tokens}"
+            ),
+            Self::DecimalsLenMismatch { tokens, decimals } => write!(
+                f,
+                "decimals length {decimals} must be empty or match reserve count {tokens}"
+            ),
+            Self::ZeroFeeDenominator => write!(f, "fee_denom must be non-zero"),
+        }
+    }
+}
+
+impl std::error::Error for BasketError {}
+
 /// Result of multi-token basket arbitrage optimization.
 ///
 /// Rust port of `MultiTokenArbitrageResult`.
@@ -122,8 +159,13 @@ pub struct MultiTokenArbitrageResult {
     pub success: bool,
     /// Trade signature that produced this result: -1=withdraw, 0=no trade, 1=deposit.
     pub signature: Vec<i8>,
-    /// Number of signatures evaluated.
+    /// Number of signatures generated (3^n minus invalid signatures), not the
+    /// count that passed `validate_trade`.
     pub iterations: usize,
+    /// True when the integer ±3 refinement search exceeded
+    /// [`MAX_COMBINATIONS`] and was skipped, so the reported trades are the
+    /// rounded float descale rather than the brute-force optimum.
+    pub refinement_limited: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -160,11 +202,9 @@ fn generate_trade_signatures(n: usize) -> Vec<Vec<i8>> {
             c /= 3;
         }
         if has_deposit && has_withdraw {
-            // Reverse to match Python's itertools.product iteration order
-            // (product generates the rightmost element changing fastest;
-            // our code generates the leftmost element changing fastest, so
-            // reversing restores Python's order).
-            sig.reverse();
+            // Deterministic base-3 order: token 0 changes fastest. A tie in
+            // profit keeps the first strictly-greater candidate, so this order
+            // is the stated tie-break contract.
             result.push(sig);
         }
     }
@@ -313,16 +353,30 @@ fn validate_trade(trades: &[f64], signature: &[i8], pool: &BalancerMultiTokenSta
 // Profit
 // ---------------------------------------------------------------------------
 
+/// One float trade's amount in the same token-unit convention
+/// `compute_int_profit` uses for native integer trades.
+fn float_token_amount(pool: &BalancerMultiTokenState, _token_index: usize, trade: f64) -> f64 {
+    if pool.decimals.is_empty() {
+        trade
+    } else {
+        trade / 1e18
+    }
+}
+
 /// Compute profit from upscaled 18-decimal trades at market prices.
 ///
-/// Converts upscaled 18-decimal trades to token units before
+/// Converts trades to the same token units `compute_int_profit` uses before
 /// multiplying by market prices, ensuring dimensional consistency.
 ///
 /// `Profit = -sum(market_price_i * Phi_i_in_tokens)`
-fn compute_profit_token_units(trades: &[f64], market_prices: &[f64]) -> f64 {
+fn compute_profit_token_units(
+    pool: &BalancerMultiTokenState,
+    trades: &[f64],
+    market_prices: &[f64],
+) -> f64 {
     let mut total = 0.0_f64;
     for i in 0..trades.len() {
-        let token_amount = trades[i] / 1e18;
+        let token_amount = float_token_amount(pool, i, trades[i]);
         total += market_prices[i] * token_amount;
     }
     -total
@@ -343,12 +397,12 @@ fn refine_to_integer(
     signature: &[i8],
     pool: &BalancerMultiTokenState,
     market_prices: &[f64],
-) -> Vec<i128> {
+) -> (Vec<i128>, bool) {
     let n = pool.n_tokens();
     let active_indices: Vec<usize> = (0..n).filter(|&i| signature[i] != 0).collect();
 
     if active_indices.len() < MIN_ACTIVE_TOKENS {
-        return vec![0; n];
+        return (vec![0; n], false);
     }
 
     // Descale trades from upscaled 18-decimal to native token units
@@ -378,6 +432,7 @@ fn refine_to_integer(
 
     // Count combinations
     let combination_count: usize = search_ranges.iter().map(Vec::len).product();
+    let mut refinement_limited = false;
     if combination_count <= MAX_COMBINATIONS {
         // Brute-force product search
         let mut indices = vec![0usize; active_indices.len()];
@@ -427,9 +482,10 @@ fn refine_to_integer(
         }
     } else {
         best_trades = int_trades;
+        refinement_limited = true;
     }
 
-    best_trades
+    (best_trades, refinement_limited)
 }
 
 /// Compute profit for native integer trades:
@@ -463,25 +519,43 @@ fn compute_int_profit(
 /// Uses Equation 9 from Willetts & Harrington (2024) with correct
 /// `d_i = I_{s_i=1}` indicator (1 for deposit, 0 for withdraw).
 ///
+/// `max_input` is a cap in market-price numeraire units over the positive
+/// deposit amounts, using the same token-unit convention as the returned
+/// profit (the `decimals` scaling when present, raw amounts when empty).
+///
 /// Iterates over all valid trade signatures, computing the closed-form
 /// optimum for each, validating, and selecting the highest-profit
 /// integer-refined result.
-#[must_use]
+///
+/// # Errors
+/// Returns [`BasketError`] when the token-count vectors disagree or the fee
+/// denominator is zero; a malformed call is never reported as "no arbitrage".
 pub fn solve_balancer_weighted(
     pool: &BalancerMultiTokenState,
     market_prices: &[f64],
     max_input: Option<f64>,
-) -> MultiTokenArbitrageResult {
+) -> Result<MultiTokenArbitrageResult, BasketError> {
     let n = pool.n_tokens();
-
-    if n != market_prices.len() {
-        return MultiTokenArbitrageResult {
-            trades: vec![0; n],
-            profit: 0.0,
-            success: false,
-            signature: vec![0; n],
-            iterations: 0,
-        };
+    if pool.weights.len() != n {
+        return Err(BasketError::WeightsLenMismatch {
+            tokens: n,
+            weights: pool.weights.len(),
+        });
+    }
+    if !pool.decimals.is_empty() && pool.decimals.len() != n {
+        return Err(BasketError::DecimalsLenMismatch {
+            tokens: n,
+            decimals: pool.decimals.len(),
+        });
+    }
+    if market_prices.len() != n {
+        return Err(BasketError::PricesLenMismatch {
+            tokens: n,
+            prices: market_prices.len(),
+        });
+    }
+    if pool.fee_denom == 0 {
+        return Err(BasketError::ZeroFeeDenominator);
     }
 
     let signatures = generate_trade_signatures(n);
@@ -496,11 +570,11 @@ pub fn solve_balancer_weighted(
             continue;
         }
 
-        let profit = compute_profit_token_units(&trades, market_prices);
+        let profit = compute_profit_token_units(pool, &trades, market_prices);
 
         if let Some(max_in) = max_input {
             let total_input: f64 = (0..n)
-                .map(|i| market_prices[i] * trades[i].max(0.0) / 1e18)
+                .map(|i| market_prices[i] * float_token_amount(pool, i, trades[i].max(0.0)))
                 .sum();
             if total_input > max_in {
                 continue;
@@ -509,7 +583,8 @@ pub fn solve_balancer_weighted(
 
         if profit > best_profit {
             best_profit = profit;
-            let int_trades = refine_to_integer(&trades, signature, pool, market_prices);
+            let (int_trades, refinement_limited) =
+                refine_to_integer(&trades, signature, pool, market_prices);
             let active_indices: Vec<usize> = (0..n).filter(|&i| signature[i] != 0).collect();
             let int_profit = compute_int_profit(pool, market_prices, &int_trades, &active_indices);
 
@@ -521,18 +596,20 @@ pub fn solve_balancer_weighted(
                     success: true,
                     signature: sig_vec,
                     iterations: signatures.len(),
+                    refinement_limited,
                 });
             }
         }
     }
 
-    best_result.unwrap_or(MultiTokenArbitrageResult {
+    Ok(best_result.unwrap_or(MultiTokenArbitrageResult {
         trades: vec![0; n],
         profit: 0.0,
         success: false,
         signature: vec![0; n],
         iterations: signatures.len(),
-    })
+        refinement_limited: false,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -541,6 +618,11 @@ pub fn solve_balancer_weighted(
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::expect_used,
+        reason = "valid basket fixtures; panic on malformed fixture is the assertion failure"
+    )]
+
     use super::*;
 
     /// Oracle values from Python `solve_balancer_weighted` with `decimals=()`:
@@ -566,9 +648,9 @@ mod tests {
         };
         let market_prices = [2000.0_f64, 1.0, 1.0];
 
-        let result = solve_balancer_weighted(&pool, &market_prices, None);
+        let result =
+            solve_balancer_weighted(&pool, &market_prices, None).expect("valid basket input");
 
-        // RED: stub returns success=false, this will fail.
         assert!(result.success, "should find a profitable basket trade");
         assert_eq!(
             result.signature,
@@ -577,7 +659,7 @@ mod tests {
         );
         assert_eq!(
             result.iterations, 12,
-            "should evaluate 12 signatures for N=3"
+            "should generate 12 signatures for N=3"
         );
 
         // Profit ≈ 2.0e23 — relative tolerance for f64 noise.
@@ -606,6 +688,99 @@ mod tests {
                 "trade[{i}] = {got} should match oracle {exp} within 1e-6 (rel_err={rel_err})"
             );
         }
+    }
+
+    /// Regression (SP-4): a decimals-empty pool's deposit cap is compared in
+    /// the same token units the profit uses, not divided by 1e18.
+    #[test]
+    fn max_input_compares_in_numeraire_units_for_decimals_empty() {
+        let pool = BalancerMultiTokenState {
+            reserves: vec![
+                100_000_000_000_000_000_000u128,
+                2_000_000_000_000u128,
+                1_000_000_000_000u128,
+            ],
+            weights: vec![
+                500_000_000_000_000_000u64,
+                250_000_000_000_000_000u64,
+                250_000_000_000_000_000u64,
+            ],
+            fee_numer: 3,
+            fee_denom: 1000,
+            decimals: vec![],
+        };
+        let market_prices = [2000.0_f64, 1.0, 1.0];
+        assert!(
+            !solve_balancer_weighted(&pool, &market_prices, Some(1.0))
+                .expect("valid basket input")
+                .success,
+            "the ~7.5e17 numeraire deposit exceeds a 1.0 cap"
+        );
+        assert!(
+            solve_balancer_weighted(&pool, &market_prices, Some(1e23))
+                .expect("valid basket input")
+                .success,
+            "a cap above the deposit value admits the profitable basket"
+        );
+    }
+
+    #[test]
+    fn malformed_lengths_refuse_instead_of_reporting_no_opportunity() {
+        let pool = BalancerMultiTokenState {
+            reserves: vec![1_000u128, 1_000],
+            weights: vec![500_000_000_000_000_000u64],
+            fee_numer: 3,
+            fee_denom: 1_000,
+            decimals: vec![],
+        };
+        assert_eq!(
+            solve_balancer_weighted(&pool, &[1.0, 1.0], None),
+            Err(BasketError::WeightsLenMismatch {
+                tokens: 2,
+                weights: 1,
+            })
+        );
+        let valid = BalancerMultiTokenState {
+            weights: vec![500_000_000_000_000_000u64; 2],
+            ..pool.clone()
+        };
+        assert_eq!(
+            solve_balancer_weighted(&valid, &[1.0], None),
+            Err(BasketError::PricesLenMismatch {
+                tokens: 2,
+                prices: 1,
+            })
+        );
+        let mut zero_fee = valid;
+        zero_fee.fee_denom = 0;
+        assert_eq!(
+            solve_balancer_weighted(&zero_fee, &[1.0, 1.0], None),
+            Err(BasketError::ZeroFeeDenominator)
+        );
+    }
+
+    #[test]
+    fn refinement_limited_is_reported_for_four_active_tokens() {
+        let pool = BalancerMultiTokenState {
+            reserves: vec![1_000_000u128; 4],
+            weights: vec![250_000_000_000_000_000u64; 4],
+            fee_numer: 3,
+            fee_denom: 1_000,
+            decimals: vec![],
+        };
+        let trades = vec![100.0_f64; 4];
+        let signature = vec![1_i8, 1, -1, -1];
+        let (_, limited) = refine_to_integer(&trades, &signature, &pool, &[1.0; 4]);
+        assert!(limited, "7^4 combinations must report a limited refinement");
+    }
+
+    /// The signature enumeration order is the stated base-3 tie-break order
+    /// (token 0 changes fastest), not a foreign reference order.
+    #[test]
+    fn signature_enumeration_order_is_stated_base3_tiebreak() {
+        let sigs = generate_trade_signatures(3);
+        assert_eq!(sigs[0], vec![-1_i8, 1, 0], "first base-3 valid signature");
+        assert_eq!(sigs[1], vec![1, -1, 0], "second base-3 valid signature");
     }
 
     #[test]

@@ -30,10 +30,10 @@
 //! drain) and equals a full [`EpochDelta::draw_freshest`] — parity gate).
 //! `draw_freshest(budget)` is the capacity-bounded variant a solve cycle uses
 //! to take the freshest `budget` keys and RETAIN the rest for a later cycle.
-//! A rewind RELABELS the epoch without voiding buckets — matching the retired
-//! dirty sets, which were never cleared on reorg (a restored pool re-notifies
-//! and re-records; its pre-rewind dirt stays valid because post-rewind
-//! re-solves compute against the restored state). `expire_older_than` is the
+//! A rewind RELABELS the epoch without voiding buckets: buckets are
+//! solve-cursor state, not block-window state, so a restored pool re-notifies
+//! and re-records while its pre-rewind dirt stays valid because post-rewind
+//! re-solves compute against the restored state. `expire_older_than` is the
 //! explicit block-window prune the caller drives.
 
 use std::collections::BTreeMap;
@@ -80,8 +80,9 @@ pub struct EpochDelta {
 }
 
 impl EpochDelta {
-    /// A ledger minted for `epoch`. Constructed by `Bot` and shared with
-    /// the drain seam ([`super::solve_coordinator`]).
+    /// A ledger minted for `epoch`. Constructed by the engine owner and
+    /// shared with the log dispatcher (which records) and the solve-cycle drain
+    /// and stage surface (which consume).
     #[must_use]
     pub fn new(epoch: impl Into<Epoch>) -> Self {
         Self {
@@ -98,9 +99,8 @@ impl EpochDelta {
     }
 
     /// Relabel the ledger (a rewind or block advance). Buckets are RETAINED:
-    /// the touched-set is solve-cursor state, not block-window state — the
-    /// retired dirty sets were never cleared on reorg either, and the reorg
-    /// coordinator's per-pool restore re-records what it restored. Only
+    /// the touched-set is solve-cursor state, not block-window state, and the
+    /// reorg coordinator's per-pool restore re-records what it restored. Only
     /// [`expire_older_than`](Self::expire_older_than) prunes buckets.
     pub fn set_epoch(&self, epoch: Epoch) {
         *self.epoch.write() = epoch;
@@ -123,8 +123,8 @@ impl EpochDelta {
             }
             if let Some(old) = buckets.get_mut(&prev) {
                 // `shift_remove` (not `swap_remove`) keeps the remaining keys
-                // in insertion order; the bucket is the touched-poorpools
-                // set, so its O(n) cost is bounded by tens (hundreds under a
+                // in insertion order; the bucket is the touched-pools set, so
+                // its O(n) cost is bounded by tens (hundreds under a
                 // registration flood).
                 old.shift_remove(&key);
                 if old.is_empty() {
@@ -212,10 +212,9 @@ impl EpochDelta {
     }
 
     /// Atomically take every touched key (drain consumption), leaving the
-    /// ledger empty for the next solve cycle — the retired
-    /// `DirtySets::take_all` semantics, keys now driving the derivation. By
-    /// definition a full [`draw_freshest`](Self::draw_freshest), so the two
-    /// consumption paths stay in parity. Keys come out in recency-bucket order
+    /// ledger empty for the next solve cycle. By definition a full
+    /// [`draw_freshest`](Self::draw_freshest), so the two consumption paths stay
+    /// in parity. Keys come out in recency-bucket order
     /// (newest block first, insertion order within each bucket) — NOT sorted
     /// order.
     #[must_use]

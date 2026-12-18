@@ -4,9 +4,10 @@
 //! A typed pending-tx coordination view with an async loop that waits on real
 //! head events and probes `get_transaction_receipt` once per event. On receipt
 //! (`confirmed`) the monitor releases the tx's pools via
-//! [`Dispatcher::release_tx`]; on `blocks_before_nonce_expires` blocks
-//! without inclusion it releases the pools and returns `Expired`. Nonce
-//! lifecycle — land, release, tombstone — belongs to the `NonceAuthority`:
+//! [`Dispatcher::release_tx`]; after `blocks_before_nonce_expires` blocks
+//! without inclusion (expiry fires on `blocks_waited >
+//! blocks_before_nonce_expires`) it releases the pools and returns `Expired`.
+//! Nonce lifecycle — land, release, tombstone — belongs to the `NonceAuthority`:
 //! the owning lane lands a confirmed broadcast at the next head and releases
 //! an expired one through the authority's expiry entry point.
 //!
@@ -34,22 +35,20 @@
 //! JSON-RPC `eth_getTransactionReceipt` answers `null` for a hash the node has
 //! not included yet, and the receipt for one it has: "not yet included" is a
 //! state of the chain, not an error. The Rust equivalent is a typed
-//! `get_transaction_receipt` that returns `Option` (the rpc leaf EXISTS at
-//! `degenbot-rpc::AlloyProvider::get_transaction_receipt` — `None` =
-//! not yet included, `Some(receipt)` = confirmed). To keep the submission
-//! core pyo3-free AND decoupled from the heavy RPC stack (ADR-005
-//! standalone-core), this module defines a minimal
-//! [`ReceiptProbe`] trait — the monitor depends on the trait; the concrete
-//! impl (`PyReceiptProbe`) lives in `degenbot-python` (`submission/submit.rs`)
-//! and consumes the `AlloyProvider` `get_transaction_receipt` leaf.
+//! `get_transaction_receipt` that returns `Option` (the rpc leaf exists at
+//! `degenbot-rpc::AlloyProvider::get_transaction_receipt` — `None` = not yet
+//! included, `Some(receipt)` = confirmed). This module defines a minimal
+//! [`ReceiptProbe`] trait so the monitor lifecycle is testable with injected
+//! probes; the concrete impl (`PyReceiptProbe`) lives in `degenbot-python`
+//! (`submission/submit.rs`) and consumes the `AlloyProvider`
+//! `get_transaction_receipt` leaf.
 //!
 //! # Parity gate (`docs/architecture/parity-gate.md`)
 //!
 //! Property tests pin the lifecycle state machine:
-//! - confirm-on-first-receipt (release nonce + pools, return `Confirmed`),
-//! - expire-after-threshold (void nonce + release pools, return
-//!   `Expired(blocks_waited)`),
-//! - release-on-both-paths (no leaked nonce/pool),
+//! - confirm-on-first-receipt (release pools, return `Confirmed`),
+//! - expire-after-threshold (release pools, return `Expired(blocks_waited)`),
+//! - release-on-both-paths (no leaked pool reservation),
 //! - head-event cadence (one receipt probe per head event, plus the initial
 //!   probe — no fixed-interval timer).
 //!
@@ -78,7 +77,7 @@ pub const BLOCKS_BEFORE_NONCE_EXPIRES: u64 = 5;
 
 /// The pending-tx coordination view.
 ///
-/// The N6 submit orchestration constructs this after
+/// The submit orchestration constructs this after
 /// `eth_sendRawTransaction` returns the hash, then spawns
 /// [`monitor_pending_transaction`] over it. `pools` holds the Rust pool keys
 /// (V4 `pool_id_hex` / V2–V3 pool address) locked by the tx — typed as
@@ -123,25 +122,63 @@ impl SubmittedTx {
     }
 }
 
+/// A monitor's expiry verdict for one broadcast. The fields are private so
+/// only the monitor's terminal path can mint one; the authority accepts it as
+/// the capability that lets a lane free the broadcast's nonce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredBroadcast {
+    nonce: u64,
+    blocks_waited: u64,
+}
+
+impl ExpiredBroadcast {
+    const fn new(nonce: u64, blocks_waited: u64) -> Self {
+        Self {
+            nonce,
+            blocks_waited,
+        }
+    }
+
+    /// The nonce the monitor observed expire.
+    #[must_use]
+    pub const fn nonce(&self) -> u64 {
+        self.nonce
+    }
+
+    /// Blocks elapsed between submission and expiry.
+    #[must_use]
+    pub const fn blocks_waited(&self) -> u64 {
+        self.blocks_waited
+    }
+}
+
+impl degenbot_substrate::nonce::BroadcastExpiryVerdict for ExpiredBroadcast {
+    fn nonce(&self) -> u64 {
+        self.nonce
+    }
+}
+
 /// The outcome of monitoring a pending transaction.
 ///
 /// The monitor's two terminal verdicts: `Confirmed` (receipt found) or
 /// `Expired` (threshold exceeded without inclusion).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorOutcome {
-    /// The tx was mined — the nonce + pools were released and confirmation
-    /// was logged.
+    /// The tx was mined — the pools were released and confirmation was
+    /// logged.
     Confirmed {
         /// The block at which confirmation was detected (read from the
         /// dispatcher's by-reference clock handle).
         confirmed_at_block: u64,
     },
-    /// The tx was not mined within the expiry window — the nonce was voided
-    /// and the pools released.
+    /// The tx was not mined within the expiry window — the pools were
+    /// released (nonce lifecycle belongs to the `NonceAuthority`).
     Expired {
         /// Blocks elapsed between submission and expiry (matches the Python
         /// `blocks_waited` log value).
         blocks_waited: u64,
+        /// The monitor-minted capability that releases the expired nonce.
+        verdict: ExpiredBroadcast,
     },
 }
 
@@ -164,16 +201,13 @@ impl MonitorOutcome {
 /// A minimal async trait abstracting `get_transaction_receipt` so the
 /// monitor is:
 /// - testable with a mock (the parity-gate property tests inject a controllable
-///   probe), and
-/// - decoupled from the heavy RPC stack in the pyo3-free submission core
-///   (ADR-005 standalone constraint — `degenbot-submission` does NOT depend
-///   on `degenbot-rpc`).
+///   probe).
 ///
-/// The concrete impl lives in `degenbot-rpc` for
-/// `AlloyProvider` (sibling; CONSUMES the I3 leaf
-/// `AlloyProvider::get_transaction_receipt`: map `Ok(None)` → `false`,
-/// `Ok(Some(_))` → `true`, `Err(e)` → propagate). An absent receipt is a
-/// state of the chain, not a failure — only a transport error propagates.
+/// The concrete impl (`PyReceiptProbe`) lives in `degenbot-python`
+/// (`submission/submit.rs`) and consumes `AlloyProvider::get_transaction_receipt`
+/// (map `Ok(None)` → `false`, `Ok(Some(_))` → `true`, `Err(e)` → propagate). An
+/// absent receipt is a state of the chain, not a failure — only a transport
+/// error propagates.
 ///
 /// Returns a pinned, boxed, `Send` future so the trait is object-safe and
 /// the monitor's spawned task future is `Send` (tokio `JoinSet` requires
@@ -296,7 +330,7 @@ impl Drop for ReservationGuard<'_> {
 /// spawned monitor task, which `JoinSet` reaps as a failed join.
 ///
 /// # Spawning
-/// The N6 submit orchestration spawns this as a tokio task tracked by
+/// The submit orchestration spawns this as a tokio task tracked by
 /// [`Dispatcher::track_task`] — the returned future is `Send` (the
 /// `ReceiptProbe` future is `Send`).
 pub async fn monitor_pending_transaction(
@@ -370,15 +404,18 @@ pub async fn monitor_pending_transaction(
             span.record("monitor.result", "expired");
             span.record("monitor.blocks_waited", blocks_waited);
             reservation.release();
-            return Ok(MonitorOutcome::Expired { blocks_waited });
+            return Ok(MonitorOutcome::Expired {
+                blocks_waited,
+                verdict: ExpiredBroadcast::new(tx.nonce, blocks_waited),
+            });
         }
         // Neither included nor expired → park until the next head event. The
         // `watch` receiver buffers the latest height, so a head that advanced
         // while the checks above ran already resolves `changed()`.
         if block_events.changed().await.is_err() {
             // The head source is gone: no further event can arrive, so the tx
-            // can never confirm or expire. Release the nonce + pools and
-            // surface the broken coordination state rather than park forever.
+            // can never confirm or expire. Release the pools and surface the
+            // broken coordination state rather than park forever.
             reservation.release();
             span.record("monitor.result", "dispatcher_gone");
             return Err(SubmissionError::MonitorProbe(
@@ -416,7 +453,6 @@ mod tests {
     use proptest::prelude::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
-    use std::time::Duration;
 
     /// A deterministic head-event-driven mock probe.
     ///
@@ -472,6 +508,7 @@ mod tests {
         dispatcher: Arc<Mutex<Dispatcher>>,
         confirm_at_block: u64,
         calls: AtomicU64,
+        entered: Arc<tokio::sync::Notify>,
     }
 
     impl ClockProbe {
@@ -480,11 +517,16 @@ mod tests {
                 dispatcher,
                 confirm_at_block,
                 calls: AtomicU64::new(0),
+                entered: Arc::new(tokio::sync::Notify::new()),
             }
         }
 
         fn calls(&self) -> u64 {
             self.calls.load(Ordering::SeqCst)
+        }
+
+        fn entered(&self) -> Arc<tokio::sync::Notify> {
+            Arc::clone(&self.entered)
         }
     }
 
@@ -495,6 +537,7 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = SubmissionResult<bool>> + Send + '_>> {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
                 let block = self.dispatcher.lock().unwrap().current_block();
                 Ok(block >= self.confirm_at_block)
             })
@@ -521,7 +564,7 @@ mod tests {
         )
     }
 
-    /// Pre-reserve the tx's pools (mirrors what the N6 submit orchestration
+    /// Pre-reserve the tx's pools (mirrors what the submit orchestration
     /// does before spawning the monitor).
     fn reserve_tx_state(dispatcher: &mut Dispatcher, tx: &SubmittedTx) {
         dispatcher.reserve_pools(tx.pools.iter().cloned());
@@ -592,9 +635,12 @@ mod tests {
         // expiry: blocks_waited > 5. Clock starts at 100; submission_block 100;
         // one +1 advance per probe → blocks_waited=1..6>5 on probe #6.
         match outcome {
-            MonitorOutcome::Expired { blocks_waited } => {
-                assert!(blocks_waited > BLOCKS_BEFORE_NONCE_EXPIRES);
-                assert!(blocks_waited <= BLOCKS_BEFORE_NONCE_EXPIRES + 2);
+            MonitorOutcome::Expired { blocks_waited, .. } => {
+                assert_eq!(
+                    blocks_waited,
+                    BLOCKS_BEFORE_NONCE_EXPIRES + 1,
+                    "expiry fires on the first block past the threshold"
+                );
             }
             other @ MonitorOutcome::Confirmed { .. } => panic!("expected Expired, got {other:?}"),
         }
@@ -674,6 +720,7 @@ mod tests {
         // found, so the monitor parks on `block_events.changed()` and only the
         // abort ends it.
         let probe = Arc::new(ClockProbe::new(Arc::clone(&dispatcher), u64::MAX));
+        let entered = probe.entered();
         let task_probe = Arc::clone(&probe);
         let task_dispatcher = Arc::clone(&dispatcher);
         let handle = tokio::spawn(async move {
@@ -690,13 +737,7 @@ mod tests {
         // is constructed and the task is parked. Aborting before the first poll
         // would drop the future before the guard exists, which is not the
         // cancellation window this test pins.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while probe.calls() == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        entered.notified().await;
 
         handle.abort();
         assert!(
@@ -745,12 +786,10 @@ mod tests {
             BLOCKS_BEFORE_NONCE_EXPIRES,
         ));
 
-        // No head event yet: real wall-clock time elapses and the monitor
-        // still parks — there is no sleep-poll driving it.
+        // No head event yet: poll the monitor ONCE and prove it is pending —
+        // a head-event gate, not a timer that could resolve after a delay.
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut fut)
-                .await
-                .is_err(),
+            futures_util::FutureExt::now_or_never(fut.as_mut()).is_none(),
             "monitor resolved without a head event"
         );
         assert_eq!(probe.calls(), 1, "only the initial probe ran");
@@ -825,7 +864,7 @@ mod tests {
                 monitor(tx, &probe, &dispatcher, threshold).await.unwrap()
             });
             match outcome {
-                MonitorOutcome::Expired { blocks_waited } => {
+                MonitorOutcome::Expired { blocks_waited, .. } => {
                     prop_assert_eq!(blocks_waited, threshold + 1);
                 }
                 MonitorOutcome::Confirmed { .. } => {
@@ -870,14 +909,26 @@ mod tests {
         ))
     }
 
-    /// The monitor span records "monitor.result" on every
-    /// terminal path. Unique nonces filter this test's spans from the shared global
-    /// capture (the unique-identifier rule).
+    /// A test-local span capture installed as this thread's subscriber, so
+    /// this async test never shares the process-global capture with siblings.
+    fn local_span_capture() -> (
+        Arc<crate::span_capture::SpanCapture>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let cap = Arc::new(crate::span_capture::SpanCapture::default());
+        let subscriber = tracing_subscriber::registry()
+            .with(crate::span_capture::CaptureLayer(Arc::clone(&cap)));
+        let guard = tracing::subscriber::set_default(subscriber);
+        (cap, guard)
+    }
+
+    /// The monitor span records "monitor.result" on every terminal path.
     #[tokio::test]
     async fn monitor_span_records_terminal_outcomes() {
         const CONFIRM_NONCE: u64 = 0xC0FF_EE01;
         const EXPIRE_NONCE: u64 = 0xC0FF_EE02;
-        let cap = crate::span_capture::global();
+        let (cap, _guard) = local_span_capture();
 
         // Confirmed path: StepProbe confirms on probe #1 (no head event
         // needed — inclusion is observed by the initial probe).

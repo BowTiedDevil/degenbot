@@ -1,4 +1,4 @@
-//! Pool construction orchestration .
+//! Pool construction orchestration.
 //!
 //! Part 2 of the builder port: the probe-dispatch-assemble turn a bare
 //! on-chain `(chain_id, address)` into a core structural pool
@@ -55,13 +55,15 @@ use super::curve_choreography;
 use super::parity;
 use super::parity::IdentityStanding;
 use super::pool_identity::chain_id_as_i64;
-use crate::bot_core::construction_io::{ConstructionIo, PacedRead};
+use crate::bot_core::construction_io::{ConstructionIo, DbPresence, PacedRead};
 use crate::bot_core::curve_data_provider_impl::RpcCurveDataProvider;
+use crate::bot_core::registration_ledger::BuildFailure;
 use degenbot_pools::PoolTickCoverage;
 use degenbot_pools::TickInfo;
 use degenbot_substrate::planning::{TickMapPoolIdentity, TickMapSeed};
 use degenbot_substrate::tick_assembly::{
-    chain_arm, reconcile_tracked_rows, resolve_tick_map_arm, seed_row_words, TickMapAssemblyError,
+    chain_arm, reconcile_tracked_seed_from_source, resolve_tick_map_arm, TickMapAssemblyError,
+    TickWordReconcileSource,
 };
 
 /// One family build's answer: the registration params it assembled plus the
@@ -146,6 +148,60 @@ pub enum PoolBuilderError {
     UnverifiedInitHash(#[from] degenbot_uniswap::deployments::UnverifiedInitHash),
 }
 
+/// The one classification of a [`PoolBuilderError`] into the registration
+/// ledger's build-refusal taxonomy: every door (the construction route and the
+/// ledger's `from_builder_error`) projects this value instead of matching the
+/// error arm-by-arm itself.
+pub(crate) enum BuilderErrorClass<'a> {
+    /// The identity verdict's divergence (loud, carried as itself).
+    Identity(&'a parity::IdentityDivergence),
+    /// The factory has no built-in DEX variant preset (loud).
+    UnsupportedFactory { factory: Address },
+    /// No identity selector answered at this address (loud).
+    UnsupportedIdentity { address: Address },
+    /// The `(chain, factory)` has no measured CREATE2 init hash (loud).
+    UnverifiedInitHash(&'a degenbot_uniswap::deployments::UnverifiedInitHash),
+    /// A skip classified on the ledger's build-refusal taxonomy.
+    Failure(BuildFailure),
+}
+
+impl PoolBuilderError {
+    /// Classify this builder failure into the shared taxonomy class.
+    #[must_use]
+    pub(crate) fn class(&self) -> BuilderErrorClass<'_> {
+        use crate::bot_core::registration_ledger::tick_assembly_failure;
+        match self {
+            Self::Identity(divergence) => BuilderErrorClass::Identity(divergence),
+            Self::UnknownVariant { factory } => {
+                BuilderErrorClass::UnsupportedFactory { factory: *factory }
+            }
+            Self::UnknownPoolIdentity { address } => {
+                BuilderErrorClass::UnsupportedIdentity { address: *address }
+            }
+            Self::UnverifiedInitHash(refusal) => BuilderErrorClass::UnverifiedInitHash(refusal),
+            Self::Rpc(inner) => BuilderErrorClass::Failure(BuildFailure::Rpc(inner.to_string())),
+            Self::Spec(reason) => BuilderErrorClass::Failure(BuildFailure::Spec(*reason)),
+            Self::CamelotStableFee { .. } => {
+                BuilderErrorClass::Failure(BuildFailure::Spec(SpecRefusal::StableSwapZeroGamma))
+            }
+            Self::Decoding { message } => {
+                BuilderErrorClass::Failure(BuildFailure::Decoding(message.clone()))
+            }
+            Self::Db(inner) => BuilderErrorClass::Failure(BuildFailure::Db(inner.to_string())),
+            Self::MissingIdentity { message } => {
+                BuilderErrorClass::Failure(BuildFailure::MissingIdentity(message.clone()))
+            }
+            Self::ChainIdUnrepresentable { .. } => {
+                BuilderErrorClass::Failure(BuildFailure::MissingIdentity(self.to_string()))
+            }
+            Self::TickAssembly(inner) => BuilderErrorClass::Failure(tick_assembly_failure(inner)),
+            Self::PerPoolFee { .. } | Self::AerodromeFee { .. } => {
+                BuilderErrorClass::Failure(BuildFailure::Fee(self.to_string()))
+            }
+        }
+    }
+}
+
 /// The registration stamp for a read resolved at `block`: the block the reads
 /// actually used, typed at the write door — never a fabricated `0`.
 fn update_block_stamp(block: u64) -> u64 {
@@ -172,15 +228,9 @@ const UNKNOWN_SYMBOL: &str = "UNKNOWN";
 pub async fn fetch_erc20_metadata_batch(
     read: &impl ContractRead,
     addresses: &[Address],
-) -> Vec<Option<(String, String, u64)>> {
-    erc20::read_batch(read, addresses, erc20::MetadataShape::LowerOnly, None)
-        .await
-        .into_iter()
-        .map(|meta| match (meta.name, meta.symbol, meta.decimals) {
-            (Some(name), Some(symbol), Some(decimals)) => Some((name, symbol, decimals)),
-            _ => None,
-        })
-        .collect()
+) -> Result<Vec<Option<(String, String, u64)>>, degenbot_core::errors::ProviderError> {
+    let metas = erc20::read_batch(read, addresses, erc20::MetadataShape::LowerOnly, None).await?;
+    Ok(metas.into_iter().map(complete).collect())
 }
 
 /// One token's metadata exactly as its reads ANSWERED it: each field is
@@ -277,8 +327,13 @@ pub async fn build_erc20_metadata(
     address: Address,
     block: Option<u64>,
 ) -> Result<ResolvedMetadata, PoolBuilderError> {
-    // 1. DB-first: a fully populated row answers without any network read.
-    let db_row = io.fetch_erc20_token(chain_id, address).await?;
+    // 1. DB-first: a fully populated row answers without any network read. A
+    //    handle with NO database explicitly takes the network-only path rather
+    //    than reading an absent row from an erased missing dependency.
+    let db_row = match io.db_presence() {
+        DbPresence::Absent => None,
+        DbPresence::Present => io.fetch_erc20_token(chain_id, address).await?,
+    };
     if let Some(triple) = db_row.as_ref().and_then(complete_row) {
         return Ok(ResolvedMetadata::from(triple));
     }
@@ -299,8 +354,9 @@ pub async fn build_erc20_metadata(
         erc20::FieldMask::ALL,
         None,
     )
-    .await;
-    Ok(fill_missing_metadata(io, chain_id, address, db_row.as_ref(), complete(meta)).await)
+    .await
+    .map_err(PoolBuilderError::Rpc)?;
+    fill_missing_metadata(io, chain_id, address, db_row.as_ref(), complete(meta)).await
 }
 
 /// Build MANY tokens' metadata: the batch call shape over the same per-token
@@ -334,6 +390,11 @@ pub async fn build_erc20_metadata_batch(
     let mut db_rows: Vec<Option<Erc20TokenRow>> = Vec::with_capacity(addresses.len());
     let mut out: Vec<Option<MetadataOutcome>> = Vec::with_capacity(addresses.len());
     for &address in addresses {
+        if io.db_presence() == DbPresence::Absent {
+            out.push(None);
+            db_rows.push(None);
+            continue;
+        }
         match io.fetch_erc20_token(chain_id, address).await {
             Ok(row) => {
                 let complete_row = row.as_ref().and_then(complete_row);
@@ -357,9 +418,17 @@ pub async fn build_erc20_metadata_batch(
             .iter()
             .map(|&index| addresses[index])
             .collect();
-        let metas = erc20::read_batch(io, &wanted, erc20::MetadataShape::LowerOnly, None).await;
-        for (index, meta) in needs_network.into_iter().zip(metas) {
-            eager[index] = complete(meta);
+        match fetch_erc20_metadata_batch(io, &wanted).await {
+            Ok(metas) => {
+                for (index, meta) in needs_network.iter().copied().zip(metas) {
+                    eager[index] = meta;
+                }
+            }
+            Err(error) => {
+                for index in needs_network {
+                    out[index] = Some(Err(PoolBuilderError::Rpc(error.clone())));
+                }
+            }
         }
     }
 
@@ -375,14 +444,16 @@ pub async fn build_erc20_metadata_batch(
                 message: "No contract deployed at this address".to_owned(),
             }),
             Err(err) => Err(PoolBuilderError::from(err)),
-            Ok(_) => Ok(fill_missing_metadata(
-                io,
-                chain_id,
-                address,
-                db_rows[index].as_ref(),
-                eager[index].take(),
-            )
-            .await),
+            Ok(_) => {
+                fill_missing_metadata(
+                    io,
+                    chain_id,
+                    address,
+                    db_rows[index].as_ref(),
+                    eager[index].take(),
+                )
+                .await
+            }
         };
         out[index] = Some(built);
     }
@@ -485,7 +556,7 @@ async fn fill_missing_metadata(
     address: Address,
     db_row: Option<&Erc20TokenRow>,
     eager: Option<(String, String, u64)>,
-) -> ResolvedMetadata {
+) -> Result<ResolvedMetadata, PoolBuilderError> {
     let mut name = db_row.and_then(|r| r.name.clone());
     let mut symbol = db_row.and_then(|r| r.symbol.clone());
     let mut decimals = db_row
@@ -518,7 +589,8 @@ async fn fill_missing_metadata(
         missing,
         None,
     )
-    .await;
+    .await
+    .map_err(PoolBuilderError::Rpc)?;
     // The fallback's answers land where it answered; the fields it also could
     // not answer stay `None`.
     if name.is_none() {
@@ -561,11 +633,11 @@ async fn fill_missing_metadata(
         }
     }
 
-    ResolvedMetadata {
+    Ok(ResolvedMetadata {
         name,
         symbol,
         decimals,
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1452,18 +1524,22 @@ pub async fn build_balancer_stable(
         base_sf.push(balancer_scaling_factor(io, *token, Some(block)).await?);
     }
 
-    // getRateProviders reverts for WeightedPool2Tokens / MetaStablePools —
-    // degrade to an empty list: a pool that exposes no rate providers is a
-    // static-rate pool, not a failure.
+    // A non-composable pool (WeightedPool2Tokens / MetaStablePools) answers
+    // `getRateProviders` with a revert and is a static-rate pool; a COMPOSABLE
+    // stable pool (its own BPT is in the vault token list) that reverts, or any
+    // pool whose answer fails to decode, has an unreadable rate-provider set and
+    // must refuse rather than silently price with `base_sf`.
     let providers = match io
         .read(address, IBalancerPool::getRateProvidersCall {}, Some(block))
         .await
     {
         Ok(p) => p,
-        Err(
-            degenbot_core::errors::ProviderError::DecodingError { .. }
-            | degenbot_core::errors::ProviderError::ExecutionReverted { .. },
-        ) => Vec::new(),
+        Err(ProviderError::ExecutionReverted { .. }) if bpt_idx.is_none() => Vec::new(),
+        Err(ProviderError::ExecutionReverted { .. } | ProviderError::DecodingError { .. }) => {
+            return Err(PoolBuilderError::Spec(
+                SpecRefusal::BalancerRateProviderUnreadable,
+            ));
+        }
         Err(e) => return Err(PoolBuilderError::Rpc(e)),
     };
 
@@ -1559,7 +1635,7 @@ async fn assemble_db_or_chain_v3(
         },
     )?;
     if let Some(seed) = db_arm {
-        reconcile_db_seed_v3(io, address, tick_spacing, block, &seed).await?;
+        reconcile_db_seed(io, BitmapTarget::V3(address), tick_spacing, block, &seed).await?;
         return Ok(seed);
     }
     // DB miss -> Chain arm (Sparse).
@@ -1603,7 +1679,17 @@ async fn assemble_db_or_chain_v4(
         },
     )?;
     if let Some(seed) = db_arm {
-        reconcile_db_seed_v4(io, state_view, pool_id, tick_spacing, block, &seed).await?;
+        reconcile_db_seed(
+            io,
+            BitmapTarget::V4 {
+                state_view,
+                pool_id,
+            },
+            tick_spacing,
+            block,
+            &seed,
+        )
+        .await?;
         return Ok(seed);
     }
     // DB miss -> Chain arm (Sparse).
@@ -1624,76 +1710,82 @@ async fn assemble_db_or_chain_v4(
     ))
 }
 
-/// Reconcile a V3 Db (`Tracked`) seed against the chain word bitmaps read
-/// through [`ConstructionIo`] at `block`. Every word the seed's rows occupy is
-/// fetched from chain and compared: a `liquidity_gross > 0` row must have its
-/// chain bit, and every chain bit needs a gross>0 row. `Sparse`/empty seeds
-/// carry no complete-map claim and are returned untouched.
-///
-/// # Errors
-///
-/// [`PoolBuilderError::TickAssembly`] on a row/word disagreement, or
-/// [`PoolBuilderError::Rpc`] when a word read fails.
-async fn reconcile_db_seed_v3(
-    io: &ConstructionIo,
-    address: Address,
-    tick_spacing: i32,
-    block: u64,
-    seed: &TickMapSeed,
-) -> Result<(), PoolBuilderError> {
-    if seed.coverage != PoolTickCoverage::Tracked || seed.ticks.is_empty() {
-        return Ok(());
-    }
-    let mut chain_words = HashMap::new();
-    for word in seed_row_words(seed, tick_spacing) {
-        let bitmap = PacedRead::new(io)
-            .read(
-                address,
-                IUniswapV3Pool::tickBitmapCall {
-                    wordPosition: tick_word_i16(word)?,
-                },
-                Some(block),
-            )
-            .await?;
-        chain_words.insert(word, bitmap);
-    }
-    reconcile_tracked_rows(&chain_words, &seed.ticks, tick_spacing)?;
-    Ok(())
+/// The contract target a Db-seed reconciliation reads its tick words from:
+/// V3's pool contract `tickBitmap`, or V4's `StateView` `getTickBitmap` for
+/// one pool id.
+enum BitmapTarget {
+    V3(Address),
+    V4 {
+        state_view: Address,
+        pool_id: [u8; 32],
+    },
 }
 
-/// V4 twin of [`reconcile_db_seed_v3`], keyed by the `StateView` contract.
+/// The paced construction read as a [`TickWordReconcileSource`]: one word's
+/// chain bitmap through [`PacedRead`], with the caller's error vocabulary.
+struct PacedBitmapSource<'a> {
+    io: &'a ConstructionIo,
+    target: BitmapTarget,
+    block: u64,
+}
+
+#[async_trait::async_trait]
+impl TickWordReconcileSource for PacedBitmapSource<'_> {
+    type Error = PoolBuilderError;
+
+    async fn fetch_word_bitmap(&self, word: i64) -> Result<U256, Self::Error> {
+        let word_position = tick_word_i16(word)?;
+        let bitmap = match self.target {
+            BitmapTarget::V3(address) => {
+                PacedRead::new(self.io)
+                    .read(
+                        address,
+                        IUniswapV3Pool::tickBitmapCall {
+                            wordPosition: word_position,
+                        },
+                        Some(self.block),
+                    )
+                    .await?
+            }
+            BitmapTarget::V4 {
+                state_view,
+                pool_id,
+            } => {
+                PacedRead::new(self.io)
+                    .read(
+                        state_view,
+                        IUniswapV4StateView::getTickBitmapCall {
+                            poolId: pool_id.into(),
+                            wordPosition: word_position,
+                        },
+                        Some(self.block),
+                    )
+                    .await?
+            }
+        };
+        Ok(bitmap)
+    }
+}
+
+/// Reconcile a V3/V4 Db (`Tracked`) seed against the chain word bitmaps read
+/// through [`ConstructionIo`] at `block`. The guard, row-word discovery, and
+/// verification contract live once in
+/// [`reconcile_tracked_seed_from_source`]; this adapter only supplies the
+/// paced contract read for the target family.
 ///
 /// # Errors
 ///
 /// [`PoolBuilderError::TickAssembly`] on a row/word disagreement, or
 /// [`PoolBuilderError::Rpc`] when a word read fails.
-async fn reconcile_db_seed_v4(
+async fn reconcile_db_seed(
     io: &ConstructionIo,
-    state_view: Address,
-    pool_id: [u8; 32],
+    target: BitmapTarget,
     tick_spacing: i32,
     block: u64,
     seed: &TickMapSeed,
 ) -> Result<(), PoolBuilderError> {
-    if seed.coverage != PoolTickCoverage::Tracked || seed.ticks.is_empty() {
-        return Ok(());
-    }
-    let mut chain_words = HashMap::new();
-    for word in seed_row_words(seed, tick_spacing) {
-        let bitmap = PacedRead::new(io)
-            .read(
-                state_view,
-                IUniswapV4StateView::getTickBitmapCall {
-                    poolId: pool_id.into(),
-                    wordPosition: tick_word_i16(word)?,
-                },
-                Some(block),
-            )
-            .await?;
-        chain_words.insert(word, bitmap);
-    }
-    reconcile_tracked_rows(&chain_words, &seed.ticks, tick_spacing)?;
-    Ok(())
+    let source = PacedBitmapSource { io, target, block };
+    reconcile_tracked_seed_from_source(seed, tick_spacing, &source).await
 }
 
 /// Narrow a word position to the `int16` the bitmap ABIs take. Valid V3/V4
@@ -1740,8 +1832,15 @@ pub(crate) async fn bootstrap_tick_map(
     // empty word. Treating a decode failure as empty would register a Sparse
     // pool whose current word the provider never actually served.
     match fetch_tick_word_via(io, key, word_i16, block).await? {
-        // fact-fallback: a fetched word carries the bitmap it was fetched by; a zero word is None
-        Some(fetched) => Ok((fetched.ticks, fetched.bitmap.unwrap_or(U256::ZERO))),
+        Some(fetched) => {
+            let bitmap =
+                fetched
+                    .bitmap_provenance()
+                    .ok_or_else(|| ProviderError::DecodingError {
+                        message: "fetched tick word lacks bitmap provenance".into(),
+                    })?;
+            Ok((fetched.ticks, bitmap))
+        }
         None => Ok((HashMap::new(), U256::ZERO)),
     }
 }
@@ -1899,6 +1998,13 @@ pub async fn build_curve_pool(
     // with — never the `0` every reader treats as never-advanced.
     let block = crate::bot_core::refresh::resolve_block(io, block).await?;
     let coins = curve_choreography::discover_curve_coins(io, address, Some(block)).await;
+    if coins.truncated {
+        return Err(PoolBuilderError::Decoding {
+            message: format!(
+                "Curve pool {address} coin enumeration was truncated by an unreadable answer"
+            ),
+        });
+    }
     let params = curve_choreography::fetch_curve_pool_params(io, address, Some(block))
         .await
         .map_err(required_read)?;
@@ -2377,7 +2483,7 @@ pub async fn build_v4(
                 // has_amount_modifying_hook guards (both read the identity).
                 hooks: id.hook_address,
             },
-            state_view: Address::ZERO,
+            state_view: id.state_view,
             protocol_fee,
             sqrt_price_x96,
             liquidity: liquidity_u.to::<u128>(),
@@ -2450,40 +2556,69 @@ pub async fn resolve_v4_identity(
     overrides: &V4PoolBuildOverrides,
     io: &ConstructionIo,
 ) -> Result<V4PoolBuildIdentity, PoolBuilderError> {
-    // DB two-step: manager → V4 row → per-FK token rows. Any error or partial
-    // row is a skip (fall through to the override path), never a hard failure.
-    // The manager row is keyed by `(chain, address)`. An id the key cannot hold
-    // has no row to ask for: narrowing it to a sentinel minted a REAL-LOOKING
-    // key, so an unrepresentable chain read as a chain with no persisted row and
+    // DB two-step: manager → V4 row → per-FK token rows. A DB read ERROR is a
+    // typed `PoolBuilderError::Db` (never folded into "the pool is absent" and
+    // silently answered from overrides); only an actually absent row or an
+    // explicitly absent database falls through to the override path. The
+    // manager row is keyed by `(chain, address)`. An id the key cannot hold has
+    // no row to ask for: narrowing it to a sentinel minted a REAL-LOOKING key,
+    // so an unrepresentable chain read as a chain with no persisted row and
     // could select a wrong-chain manager.
     let Some(chain_key) = chain_id_as_i64(chain_id) else {
         return Err(PoolBuilderError::ChainIdUnrepresentable { chain_id });
     };
     let pool_hash_hex = format!("0x{}", alloy::hex::encode(pool_id));
-    let db_identity: Option<V4PoolBuildIdentity> = (async {
-        let manager_row = io
-            .fetch_pool_manager(chain_key, pool_manager)
-            .await
-            .ok()??;
-        let v4_row = io.fetch_v4_pool_by_pool_hash(&pool_hash_hex).await.ok()??;
-        let token0 = io.fetch_token_by_id(v4_row.currency0_id).await.ok()??;
-        let token1 = io.fetch_token_by_id(v4_row.currency1_id).await.ok()??;
-        let state_view = manager_row.state_view.or(overrides.state_view);
-        Some(V4PoolBuildIdentity {
-            pool_manager,
-            state_view: state_view?,
-            pool_id,
-            currency0: token0.address,
-            currency1: token1.address,
-            fee: u32::try_from(v4_row.fee_currency0).ok()?,
-            tick_spacing: i32::try_from(v4_row.tick_spacing).ok()?,
-            // The DB row carries the real hook contract address — keep it in
-            // full so the registered pool key round-trips the pool_id hash
-            // (pool-ID mismatch regression.
-            hook_address: v4_row.hooks,
+    let db_identity: Option<V4PoolBuildIdentity> = if io.db_presence() == DbPresence::Absent {
+        None
+    } else {
+        let fetched: Result<Option<V4PoolBuildIdentity>, PoolBuilderError> = (async {
+            let Some(manager_row) = io.fetch_pool_manager(chain_key, pool_manager).await? else {
+                return Ok(None);
+            };
+            let Some(v4_row) = io.fetch_v4_pool_by_pool_hash(&pool_hash_hex).await? else {
+                return Ok(None);
+            };
+            let Some(token0) = io.fetch_token_by_id(v4_row.currency0_id).await? else {
+                return Ok(None);
+            };
+            let Some(token1) = io.fetch_token_by_id(v4_row.currency1_id).await? else {
+                return Ok(None);
+            };
+            let Some(state_view) = manager_row.state_view.or(overrides.state_view) else {
+                return Ok(None);
+            };
+            let fee = u32::try_from(v4_row.fee_currency0).map_err(|error| {
+                PoolBuilderError::Decoding {
+                    message: format!(
+                        "v4 pool fee {} does not fit u32: {error}",
+                        v4_row.fee_currency0
+                    ),
+                }
+            })?;
+            let tick_spacing =
+                i32::try_from(v4_row.tick_spacing).map_err(|error| PoolBuilderError::Decoding {
+                    message: format!(
+                        "v4 pool tick_spacing {} does not fit i32: {error}",
+                        v4_row.tick_spacing
+                    ),
+                })?;
+            Ok(Some(V4PoolBuildIdentity {
+                pool_manager,
+                state_view,
+                pool_id,
+                currency0: token0.address,
+                currency1: token1.address,
+                fee,
+                tick_spacing,
+                // The DB row carries the real hook contract address — keep it in
+                // full so the registered pool key round-trips the pool_id hash
+                // (pool-ID mismatch regression.
+                hook_address: v4_row.hooks,
+            }))
         })
-    })
-    .await;
+        .await;
+        fetched?
+    };
 
     if let Some(identity) = db_identity {
         return Ok(identity);

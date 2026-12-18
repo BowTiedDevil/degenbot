@@ -153,17 +153,22 @@ pub struct FilterPlan {
 /// `warn,degenbot=debug` default.
 #[must_use]
 pub fn resolve_filters(wiring_default: &str) -> FilterPlan {
+    let rust_log = std::env::var("RUST_LOG").ok();
+    resolve_filters_with(wiring_default, rust_log.as_deref())
+}
+
+/// Resolve the filter plan from an explicit `RUST_LOG` value, so the env read
+/// and the plan resolution are separable for tests.
+fn resolve_filters_with(wiring_default: &str, rust_log: Option<&str>) -> FilterPlan {
     use std::fmt::Write as _;
 
-    if let Ok(raw) = std::env::var("RUST_LOG") {
-        if !raw.trim().is_empty() {
-            warn_config_filters_ignored_once();
-            return FilterPlan {
-                console: raw.clone(),
-                otel: raw,
-                rust_log: true,
-            };
-        }
+    if let Some(raw) = rust_log.filter(|raw| !raw.trim().is_empty()) {
+        warn_config_filters_ignored_once();
+        return FilterPlan {
+            console: raw.to_owned(),
+            otel: raw.to_owned(),
+            rust_log: true,
+        };
     }
 
     let cfg = ::degenbot_config::holder::config();
@@ -188,6 +193,15 @@ pub fn resolve_filters(wiring_default: &str) -> FilterPlan {
         otel,
         rust_log: false,
     }
+}
+
+/// Resolve filters from an explicit `RUST_LOG` value (test seam).
+///
+/// `None` pins the default plan independent of the ambient environment.
+#[doc(hidden)]
+#[must_use]
+pub fn resolve_filters_with_rust_log(wiring_default: &str, rust_log: Option<&str>) -> FilterPlan {
+    resolve_filters_with(wiring_default, rust_log)
 }
 
 /// Emit the "config knobs ignored under `RUST_LOG`" WARN exactly once.
@@ -424,7 +438,7 @@ pub fn warn_retired_env_names() {
 mod tests {
     use super::domain;
     use std::fmt::Write as _;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use tracing_subscriber::layer::SubscriberExt;
 
     use crate::telemetry::test_support::Capture;
@@ -453,10 +467,25 @@ mod tests {
 
     #[test]
     #[expect(clippy::panic)] // the test panics on purpose
+    #[expect(clippy::expect_used)] // restoring the hook must yield the stored original
     fn panic_hook_emits_one_error_and_marks_the_active_span_error() {
         let _guard = PANIC_HOOK_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        type Hook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
+        let original = std::panic::take_hook();
+        let restore: Arc<Mutex<Option<Hook>>> = Arc::new(Mutex::new(Some(original)));
+        let forward = Arc::clone(&restore);
+        std::panic::set_hook(Box::new(move |info| {
+            if let Some(hook) = forward
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                hook(info);
+            }
+        }));
 
         let capture = Capture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
@@ -472,8 +501,14 @@ mod tests {
             super::install_panic_hook();
             let _ = std::panic::catch_unwind(|| panic!("boom-facade-123"));
         });
-        // Drop the facade hook and re-arm installation for any later test.
-        let _ = std::panic::take_hook();
+        // Restore the hook chain that was installed before this test and re-arm
+        // installation for any later test.
+        let original = restore
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("the original hook stored before install");
+        std::panic::set_hook(original);
         super::PANIC_HOOK_INSTALLED.store(false, std::sync::atomic::Ordering::Release);
 
         let events = capture.events();
@@ -514,24 +549,20 @@ mod tests {
     /// The filter plan is ONE resolution both record layers take: an explicit
     /// `RUST_LOG` is used verbatim on both (`rust_log` reports it), and the
     /// config branch keeps the `OTel` record default while both layers
-    /// throttle the third-party transport targets. Written against whatever
-    /// environment runs the suite: the branch flag must name the source the
-    /// process actually has, so either branch proves its own half.
+    /// throttle the third-party transport targets. The env value is injected
+    /// so both branches are exercised deterministically.
     #[test]
     fn filter_plan_names_its_source_and_throttles_transport_noise() {
-        let plan = super::resolve_filters("info");
-        let rust_log = std::env::var("RUST_LOG").is_ok_and(|raw| !raw.trim().is_empty());
+        let explicit = super::resolve_filters_with("info", Some("debug"));
+        assert!(explicit.rust_log, "an explicit RUST_LOG names its source");
         assert_eq!(
-            plan.rust_log, rust_log,
-            "the plan must name the filter source the process used"
+            explicit.console, explicit.otel,
+            "RUST_LOG is used verbatim on both record layers"
         );
-        if plan.rust_log {
-            assert_eq!(
-                plan.console, plan.otel,
-                "RUST_LOG is used verbatim on both record layers"
-            );
-            return;
-        }
+        assert_eq!(explicit.console, "debug");
+
+        let plan = super::resolve_filters_with("info", Some("  "));
+        assert!(!plan.rust_log, "a blank RUST_LOG is absent");
         assert!(
             plan.console.starts_with("info,"),
             "the wiring default leads the console layer: {plan:?}"

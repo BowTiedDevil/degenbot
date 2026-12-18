@@ -22,7 +22,7 @@ use degenbot_db::schema::RUST_SCHEMA_VERSION;
 use degenbot_db::sync::{
     DeclaredClear, DiagnosticWrite, FenceIdentity, Mode, PreviewGuard, ProjectionId,
     ProjectionWriterGuard, RecordOrigin, RecordedMode, RunOutcome, RunRecord, RunRegistry,
-    RunStart, StartedRun, StatusUpdate, StopReason, SyncError, TerminalDisposition,
+    RunStart, StartedRun, StatusUpdate, StopReason, SyncError, SyncField, TerminalDisposition,
 };
 use degenbot_db::{DbError, MaintenanceGuard, ParticipantGuard, SchemaState};
 use tempfile::TempDir;
@@ -1705,8 +1705,8 @@ fn market_run(db: &Path, market_id: i64, reason: StopReason) -> (StartedRun, Run
     (started, market_record(db, market_id))
 }
 
-/// A registry row the deleted backfill mode wrote — the exact state the RVGIA4
-/// restore carried. Only a historical rendering renders it; no run advances
+/// A registry row the legacy backfill mode wrote — the state a pre-cutover
+/// restore carries. Only a historical rendering renders it; no run advances
 /// under it until an operator clears it.
 fn seed_pre_cutover_record(db: &Path, projection_key: &str, cursor: i64) {
     rusqlite::Connection::open(db)
@@ -2209,13 +2209,8 @@ fn status_renders_stale_and_live_health() {
         healths[0],
         "  health: stale (the fence is free under an active record)"
     );
-    assert!(
-        healths[1].starts_with("  health: live (fence held, heartbeat "),
-        "{healths:?}"
-    );
-    assert!(
-        healths[1]
-            .ends_with(" ms old; cursor lag not evaluated, this read takes no chain observation)"),
+    assert_eq!(
+        healths[1], "  health: unknown (no cursor mirror or chain observation to judge liveness)",
         "{healths:?}"
     );
     drop(guard);
@@ -2312,7 +2307,7 @@ fn clear_updater_acknowledges_a_pre_cutover_record() {
     let refused = registry.start(&mut conn, &guard, run_start()).unwrap_err();
     drop(guard);
     assert!(
-        matches!(&refused, SyncError::Unknown { field, .. } if *field == "mode"),
+        matches!(&refused, SyncError::Unknown { field, .. } if *field == SyncField::Mode),
         "a run still refuses the record it cannot advance under, got {refused}"
     );
 
@@ -2684,8 +2679,8 @@ fn status_aave_live_health_ignores_cursor_lag() {
     let lines = status_lines(&outcome);
     let health = line_starting_with(&lines, "  health: ");
     assert!(
-        health.starts_with("  health: live ("),
-        "Aave database status must never judge cursor lag: {health}"
+        health.starts_with("  health: unknown ("),
+        "Aave database status cannot certify liveness without a chain observation: {health}"
     );
     assert!(!health.contains("lagging"), "{health}");
 
@@ -2698,7 +2693,7 @@ fn status_aave_live_health_ignores_cursor_lag() {
         .unwrap();
     assert_eq!(entry["run"]["cursor"], 100);
     assert_eq!(entry["run"]["observed_head"], 10_000);
-    assert_eq!(entry["run_health"], "live");
+    assert_eq!(entry["run_health"], "unknown");
     drop(guard);
 }
 

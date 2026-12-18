@@ -13,16 +13,11 @@ use crate::TickInfo;
 use alloy::primitives::U128;
 use hashbrown::HashSet;
 
-/// Word-of parity: the sparse miss-detection model (`word_of`, used by
-/// both V3 + V4 `vX_simulate_swap` to decide whether the current tick's
-/// bitmap word is "known") must match the bitmap word computation
-/// (`position(tick // tick_spacing)[0]`, the canonical word-position math
-/// in [`crate::tick_bitmap`]). Both use floored division (`div_euclid` ==
-/// `//`) + arithmetic right-shift (`>> 8`), so they agree for
-/// negative non-multiple current ticks — the regime a crossing swap's
-/// post-step price lives in. This test locks that equivalence so the V4
-/// crossing-swap divergence under the fetch seam is NOT
-/// mis-attributed to the miss-detection model.
+/// Word-of parity: the sparse miss-detection model (`word_of`, used by both V3
+/// and V4 simulation to decide whether the current tick's bitmap word is
+/// "known") agrees with the canonical word-position math
+/// ([`degenbot_math::concentrated_liquidity::functions::tick_position`]) over
+/// positive and negative, multiple and non-multiple edge ticks.
 #[test]
 fn word_of_matches_bitmap_word_position_for_edge_ticks() {
     // (tick, tick_spacing) covering: positive + negative, multiples +
@@ -47,12 +42,13 @@ fn word_of_matches_bitmap_word_position_for_edge_ticks() {
     ];
     for &(tick, spacing) in cases {
         let rust_word = word_of(tick, spacing);
-        // Python: compressed = tick // spacing (floored); word = compressed >> 8.
         let compressed = tick.div_euclid(spacing);
-        let py_word = compressed >> 8;
+        let (canonical_word, _) =
+            degenbot_math::concentrated_liquidity::functions::tick_position(compressed);
         assert_eq!(
-            rust_word, py_word,
-            "word_of({tick}, {spacing}) = {rust_word} != python {py_word}"
+            rust_word,
+            i32::from(canonical_word),
+            "word_of({tick}, {spacing}) = {rust_word} != canonical tick_position {canonical_word}"
         );
     }
 }

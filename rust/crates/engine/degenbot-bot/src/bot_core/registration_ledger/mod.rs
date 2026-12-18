@@ -154,8 +154,9 @@ mod tests {
     fn pool_memo_key_shapes() {
         let address = "0xAbCdEf0000000000000000000000000000000001";
         let hash = format!("0x{}", "aB".repeat(32));
+        let manager = "0x00000000000000000000000000000000000000cd";
         let from_address =
-            PreBuildIdentity::pool_memo_key(PoolKind::V3, Some(address), None).unwrap();
+            PreBuildIdentity::pool_memo_key(PoolKind::V3, Some(address), None, None).unwrap();
         assert_eq!(
             from_address.to_string(),
             "p:0xabcdef0000000000000000000000000000000001"
@@ -164,27 +165,42 @@ mod tests {
             PreBuildIdentity::parse(&from_address.to_string()),
             Some(from_address)
         );
-        let from_hash = PreBuildIdentity::pool_memo_key(PoolKind::V4, None, Some(&hash)).unwrap();
-        assert_eq!(from_hash.to_string(), format!("v4id:0x{}", "ab".repeat(32)));
+        let from_hash =
+            PreBuildIdentity::pool_memo_key(PoolKind::V4, None, Some(&hash), Some(manager))
+                .unwrap();
+        assert_eq!(
+            from_hash.to_string(),
+            format!("v4id:0x{}:0x{}", "00".repeat(19) + "cd", "ab".repeat(32))
+        );
         assert_eq!(
             PreBuildIdentity::parse(&from_hash.to_string()),
             Some(from_hash)
         );
         assert_eq!(
-            PreBuildIdentity::pool_memo_key(PoolKind::V4, None, None),
+            PreBuildIdentity::pool_memo_key(PoolKind::V4, None, None, Some(manager)),
             None
         );
         assert_eq!(
-            PreBuildIdentity::pool_memo_key(PoolKind::V2, None, None),
+            PreBuildIdentity::pool_memo_key(PoolKind::V4, None, Some(&hash), None),
+            None,
+            "a V4 pool id without its manager is not an identity"
+        );
+        assert_eq!(
+            PreBuildIdentity::pool_memo_key(PoolKind::V2, None, None, None),
             None
         );
         // A malformed identity is not memoizable rather than silently keyed by
         // its text.
         assert_eq!(
-            PreBuildIdentity::pool_memo_key(PoolKind::V3, Some("0xabc"), None),
+            PreBuildIdentity::pool_memo_key(PoolKind::V3, Some("0xabc"), None, None),
             None
         );
         assert_eq!(PreBuildIdentity::parse("v3:0x1"), None);
+        assert_eq!(
+            PreBuildIdentity::parse(&format!("v4id:0x{}", "ab".repeat(32))),
+            None,
+            "a manager-less v4id wire form is refused"
+        );
     }
 
     #[test]
@@ -610,6 +626,7 @@ mod tests {
             | RefusalKind::SnapshotLoadFailed { phase, .. }
             | RefusalKind::VerifyNotConfigured { phase, .. }
             | RefusalKind::LifecyclePrecondition { phase, .. } => (None, *phase),
+            RefusalKind::LeaderLost { phase, .. } => (None, *phase),
             RefusalKind::IdentityMismatch { family, phase, .. }
             | RefusalKind::MissingConstructionIo { family, phase }
             | RefusalKind::UnsupportedFamily { family, phase, .. }

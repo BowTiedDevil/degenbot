@@ -30,12 +30,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use alloy::primitives::U256;
+use alloy::primitives::{Address, U256};
 use rusqlite::{params, Connection};
 
 use crate::connection::DegenbotDb;
 use crate::error::DbError;
-use crate::rows::decode::decode_u256;
+use crate::rows::decode::{decode_address, decode_u256};
 
 /// Flat user record (mirrors Python `UserRecord`).
 /// `isolation_debt_ceiling` is materialized from the LEFT JOIN
@@ -109,17 +109,18 @@ pub struct AaveGhoAsset {
     /// until the GHO reserve is initialized (the `ReserveInitialized` apply
     /// links it).
     pub v_token_id: Option<i64>,
-    /// The checksummed underlying GHO token address (`erc20_tokens.address`
-    /// joined via `token_id`).
+    /// The underlying GHO token address (`erc20_tokens.address` joined via
+    /// `token_id`), stored verbatim with no checksum normalization.
     pub gho_token_address: String,
-    /// The checksummed GHO variable-debt token address (`erc20_tokens.address`
-    /// joined via `v_token_id`); `None` exactly when `v_token_id` is `None`.
+    /// The GHO variable-debt token address (`erc20_tokens.address` joined via
+    /// `v_token_id`), stored verbatim; `None` exactly when `v_token_id` is
+    /// `None`.
     pub v_token_address: Option<String>,
-    /// The checksummed discount-rate-strategy contract address (or `None` if
-    /// not set).
+    /// The discount-rate-strategy contract address (or `None` if not set),
+    /// stored verbatim.
     pub v_gho_discount_rate_strategy: Option<String>,
-    /// The checksummed stkAAVE token address (or `None` if not set — the
-    /// market has no GHO discount token). `fetch_stk_aave_events` skips when
+    /// The stkAAVE token address (or `None` if not set — the market has no
+    /// GHO discount token), stored verbatim. `fetch_stk_aave_events` skips when
     /// this is `None`.
     pub v_gho_discount_token: Option<String>,
 }
@@ -137,7 +138,9 @@ fn chain_context(chain_id: Option<i64>) -> String {
 const USER_RECORD_SELECT: &str = "\
 SELECT u.id, u.address, u.market_id, u.e_mode, \
        (u.isolation_mode_collateral_asset_id IS NOT NULL) AS is_isolation_mode, \
-       u.isolation_mode_debt, ac.debt_ceiling \
+       u.isolation_mode_debt, ac.debt_ceiling, \
+       (iso.id IS NOT NULL) AS isolation_asset_present, \
+       (ac.asset_id IS NOT NULL) AS isolation_config_present \
 FROM aave_v3_users u \
 LEFT JOIN aave_v3_assets iso ON iso.id = u.isolation_mode_collateral_asset_id \
 LEFT JOIN aave_v3_asset_configs ac ON ac.asset_id = iso.id";
@@ -148,14 +151,30 @@ LEFT JOIN aave_v3_asset_configs ac ON ac.asset_id = iso.id";
 ///
 /// Returns [`DbError`] on a `SQLite` access / `U256` decode failure.
 fn decode_user_record(row: &rusqlite::Row<'_>) -> Result<AaveUserRecord, DbError> {
+    let id: i64 = row.get(0)?;
     let debt_str: String = row.get(5)?;
     let ceiling_str: Option<String> = row.get(6)?;
+    let is_isolation_mode: bool = row.get(4)?;
+    let isolation_asset_present: bool = row.get(7)?;
+    let isolation_config_present: bool = row.get(8)?;
+    if is_isolation_mode && !isolation_asset_present {
+        return Err(DbError::MissingRow(format!(
+            "aave_v3_users id={id} is in isolation mode but its \
+             isolation_mode_collateral_asset_id names no aave_v3_assets row"
+        )));
+    }
+    if is_isolation_mode && !isolation_config_present {
+        return Err(DbError::MissingRow(format!(
+            "aave_v3_users id={id} is in isolation mode but its isolation collateral \
+             asset has no aave_v3_asset_configs row"
+        )));
+    }
     Ok(AaveUserRecord {
-        id: row.get(0)?,
+        id,
         address: row.get(1)?,
         market_id: row.get(2)?,
         e_mode: row.get(3)?,
-        is_isolation_mode: row.get(4)?,
+        is_isolation_mode,
         isolation_mode_debt: decode_u256(&debt_str)?,
         isolation_debt_ceiling: ceiling_str.as_deref().map(decode_u256).transpose()?,
     })
@@ -167,10 +186,12 @@ impl DegenbotDb {
     /// [`ReadSession::aave_market_snapshot`](crate::read_session::ReadSession::aave_market_snapshot).
     ///
     /// `isolation_debt_ceiling` comes from the LEFT JOIN through the isolation
-    /// collateral asset's `asset_config.debt_ceiling` (`None` when the user is
-    /// not in isolation mode or the asset/config is absent). Rows are returned
-    /// in the table's natural (rowid) scan order (matching the `SQLAlchemy`
-    /// default); `limit` slices after the debt-presence filter (matching
+    /// collateral asset's `asset_config.debt_ceiling`. A user in isolation
+    /// mode whose collateral asset or asset config row is absent is refused
+    /// ([`DbError::MissingRow`]) rather than reported with a `None` ceiling.
+    /// Row order follows SQLite's chosen query plan (the statement has no
+    /// `ORDER BY`), matching the `SQLAlchemy` default order only for the
+    /// current plan; `limit` slices after the debt-presence filter (matching
     /// Python's `users_with_debt[:limit]`).
     ///
     /// # Errors
@@ -685,21 +706,6 @@ impl DegenbotDb {
         Ok(out.into_iter().collect())
     }
 
-    // ── the orchestrator's market-bootstrap substrate ─────────
-    //
-    // The four reads `run_aave_update` makes at the top of a run to build the
-    // per-market `AaveMarketContext` — the market row
-    // (`fetch_aave_market_row`), the contracts row (`fetch_aave_contracts`), the
-    // GHO token (`fetch_aave_gho_asset`), and the chain's aToken/vToken address
-    // set (`fetch_aave_scaled_token_addresses`) — carrying the
-    // pool/configurator/oracle/gho-asset addresses, the scaled-token address
-    // set, and the `last_update_block` cursor.
-    //
-    // They follow the same `&self` + `self.lock()` + `rusqlite::params!` shape
-    // as `fetch_aave_oracle_address` / `fetch_aave_asset_addresses` above (the
-    // established precedent). The orchestrator consumes these + builds the
-    // context; no business logic here.
-
     /// The market row (`aave_v3_markets`) for `market_id` (the `id, chain_id,
     /// name, active, last_update_block` columns). The orchestrator reads
     /// `last_update_block` as the chunk cursor + `chain_id` for the
@@ -1037,14 +1043,17 @@ impl DegenbotDb {
     /// to `aave_v3_markets` (for the chain filter) to `erc20_tokens` (for the
     /// addresses). Deduplicates via `SELECT DISTINCT`.
     ///
-    /// Addresses are returned as raw stored [`String`]s — `fetch_pool_events`/
-    /// `fetch_scaled_token_events` accept the checksum form; the orchestrator
-    /// checksum-normalizes once at the call site.
+    /// Addresses are decoded to typed [`Address`] values at the read boundary so
+    /// every caller hands the same normalized identity downstream.
     ///
     /// # Errors
     ///
-    /// Returns [`DbError`] on a `SQLite` query failure.
-    pub fn fetch_aave_scaled_token_addresses(&self, chain_id: i64) -> Result<Vec<String>, DbError> {
+    /// Returns [`DbError`] on a `SQLite` query failure or a malformed stored
+    /// address.
+    pub fn fetch_aave_scaled_token_addresses(
+        &self,
+        chain_id: i64,
+    ) -> Result<Vec<Address>, DbError> {
         Self::fetch_aave_scaled_token_addresses_on_conn(&self.lock(), chain_id)
     }
 
@@ -1054,11 +1063,12 @@ impl DegenbotDb {
     ///
     /// # Errors
     ///
-    /// Returns [`DbError`] on a `SQLite` query failure.
+    /// Returns [`DbError`] on a `SQLite` query failure or a malformed stored
+    /// address.
     pub(crate) fn fetch_aave_scaled_token_addresses_on_conn(
         conn: &Connection,
         chain_id: i64,
-    ) -> Result<Vec<String>, DbError> {
+    ) -> Result<Vec<Address>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT et.address \
              FROM aave_v3_assets a \
@@ -1075,7 +1085,7 @@ impl DegenbotDb {
         let rows = stmt.query_map(params![chain_id], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            out.push(decode_address(&row?)?);
         }
         Ok(out)
     }
@@ -1105,7 +1115,11 @@ mod tests {
         )
         .unwrap();
         // 3 erc20 tokens (ids 1/2/3, chain 1).
-        for (id, addr) in [(1_i64, "0xu1"), (2, "0xa1"), (3, "0xv1")] {
+        for (id, addr) in [
+            (1_i64, "0xu1"),
+            (2, "0x0000000000000000000000000000000000000002"),
+            (3, "0x0000000000000000000000000000000000000003"),
+        ] {
             conn.execute(
                 "INSERT INTO erc20_tokens (id, chain, address) VALUES (?1, 1, ?2)",
                 params![id, addr],
@@ -1279,7 +1293,10 @@ mod tests {
         assert_eq!(gho.token_id, 1, "underlying GHO token id");
         assert_eq!(gho.v_token_id, Some(3), "vToken id");
         assert_eq!(gho.gho_token_address, "0xu1");
-        assert_eq!(gho.v_token_address.as_deref(), Some("0xv1"));
+        assert_eq!(
+            gho.v_token_address.as_deref(),
+            Some("0x0000000000000000000000000000000000000003")
+        );
         assert_eq!(
             gho.v_gho_discount_rate_strategy.as_deref(),
             Some("0xstrate")
@@ -1393,9 +1410,13 @@ mod tests {
     fn fetch_aave_scaled_token_addresses_returns_atoken_and_vtoken() {
         let db = db_with_market_and_assets();
         let addrs = db.fetch_aave_scaled_token_addresses(1).unwrap();
-        assert_eq!(addrs.len(), 2, "aToken (0xa1) + vToken (0xv1)");
-        assert!(addrs.contains(&"0xa1".to_string()));
-        assert!(addrs.contains(&"0xv1".to_string()));
+        assert_eq!(addrs.len(), 2, "aToken (0xa1) + vToken (0xb1)");
+        assert!(addrs.contains(&alloy::primitives::address!(
+            "0000000000000000000000000000000000000002"
+        )));
+        assert!(addrs.contains(&alloy::primitives::address!(
+            "0000000000000000000000000000000000000003"
+        )));
     }
 
     #[test]
@@ -1567,6 +1588,47 @@ mod tests {
                     && m.contains("underlying_asset_id=999")
                     && m.contains("market_id=1")),
             "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn an_isolation_user_with_a_missing_collateral_asset_is_refused() {
+        let db = db_with_market_and_assets();
+        allow_dangling_foreign_keys(&db);
+        seed_user(&db);
+        seed_position(&db, "aave_v3_debt_positions", 1, 1);
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE aave_v3_users SET isolation_mode_collateral_asset_id = 999 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        }
+        let err = db.fetch_aave_users_with_debt(1, None).unwrap_err();
+        assert!(
+            matches!(err, DbError::MissingRow(_)),
+            "a dangling isolation asset must refuse, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn an_isolation_user_with_a_missing_asset_config_is_refused() {
+        let db = db_with_market_and_assets();
+        seed_user(&db);
+        seed_position(&db, "aave_v3_debt_positions", 1, 1);
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE aave_v3_users SET isolation_mode_collateral_asset_id = 1 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        }
+        let err = db.fetch_aave_users_with_debt(1, None).unwrap_err();
+        assert!(
+            matches!(err, DbError::MissingRow(_)),
+            "a missing isolation asset config must refuse, got {err:?}"
         );
     }
 }

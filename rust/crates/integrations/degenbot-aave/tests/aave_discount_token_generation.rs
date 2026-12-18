@@ -184,6 +184,7 @@ fn warm_boot_db(discount_token: Option<&str>) -> FixtureDatabase {
         )
         .unwrap();
     }
+    seed_gho_reserve_asset(&db);
     db
 }
 
@@ -625,7 +626,7 @@ fn discount_token_replacement_fetches_old_and_new_token_streams() {
     let db = warm_boot_db(Some(T0));
     let mut ledger = Ledger::new(CHUNK_START, CHUNK_END);
     ledger.add_main_passes(
-        None,
+        Some(json!([])),
         json!([discount_token_updated_log(TX_A, 100, 0, T0, T1)]),
         Some(json!([])),
     );
@@ -639,7 +640,7 @@ fn discount_token_replacement_fetches_old_and_new_token_streams() {
     assert_eq!(report.to_block, Some(CHUNK_END));
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 17,
+        snapshot.requests, 18,
         "five main passes + the committed T0 pass + the ONE uncovered \
          generation (T1) + the candidate acquisition (block header, complete receipt) \
          + the forward driver's own resolution (the stored claim's anchor proof, the \
@@ -648,7 +649,7 @@ fn discount_token_replacement_fetches_old_and_new_token_streams() {
     );
     assert_eq!(
         snapshot.per_method.get("eth_getLogs").map(|m| m.served),
-        Some(7)
+        Some(8)
     );
     assert_eq!(
         committed_discount_token(&db).as_deref(),
@@ -675,7 +676,7 @@ fn multiple_discount_token_updates_fetch_every_generation() {
     let db = warm_boot_db(Some(T0));
     let mut ledger = Ledger::new(CHUNK_START, CHUNK_END);
     ledger.add_main_passes(
-        None,
+        Some(json!([])),
         json!([
             discount_token_updated_log(TX_A, 100, 0, T0, T1),
             discount_token_updated_log(TX_B, 101, 0, T1, T2),
@@ -692,8 +693,8 @@ fn multiple_discount_token_updates_fetch_every_generation() {
     assert_eq!(report.chunks_committed, 1);
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 20,
-        "five main passes + the committed T0 pass + the TWO uncovered \
+        snapshot.requests, 21,
+        "six main passes + the committed T0 pass + the TWO uncovered \
          generations (T1, T2) + the candidate acquisition (block headers, complete \
          receipts) + the forward driver's own resolution (the stored claim's anchor \
          proof, the run-scoped chain binding, the authoritative latest/finalized pair, \
@@ -717,7 +718,7 @@ fn initial_set_none_to_some_matches_current_behavior() {
     seed_user(&db, 0, Some("777"));
     let mut ledger = Ledger::new(CHUNK_START, CHUNK_END);
     ledger.add_main_passes(
-        None,
+        Some(json!([])),
         json!([discount_token_updated_log(
             TX_A,
             100,
@@ -745,8 +746,8 @@ fn initial_set_none_to_some_matches_current_behavior() {
     );
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 16,
-        "five main passes + the introduced T1 pass + the candidate acquisition \
+        snapshot.requests, 17,
+        "six main passes + the introduced T1 pass + the candidate acquisition \
          (block header, complete receipt) + the forward driver's own resolution (the \
          stored claim's anchor proof, the run-scoped chain binding, the authoritative \
          latest/finalized pair, and both chunk boundaries' exact anchors) — the current \
@@ -767,7 +768,7 @@ fn discount_token_replacement_reseeds_balances_from_the_new_ledger() {
     seed_user(&db, 0, Some("500"));
     let mut ledger = Ledger::new(CHUNK_START, CHUNK_END);
     ledger.add_main_passes(
-        None,
+        Some(json!([])),
         json!([discount_token_updated_log(TX_A, 100, 0, T0, T1)]),
         Some(json!([])),
     );
@@ -794,8 +795,8 @@ fn discount_token_replacement_reseeds_balances_from_the_new_ledger() {
     );
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 21,
-        "five main passes + committed T0 + the uncovered T1 pass + the T1 \
+        snapshot.requests, 22,
+        "six main passes + committed T0 + the uncovered T1 pass + the T1 \
          balanceOf backfill call + the PARENT header read that anchors it + the \
          candidate acquisition (block headers, complete receipts) + the forward \
          driver's own resolution (the stored claim's anchor proof, the run-scoped chain \
@@ -811,7 +812,6 @@ fn discount_token_replacement_reseeds_balances_from_the_new_ledger() {
 #[test]
 fn same_tx_rotation_refresh_uses_new_contract() {
     let db = warm_boot_db(Some(T0));
-    seed_gho_reserve_asset(&db);
     seed_user(&db, 10, None);
     let mut ledger = Ledger::new(CHUNK_START, CHUNK_END);
     ledger.add_main_passes(
@@ -905,7 +905,6 @@ fn synthetic_two_refresh_stream() -> Vec<CanonicalDelta> {
     let early_block = 17_699_253;
     let late_block = 17_701_049;
     let db = warm_boot_db(Some(T0));
-    seed_gho_reserve_asset(&db);
     seed_user(&db, 0, None);
     let mut ledger = Ledger::new(early_block, late_block);
     ledger.add_main_passes(
@@ -1091,7 +1090,7 @@ fn unchanged_discount_token_preserves_cached_balances_and_wire_shape() {
     seed_user(&db, 0, Some("321"));
     let mut ledger = Ledger::new(CHUNK_START, CHUNK_END);
     ledger.add_main_passes(
-        None,
+        Some(json!([])),
         json!([discount_token_updated_log(TX_A, 100, 0, T0, T0)]),
         Some(json!([])),
     );
@@ -1112,8 +1111,8 @@ fn unchanged_discount_token_preserves_cached_balances_and_wire_shape() {
     );
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 16,
-        "five main passes + the committed T0 pass + the candidate acquisition \
+        snapshot.requests, 17,
+        "six main passes + the committed T0 pass + the candidate acquisition \
          (block header, complete receipt) + the forward driver's own resolution (the \
          stored claim's anchor proof, the run-scoped chain binding, the authoritative \
          latest/finalized pair, and both chunk boundaries' exact anchors) — the \

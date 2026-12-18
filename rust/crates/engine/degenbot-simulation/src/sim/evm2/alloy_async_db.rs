@@ -1,18 +1,14 @@
-//! The evm2 port of the RPC cold-miss fallback — the
-//! `WrapDatabaseAsync<AlloyDB>` replacement.
+//! The evm2 RPC cold-miss fallback (`AlloyAsyncDb`).
 //!
-//! revm's seam is sync: `WrapDatabaseAsync` blocks an internal tokio handle
-//! on every `AlloyDB` read. evm2's seam is async-native: an [`AsyncDatabase`]
-//! returns futures, the `AsyncDb` adapter objectifies them into the
-//! synchronous `DynDatabase` surface, and `Evm::transact_async` drives them
-//! on stackful coroutines — no manual runtime blocking, no per-read
-//! `block_on`. The engine's per-block discipline (fresh `CacheDB` per block,
-//! settle-and-discard) is unchanged; only the cold-miss layer differs.
+//! evm2's seam is async-native: an [`AsyncDatabase`] returns futures, the
+//! `AsyncDb` adapter objectifies them into the synchronous `DynDatabase`
+//! surface, and `Evm::transact_async` drives them on stackful coroutines — no
+//! manual runtime blocking, no per-read `block_on`. The engine's per-block
+//! discipline (fresh `CacheDB` per block, settle-and-discard) is unchanged.
 //!
 //! The read semantics mirror `AlloyDB`: account reads pin one block and
-//! eager-load code (so `get_code_by_hash` is unreachable, the same invariant
-//! the revm side relies on), and an account with zero balance, zero nonce,
-//! and no code reads as non-existent.
+//! eager-load code (so `get_code_by_hash` is unreachable), and an account
+//! with zero balance, zero nonce, and no code reads as non-existent.
 //!
 //! # The pin is the anchor, not a height
 //!
@@ -102,8 +98,8 @@ pub fn account_info_from_read(read: &AccountRead) -> Option<AccountInfo> {
 /// one block — the per-block cold-miss fallback in the target evm2 stack
 /// (`CacheDB<WarmCodeCache<BotStateDb<AlloyAsyncDb>>>`).
 pub struct AlloyAsyncDb<'p> {
-    /// The shared provider (same instance the revm engine's `AlloyDB`
-    /// consumes, via the same retry/timeout policy).
+    /// The shared provider (same instance the simulation engine consumes,
+    /// via the same retry/timeout policy).
     provider: &'p AlloyProvider,
     /// The exact block every read pins — the fan-out's solve anchor, never the
     /// consumer's execution clock.
@@ -167,9 +163,9 @@ impl AsyncDatabase for AlloyAsyncDb<'_> {
         Ok(account_info_from_read(&read))
     }
 
-    /// Unreachable by contract: `get_account` eager-loads code, the same
-    /// invariant the revm side relies on (`code_by_hash` is never invoked when
-    /// `basic` returns code inline). Standard JSON-RPC has no code-by-hash read,
+    /// Unreachable by contract: `get_account` eager-loads code, so
+    /// `code_by_hash` is never invoked when `basic` returns code inline.
+    /// Standard JSON-RPC has no code-by-hash read,
     /// so there is no honest implementation — a caller that reaches this gets the
     /// same typed refusal the sibling adapters give, not a panic.
     #[expect(

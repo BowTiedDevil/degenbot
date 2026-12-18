@@ -65,8 +65,9 @@ VERSION_BY_TAG = dict(VERSIONS)
 
 # ── fixture sweep ──
 
-# FixedPoint operand pairs (zero, identity, sub-underflow, mul-overflow at 2^128
-# squared, and a wide-baseline pair).
+# FixedPoint operand pairs (zero, identity, sub-underflow, wide-baseline, and
+# 2^128-squared operands that drive fp_mul_up's overflow; fp_mul_down's Python
+# reference has no overflow guard, so the two rows intentionally disagree).
 FP_PAIRS: list[tuple[int, int]] = [
     (0, 0),
     (ONE, ONE),
@@ -177,7 +178,7 @@ WM_INVARIANT_CASES: list[tuple[list[int], list[int]]] = [
     ([250_000_000_000_000_001, 749_999_999_999_999_999], [100 * ONE, 100 * ONE]),
 ]
 
-# (balance_in, weight_in, balance_out, weight_out, amount_in)
+# Tuple order: balance_in, weight_in, balance_out, weight_out, amount_in.
 WM_OUT_GIVEN_IN_CASES: list[tuple[int, int, int, int, int]] = [
     (10**24, ONE, 10**24, ONE, 100 * ONE),
     (10**24, ONE, 5 * 10**23, ONE, 100 * ONE),
@@ -187,7 +188,7 @@ WM_OUT_GIVEN_IN_CASES: list[tuple[int, int, int, int, int]] = [
     (10**24, 2 * ONE, 5 * 10**23, ONE, 10 * ONE),
 ]
 
-# (balance_in, weight_in, balance_out, weight_out, amount_out)
+# Tuple order: balance_in, weight_in, balance_out, weight_out, amount_out.
 WM_IN_GIVEN_OUT_CASES: list[tuple[int, int, int, int, int]] = [
     (10**24, ONE, 10**24, ONE, 100 * ONE),
     (10**24, ONE, 5 * 10**23, ONE, 50 * ONE),
@@ -318,8 +319,10 @@ def render() -> str:
         records.append(f"lm_pow {base} {exponent} = {outcome(log_exp_math.pow, base, exponent)}")
 
     for value in LM_LOG_EXP_VALUES:
-        records.append(f"lm_ln {value} = {outcome(log_exp_math.ln, value)}")
-        records.append(f"lm_exp {value} = {outcome(log_exp_math.exp, value)}")
+        records.extend((
+            f"lm_ln {value} = {outcome(log_exp_math.ln, value)}",
+            f"lm_exp {value} = {outcome(log_exp_math.exp, value)}",
+        ))
 
     for argument, base in LM_LOG_CASES:
         records.append(f"lm_log {argument} {base} = {outcome(log_exp_math.log, argument, base)}")

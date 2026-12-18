@@ -77,9 +77,7 @@ pub const RESOLVED_ARCHIVE_FILE_NAME: &str = "backrun-quarantine-resolved.jsonl"
 pub const RESOLVED_ARCHIVE_RECORD_VERSION: u32 = 1;
 
 /// The record schema version this binary writes. A line without an explicit
-/// `v` predates versioning and is read as [`LEGACY_RECORD_VERSION`]. Version 3
-/// replaced version 2's wire-plus-`fidelity`-label record with the typed
-/// [`ParkWire`] variant.
+/// `v` predates versioning and is read as [`LEGACY_RECORD_VERSION`].
 pub const JOURNAL_RECORD_VERSION: u32 = 3;
 
 /// The implicit version of a line that carries no `v` field.
@@ -878,8 +876,8 @@ pub fn compact(path: &Path, pending: &[ParkRecord]) -> io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Append handle for the live journal. One process owns it (the sidecar is a
-/// singleton); every append is a single `write_all` on the append handle.
+/// Append handle for the live journal. One process owns it; every append is a
+/// single `write_all` on the append handle.
 #[derive(Debug)]
 pub struct QuarantineJournal {
     file: File,

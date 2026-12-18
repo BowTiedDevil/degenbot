@@ -582,7 +582,8 @@ fn an_unusable_fact_is_an_immediate_structural_failure_with_no_retry_sleep() {
                 Box::new({
                     let cancel = Arc::clone(&cancel);
                     move |chain| {
-                        chain.clone().head(BASE, BASE + 50);
+                        let _ = chain.clone().headers_over(BASE - 1, BASE + 50);
+                        let _ = chain.clone().head(BASE, BASE + 50);
                         cancel.store(true, Ordering::Release);
                     }
                 }),

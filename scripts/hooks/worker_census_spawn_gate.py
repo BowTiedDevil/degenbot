@@ -265,8 +265,8 @@ def _body_span(masked: str, at: int) -> tuple[int, int] | None:
     """The body extent of the `fn` whose name ends at `at`, or None for a declaration."""
     depth = 0
     cursor = at
-    limit = min(len(masked), at + 2000)
-    while cursor < limit:
+    length = len(masked)
+    while cursor < length:
         char = masked[cursor]
         if char in "([":
             depth += 1

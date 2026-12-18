@@ -16,44 +16,7 @@
 //! release fixture matrix) is documented on
 //! [`crate::schema::RUST_SCHEMA_VERSION`].
 //!
-//! # Verdict (ADR-052 D3)
-//!
-//! The default candidate was `rusqlite_migration` 2.6.0 (Apache-2.0, MSRV 1.95
-//! < workspace 1.97, `PRAGMA user_version` stamping). It is **rejected** in
-//! favor of the hand-rolled forward-only loop below. The blockers are recorded
-//! here so nobody re-litigates without an upstream API change:
-//!
-//! 1. **`to_latest` cannot express D2's per-step transaction.** Its `goto_up`
-//!    runs every pending step inside one transaction and sets `user_version`
-//!    once at the end, so a poisoned step rolls the whole run back — a failed
-//!    step 2 also discards the committed-good step 1's table, contradicting
-//!    "each step its own transaction; a failed step rolls back to the last-good
-//!    stamp". Satisfying D2 means bypassing `to_latest` and looping
-//!    `to_version(v)` per step, i.e. not using the library's headline API.
-//! 2. **The ahead refusal carries no versions.** `to_latest` returns
-//!    `MigrationDefinitionError::DatabaseTooFarAhead`, whose `Display` is a
-//!    generic sentence with neither the DB's nor the binary's schema number.
-//!    D2 requires the exact "the binary is older than the database
-//!    (schema N > binary M)", so the version-lock must read the stamp and
-//!    render the refusal itself regardless.
-//! 3. **The reconciliation burden is pure transitional churn.** Choosing it
-//!    would require a one-shot map of the existing `_degenbot_db_schema_version`
-//!    table into `user_version`, plus dual-writing both surfaces through this
-//!    release — and the dual-write forces `up_with_hook` per step, which is not
-//!    `const`, so the registry could not be a `const &[M]`. The existing table
-//!    is already stamped by heal/cutover; keeping it as the single surface is
-//!    simpler and needs no reconciliation at all.
-//!
-//! What remained useful in `rusqlite_migration` was `M::up` (a `&str` wrapper)
-//! and ~5-line `PRAGMA user_version` accessors — not worth a new dependency and
-//! its lockfile entry. This loop is D2's policy-as-code directly: it reads and
-//! writes the existing stamp, applies each step in its own transaction, and
-//! renders the exact refusal with both versions.
-//!
-//! (The rejection of `sqlx::migrate!` / `refinery` in [`crate::migrate`] — own
-//! tracking table + DDL replay against unknown DBs — was never the blocker for
-//! `rusqlite_migration`, which uses `user_version`; the blockers above are.
-//! The single-surface argument stands.)
+//! The `rusqlite_migration` rejection verdict is recorded in ADR-052 D3.
 //!
 //! # Precondition
 //!
@@ -112,13 +75,13 @@ pub enum MigrationBody {
     /// snapshot/synced-through coordinates and sync states, backfilled
     /// `Discovered` for every pool the registry already holds.
     PoolSync,
-    /// The V4 pool identity record (card IN5VQV): the `(manager, pool_hash) ->
+    /// The V4 pool identity record: the `(manager, pool_hash) ->
     /// managed pool` mapping a pre-v18 file gains, backfilled from its existing
     /// V4 rows. A legacy file carrying ONE identity on TWO managed pools is
     /// REFUSED by name — see
     /// [`crate::discovery::apply_managed_pool_identities_step`].
     ManagedPoolIdentities,
-    /// The strict-hash rebuild of that record (IN5VQV review B5-S2): the same
+    /// The strict-hash rebuild of that record: the same
     /// identities, but the hash CHECK now demands canonical lowercase hex — a
     /// `0x` + 64-character string that is not hex is refused instead of stored —
     /// and the backfill canonicalises every legacy hash before writing it, so an
@@ -888,6 +851,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         name: "v25_legacy_adoption",
         body: MigrationBody::V25LegacyAdoption,
     },
+    MigrationStep {
+        version: 26,
+        name: "contention_stop_reason",
+        body: MigrationBody::Sql(CONTENTION_STOP_REASON_DDL),
+    },
 ];
 
 /// The v18 step's table DDL — the same text the schema head states, so a fresh
@@ -1257,6 +1225,75 @@ CREATE TABLE IF NOT EXISTS updater_run_registry (
 );
 INSERT INTO updater_run_registry SELECT * FROM updater_run_registry_v15;
 DROP TABLE updater_run_registry_v15;";
+
+/// The v25 → v26 step: ordinary writer contention (`MarketHeld` / `StaleWriter`)
+/// gets its own stored discriminator instead of borrowing `anchor_unavailable`.
+///
+/// SQLite cannot widen a `CHECK`, so the registry is rebuilt under the head's
+/// own DDL and the rows are copied across verbatim.
+const CONTENTION_STOP_REASON_DDL: &str = "\
+PRAGMA legacy_alter_table = ON;
+ALTER TABLE updater_run_registry RENAME TO updater_run_registry_v25;
+CREATE TABLE IF NOT EXISTS updater_run_registry (
+	projection_key TEXT NOT NULL,
+	database_identity TEXT NOT NULL,
+	run_id INTEGER,
+	writer_epoch INTEGER,
+	process_id INTEGER,
+	mode TEXT,
+	fence_device INTEGER,
+	fence_inode INTEGER,
+	lifecycle TEXT NOT NULL,
+	stop_reason TEXT,
+	cursor INTEGER,
+	cursor_hash TEXT,
+	cursor_origin TEXT,
+	observed_head INTEGER,
+	observed_finalized INTEGER,
+	heartbeat_at_ms INTEGER,
+	started_at_ms INTEGER,
+	stopped_at_ms INTEGER,
+	evidence_rows INTEGER,
+	evidence_bytes INTEGER,
+	checkpoint_identity TEXT,
+	continuous_eligibility TEXT,
+	continuous_observed_finalized INTEGER,
+	continuous_observed_at_ms INTEGER,
+	last_error TEXT,
+	disposition TEXT NOT NULL,
+	record_origin TEXT NOT NULL,
+	predecessor_run_id INTEGER,
+	superseded_origin TEXT,
+	record_version INTEGER NOT NULL,
+	clear_ack_at_ms INTEGER,
+	clear_ack_reason TEXT,
+	clear_ack_record_version INTEGER,
+	clear_ack_predecessor_run_id INTEGER,
+	clear_ack_record_origin TEXT,
+	refused_target_spec TEXT,
+	refused_family TEXT,
+	PRIMARY KEY (projection_key),
+	CHECK (length(projection_key) > 0 AND length(database_identity) > 0),
+	CHECK (mode IS NULL OR mode IN ('backfill', 'continuous')),
+	CHECK ((run_id IS NULL) = (writer_epoch IS NULL)),
+	CHECK (run_id IS NULL OR (process_id IS NOT NULL AND mode IS NOT NULL)),
+	CHECK ((fence_device IS NULL) = (fence_inode IS NULL)),
+	CHECK (record_origin IN ('run_owned', 'diagnostic')),
+	CHECK (record_origin = 'run_owned' OR (run_id IS NULL AND process_id IS NULL AND mode IS NULL)),
+	CHECK (lifecycle IN ('starting', 'catching_up', 'following', 'recovering', 'paused', 'stopping', 'stopped', 'failed')),
+	CHECK (stop_reason IS NULL OR stop_reason IN ('target_complete', 'already_advanced', 'cancelled', 'administrative_stop', 'observation_exhausted', 'finalized_observation_failed', 'anchor_unavailable', 'contention_lost', 'continuous_reset_required', 'target_above_allowed_ceiling', 'mode_mismatch', 'reset_required', 'cursor_moved', 'finalized_unsupported', 'observation_unavailable', 'fence_compromised', 'internal_failure', 'follow_phase_owed')),
+	CHECK (cursor_origin IS NULL OR cursor_origin IN ('cold_boot', 'forward', 'continuous', 'unknown')),
+	CHECK (continuous_eligibility IS NULL OR continuous_eligibility IN ('not_evaluated', 'eligible', 'continuous_reset_required')),
+	CHECK (disposition IN ('clean', 'retryable', 'operator_action_required', 'intervention_required')),
+	CHECK (superseded_origin IS NULL OR superseded_origin IN ('run_owned', 'diagnostic')),
+	CHECK (record_version >= 1),
+	CHECK ((clear_ack_at_ms IS NULL) = (clear_ack_reason IS NULL)),
+	CHECK ((clear_ack_at_ms IS NULL) = (clear_ack_record_version IS NULL)),
+	CHECK (clear_ack_record_origin IS NULL OR clear_ack_record_origin IN ('run_owned', 'diagnostic'))
+);
+INSERT INTO updater_run_registry SELECT * FROM updater_run_registry_v25;
+DROP TABLE updater_run_registry_v25;
+PRAGMA legacy_alter_table = OFF;";
 
 /// The v3 → v4 step: the per-market Projection cursor, the canonical delta
 /// journal, the generation relationships, and the block/transaction identities
@@ -2181,6 +2218,95 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
         assert_eq!(
             stored, "cancelled",
             "the upgraded registry stores the cancel's own cause"
+        );
+    }
+
+    /// A v25 file cannot store the contention discriminator; the v26 step widens
+    /// the registry CHECK without touching a row, and the upgraded schema equals
+    /// the fresh head.
+    #[test]
+    fn a_v25_registry_admits_the_contention_stop_reason_after_the_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v25.db");
+        crate::ops::create_new_database(&path).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(CANCELLED_STOP_REASON_DDL).unwrap();
+            conn.execute_batch(&format!(
+                "DELETE FROM {SCHEMA_VERSION_TABLE};\n\
+                 INSERT INTO {SCHEMA_VERSION_TABLE} (schema_version) VALUES (25);"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO updater_run_registry (projection_key, database_identity, \
+                 lifecycle, stop_reason, disposition, record_origin, record_version, \
+                 stopped_at_ms) VALUES ('aave-market:1', '/db/degenbot.db', 'stopped', \
+                 'anchor_unavailable', 'retryable', 'run_owned', 4, 3000)",
+                [],
+            )
+            .unwrap();
+            assert!(
+                conn.execute(
+                    "UPDATE updater_run_registry SET stop_reason = 'contention_lost'",
+                    [],
+                )
+                .is_err(),
+                "a v25 registry cannot store the contention discriminator"
+            );
+        }
+
+        let maintenance = MaintenanceGuard::acquire(&path).unwrap();
+        assert_eq!(
+            upgrade_database(&maintenance).unwrap(),
+            UpgradeOutcome::Migrated {
+                from: 25,
+                to: RUST_SCHEMA_VERSION
+            }
+        );
+        drop(maintenance);
+
+        let conn = Connection::open(&path).unwrap();
+        let survived: (String, String, i64, i64) = conn
+            .query_row(
+                "SELECT stop_reason, lifecycle, record_version, stopped_at_ms \
+                 FROM updater_run_registry WHERE projection_key = 'aave-market:1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                survived.0.as_str(),
+                survived.1.as_str(),
+                survived.2,
+                survived.3
+            ),
+            ("anchor_unavailable", "stopped", 4, 3_000),
+            "the rebuild copies every recorded terminal fact verbatim"
+        );
+
+        let fresh_path = dir.path().join("fresh.db");
+        crate::ops::create_new_database(&fresh_path).unwrap();
+        let fresh = Connection::open(&fresh_path).unwrap();
+        assert_eq!(
+            table_sql(&conn, table::UPDATER_RUN_REGISTRY),
+            table_sql(&fresh, table::UPDATER_RUN_REGISTRY),
+            "the rebuilt registry states the head's own DDL"
+        );
+
+        conn.execute(
+            "UPDATE updater_run_registry SET stop_reason = 'contention_lost'",
+            [],
+        )
+        .unwrap();
+        let stored: String = conn
+            .query_row("SELECT stop_reason FROM updater_run_registry", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            stored, "contention_lost",
+            "the upgraded registry stores ordinary writer contention"
         );
     }
 

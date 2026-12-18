@@ -1,20 +1,25 @@
-//! TDD tests for the Curve dy calculator layer.
+//! Regression tests for the Curve dy calculator layer.
 //!
-//! Oracle provenance: every expected constant below is a **recorded
-//! Python-oracle output** — computed by `scripts`/`/tmp` oracle scripts that
-//! run the *same* pure `stableswap_get_y`/`newton_y`/`reduction_coefficient`
-//! primitives through the exact Python calculator formulas. The calculator's
-//! novel logic (axes, dynamic fee, crypto fee, metapool conversion) is thus
-//! cross-validated against the reference; the shared invariant primitives are
-//! trusted (already Tier-3/property-tested in `stableswap.rs`).
+//! The expected constants below are fixed behavior pins recorded from the
+//! retired Python calculator reference that the Rust ports replaced. The
+//! shared invariant primitives (`stableswap_get_y`, `newton_y`,
+//! `reduction_coefficient`) are cross-checked against the regenerable frozen
+//! oracle (`tests/oracle_crosscheck_curve.rs`); the calculator's wrapper logic
+//! (axes, dynamic fee, crypto fee, metapool conversion) has no in-tree
+//! generator, so these constants are not regenerable oracle output.
 
 use alloy::primitives::{address, Address, U256};
 
 use super::*;
 use crate::curve::stableswap::{DVariant, YVariant};
 
-const ONE: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]); // 1e18
-const FEE_DEN: U256 = U256::from_limbs([10_000_000_000, 0, 0, 0]); // 1e10
+fn one() -> U256 {
+    U256::from(crate::curve::X_PRECISION)
+}
+
+fn fee_den() -> U256 {
+    U256::from(crate::curve::FEE_DENOMINATOR)
+}
 const AMP: U256 = U256::from_limbs([10_000, 0, 0, 0]); // a_coefficient=100 * a_precision=100
 const A_PREC: U256 = U256::from_limbs([100, 0, 0, 0]);
 const TOK: Address = address!("0x1111111111111111111111111111111111111111");
@@ -28,20 +33,20 @@ fn e21(v: u64) -> U256 {
 /// exercise. `n_coins` defaults to 2.
 fn inputs() -> DyCalculationInputs {
     DyCalculationInputs {
-        precision: ONE,
-        fee_denominator: FEE_DEN,
+        precision: one(),
+        fee_denominator: fee_den(),
         fee: U256::from(500_000u64),
         n_coins: 2,
         balances: vec![e21(3), e21(6)],
-        rate_multipliers: vec![ONE, ONE],
+        rate_multipliers: vec![one(), one()],
         precision_multipliers: vec![U256::from(1u8), U256::from(1u8)],
         offpeg_fee_multiplier: U256::from(400_000_000_000u64),
         fee_gamma: U256::from(500_000_000_000_000u64),
         mid_fee: U256::from(30_000_000u64),
         out_fee: U256::from(450_000_000u64),
         address: TOK,
-        resolved_rates: vec![ONE, ONE],
-        xp: vec![U256::from(3u64) * ONE, U256::from(6u64) * ONE],
+        resolved_rates: vec![one(), one()],
+        xp: vec![U256::from(3u64) * one(), U256::from(6u64) * one()],
         block_number: 18_000_000,
         block_timestamp: 1_700_000_000,
         amp: AMP,
@@ -63,8 +68,37 @@ fn inputs() -> DyCalculationInputs {
     }
 }
 
+#[test]
+fn standard_axes_refuses_styles_with_their_own_calculators() {
+    for style in [
+        SwapStyle::Standard,
+        SwapStyle::RateAdjusted,
+        SwapStyle::RawBalance,
+        SwapStyle::LiveAdmin,
+        SwapStyle::LiveAdminOracle,
+        SwapStyle::NoOneFeeRate,
+        SwapStyle::CyToken,
+        SwapStyle::RateAdjustedNoOne,
+    ] {
+        assert!(standard_axes(style).is_ok(), "{style:?} has standard axes");
+    }
+    for style in [
+        SwapStyle::Crypto,
+        SwapStyle::LiveAdminDynamic,
+        SwapStyle::LiveAdminDynamicPrecision,
+    ] {
+        assert!(
+            matches!(
+                standard_axes(style),
+                Err(CurveSwapError::UnsupportedStyle(rejected)) if rejected == style
+            ),
+            "{style:?} has its own calculator and must not price with standard axes"
+        );
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────
-// StandardDyCalculator axes (Python-oracle fixture `oracle_std2.py`)
+// StandardDyCalculator axes
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Discriminating fixture: 50% fee + `resolved_rates[1] = 1.5e18` so the
@@ -74,7 +108,7 @@ fn swap_fixture() -> DyCalculationInputs {
     let mut i = inputs();
     i.fee = U256::from(5_000_000_000u64); // 50 %
     i.resolved_rates = vec![
-        ONE,
+        one(),
         U256::from(15u64) * U256::from(10u64).pow(U256::from(17u64)),
     ];
     i.xp = vec![e21(3), e21(9)];
@@ -86,7 +120,7 @@ fn standard_style_matches_oracle() {
     let mut i = swap_fixture();
     i.swap_style = SwapStyle::Standard; // STANDARD
     assert_eq!(
-        calculate_dy(0, 1, ONE, &i).unwrap(),
+        calculate_dy(0, 1, one(), &i).unwrap(),
         U256::from(339_176_146_955_799_262u64)
     );
 }
@@ -98,7 +132,7 @@ fn rate_adjusted_equals_standard_fee_ordering() {
     let mut i = swap_fixture();
     i.swap_style = SwapStyle::RateAdjusted; // RATE_ADJUSTED (RATE_THEN_FEE)
     assert_eq!(
-        calculate_dy(0, 1, ONE, &i).unwrap(),
+        calculate_dy(0, 1, one(), &i).unwrap(),
         U256::from(339_176_146_955_799_262u64)
     );
 }
@@ -109,7 +143,7 @@ fn raw_balance_style_differs_from_rate_adjusted() {
     let mut i = swap_fixture();
     i.swap_style = SwapStyle::RawBalance; // RAW_BALANCE
     assert_eq!(
-        calculate_dy(0, 1, ONE, &i).unwrap(),
+        calculate_dy(0, 1, one(), &i).unwrap(),
         U256::from(504_173_682_256_068_734u64)
     );
 }
@@ -119,7 +153,7 @@ fn live_admin_uses_rate_multipliers_source() {
     let mut i = swap_fixture();
     i.swap_style = SwapStyle::LiveAdmin; // LIVE_ADMIN (rate_source = RATE_MULTIPLIERS)
     assert_eq!(
-        calculate_dy(0, 1, ONE, &i).unwrap(),
+        calculate_dy(0, 1, one(), &i).unwrap(),
         U256::from(508_764_220_433_698_893u64)
     );
 }
@@ -129,10 +163,10 @@ fn no_one_fee_rate_skips_subtract_one() {
     // Plain fixture (rate = 1e18) so the -1 survives; NO_ONE adds it back.
     let mut i = inputs();
     i.swap_style = SwapStyle::Standard; // STANDARD
-    let standard = calculate_dy(0, 1, ONE, &i).unwrap();
+    let standard = calculate_dy(0, 1, one(), &i).unwrap();
     i.swap_style = SwapStyle::NoOneFeeRate; // NO_ONE_FEE_RATE
     assert_eq!(
-        calculate_dy(0, 1, ONE, &i).unwrap(),
+        calculate_dy(0, 1, one(), &i).unwrap(),
         standard + U256::from(1u8)
     );
 }
@@ -142,22 +176,25 @@ fn cytoken_equals_standard() {
     let mut i = swap_fixture();
     i.swap_style = SwapStyle::CyToken; // CYTOKEN — identical arithmetic to STANDARD
     assert_eq!(
-        calculate_dy(0, 1, ONE, &i).unwrap(),
+        calculate_dy(0, 1, one(), &i).unwrap(),
         U256::from(339_176_146_955_799_262u64)
     );
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// LiveAdminDynamicDyCalculator (Python-oracle fixture `oracle_final.py`)
+// LiveAdminDynamicDyCalculator
 // ──────────────────────────────────────────────────────────────────────────
 
 #[test]
 fn live_dynamic_none_offpeg_fee() {
     let mut i = inputs();
     i.swap_style = SwapStyle::LiveAdminDynamic; // LIVE_ADMIN_DYNAMIC (precision_mode NONE)
-    i.effective_balances = Some(vec![U256::from(2_999u64) * ONE, U256::from(5_998u64) * ONE]);
+    i.effective_balances = Some(vec![
+        U256::from(2_999u64) * one(),
+        U256::from(5_998u64) * one(),
+    ]);
     assert_eq!(
-        calculate_dy(0, 1, ONE, &i).unwrap(),
+        calculate_dy(0, 1, one(), &i).unwrap(),
         U256::from(1_008_290_824_882_167_556u64)
     );
 }
@@ -179,7 +216,7 @@ fn live_dynamic_precision_multipliers() {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// CryptoDyCalculator (Python-oracle fixture `oracle_final.py`)
+// CryptoDyCalculator
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Internally-consistent 3-coin tricrypto fixture (d computed on the
@@ -194,9 +231,9 @@ fn crypto_fixture() -> DyCalculationInputs {
         U256::from(10u64).pow(U256::from(20u64)),
         U256::from(10u64).pow(U256::from(30u64)),
     ];
-    i.rate_multipliers = vec![ONE, ONE, ONE];
+    i.rate_multipliers = vec![one(), one(), one()];
     i.precision_multipliers = vec![U256::from(1u8), U256::from(1u8), U256::from(1u8)];
-    i.resolved_rates = vec![ONE, ONE, ONE];
+    i.resolved_rates = vec![one(), one(), one()];
     i.gamma = Some(U256::from(145_000_000_000_000u64));
     i.price_scale = Some(vec![
         U256::from(10u64).pow(U256::from(12u64)),
@@ -234,7 +271,7 @@ fn crypto_rejects_zero_dx() {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// MetapoolDyCalculator (Python-oracle fixture `oracle_final.py`)
+// MetapoolDyCalculator
 // ──────────────────────────────────────────────────────────────────────────
 
 fn metapool_fixture() -> DyCalculationInputs {
@@ -252,7 +289,7 @@ fn metapool_standard_rate_style() {
     i.metapool = true;
     i.metapool_rate_style = MetapoolRateStyle::Standard; // STANDARD
     assert_eq!(
-        calculate_dy(0, 1, ONE, &i).unwrap(),
+        calculate_dy(0, 1, one(), &i).unwrap(),
         U256::from(961_074_000_134_304_340u64)
     );
 }
@@ -265,7 +302,7 @@ fn metapool_precision_vp_rate_style() {
     i.metapool = true;
     i.metapool_rate_style = MetapoolRateStyle::PrecisionVp; // PRECISION_VP
     assert_eq!(
-        calculate_dy(0, 1, ONE, &i).unwrap(),
+        calculate_dy(0, 1, one(), &i).unwrap(),
         U256::from(961_074_000_134_304_340u64)
     );
 }
@@ -276,7 +313,7 @@ fn metapool_redemption_vp_rate_style() {
     i.metapool = true;
     i.metapool_rate_style = MetapoolRateStyle::RedemptionVp; // REDEMPTION_VP
     assert_eq!(
-        calculate_dy(0, 1, ONE, &i).unwrap(),
+        calculate_dy(0, 1, one(), &i).unwrap(),
         U256::from(970_515_793_492_844_491u64)
     );
 }
@@ -291,11 +328,11 @@ fn metapool_redemption_vp_rate_style() {
 struct StubBasePool;
 
 impl CurveBasePoolPort for StubBasePool {
-    fn token_count(&self) -> usize {
-        2
+    fn token_count(&self) -> Result<usize, CurveSwapError> {
+        Ok(2)
     }
-    fn fee(&self) -> U256 {
-        FEE_DEN / U256::from(20u8) // 5 %
+    fn fee(&self) -> Result<U256, CurveSwapError> {
+        Ok(fee_den() / U256::from(20u8)) // 5 %
     }
     fn calc_token_amount(&self, _amounts: &[U256], _block: u64) -> Result<U256, CurveSwapError> {
         Ok(U256::from(1_234_567_890u64))
@@ -321,7 +358,7 @@ fn underlying_delegates_when_both_coins_are_base_pool_coins() {
     i.n_coins = 2;
     i.metapool_underlying_style = MetapoolUnderlyingStyle::Standard; // STANDARD
     assert_eq!(
-        calculate_dy_underlying(1, 2, ONE, &i, &StubBasePool).unwrap(),
+        calculate_dy_underlying(1, 2, one(), &i, &StubBasePool).unwrap(),
         U256::from(987_654_321u64)
     );
 }
@@ -485,7 +522,7 @@ fn style_discriminants_round_trip_through_the_stored_byte() {
 fn i_equals_j_rejected() {
     let i = inputs();
     assert_eq!(
-        calculate_dy(0, 0, ONE, &i).unwrap_err(),
+        calculate_dy(0, 0, one(), &i).unwrap_err(),
         CurveSwapError::IndexOutOfBounds
     );
 }
@@ -511,7 +548,7 @@ fn gusd_3crv_inputs(vp: U256) -> DyCalculationInputs {
         U256::from(26_018_948_u64),
         U256::from(777_378_229_033_900_005_289_262_u128),
     ];
-    i.rate_multipliers = vec![U256::from(10u64).pow(U256::from(34u64)), ONE];
+    i.rate_multipliers = vec![U256::from(10u64).pow(U256::from(34u64)), one()];
     i.precision_multipliers = vec![U256::from(10u64).pow(U256::from(16u64)), U256::from(1u8)];
     i.fee = U256::from(4_000_000_u64);
     i.amp = U256::from(100_000_u64); // a_coefficient 1000 x a_precision 100

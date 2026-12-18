@@ -652,27 +652,13 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ReorgSpanCapture {
 fn run_reorg_stream(capture: ReorgSpanCapture, pump: &mut BlockPump, events: Vec<WsEvent>) {
     use stream::StreamExt;
     use tracing_subscriber::layer::SubscriberExt;
-    // Flake fix: the tracing callsite interest cache is
-    // PROCESS-GLOBAL, and a parallel subscriber-less test (same pump
-    // code, no thread-local default) that executes the shared
-    // `degenbot.epoch.run` macro first registers the callsite as
-    // `never` for every thread — our thread-local capture then never
-    // constructs the span even though the header select-arm ran. Paint
-    // the cache `always` with a best-effort all-enabled global
-    // registry: spans on subscriber-less threads are created and
-    // dropped by the bare registry (no layers: no behavior change for
-    // any other test), while this test's capture stays thread-local.
-    // `let _ =` — if some earlier test already took the once-per-process
-    // slot (an all-enabled registry itself), the paint is already done.
-    // NOT under `--features otel`: there the once-per-process global
-    // slot belongs to the `header_arms_per_block_span...` test's
-    // registry+otel layer (its own `set_global_default` repaints the
-    // interest cache via tracing's rebuild), and a second registry
-    // would mix span-Id spaces across threads.
-    #[cfg(not(feature = "otel"))]
-    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
     let subscriber = tracing_subscriber::registry().with(capture);
     tracing::subscriber::with_default(subscriber, || {
+        // The callsite interest cache is process-global and may have been
+        // cached as `never` by a subscriber-less test that reached the macro
+        // first. Rebuild it now that this thread's capture is installed, so
+        // the rebuild observes this subscriber instead of the empty global.
+        tracing::callsite::rebuild_interest_cache();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

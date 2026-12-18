@@ -40,7 +40,7 @@ use alloy::primitives::U256;
 use degenbot_pools::solve::concentrated_liquidity::WalkEventCensus;
 use degenbot_pools::solve::gate::{path_profit_bound, GateDeps, HopMath};
 use degenbot_pools::solve::golden_gate::{
-    classify, parse_golden, replay_profitable, results_consistent, GateVerdict,
+    classify, parse_golden, replay_profitable, results_consistent, GateVerdict, ReplayProfit,
     OVER_SHOOT_TOLERANCE_WEI, PROFIT_EPS,
 };
 use degenbot_pools::state::int_v3_hop::IntV3TickRangeSequence;
@@ -311,10 +311,11 @@ fn main() {
                 // false-skip telemetry the gate work tracks.
                 if let Some(r) = first {
                     if replay_profitable(r) {
-                        println!(
-                            "path {pid}: GATE-SKIPPED capture — ungated replay profit = {} wei (reconciliation telemetry, not a gate failure)",
-                            r.profit()
-                        );
+                        if let ReplayProfit::Gain(profit) = r.profit() {
+                            println!(
+                                "path {pid}: GATE-SKIPPED capture — ungated replay profit = {profit} wei (reconciliation telemetry, not a gate failure)"
+                            );
+                        }
                     }
                 }
                 n_gate_skipped += 1;
@@ -353,6 +354,10 @@ fn main() {
                 } else {
                     ok = false;
                 }
+            }
+            GateVerdict::NegativeProfit { loss } => {
+                eprintln!("path {pid}: replay carries a net loss of {loss} wei vs recorded golden");
+                ok = false;
             }
             GateVerdict::MissingResult => {
                 eprintln!("path {pid}: replay=None but golden present");

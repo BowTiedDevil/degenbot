@@ -211,8 +211,6 @@ impl RelevanceSet {
         self.addresses.len()
     }
 
-    /// Whether the set names nothing — a session with no registered path and no
-    /// settled identity (§4.5 of the design), which seeds nothing of its own.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.addresses.is_empty()

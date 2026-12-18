@@ -85,8 +85,8 @@ pub enum BaseFeeSource {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReplayFrameError {
     /// The wire frame claims a nonce AHEAD of the parent state: pending
-    /// predecessors sit between the snapshot and the frame (the dominant
-    /// class on today's soak, resolved by gap-prefix replay).
+    /// predecessors sit between the snapshot and the frame, so the gap is
+    /// replayable by prefix.
     #[error("gap pending: frame nonce {claimed}, parent expects {expected}")]
     GapPending { claimed: u64, expected: u64 },
     /// The frame nonce is already consumed at the parent state: the block-
@@ -146,13 +146,18 @@ pub struct ScratchBlock {
 pub struct FrameRpcCounter {
     basic: AtomicU64,
     storage: AtomicU64,
+    code: AtomicU64,
+    block: AtomicU64,
 }
 
 impl FrameRpcCounter {
-    /// Total forwarded cold reads (basic + storage).
+    /// Total forwarded cold reads (basic + storage + code-by-hash + block-hash).
     #[must_use]
     pub fn reads(&self) -> u64 {
-        self.basic.load(Ordering::Relaxed) + self.storage.load(Ordering::Relaxed)
+        self.basic.load(Ordering::Relaxed)
+            + self.storage.load(Ordering::Relaxed)
+            + self.code.load(Ordering::Relaxed)
+            + self.block.load(Ordering::Relaxed)
     }
 
     /// Count one forwarded `basic` read (the counting bridge).
@@ -163,6 +168,16 @@ impl FrameRpcCounter {
     /// Count one forwarded `storage` read (the counting bridge).
     pub(crate) fn count_storage(&self) {
         self.storage.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one forwarded code-by-hash read (the counting bridge).
+    pub(crate) fn count_code(&self) {
+        self.code.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one forwarded block-hash read (the counting bridge).
+    pub(crate) fn count_block(&self) {
+        self.block.fetch_add(1, Ordering::Relaxed);
     }
 }
 

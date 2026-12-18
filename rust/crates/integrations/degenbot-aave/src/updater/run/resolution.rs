@@ -102,16 +102,16 @@ impl<'a, 'span> TransactionResolution<'a, 'span> {
         market_id: i64,
         chain_id: i64,
         tx: TxRef,
-    ) -> Self {
-        ctx.begin_transaction(tx);
-        Self {
+    ) -> Result<Self, ConfigDispatchError> {
+        ctx.begin_transaction(tx)?;
+        Ok(Self {
             ctx,
             view,
             market_id,
             chain_id,
             tx,
             deltas: Vec::new(),
-        }
+        })
     }
 
     /// The configuration stage: resolve every configuration event of the
@@ -149,7 +149,7 @@ impl<'a, 'span> TransactionResolution<'a, 'span> {
             for (user_id, balance) in &event.observations {
                 self.ctx
                     .substrate_mut()
-                    .record_user_stk_aave_balance_by_id(*user_id, Some(*balance));
+                    .record_user_stk_aave_balance_by_id(*user_id, Some(*balance))?;
                 deltas.push(CanonicalDelta::new(
                     event.source,
                     None,
@@ -207,7 +207,10 @@ impl<'a, 'span> TransactionResolution<'a, 'span> {
             .map_err(map_dispatch_error)?;
         let configuration_deltas = self.apply_configuration(&tx_logs).await?;
         self.deltas.extend(configuration_deltas.iter().cloned());
-        let identity = self.ctx.resolve_operation_identity();
+        let identity = self
+            .ctx
+            .resolve_operation_identity()
+            .map_err(map_dispatch_error)?;
         let market = MarketIdentity {
             market_id: self.market_id,
             chain_id: self.chain_id,
@@ -272,13 +275,13 @@ impl<'a, 'span> TransactionResolution<'a, 'span> {
         if requests.is_empty() {
             return Ok(());
         }
-        // The parent position is resolved before the discount-token check:
-        // every refresh signal has always paid (and memoized) it, so a market
-        // without a discount token keeps the same read shape.
-        let parent = parent_anchors.of(provider, *self.tx.anchor()).await?;
-        let Some(discount_token) = self.discount_token() else {
+        let Some(discount_token) = self.discount_token()? else {
             return Ok(());
         };
+        // Resolve the parent position only after the discount-token guard: a
+        // market with no discount token has nothing to read, so it pays no
+        // parent-anchor header read it would discard.
+        let parent = parent_anchors.of(provider, *self.tx.anchor()).await?;
         let reads = BlockReads::at(provider, parent);
         let mut plans: Vec<RefreshPlan> = Vec::with_capacity(requests.len());
         let mut read_users: Vec<Address> = Vec::new();
@@ -369,7 +372,7 @@ impl<'a, 'span> TransactionResolution<'a, 'span> {
                 if newly_observed {
                     self.ctx
                         .substrate_mut()
-                        .record_user_stk_aave_balance_by_id(user_id, Some(balance));
+                        .record_user_stk_aave_balance_by_id(user_id, Some(balance))?;
                     self.deltas.push(CanonicalDelta::new(
                         source,
                         None,
@@ -398,7 +401,7 @@ impl<'a, 'span> TransactionResolution<'a, 'span> {
         )?;
         self.ctx
             .substrate_mut()
-            .record_user_gho_discount_by_id(user_id, gho_discount);
+            .record_user_gho_discount_by_id(user_id, gho_discount)?;
         self.deltas.push(CanonicalDelta::new(
             source,
             None,
@@ -412,11 +415,18 @@ impl<'a, 'span> TransactionResolution<'a, 'span> {
 
     /// The discount token the chunk's GHO asset names, if any. A row without one
     /// leaves the refresh with nothing to read against, as it always has.
-    fn discount_token(&mut self) -> Option<Address> {
-        self.ctx
-            .gho_asset()
-            .and_then(|gho| gho.v_gho_discount_token)
-            .and_then(|address| address.parse::<Address>().ok())
+    fn discount_token(&mut self) -> Result<Option<Address>, ConfigDispatchError> {
+        let Some(gho) = self.ctx.gho_asset() else {
+            return Ok(None);
+        };
+        let Some(raw) = gho.v_gho_discount_token else {
+            return Ok(None);
+        };
+        raw.parse::<Address>().map(Some).map_err(|error| {
+            ConfigDispatchError::DecodeShape(format!(
+                "stored v_gho_discount_token {raw:?} is not an address: {error}"
+            ))
+        })
     }
 }
 
@@ -652,6 +662,15 @@ mod tests {
     }
 
     fn refresh_fixture(users: &[Address]) -> RefreshFixture {
+        refresh_fixture_with(users, true)
+    }
+
+    /// The same fixture with no discount token on the market's GHO row.
+    fn refresh_fixture_without_discount_token(users: &[Address]) -> RefreshFixture {
+        refresh_fixture_with(users, false)
+    }
+
+    fn refresh_fixture_with(users: &[Address], with_discount_token: bool) -> RefreshFixture {
         let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let conn = db.lock();
         let discount_token = Address::repeat_byte(0xd1);
@@ -686,7 +705,7 @@ mod tests {
         conn.execute(
             "INSERT INTO aave_gho_tokens (id, token_id, v_token_id, v_gho_discount_token) \
              VALUES (1, 10, 3, ?1)",
-            params![checksum(discount_token)],
+            params![with_discount_token.then(|| checksum(discount_token))],
         )
         .unwrap();
         let mut identities: Vec<(Address, i64, i64)> = Vec::new();
@@ -752,7 +771,8 @@ mod tests {
             substrate,
         );
         let mut resolution =
-            TransactionResolution::for_transaction(&mut ctx, view, MARKET_ID, CHAIN_ID, tx);
+            TransactionResolution::for_transaction(&mut ctx, view, MARKET_ID, CHAIN_ID, tx)
+                .unwrap();
         let mut anchors = ParentAnchors::new();
         degenbot_core::runtime::get_runtime().block_on(resolution.resolve_requests(
             requests,
@@ -909,7 +929,8 @@ mod tests {
         let stk_aave = U256::from(250_000_000_000_000_000_000_u128);
         fixture
             .substrate
-            .record_user_stk_aave_balance_by_id(user_id, Some(stk_aave));
+            .record_user_stk_aave_balance_by_id(user_id, Some(stk_aave))
+            .expect("the fixture user is seeded");
         let chain = ScriptedChain::new();
         let provider = degenbot_core::runtime::get_runtime().block_on(chain.provider());
         let settled = [(position_id, U256::from(2_000_u64), ray())];
@@ -941,9 +962,38 @@ mod tests {
             chain.reads().is_empty(),
             "the refresh issued no call: the projection answered it"
         );
+    }
+
+    /// A market with no discount token has nothing to refresh: no parent
+    /// anchor header read is paid or discarded.
+    #[test]
+    fn refresh_without_a_discount_token_issues_no_parent_read() {
+        let user = Address::repeat_byte(0x47);
+        let mut fixture = refresh_fixture_without_discount_token(&[user]);
+        let position_id = fixture.positions[0];
+        let chain = ScriptedChain::new();
+        let provider = degenbot_core::runtime::get_runtime().block_on(chain.provider());
+        let settled = [(position_id, U256::from(2_000_u64), ray())];
+        let mut view = ProjectionView::new();
+        seed_positions(&mut view, &settled);
+        let tx = head_tx();
+
+        let deltas = refresh_in_boundary(
+            &mut fixture.substrate,
+            &mut view,
+            &provider,
+            tx,
+            vec![refresh_request(tx, 3, position_id, ray())],
+        )
+        .expect("a market with no discount token is a no-op");
+
         assert!(
-            !chain.issued().is_empty(),
-            "the parent position is still resolved (and memoized) for every refresh"
+            deltas.is_empty(),
+            "no refresh delta without a discount token"
+        );
+        assert!(
+            chain.issued().is_empty(),
+            "the parent anchor is not resolved when no discount token exists"
         );
     }
 
@@ -1231,18 +1281,31 @@ mod tests {
             &mut substrate,
         );
         let mut resolution =
-            TransactionResolution::for_transaction(&mut ctx, &mut view, MARKET_ID, CHAIN_ID, tx);
+            TransactionResolution::for_transaction(&mut ctx, &mut view, MARKET_ID, CHAIN_ID, tx)
+                .unwrap();
         let mut anchors = ParentAnchors::new();
         let mut pass =
             std::pin::pin!(resolution.resolve_requests(requests, &provider, &mut anchors));
         let waker = Waker::noop();
         degenbot_core::runtime::get_runtime().block_on(async {
             let mut cx = Context::from_waker(waker);
-            for _ in 0..64 {
+            let mut last_in_flight = 0usize;
+            let mut last_issued = 0usize;
+            loop {
                 assert!(
                     !pass.as_mut().poll(&mut cx).is_ready(),
                     "a stalled prefetch must never complete"
                 );
+                if chain.in_flight() == MAX_CONCURRENT_REFRESH_READS {
+                    break;
+                }
+                let issued = chain.issued().len();
+                assert!(
+                    chain.in_flight() != last_in_flight || issued != last_issued,
+                    "the prefetch stalled below the concurrency cap without issuing a read"
+                );
+                last_in_flight = chain.in_flight();
+                last_issued = issued;
             }
         });
 

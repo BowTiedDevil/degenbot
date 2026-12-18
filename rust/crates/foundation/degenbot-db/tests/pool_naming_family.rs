@@ -1,4 +1,4 @@
-//! The V2/V3 and V4 detail doors (card IN5VQV, fix wave 3): a creation event
+//! The V2/V3 and V4 detail doors: a creation event
 //! NAMES its row before any detail write, and the detail write lands on that
 //! named id without ever minting a second base row.
 //!

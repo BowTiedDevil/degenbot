@@ -38,13 +38,15 @@ use degenbot_pools::RegisterRefusal;
 use degenbot_pools::TickWordSource;
 use degenbot_rpc::abi::{ContractRead, IPoolIdentity};
 
-use super::builder::{self, PoolBuilderError, V4BuildResult, V4PoolBuildOverrides};
+use super::builder::{
+    self, BuilderErrorClass, PoolBuilderError, V4BuildResult, V4PoolBuildOverrides,
+};
 use super::construction_door::PoolConstruction;
 use super::parity;
 use super::parity::IdentityStanding;
 use super::tick_source;
 use crate::bot_core::construction_io::ConstructionIo;
-use crate::bot_core::registration_ledger::{tick_assembly_failure, BuildFailure};
+use crate::bot_core::registration_ledger::BuildFailure;
 use crate::bot_core::Bot;
 use degenbot_core::op_warn;
 use degenbot_pools::RegisteredPoolFamily;
@@ -121,6 +123,14 @@ pub enum ConstructionRefusal {
     /// what the write door already classified.
     #[error("pool registration refused: {0:?}")]
     Registration(RegisterRefusal),
+    /// The single-flight build leader ended without publishing an answer (a
+    /// panic or a cancelled future): a dead lead is LOUD, never a benign
+    /// counted skip.
+    #[error("build-flight leader ended without publishing an answer: {detail}")]
+    LeaderLost {
+        /// What the flight key named and why the lead vanished.
+        detail: String,
+    },
 }
 
 /// The identity a construction answers — minted by a fresh build, or read off
@@ -368,27 +378,30 @@ fn fold_registration_verdict(
 /// other builder failure stays a skip whose `BuildFailure` class rides the
 /// ledger taxonomy's own stable-vs-transient fact.
 fn classify_builder_error(err: PoolBuilderError, address: Address) -> ConstructionRefusal {
-    match err {
-        PoolBuilderError::UnknownVariant { factory } => ConstructionRefusal::UnsupportedFamily {
-            address,
-            detail: format!("factory {factory} has no built-in DEX variant preset"),
-        },
-        PoolBuilderError::UnknownPoolIdentity { .. } => ConstructionRefusal::UnsupportedFamily {
+    match err.class() {
+        BuilderErrorClass::UnsupportedFactory { factory } => {
+            ConstructionRefusal::UnsupportedFamily {
+                address,
+                detail: format!("factory {factory} has no built-in DEX variant preset"),
+            }
+        }
+        BuilderErrorClass::UnsupportedIdentity { .. } => ConstructionRefusal::UnsupportedFamily {
             address,
             detail: "no identity selector answered".to_owned(),
         },
-
         // The factory has no measured CREATE2 init hash on this chain: the same
         // loud-abort class as a factory with no preset, because the deployment
         // identity this build would have to store does not exist.
-        PoolBuilderError::UnverifiedInitHash(refusal) => ConstructionRefusal::UnsupportedFamily {
+        BuilderErrorClass::UnverifiedInitHash(refusal) => ConstructionRefusal::UnsupportedFamily {
             address,
             detail: refusal.to_string(),
         },
         // The identity verdict's divergence keeps the loud-abort class
         // (ADR-055 D4) and crosses as the identity refusal it is, so the use
         // site renders it exactly as the direct build entries do.
-        PoolBuilderError::Identity(divergence) => ConstructionRefusal::IdentityMismatch(divergence),
+        BuilderErrorClass::Identity(divergence) => {
+            ConstructionRefusal::IdentityMismatch(Box::new(divergence.clone()))
+        }
         // The skip arms carry the taxonomy's OWN classes: the stable-vs-
         // transient fact must reach the ledger/metrics fold unchanged
         // (ADR-055 D4) — a spec refusal keeps its pool-fact reason, a
@@ -396,42 +409,7 @@ fn classify_builder_error(err: PoolBuilderError, address: Address) -> Constructi
         // renders each class (`SpecViolationError` / `PoolBuildRpcError` /
         // `PoolBuildDecodeError` / ...), so flattening one into a transient
         // string would rename the refusal at the seam.
-        PoolBuilderError::Spec(reason) => ConstructionRefusal::Skipped(BuildFailure::Spec(reason)),
-        // A stable pool whose fee configuration cannot be read into a retained
-        // gamma is a pool fact (re-reading the same block answers the same
-        // way), so it rides the spec class rather than the retryable one.
-        PoolBuilderError::CamelotStableFee { .. } => ConstructionRefusal::Skipped(
-            BuildFailure::Spec(degenbot_pools::SpecRefusal::StableSwapZeroGamma),
-        ),
-        PoolBuilderError::Rpc(inner) => {
-            ConstructionRefusal::Skipped(BuildFailure::Rpc(inner.to_string()))
-        }
-        PoolBuilderError::Decoding { message } => {
-            ConstructionRefusal::Skipped(BuildFailure::Decoding(message))
-        }
-        PoolBuilderError::Db(inner) => {
-            ConstructionRefusal::Skipped(BuildFailure::Db(inner.to_string()))
-        }
-        PoolBuilderError::MissingIdentity { message } => {
-            ConstructionRefusal::Skipped(BuildFailure::MissingIdentity(message))
-        }
-        // A chain id the manager-row key cannot hold is the same intake
-        // rejection an incomplete identity is: no re-offer can key the row, so
-        // it never rides the retryable class.
-        other @ PoolBuilderError::ChainIdUnrepresentable { .. } => {
-            ConstructionRefusal::Skipped(BuildFailure::MissingIdentity(other.to_string()))
-        }
-        PoolBuilderError::TickAssembly(inner) => {
-            ConstructionRefusal::Skipped(tick_assembly_failure(&inner))
-        }
-        // Both fee refusals are stable pool facts — a preset that declares no
-        // fee (its deployment reads one per-pool) and an on-chain `getFee`
-        // answer that is not a fraction re-read the same way on every retry —
-        // so they ride the taxonomy's own fee pool-fact class rather than the
-        // retryable one or a borrowed pool-fact name.
-        other @ (PoolBuilderError::PerPoolFee { .. } | PoolBuilderError::AerodromeFee { .. }) => {
-            ConstructionRefusal::Skipped(BuildFailure::Fee(other.to_string()))
-        }
+        BuilderErrorClass::Failure(failure) => ConstructionRefusal::Skipped(failure),
     }
 }
 

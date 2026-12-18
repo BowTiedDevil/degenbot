@@ -141,13 +141,8 @@ pub(crate) fn trace_boundary(hop_idx: usize, hop_lines: usize, survivors: usize,
 /// within `I512` (511 bits). Leaves ~30 bits of headroom for the cross-term
 /// sum in `compose_exact`.
 pub(crate) const COMPOSE_TARGET_BITS: u32 = 240;
-/// Loop-18 T2 sweep knobs come from the caller-passed runtime config (T4,
-/// threaded, never re-read from the environment) — defaults 32/48
-/// (the loop-9/16 production values); the owner overrides at construction.
-/// Higher caps = tighter (lower) envelope = fewer missed opportunities,
-/// more compose time.
-/// Magnitude bit length of an `I512` by direct limb scan (loop-16: the
-/// `Signed::bits()` route cost ~90ns per call; this is ~5ns).
+/// Magnitude bit length of an `I512` by direct limb scan (avoids the
+/// `Signed::bits()` route's ~90ns per call; this is ~5ns).
 #[inline]
 fn i512_mag_bit_len(v: &I512) -> u32 {
     i512_mag_bit_len_u(&v.unsigned_abs())
@@ -213,7 +208,6 @@ fn ceil_shr_i512(value: I512, shift: u32) -> I512 {
     }
 }
 
-/// Ceiling division for `d > 0` (truncation-toward-zero makes negatives exact).
 /// Relative-error band for approximate ordering keys. Approximation error
 /// is ~2^-48 relative (53-bit f64 mantissas composed through a few flops);
 /// anything outside this band is ordered correctly by the approximation,
@@ -251,11 +245,6 @@ const fn f64_from_exp2(s: u32) -> f64 {
     f64::from_bits((1023u64 + s as u64) << 52)
 }
 
-/// Approximate ordering: `Less`/`Greater` only when confidently distinct
-/// (both approximations carry <<2^-30 relative error); `Equal` means
-/// "inside the band — use the exact comparator". `±INF` keys are allowed
-/// (they model the eval saturation channel: `b·x` overflow in `eval` maps
-/// to `I512::MAX` exactly as the approximation maps it to `INF`).
 /// Approximate ordering for CEIL-DIVISION keys (the exact quantity is
 /// `ceil(x)`): the approximation of the pre-ceiling ratio differs from the
 /// exact key by < 1 ABSOLUTE (the ceiling) plus ~2^-48 relative, so the
@@ -288,6 +277,7 @@ pub(crate) fn approx_cmp_ratio(x: f64, y: f64) -> std::cmp::Ordering {
     }
 }
 
+/// Ceiling division for `d > 0` (truncation-toward-zero makes negatives exact).
 pub(crate) fn ceil_div(n: I512, d: I512) -> I512 {
     debug_assert!(d > I512::ZERO);
     if n >= I512::ZERO {
@@ -442,8 +432,8 @@ pub(crate) fn concave_max(
     // `bound <= floor`, so once a segment's candidates push `best`
     // strictly above the floor the remainder cannot change the verdict
     // (later segments only raise the max). `narrow` must succeed to
-    // return a `U256`; an overflowing best keeps scanning to the caller's
-    // normal DomainOverflow exit.
+    // return a `U256`; a non-narrowable (overflowing or negative) best keeps
+    // scanning to the caller's normal DomainOverflow exit.
     let floor_i = floor.and_then(|f| I512::try_from(U512::from(f)).ok());
     let over_floor = |v: I512| -> bool { floor_i.is_some_and(|fl| v > fl) && narrow(v).is_some() };
     let mut best = f(&U256::ZERO);
@@ -491,22 +481,16 @@ pub(crate) fn concave_max(
     best
 }
 
-/// Narrow a non-negative bound value; `None` on overflow (>`U256::MAX` is
-/// treated conservatively as "no usable bound").
+/// Narrow a non-negative bound value; `None` on overflow (>`U256::MAX`) or a
+/// negative input — both are unusable bounds, never a skippable zero.
 pub(crate) fn narrow(v: I512) -> Option<U256> {
-    // Callers guard non-negativity; keep the check here too so a future
-    // call-site mistake fails conservative (ZERO = no skip) instead of
-    // returning |negative| as a bogus positive bound.
-    let neg = v.is_negative();
+    if v.is_negative() {
+        return None;
+    }
     let mag512 = v.abs();
     let mag = mag512.as_limbs();
-    if !neg && mag[4] == 0 && mag[5] == 0 && mag[6] == 0 && mag[7] == 0 {
+    if mag[4] == 0 && mag[5] == 0 && mag[6] == 0 && mag[7] == 0 {
         return Some(U256::from_limbs([mag[0], mag[1], mag[2], mag[3]]));
-    }
-    if neg {
-        // Negative bound at the argmax is impossible for x >= 0; treat like
-        // any other unusable value.
-        return Some(U256::ZERO);
     }
     None
 }
@@ -1329,10 +1313,9 @@ mod tests {
             mkline(ival(250), ival(2), ival(1)),
             mkline(I512::from_raw(U512::from(x1)) * ival(3), ival(1), ival(1)),
         ];
-        let _ = x1;
         check("crossing-at-upper", &hop_c, &chain_a, &[upper_c]);
 
-        // (e) identity-first: production first-boundary shape.
+        // (d) identity-first: production first-boundary shape.
         check(
             "identity-first",
             &hop_a,
@@ -1340,7 +1323,7 @@ mod tests {
             &[U256::from(1000u64)],
         );
 
-        // (f) wide-width overflow family: a,b ~2^260 with small c — exact
+        // (e) wide-width overflow family: a,b ~2^260 with small c — exact
         // compose products hit 520+ bits (I512 overflow) → reduce-retry.
         // f(i) retry succeeds (both Ok); f(ii) retry still fails (Err/Err
         // with cause DomainOverflow); f(iii) only DOMINATED pairs overflow

@@ -25,10 +25,12 @@ class BalancerV2WeightedPoolExternalUpdate:
 class BalancerV2StablePoolExternalUpdate:
     """State update for a Balancer V2 stable pool.
 
-    amp is currently omitted — stable pools treat amp as immutable after
-    construction in this plan. A future slice may add amp tracking to
-    support A ramping.
+    Carries the pool's balances, block, and an optional amplification coefficient.
+    The Rust core stores ``amp`` immutably, so ``external_update`` refuses an
+    update whose ``amp`` differs from the registered value instead of silently
+    applying the balances with the new A dropped.
     """
 
     block_number: BlockNumber
     balances: tuple[int, ...]
+    amp: int | None = None

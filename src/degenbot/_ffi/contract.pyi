@@ -47,7 +47,7 @@ class AsyncContract:
             `block_number`: Optional block number to query
 
         Returns:
-            List of results, where each result is a list of decoded return values
+            List of results in call order, where each result is a list of decoded return values
         """
     def call(
         self,

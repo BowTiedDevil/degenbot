@@ -43,9 +43,7 @@ pub fn tick_map(data: &HashMap<String, TickJson>, block: u64) -> HashMap<i32, Ti
 ///
 /// The text is held to the workspace's one prefix rule
 /// (`degenbot_core::hex_utils::strip_hex_prefix`) and decoded by the shared
-/// decoder — the hand-rolled chunk loop this replaced was a second decoder, and
-/// `trim_start_matches` stripped every repeat, so a `0x0x…`-spelled captured
-/// id registered a pool the fixture never named.
+/// decoder: one optional `0x`/`0X` prefix, exactly 64 hex digits, or refuse.
 ///
 /// # Errors
 ///
@@ -78,11 +76,18 @@ pub const V2_DEFAULT_FEE: (u64, u64) = (997, 1000);
 /// reserves were measured at has no stand-in, and zero is a real block (a
 /// replay at "genesis" would read as a measurement the capture never made).
 pub fn register_v2(core: &mut BotState, p: &PoolData) -> Result<u64, String> {
-    // The fixture's own retained ratio when present, else the Sushi default;
-    // an out-of-bound capture is refused rather than registered.
+    // The fixture's own retained ratio when BOTH halves are present, else the
+    // Sushi default for a fixture that recorded neither; a half-recorded pair
+    // is refused rather than silently defaulted.
     let (gamma_numer, denominator) = match (p.fee_gamma, p.fee_denom) {
         (Some(g), Some(d)) => (g, d),
-        _ => V2_DEFAULT_FEE,
+        (None, None) => V2_DEFAULT_FEE,
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(
+                "register_v2: the fixture records only one half of the fee pair (fee_gamma/fee_denom must both be present)"
+                    .to_owned(),
+            );
+        }
     };
     let fee = FeeRatio::new(gamma_numer, denominator)
         .map_err(|refusal| format!("register_v2: unusable fee pair: {refusal}"))?;
@@ -213,7 +218,10 @@ pub fn register_v4_with(
         ),
         update_block: p.liquidity_update_block.expect("v4 update_block"),
         coverage: PoolTickCoverage::Tracked,
-        ..Default::default()
+        state_view: alloy::primitives::Address::ZERO,
+        tick_data_block: None,
+        fetcher: None,
+        known_bitmap_words: Vec::new(),
     })
     .map_err(|e| format!("register_v4: {e:?}"))
 }
@@ -270,7 +278,10 @@ pub fn build_v4_state(p: &PoolData) -> V4PoolState {
         ),
         update_block: p.liquidity_update_block.expect("v4 update_block"),
         coverage: PoolTickCoverage::Tracked,
-        ..Default::default()
+        state_view: alloy::primitives::Address::ZERO,
+        tick_data_block: None,
+        fetcher: None,
+        known_bitmap_words: Vec::new(),
     };
     let (_identity, state) = V4PoolState::from_params(params, 8);
     state
@@ -533,6 +544,39 @@ mod v2_update_block_tests {
             refusal.contains("liquidity_update_block"),
             "the refusal names the missing measurement: {refusal}"
         );
+    }
+
+    /// A capture that recorded only one half of the fee pair is refused by name,
+    /// never silently registered at the Sushi 997/1000 default.
+    #[test]
+    fn a_v2_fixture_with_a_partial_fee_pair_is_refused() {
+        let base = PoolData {
+            address: Some(Address::new([0x11u8; 20])),
+            token0: Some(Address::new([0xa0u8; 20])),
+            token1: Some(Address::new([0xa1u8; 20])),
+            reserve0: Some(Amount(U256::from(1_000u64))),
+            reserve1: Some(Amount(U256::from(2_000u64))),
+            liquidity_update_block: Some(123),
+            ..Default::default()
+        };
+        for p in [
+            PoolData {
+                fee_gamma: Some(997),
+                ..base.clone()
+            },
+            PoolData {
+                fee_denom: Some(1000),
+                ..base
+            },
+        ] {
+            let mut core = BotState::new();
+            let refusal = register_v2(&mut core, &p)
+                .expect_err("a partial fee pair must refuse, never default");
+            assert!(
+                refusal.contains("fee"),
+                "the refusal names the incomplete fee pair: {refusal}"
+            );
+        }
     }
 
     /// A loaded path capture carries the block its states were read at

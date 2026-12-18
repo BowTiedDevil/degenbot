@@ -1,10 +1,4 @@
 //! Path registration, buffer management, and engine accessors.
-//!
-//! The inherent `impl ArbitrageEngine` block was dissolved. Every
-//! member is now a machine-direct free function over `&ArbitrageEngine` /
-//! `&mut ArbitrageEngine`; the stage surface (`EngineStages`) and the in-crate
-//! tests both call these directly, so no delegating inherent engine method
-//! remains outside `arb_engine/mod.rs` (the one-impl-block structural gate).
 
 use super::solve_cycle::ClampReport;
 use super::{ArbitrageEngine, HashMap};
@@ -54,7 +48,7 @@ pub(crate) fn solve_runtime_config_from_cfg(
 /// `record_ride`, so the fleet executors refuse their own materialization even
 /// if a caller ignores this value.
 pub(crate) fn install_engine_stances(
-    cfg: &::degenbot_config::BotConfig,
+    _cfg: &::degenbot_config::BotConfig,
     boot_stamp: &crate::arb_engine::boot_stamp::BootStamp,
 ) -> Result<(), crate::arb_engine::boot_stamp::FleetBootMismatch> {
     // The solve bins ALWAYS ride the fleet-hosted executor; the typed boot
@@ -83,9 +77,6 @@ pub(crate) fn install_engine_stances(
     // C2: the cycle's stance values are ENGINE instance values now
     // (`SolveCycle::min_profit_floor` / `::inline_sim_enabled`, packed at
     // construction) — no process statics remain for the solve cycle.
-    degenbot_substrate::resolve::install_projection_memo_stance(
-        cfg.solve.concentrated_liquidity_projection_cache,
-    );
     // the chunked parallel resolve stance is an ENGINE
     // instance value now — packed per construction from
     // cfg.solve.solve_resolve_par (the construction-stance
@@ -114,10 +105,22 @@ pub(crate) fn register_path(
     engine: &mut ArbitrageEngine,
     hops: Vec<PoolHop>,
 ) -> Result<u64, PathRegistrationError> {
-    engine
-        .cycle
-        .register_path(hops, &mut engine.registry)
-        .map(|r| r.path_id)
+    register_path_record(engine, hops).map(|registration| registration.path_id)
+}
+
+/// Register a mixed path and return the registry's own registration record:
+/// the path id plus the `created` fact (false for a dedup hit), owned by the
+/// cycle/registry insert rather than re-derived from a path-count diff.
+///
+/// # Errors
+///
+/// Returns `Err` if any `pool_id` is not registered in the associated
+/// `BotState`.
+pub(crate) fn register_path_record(
+    engine: &mut ArbitrageEngine,
+    hops: Vec<PoolHop>,
+) -> Result<super::solve_cycle::Registration, PathRegistrationError> {
+    engine.cycle.register_path(hops, &mut engine.registry)
 }
 /// Register a path and eagerly solve it (machine-direct free-function route).
 ///
@@ -129,14 +132,28 @@ pub(crate) fn register_path(
 ///
 /// Returns `Err` if any `pool_id` is not registered in the associated
 /// `BotState` (see [`register_path`]).
+#[cfg(test)]
 pub(crate) fn register_and_solve_path(
     engine: &mut ArbitrageEngine,
     hops: Vec<PoolHop>,
 ) -> Result<u64, PathRegistrationError> {
+    register_and_solve_path_record(engine, hops).map(|registration| registration.path_id)
+}
+
+/// The eager-solve twin of [`register_path_record`]: the same registration
+/// record, with the creation's resolved snapshot already solved.
+///
+/// # Errors
+///
+/// Returns `Err` if any `pool_id` is not registered in the associated
+/// `BotState`.
+pub(crate) fn register_and_solve_path_record(
+    engine: &mut ArbitrageEngine,
+    hops: Vec<PoolHop>,
+) -> Result<super::solve_cycle::Registration, PathRegistrationError> {
     engine
         .cycle
         .register_and_solve_path(hops, &mut engine.registry)
-        .map(|r| r.path_id)
 }
 /// Set the maximum age for buffered events in the V3/V4 buffers (ADR-003:
 /// both live on `BotState`).

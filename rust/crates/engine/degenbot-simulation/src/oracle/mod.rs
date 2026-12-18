@@ -16,11 +16,10 @@
 //! thin family-specific driver on top, not a re-derivation of the EVM plumbing.
 //!
 //! ADR-020: the tier-3 oracles deploy **canonical reference bytecode** and
-//! assert the Rust math is byte-exact to it. ADR-091 R4 moved this driver from
-//! revm to evm2 ([`InMemoryDB`] + [`Evm`]) — the engine production runs. The
-//! oracle's independence comes from the reference bytecode, not from the
-//! interpreter executing it, so the interpreter swap leaves the guarantee
-//! intact.
+//! assert the Rust math is byte-exact to it. ADR-091 R4 runs this driver on
+//! evm2 ([`InMemoryDB`] + [`Evm`]) — the engine production runs. The oracle's
+//! independence comes from the reference bytecode, not from the interpreter
+//! executing it.
 //!
 //! # Spec pin
 //!
@@ -102,10 +101,9 @@ impl FixtureEvm {
     }
 }
 
-/// A successful transaction's output — the evm2-native mirror of revm's
-/// `ExecutionResult::Output`, with the shape the fixture consumers read: a call
-/// returns its data, a creation returns its deployed code and the created
-/// address (absent when the creation consumed itself).
+/// A successful transaction's output, with the shape the fixture consumers
+/// read: a call returns its data, a creation returns its deployed code and
+/// the created address (absent when the creation consumed itself).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
     /// A call's return data.
@@ -370,51 +368,20 @@ pub fn transact_with_trace(
     evm: &mut FixtureEvm,
     spec: TxSpec,
 ) -> Result<(Verdict, crate::sim::capture::CallTrace), HarnessFailed> {
-    let nonce = caller_nonce(evm);
-    let (kind, tx) = match spec {
-        TxSpec::Deploy { init_code, gas } => (
-            TxKind::Create,
-            envelope(TxKind::Create, init_code, gas, nonce),
-        ),
-        TxSpec::Call { to, data, gas } => (
-            TxKind::Call(to),
-            envelope(TxKind::Call(to), data, gas, nonce),
-        ),
-    };
     let mut inspector = crate::sim::evm2::inspectors::Evm2SimInspector::default();
-    let executed = match evm.evm.transact_with_inspector(&tx, &mut inspector) {
-        Ok(executed) => executed,
-        Err(error) => {
-            // The envelope never executed: the trace the inspector collected is
-            // the empty one, and the refusal is the fixture's setup failure.
-            return Err(HarnessFailed::new(
-                SetupStep::Transaction,
-                SetupError::Rejected(error),
-            ));
-        }
-    };
-    let result = executed.commit();
-    let trace = inspector.drain().trace;
-    let verdict = if result.status {
-        let output = match kind {
-            TxKind::Create => Output::Create(result.output, result.created_address),
-            TxKind::Call(_) => Output::Call(result.output),
-        };
-        Verdict::Accepted {
-            output,
-            logs: result.logs,
-        }
-    } else if result.is_revert() {
-        Verdict::Reverted(result.output)
-    } else {
-        Verdict::Halted(HaltReason::new(result.stop))
-    };
-    Ok((verdict, trace))
+    let (verdict, _gas_used, trace) = drive(evm, spec, Some(&mut inspector))?;
+    Ok((verdict, trace.unwrap_or_default()))
 }
 
-/// One transaction (`spec`) through `evm`, settled and committed: the verdict
-/// plus the gas it used. Both `transact` verbs are this function's halves.
-fn run(evm: &mut FixtureEvm, spec: TxSpec) -> Result<(Verdict, u64), HarnessFailed> {
+/// The one transaction driver: build the envelope, execute it with or without
+/// an inspector, commit it, and classify the settled verdict. Both transaction
+/// verbs differ only in whether they attach an inspector and which outputs of
+/// this answer they return.
+fn drive(
+    evm: &mut FixtureEvm,
+    spec: TxSpec,
+    inspector: Option<&mut crate::sim::evm2::inspectors::Evm2SimInspector>,
+) -> Result<(Verdict, u64, Option<crate::sim::capture::CallTrace>), HarnessFailed> {
     let nonce = caller_nonce(evm);
     let (kind, tx) = match spec {
         TxSpec::Deploy { init_code, gas } => (
@@ -426,16 +393,25 @@ fn run(evm: &mut FixtureEvm, spec: TxSpec) -> Result<(Verdict, u64), HarnessFail
             envelope(TxKind::Call(to), data, gas, nonce),
         ),
     };
-    let executed = match evm.evm.transact(&tx) {
-        Ok(executed) => executed,
-        Err(error) => {
-            return Err(HarnessFailed::new(
-                SetupStep::Transaction,
-                SetupError::Rejected(error),
-            ))
+    let (result, trace) = match inspector {
+        Some(inspector) => {
+            let executed = evm
+                .evm
+                .transact_with_inspector(&tx, inspector)
+                .map_err(|error| {
+                    HarnessFailed::new(SetupStep::Transaction, SetupError::Rejected(error))
+                })?;
+            let result = executed.commit();
+            let trace = inspector.drain().trace;
+            (result, Some(trace))
+        }
+        None => {
+            let executed = evm.evm.transact(&tx).map_err(|error| {
+                HarnessFailed::new(SetupStep::Transaction, SetupError::Rejected(error))
+            })?;
+            (executed.commit(), None)
         }
     };
-    let result = executed.commit();
     let gas_used = result.tx_gas_used();
     let verdict = if result.status {
         let output = match kind {
@@ -451,6 +427,13 @@ fn run(evm: &mut FixtureEvm, spec: TxSpec) -> Result<(Verdict, u64), HarnessFail
     } else {
         Verdict::Halted(HaltReason::new(result.stop))
     };
+    Ok((verdict, gas_used, trace))
+}
+
+/// One transaction (`spec`) through `evm`, settled and committed: the verdict
+/// plus the gas it used. Both `transact` verbs are this function's halves.
+fn run(evm: &mut FixtureEvm, spec: TxSpec) -> Result<(Verdict, u64), HarnessFailed> {
+    let (verdict, gas_used, _trace) = drive(evm, spec, None)?;
     Ok((verdict, gas_used))
 }
 

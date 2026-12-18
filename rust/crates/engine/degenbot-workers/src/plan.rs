@@ -69,11 +69,9 @@ pub enum Binding {
 }
 
 impl Binding {
-    /// The census `binding` label (the field's closed vocabulary:
-    /// pinned / shared / logical). The fleet roles stamp the PINNED
-    /// binding today; the serial binding maps them onto shared threads as
-    /// LOGICAL lanes when it lands — the label changes with the
-    /// binding, the row does not.
+    /// The census `binding` label: `pinned` for the pinned binding, `logical`
+    /// for the serial binding (shared threads as logical lanes). The label
+    /// changes with the binding, the row does not.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -195,9 +193,6 @@ pub fn plan(
                     tier_refusal: None,
                 })
             }
-            // The 2-5-core tier: the plan says Serial, carrying the pinned
-            // refusal that placed the host there. The arm lands with
-            // pending; until then the boot re-raises the tier refusal.
             Err(refusal @ BudgetError::QuotaTooSmallForPinnedRoles { .. }) => {
                 validate_io_workers(Binding::Serial, overrides)?;
                 Ok(FleetPlan {
@@ -318,9 +313,6 @@ mod tests {
         assert!(p.tier_refusal.is_none());
     }
 
-    /// The auto serial tier CARRIES the pinned refusal that placed the
-    /// host there: the boot re-raises it while the arm is pending,
-    /// keeping the CI-stable typed message.
     #[test]
     fn the_auto_serial_tier_carries_the_pinned_refusal() {
         let p = plan(4.0, FleetProfile::Auto, &overrides()).expect("4-core host plans");

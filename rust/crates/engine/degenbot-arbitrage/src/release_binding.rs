@@ -514,10 +514,7 @@ impl BoundCmdExecutor {
         if let Some(runtime) = self.release.development_runtime() {
             return Ok(runtime.clone());
         }
-        let root = self
-            .artifact_root
-            .clone()
-            .unwrap_or_else(default_artifact_root);
+        let root = resolve_artifact_root(self.artifact_root.clone(), repository_root())?;
         let deployment =
             root.join("rust/crates/foundation/degenbot-executor/releases/v2/deployment");
         let runtime = load_executor_runtime(None, Some(deployment.as_path()))?;
@@ -583,7 +580,39 @@ impl BoundCmdExecutor {
     }
 }
 
-/// The checkout root a committed artifact path resolves against.
-fn default_artifact_root() -> PathBuf {
-    repository_root().unwrap_or_else(|| PathBuf::from("."))
+/// The root a committed artifact path resolves against: the explicit
+/// [`Self::with_artifact_root`] root when set, else the build's checkout root.
+/// An unresolvable checkout root is a typed refusal, never the process CWD.
+fn resolve_artifact_root(
+    explicit: Option<PathBuf>,
+    checkout_root: Option<PathBuf>,
+) -> Result<PathBuf, ExecutorRuntimeError> {
+    explicit
+        .or(checkout_root)
+        .ok_or(ExecutorRuntimeError::Unresolved)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "the artifact-root refusal asserts its own fixture values"
+)]
+mod tests {
+    use super::resolve_artifact_root;
+    use crate::executor_runtime::ExecutorRuntimeError;
+    use std::path::PathBuf;
+
+    /// No explicit root and no checkout root is a typed refusal, never `.`
+    /// silently resolving against the process working directory.
+    #[test]
+    fn an_unresolvable_checkout_root_is_refused_not_cwd() {
+        let error =
+            resolve_artifact_root(None, None).expect_err("an unresolvable checkout root refuses");
+        assert!(matches!(error, ExecutorRuntimeError::Unresolved));
+        let explicit = PathBuf::from("/operator/artifacts");
+        assert_eq!(
+            resolve_artifact_root(Some(explicit.clone()), None).expect("an explicit root resolves"),
+            explicit
+        );
+    }
 }

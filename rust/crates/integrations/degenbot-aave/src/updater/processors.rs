@@ -132,8 +132,9 @@ pub const fn enricher_debt_burn(token_revision: u32) -> RayDivMode {
     }
 }
 
-/// The vToken's `TokenMath` row as a `(mint, burn)` pair — the same ceiling the
-/// per-leg enrichers answer, named once so the GHO vToken's distinct V4 row
+/// The vToken's `TokenMath` row as a `(mint, burn)` pair: the mint leg uses
+/// `enricher_debt_mint` and the burn leg `enricher_debt_burn` (ceil/floor by
+/// revision). Named once so the GHO vToken's distinct V4 row
 /// ([`crate::gho_processor::gho_strategy`]) has something to be compared
 /// against.
 #[must_use]
@@ -226,6 +227,11 @@ pub enum ProcessorError {
     /// straight to that public writer.
     #[error("balance_delta overflow: {0}")]
     DeltaOverflow(String),
+    /// The event carries no usable ray index (`index == 0`): a zero index is
+    /// not a valid Aave index, so the position's `last_index` cannot advance
+    /// through this processor.
+    #[error("event carries a zero index")]
+    ZeroIndex,
 }
 
 /// The aToken/vToken processor pair — the four `Mint`/`Burn` delta entry
@@ -276,10 +282,9 @@ impl ScaledTokenProcessor {
 
     /// Process a collateral (aToken) `Burn` event.
     ///
-    /// The delta is the negated enriched amount: `scaled_delta` when the caller
-    /// already holds it (the withdraw-with-Mint-event amount), else the event's
-    /// `scaled_amount`. Both routes are the same precedence, so which one a
-    /// dispatch path uses cannot change the delta.
+    /// The delta is the negated enriched amount. An explicit `scaled_delta`
+    /// override wins when the caller already holds it (the withdraw-with-Mint
+    /// event amount); otherwise the event's `scaled_amount` is the source.
     ///
     /// # Errors
     ///
@@ -313,7 +318,8 @@ impl ScaledTokenProcessor {
     /// Process a debt (vToken) `Burn` event.
     ///
     /// Same contract as [`Self::process_collateral_burn`]: the negated enriched
-    /// amount, `scaled_delta` first, the event's `scaled_amount` otherwise.
+    /// amount, with an explicit `scaled_delta` override winning over the
+    /// event's `scaled_amount`.
     ///
     /// # Errors
     ///
@@ -342,6 +348,9 @@ fn enriched_scaled_amount(
 /// The shared `Mint` delta: the sign follows `value` against
 /// `balance_increase`, the magnitude is the enriched amount.
 fn mint_delta(event: &ScaledTokenEventData) -> Result<ScaledTokenMintResult, ProcessorError> {
+    if event.index.is_zero() {
+        return Err(ProcessorError::ZeroIndex);
+    }
     let scaled = enriched_scaled_amount(event, None)?;
     let is_repay = event.value < event.balance_increase;
     Ok(ScaledTokenMintResult {
@@ -361,6 +370,9 @@ fn burn_delta(
     event: &ScaledTokenEventData,
     scaled_delta: Option<U256>,
 ) -> Result<ScaledTokenBurnResult, ProcessorError> {
+    if event.index.is_zero() {
+        return Err(ProcessorError::ZeroIndex);
+    }
     let scaled = enriched_scaled_amount(event, scaled_delta)?;
     Ok(ScaledTokenBurnResult {
         balance_delta: negate_to_i256(scaled)?,
@@ -370,9 +382,8 @@ fn burn_delta(
 
 // ── U256 → I256 conversion helpers (the signed-delta bridge) ──────────────
 
-/// Convert a `U256` to a non-negative `I256`. Every value fits `I256`, so the
-/// only refusal is a magnitude past `I256::MAX`. Returns
-/// [`ProcessorError::DeltaOverflow`] if the value exceeds `I256::MAX`.
+/// Convert a `U256` to a non-negative `I256`; returns
+/// [`ProcessorError::DeltaOverflow`] when the value exceeds `I256::MAX`.
 fn to_i256(value: U256) -> Result<I256, ProcessorError> {
     I256::try_from(value)
         .map_err(|_| ProcessorError::DeltaOverflow(format!("U256 {value} exceeds I256::MAX")))
@@ -613,22 +624,28 @@ mod tests {
         assert!(!result.is_repay);
     }
 
-    /// The two ways to hand a burn its enriched amount — the `scaled_delta`
-    /// override and the event's `scaled_amount` — are one precedence, so a
-    /// dispatch path that passes `None` and one that passes the same value
-    /// compute the identical delta. This is what makes either route exact.
+    /// The `scaled_delta` override wins over the event's `scaled_amount`: a
+    /// differing override changes the delta, and the no-override route reads
+    /// the event amount. A test that passed the same value to both routes
+    /// could not falsify this precedence.
     #[test]
-    fn burn_delta_is_identical_via_the_override_and_the_event() {
+    fn burn_delta_prefers_the_explicit_override_and_falls_back_to_the_event() {
         let index = U256::from(1_059_681_714_000_000_000_000_000_000u128);
-        let enriched = U256::from(1_234_567u64);
+        let event_enriched = U256::from(1_234_567u64);
+        let override_enriched = U256::from(9_876_543u64);
         let event = scaled_event(
             U256::from(9u8) * RAY,
             U256::from(4u8) * RAY,
             index,
-            Some(enriched),
+            Some(event_enriched),
         );
-        let expected = -I256::try_from(enriched).unwrap();
-        for (route, override_arg) in [("override", Some(enriched)), ("event", None)] {
+        let override_expected = -I256::try_from(override_enriched).unwrap();
+        let event_expected = -I256::try_from(event_enriched).unwrap();
+        assert_ne!(override_expected, event_expected);
+        for (route, override_arg, expected) in [
+            ("override", Some(override_enriched), override_expected),
+            ("event", None, event_expected),
+        ] {
             assert_eq!(
                 ScaledTokenProcessor::collateral()
                     .process_collateral_burn(&event, override_arg)
@@ -722,23 +739,29 @@ mod tests {
         }
     }
 
-    /// A pure accrual (`value == balance_increase`, enriched `0`) needs no
-    /// usable index: nothing divides, so a zero index still passes through.
+    /// A zero index is not a valid ray index: every processor entry point
+    /// refuses it at the sender rather than emitting `new_index = 0` and
+    /// relying on the apply fn's max-with-prev correction.
     #[test]
-    fn accrual_needs_no_usable_index() {
+    fn a_zero_index_is_refused_by_every_processor_entry_point() {
         let interest = U256::from(7u8) * RAY;
         let event = scaled_event(interest, interest, U256::ZERO, Some(U256::ZERO));
-        let collateral = ScaledTokenProcessor::collateral()
-            .process_collateral_mint(&event)
-            .unwrap();
-        assert_eq!(collateral.balance_delta, I256::ZERO);
-        assert!(!collateral.is_repay);
-        assert_eq!(collateral.new_index, U256::ZERO);
-        let debt = ScaledTokenProcessor::debt()
-            .process_debt_mint(&event)
-            .unwrap();
-        assert_eq!(debt.balance_delta, I256::ZERO);
-        assert!(!debt.is_repay);
+        assert!(matches!(
+            ScaledTokenProcessor::collateral().process_collateral_mint(&event),
+            Err(ProcessorError::ZeroIndex)
+        ));
+        assert!(matches!(
+            ScaledTokenProcessor::debt().process_debt_mint(&event),
+            Err(ProcessorError::ZeroIndex)
+        ));
+        assert!(matches!(
+            ScaledTokenProcessor::collateral().process_collateral_burn(&event, None),
+            Err(ProcessorError::ZeroIndex)
+        ));
+        assert!(matches!(
+            ScaledTokenProcessor::debt().process_debt_burn(&event, None),
+            Err(ProcessorError::ZeroIndex)
+        ));
     }
 
     /// An enriched amount past `I256::MAX` is a delta overflow, not a wrapped

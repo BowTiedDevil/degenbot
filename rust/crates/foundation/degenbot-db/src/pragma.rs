@@ -24,7 +24,7 @@
 //! windows hold the lock 13-88 ms. A budget shorter than a chunk commit
 //! therefore kills the sibling mid-chunk in both directions — the pool's chunk
 //! commit killed the Aave run, and the Aave's per-block writes killed the pool
-//! run (card X7GVPD). 30 s covers a whole catch-up chunk and stays two orders of
+//! run. 30 s covers a whole catch-up chunk and stays two orders of
 //! magnitude above the steady state; `sync::tx`'s
 //! `a_held_chunk_commit_does_not_kill_a_sibling_writer` pins it.
 //!

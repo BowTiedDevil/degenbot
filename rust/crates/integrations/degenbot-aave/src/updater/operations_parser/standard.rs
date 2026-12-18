@@ -52,10 +52,10 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             collateral_mint = Some(ev);
             break;
         }
+        let supply_index = log_idx_value(supply_event)?;
         let collateral_mint = collateral_mint.ok_or_else(|| {
             ParseError::NoMatch(format!(
-                "SUPPLY at log={} missing CollateralMint",
-                log_idx_value(supply_event)
+                "SUPPLY at log={supply_index} missing CollateralMint"
             ))
         })?;
 
@@ -85,7 +85,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
 
         assigned_log_idx_for_event(assigned_indices, collateral_mint);
         for l in &transfer_events {
-            assigned_indices.insert(log_idx_value(l));
+            assigned_indices.insert(log_idx_value(l)?);
         }
 
         Ok(Operation {
@@ -149,7 +149,9 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             break;
         }
 
-        // Fallback: "interest exceeds withdrawal → Mint" branch.
+        // Fallback: "interest exceeds withdrawal → Mint" branch. The Mint is
+        // the user's own aToken event whose net adjustment equals the
+        // withdrawal; it is matched by user + amount like the Burn arm.
         let mut interest_mint: Option<&ScaledTokenEvent<'a>> = None;
         if collateral_burn.is_none() {
             for ev in scaled_events {
@@ -162,22 +164,33 @@ impl<'a> TransactionOperationsParser<'a, '_> {
                 if ev.token_address != expected_a_token {
                     continue;
                 }
+                if ev.user_address != decoded.user {
+                    continue;
+                }
+                let balance_increase = ev.balance_increase.unwrap_or(U256::ZERO);
+                if ev.amount >= balance_increase {
+                    continue;
+                }
+                let calculated_burn = balance_increase - ev.amount;
+                if !Self::amounts_match(calculated_burn, decoded.amount, self.pool_revision) {
+                    continue;
+                }
                 interest_mint = Some(ev);
                 break;
             }
         }
         if collateral_burn.is_none() && interest_mint.is_none() {
+            let withdraw_index = log_idx_value(withdraw_event)?;
             return Err(ParseError::NoMatch(format!(
-                "WITHDRAW at log={} missing CollateralBurn + interest-Mint",
-                log_idx_value(withdraw_event)
+                "WITHDRAW at log={withdraw_index} missing CollateralBurn + interest-Mint"
             )));
         }
 
         // Find the matching Transfer event (mint → from-zero; burn → to-zero).
+        // The transfer must involve the withdrawing user and the zero address:
+        // another user's aToken transfer on the same token is never this op's.
         let mut transfer_event: Option<&'a Log> = None;
         if let Some(interest_mint_ev) = interest_mint {
-            // Mint → Transfer (CreditTransfer) from any addr: search any
-            // (CollateralTransfer / Erc20CollateralTransfer).
             for ev in scaled_events {
                 if assigned_indices.contains(&ev.log_index)
                     || ev.log_index == interest_mint_ev.log_index
@@ -190,6 +203,18 @@ impl<'a> TransactionOperationsParser<'a, '_> {
                     continue;
                 }
                 if ev.token_address != expected_a_token {
+                    continue;
+                }
+                let involves_user_and_zero = (ev.from_address == Some(decoded.user)
+                    && ev.target_address == Some(Address::ZERO))
+                    || (ev.from_address == Some(Address::ZERO)
+                        && ev.target_address == Some(decoded.user));
+                if !involves_user_and_zero {
+                    continue;
+                }
+                if ev.event_type == ScaledTokenEventType::Erc20CollateralTransfer
+                    && !Self::amounts_match(ev.amount, interest_mint_ev.amount, self.pool_revision)
+                {
                     continue;
                 }
                 transfer_event = Some(ev.log);
@@ -209,17 +234,23 @@ impl<'a> TransactionOperationsParser<'a, '_> {
                 if ev.token_address != expected_a_token {
                     continue;
                 }
-                if ev.target_address != Some(Address::ZERO) {
+                if ev.from_address != Some(decoded.user) || ev.target_address != Some(Address::ZERO)
+                {
+                    continue;
+                }
+                if ev.event_type == ScaledTokenEventType::Erc20CollateralTransfer
+                    && !Self::amounts_match(ev.amount, burn.amount, self.pool_revision)
+                {
                     continue;
                 }
                 transfer_event = Some(ev.log);
                 break;
             }
         }
+        let withdraw_index = log_idx_value(withdraw_event)?;
         let transfer_event = transfer_event.ok_or_else(|| {
             ParseError::NoMatch(format!(
-                "WITHDRAW at log={} missing transfer event",
-                log_idx_value(withdraw_event)
+                "WITHDRAW at log={withdraw_index} missing transfer event"
             ))
         })?;
 
@@ -235,7 +266,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
         for ev in &scaled_token_events {
             assigned_indices.insert(ev.log_index);
         }
-        assigned_indices.insert(log_idx_value(transfer_event));
+        assigned_indices.insert(log_idx_value(transfer_event)?);
 
         Ok(Operation {
             operation_id,
@@ -291,11 +322,9 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             debt_mint = Some(ev);
             break;
         }
+        let borrow_index = log_idx_value(borrow_event)?;
         let debt_mint = debt_mint.ok_or_else(|| {
-            ParseError::NoMatch(format!(
-                "BORROW at log={} missing DebtMint",
-                log_idx_value(borrow_event)
-            ))
+            ParseError::NoMatch(format!("BORROW at log={borrow_index} missing DebtMint"))
         })?;
 
         // Look for matching Transfer event from ZERO_ADDRESS.
@@ -325,7 +354,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
         };
         assigned_log_idx_for_event(assigned_indices, debt_mint);
         for l in &transfer_events {
-            assigned_indices.insert(log_idx_value(l));
+            assigned_indices.insert(log_idx_value(l)?);
         }
 
         Ok(Operation {
@@ -389,7 +418,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
         };
         assigned_log_idx_for_event(assigned_indices, principal_repay_event);
         for l in &transfer_events {
-            assigned_indices.insert(log_idx_value(l));
+            assigned_indices.insert(log_idx_value(l)?);
         }
         Ok(Operation {
             operation_id,

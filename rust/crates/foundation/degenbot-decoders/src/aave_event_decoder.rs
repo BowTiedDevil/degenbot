@@ -86,8 +86,8 @@
 //! ## `AaveV3StkAaveEvent` (2)
 //!
 //! ```text
-//! event Staked(address indexed from, address indexed onBehalfOf, uint256 amount);
-//! event Redeem(address indexed from, address indexed to, uint256 amount);
+//! event Staked(address indexed from, address indexed onBehalfOf, uint256 amount, uint256 shares);
+//! event Redeem(address indexed from, address indexed to, uint256 amount, uint256 shares);
 //! ```
 //!
 //! ## `AaveV3RewardsControllerEvent` (1)
@@ -122,7 +122,7 @@ use alloy::rpc::types::Log;
 /// `keccak256("Borrow(address,address,address,uint256,uint8,uint256,uint16)")`.
 pub const AAVE_BORROW_TOPIC: B256 =
     b256!("0xb3d084820fb1a9decffb176436bd02558d15fac9b0ddfed8c465bc7359d7dce0");
-/// `keccak256("DeficitCreated(address,address,address,uint256)")`.
+/// `keccak256("DeficitCreated(address,address,uint256)")`.
 pub const AAVE_DEFICIT_CREATED_TOPIC: B256 =
     b256!("0x2bccfb3fad376d59d7accf970515eb77b2f27b082c90ed0fb15583dd5a942699");
 /// `keccak256("LiquidationCall(address,address,address,uint256,uint256,address,bool)")`.
@@ -206,10 +206,10 @@ pub const AAVE_DISCOUNT_RATE_STRATEGY_UPDATED_TOPIC: B256 =
 /// `keccak256("DiscountTokenUpdated(address,address)")`.
 pub const AAVE_DISCOUNT_TOKEN_UPDATED_TOPIC: B256 =
     b256!("0x6b489e1dbfbe36f55c511c098bcc9d92fec7f04f74ceb75018697ab68f7d3529");
-/// `keccak256("Redeem(address,address,uint256)")`.
+/// `keccak256("Redeem(address,address,uint256,uint256)")`.
 pub const AAVE_REDEEM_TOPIC: B256 =
     b256!("0x3f693fff038bb8a046aa76d9516190ac7444f7d69cf952c4cbdc086fdef2d6fc");
-/// `keccak256("Staked(address,address,uint256)")`.
+/// `keccak256("Staked(address,address,uint256,uint256)")`.
 pub const AAVE_STAKED_TOPIC: B256 =
     b256!("0x6c86f3fd5118b3aa8bb4f389a617046de0a3d3d477de1a1673d227f802f616dc");
 /// `keccak256("RewardsClaimed(address,address,address,address,uint256)")`.
@@ -547,9 +547,9 @@ pub struct AaveV3EModeCategoryAddedEvent {
     /// `oracle` (data word 3 — address; non-canonical — the actual oracle
     /// source is set via `AssetSourceUpdated` on the `AaveOracle`).
     pub oracle: Address,
-    /// `label` (data word 4 onward — a dynamic-length string; the decoder
-    /// extracts the raw bytes but does NOT UTF-8 validate; the orchestrator
-    /// may defang/trim nul bytes like the Python does).
+    /// `label` (data word 4 onward — a dynamic-length string decoded with
+    /// `String::from_utf8_lossy`, so invalid UTF-8 is replaced rather than
+    /// refused).
     pub label: String,
 }
 
@@ -1244,8 +1244,6 @@ pub fn decode_aave_e_mode_category_added_log(log: &Log) -> Option<AaveV3EModeCat
         return None;
     }
     let label_bytes = data.get(str_start..str_end)?;
-    // Lossy UTF-8 (the Python does `contract_id_bytes.decode("ascii").strip`
-    // — ASCII subset; this is more permissive but lossless for valid UTF-8).
     let label = String::from_utf8_lossy(label_bytes).into_owned();
     Some(AaveV3EModeCategoryAddedEvent {
         pool_configurator_address: log.address(),
@@ -1818,160 +1816,145 @@ mod tests {
         word
     }
 
-    // ── parity: every topic constant matches the recorded topic table ────
-    // This fixture pins every Rust topic constant against the recorded hex
-    // (catches transcription errors in the byte literals — a sentinel
-    // value that's off-by-one would silently decode every log as Unknown).
+    // ── parity: every topic constant matches its keccak256 signature ────
+    // Each constant is derived from its event signature, so a mistyped
+    // constant cannot hide behind a copied hex literal.
 
     #[test]
     #[expect(clippy::too_many_lines)] // fixture table — one entry per event is intrinsic
     fn parity_topic_constants_match_python() {
-        // (Rust constant, the recorded topic0 hex string).
+        // (Rust constant, the canonical event signature string).
         let cases: [(&B256, &str); 34] = [
             (
                 &AAVE_BORROW_TOPIC,
-                "b3d084820fb1a9decffb176436bd02558d15fac9b0ddfed8c465bc7359d7dce0",
+                "Borrow(address,address,address,uint256,uint8,uint256,uint16)",
             ),
             (
                 &AAVE_DEFICIT_CREATED_TOPIC,
-                "2bccfb3fad376d59d7accf970515eb77b2f27b082c90ed0fb15583dd5a942699",
+                "DeficitCreated(address,address,uint256)",
             ),
             (
                 &AAVE_LIQUIDATION_CALL_TOPIC,
-                "e413a321e8681d831f4dbccbca790d2952b56f977908e45be37335533e005286",
+                "LiquidationCall(address,address,address,uint256,uint256,address,bool)",
             ),
             (
                 &AAVE_MINTED_TO_TREASURY_TOPIC,
-                "bfa21aa5d5f9a1f0120a95e7c0749f389863cbdbfff531aa7339077a5bc919de",
+                "MintedToTreasury(address,uint256)",
             ),
             (
                 &AAVE_REPAY_TOPIC,
-                "a534c8dbe71f871f9f3530e97a74601fea17b426cae02e1c5aee42c96c784051",
+                "Repay(address,address,address,uint256,bool)",
             ),
             (
                 &AAVE_RESERVE_DATA_UPDATED_TOPIC,
-                "804c9b842b2748a22bb64b345453a3de7ca54a6ca45ce00d415894979e22897a",
+                "ReserveDataUpdated(address,uint256,uint256,uint256,uint256,uint256)",
             ),
             (
                 &AAVE_RESERVE_USED_AS_COLLATERAL_DISABLED_TOPIC,
-                "44c58d81365b66dd4b1a7f36c25aa97b8c71c361ee4937adc1a00000227db5dd",
+                "ReserveUsedAsCollateralDisabled(address,address)",
             ),
             (
                 &AAVE_RESERVE_USED_AS_COLLATERAL_ENABLED_TOPIC,
-                "00058a56ea94653cdf4f152d227ace22d4c00ad99e2a43f58cb7d9e3feb295f2",
+                "ReserveUsedAsCollateralEnabled(address,address)",
             ),
             (
                 &AAVE_SUPPLY_TOPIC,
-                "2b627736bca15cd5381dcf80b0bf11fd197d01a037c52b927a881a10fb73ba61",
+                "Supply(address,address,address,uint256,uint16)",
             ),
-            (
-                &AAVE_USER_E_MODE_SET_TOPIC,
-                "d728da875fc88944cbf17638bcbe4af0eedaef63becd1d1c57cc097eb4608d84",
-            ),
+            (&AAVE_USER_E_MODE_SET_TOPIC, "UserEModeSet(address,uint8)"),
             (
                 &AAVE_WITHDRAW_TOPIC,
-                "3115d1449a7b732c986cba18244e897a450f61e1bb8d589cd2e69e6c8924f9f7",
+                "Withdraw(address,address,address,uint256)",
             ),
             (
                 &AAVE_BALANCE_TRANSFER_TOPIC,
-                "4beccb90f994c31aced7a23b5611020728a23d8ec5cddd1a3e9d97b96fda8666",
+                "BalanceTransfer(address,address,uint256,uint256)",
             ),
             (
                 &AAVE_BURN_TOPIC,
-                "4cf25bc1d991c17529c25213d3cc0cda295eeaad5f13f361969b12ea48015f90",
+                "Burn(address,address,uint256,uint256,uint256)",
             ),
             (
                 &AAVE_MINT_TOPIC,
-                "458f5fa412d0f69b08dd84872b0215675cc67bc1d5b6fd93300a1c3878b86196",
+                "Mint(address,address,uint256,uint256,uint256)",
             ),
             (
                 &AAVE_ADDRESS_SET_TOPIC,
-                "9ef0e8c8e52743bb38b83b17d9429141d494b8041ca6d616a6c77cebae9cd8b7",
+                "AddressSet(bytes32,address,address)",
             ),
             (
                 &AAVE_ASSET_COLLATERAL_IN_EMODE_CHANGED_TOPIC,
-                "79409190108b26fcb0e4570f8e240f627bf18fd01a55f751010224d5bd486098",
+                "AssetCollateralInEModeChanged(address,uint8,bool)",
             ),
             (
                 &AAVE_COLLATERAL_CONFIGURATION_CHANGED_TOPIC,
-                "637febbda9275aea2e85c0ff690444c8d87eb2e8339bbede9715abcc89cb0995",
+                "CollateralConfigurationChanged(address,uint256,uint256,uint256)",
             ),
             (
                 &AAVE_EMODE_ASSET_CATEGORY_CHANGED_TOPIC,
-                "5bb69795b6a2ea222d73a5f8939c23471a1f85a99c7ca43c207f1b71f10c6264",
+                "EModeAssetCategoryChanged(address,uint8,uint8)",
             ),
             (
                 &AAVE_EMODE_CATEGORY_ADDED_TOPIC,
-                "0acf8b4a3cace10779798a89a206a0ae73a71b63acdd3be2801d39c2ef7ab3cb",
+                "EModeCategoryAdded(uint8,uint256,uint256,uint256,address,string)",
             ),
             (
                 &AAVE_POOL_CONFIGURATOR_UPDATED_TOPIC,
-                "8932892569eba59c8382a089d9b732d1f49272878775235761a2a6b0309cd465",
+                "PoolConfiguratorUpdated(address,address)",
             ),
             (
                 &AAVE_POOL_DATA_PROVIDER_UPDATED_TOPIC,
-                "c853974cfbf81487a14a23565917bee63f527853bcb5fa54f2ae1cdf8a38356d",
+                "PoolDataProviderUpdated(address,address)",
             ),
-            (
-                &AAVE_POOL_UPDATED_TOPIC,
-                "90affc163f1a2dfedcd36aa02ed992eeeba8100a4014f0b4cdc20ea265a66627",
-            ),
+            (&AAVE_POOL_UPDATED_TOPIC, "PoolUpdated(address,address)"),
             (
                 &AAVE_PRICE_ORACLE_UPDATED_TOPIC,
-                "56b5f80d8cac1479698aa7d01605fd6111e90b15fc4d2b377417f46034876cbd",
+                "PriceOracleUpdated(address,address)",
             ),
             (
                 &AAVE_PROXY_CREATED_TOPIC,
-                "4a465a9bd819d9662563c1e11ae958f8109e437e7f4bf1c6ef0b9a7b3f35d478",
+                "ProxyCreated(bytes32,address,address)",
             ),
             (
                 &AAVE_RESERVE_INITIALIZED_TOPIC,
-                "3a0ca721fc364424566385a1aa271ed508cc2c0949c2272575fb3013a163a45f",
+                "ReserveInitialized(address,address,address,address,address)",
             ),
-            (
-                &AAVE_UPGRADED_TOPIC,
-                "bc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b",
-            ),
+            (&AAVE_UPGRADED_TOPIC, "Upgraded(address)"),
             (
                 &AAVE_DISCOUNT_PERCENT_UPDATED_TOPIC,
-                "74ab9665e7c36c29ddb78ef88a3e2eac73d35b8b16de7bc573e313e320104956",
+                "DiscountPercentUpdated(address,uint256,uint256)",
             ),
             (
                 &AAVE_DISCOUNT_RATE_STRATEGY_UPDATED_TOPIC,
-                "194bd59f47b230edccccc2be58b92dde3a5dadd835751a621af59006928bccef",
+                "DiscountRateStrategyUpdated(address,address)",
             ),
             (
                 &AAVE_DISCOUNT_TOKEN_UPDATED_TOPIC,
-                "6b489e1dbfbe36f55c511c098bcc9d92fec7f04f74ceb75018697ab68f7d3529",
+                "DiscountTokenUpdated(address,address)",
             ),
             (
                 &AAVE_REDEEM_TOPIC,
-                "3f693fff038bb8a046aa76d9516190ac7444f7d69cf952c4cbdc086fdef2d6fc",
+                "Redeem(address,address,uint256,uint256)",
             ),
             (
                 &AAVE_STAKED_TOPIC,
-                "6c86f3fd5118b3aa8bb4f389a617046de0a3d3d477de1a1673d227f802f616dc",
+                "Staked(address,address,uint256,uint256)",
             ),
             (
                 &AAVE_REWARDS_CLAIMED_TOPIC,
-                "c052130bc4ef84580db505783484b067ea8b71b3bca78a7e12db7aea8658f004",
+                "RewardsClaimed(address,address,address,address,uint256)",
             ),
             (
                 &AAVE_ASSET_SOURCE_UPDATED_TOPIC,
-                "22c5b7b2d8561d39f7f210b6b326a1aa69f15311163082308ac4877db6339dc1",
+                "AssetSourceUpdated(address,address)",
             ),
-            (
-                &ERC20_TRANSFER_TOPIC,
-                "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
-            ),
+            (&ERC20_TRANSFER_TOPIC, "Transfer(address,address,uint256)"),
         ];
-        for (rust_const, python_hex) in cases {
-            let python = B256::from_slice(
-                &alloy::hex::decode(python_hex).expect("python hex constant is well-formed"),
-            );
+        for (rust_const, signature) in cases {
+            let derived = alloy::primitives::keccak256(signature);
             assert_eq!(
-                rust_const, &python,
-                "Rust topic constant diverged from the recorded topic hex ({python_hex})"
+                rust_const, &derived,
+                "Rust topic constant diverged from keccak256({signature})"
             );
         }
     }

@@ -152,8 +152,7 @@ def request_for(  # ruff: ignore[too-many-arguments, too-many-return-statements]
                 # masquerade as generic Curve (ADR-021: classify or raise).
                 return _refuse_variant(family, variant, spelling=spelling)
 
-    msg = f"construct_pool: the {family.value!r} family has no construction arm"
-    raise DegenbotValueError(message=msg)  # pragma: no cover - exhaustiveness guard
+    raise DegenbotValueError(message=f"construct_pool: unknown family {family!r}")
 
 
 def _refuse_variant(

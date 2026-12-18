@@ -55,7 +55,7 @@ use crate::sync::continuous::{
     ObservationRound, RetainedEvidence, RoundOutcome, StopOutcome, WriterError,
 };
 use crate::sync::continuous::{AaveChunkApply, AavePreparationTx, ChunkPreparationError};
-use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
+use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError, SyncField};
 use crate::sync::fence::FenceIdentity;
 use crate::sync::identity::ProjectionId;
 use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle, StopReason};
@@ -1069,7 +1069,7 @@ pub(super) fn install_recovered_branch(
 ) -> Result<(), SyncError> {
     let number = crate::integer_column::integer_column(terminal.height()).map_err(|_| {
         SyncError::Unknown {
-            field: "block height",
+            field: SyncField::BlockHeight,
             value: terminal.height().to_string(),
         }
     })?;
@@ -1131,7 +1131,7 @@ fn captured(
 
 fn finalized_column(finalized: u64) -> Result<i64, SyncError> {
     crate::integer_column::integer_column(finalized).map_err(|_| SyncError::Unknown {
-        field: "observed_finalized",
+        field: SyncField::ObservedFinalized,
         value: finalized.to_string(),
     })
 }

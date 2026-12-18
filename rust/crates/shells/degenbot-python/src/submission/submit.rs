@@ -293,9 +293,9 @@ impl ReceiptProbe for PyReceiptProbe {
 ///         exist on-chain).
 ///
 /// Returns:
-///     A list of record dicts — `{"kind": "submitted", "path_id": ...,
+///     A list of record dicts — `{"kind": "submitted", "candidate": {...},
 ///     "tx_hash": "0x...", "nonce": ...}` or `{"kind": "skipped",
-///     "path_id": ..., "reason": "pools_claimed"|"dry_run"|"inject_code"|
+///     "candidate": {...}, "reason": "pools_claimed"|"dry_run"|"inject_code"|
 ///     "broadcast_failed"|"nonce_contended", "detail": "..."?}`.
 ///
 /// A `nonce_contended` record marks a candidate the batch could not get a
@@ -429,8 +429,7 @@ pub fn dispatch_and_submit_py<'py>(
 ///     `reward_percentiles`: list of float percentiles (e.g. `[10., 50., 90.]`).
 ///
 /// # Errors
-/// `ValueError`: If the RPC `eth_feeHistory` call surfaces a non-"not-found"
-///         error (the leaf no-ops on `Web3Exception`, so this is rare).
+/// `ValueError`: If the `eth_feeHistory` fetch fails or returns no reward rows.
 #[pyfunction]
 pub fn fetch_fee_history_py<'py>(
     py: Python<'py>,
@@ -452,16 +451,29 @@ pub fn fetch_fee_history_py<'py>(
             &percentiles,
         )
         .await;
-        Python::attach(|py| Ok(PyBool::new(py, recorded).to_owned().unbind()))
+        require_fee_history_recorded(recorded)?;
+        Python::attach(|py| Ok(PyBool::new(py, true).to_owned().unbind()))
     })
+}
+
+/// A failed `eth_feeHistory` fetch (or an answer with no reward rows) is a
+/// refusal at the seam, never a benign `False` indistinguishable from a
+/// healthy no-op.
+fn require_fee_history_recorded(recorded: bool) -> PyResult<()> {
+    if recorded {
+        Ok(())
+    } else {
+        Err(PyValueError::new_err(
+            "eth_feeHistory fetch failed or returned no reward rows; fee history was not recorded",
+        ))
+    }
 }
 
 /// A U256 text at the submission boundary under the boundary's own dispatch: a
 /// LOWERCASE `0x` prefix selects hex, otherwise the text is decimal (an
-/// uppercase `0X` prefix was never the hex arm and still refuses). Both arms
-/// read the text VERBATIM through the family's no-trim body readers, so a
-/// padded spelling refuses exactly as it did before, and a digit-free body
-/// refuses rather than fabricating zero.
+/// uppercase `0X` prefix is refused). Both arms read the text VERBATIM through
+/// the family's no-trim body readers, so a padded spelling refuses, and a
+/// digit-free body refuses rather than fabricating zero.
 fn u256_text(text: &str) -> PyResult<U256> {
     if text.starts_with("0x") {
         degenbot_core::hex_utils::parse_hex_body::<U256>(text)
@@ -500,6 +512,19 @@ mod tests {
     use crate::simulation::identity::PyCandidateId;
 
     const TARGET: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// An RPC fee-history failure raises instead of returning the benign
+    /// `False` that read as a healthy no-op at the seam.
+    #[test]
+    fn a_failed_fee_history_fetch_refuses_at_the_seam() {
+        assert!(require_fee_history_recorded(true).is_ok());
+        let error =
+            require_fee_history_recorded(false).expect_err("an unrecorded fee history refuses");
+        assert!(
+            error.to_string().contains("eth_feeHistory"),
+            "the refusal names the fetch: {error}"
+        );
+    }
 
     /// The three non-collection spellings a pool-key collection must refuse: a
     /// dict, a string and empty bytes all iterate to nothing, so an arbitrary
@@ -544,14 +569,32 @@ mod tests {
 
             // The derived shape (a set), a list, and a tuple all state the
             // same pool keys; an explicit empty one states there are none.
-            let key = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let expected_key = degenbot_batch_executor::assembly::derive_path_pools(&[
+                degenbot_execution::HopInfo::V2(degenbot_execution::V2HopInfo {
+                    pool_address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .parse::<alloy::primitives::Address>()
+                        .unwrap(),
+                    token0_address: alloy::primitives::Address::ZERO,
+                    token1_address: alloy::primitives::Address::repeat_byte(1),
+                    fee: 30,
+                    zfo: true,
+                }),
+            ]);
+            let key = expected_key
+                .iter()
+                .next()
+                .expect("one V2 hop derives one pool key")
+                .as_str();
             for spelled in [
                 pyo3::types::PySet::new(py, [key]).unwrap().into_any(),
                 PyList::new(py, [key]).unwrap().into_any(),
                 pyo3::types::PyTuple::new(py, [key]).unwrap().into_any(),
             ] {
                 let built = candidate(Some(&spelled)).expect("the pool keys parse");
-                assert_eq!(built.inner.path_pools.len(), 1);
+                assert_eq!(
+                    built.inner.path_pools, expected_key,
+                    "the container spelling must preserve derive_path_pools's key identity"
+                );
             }
 
             let built = candidate(None).expect("an omitted collection means none");
@@ -575,9 +618,9 @@ mod tests {
         }
         assert_eq!(u256_text("0xff").unwrap(), U256::from(255u64));
 
-        // The baseline dispatch is a LOWERCASE `0x` prefix selecting hex, else
-        // decimal, over the text VERBATIM (it never trimmed): a padded spelling
-        // refuses and an uppercase `0X` prefix falls to the decimal arm.
+        // A LOWERCASE `0x` prefix selects hex, else decimal, over the text
+        // VERBATIM: a padded spelling refuses and an uppercase `0X` prefix
+        // takes the decimal arm.
         for text in [" 1 ", "1 ", " 0x1 ", "0x1 "] {
             assert!(
                 u256_text(text).is_err(),

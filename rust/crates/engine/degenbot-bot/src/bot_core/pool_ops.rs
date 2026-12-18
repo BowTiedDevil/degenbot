@@ -25,7 +25,7 @@ use degenbot_substrate::swap_simulation::{
     simulate_pair_in_given_out, simulate_pair_out, Caveats, OverrideOutcome, OverrideState,
     OverrideSwap, SwapOutcome, SwapRead, SwapRequest,
 };
-use degenbot_substrate::{BotState, EncodeSwapError};
+use degenbot_substrate::{BotState, EncodeSwapError, WordFetchContext};
 use degenbot_uniswap::v2_encoding::EncodedCall;
 
 /// Typed failure from the swap calc ops — the shell maps each variant to its
@@ -85,6 +85,18 @@ pub struct ConcentratedLiquiditySwapPayload {
     pub tick: i32,
 }
 
+/// The standard-math deltas for a V4 amount-modifying hook — an
+/// APPROXIMATION, never a swap result. The newtype keeps a consumer from
+/// reading these numbers as exact swap output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code))]
+pub struct HookedSwapApproximation {
+    /// Approximate amount taken FROM the user (negative, user-perspective delta).
+    pub consumed: I256,
+    /// Approximate amount given TO the user (unsigned magnitude).
+    pub delivered: U256,
+}
+
 /// Typed result of the staged fetch+retry swap sims. The shell maps each
 /// variant per-method: `Computed` → the 5-tuple, `HookedPool` → the archived
 /// approximation exception, `NotComputable` → the legacy bare `None`,
@@ -95,14 +107,9 @@ pub struct ConcentratedLiquiditySwapPayload {
 pub enum StagedSwapOutcome {
     /// The swap computed; payload per the legacy 5-tuple.
     Computed(ConcentratedLiquiditySwapPayload),
-    /// A V4 amount-modifying hook invalidates the standard math — the
-    /// approximate deltas ride along for the archived exception text.
-    HookedPool {
-        /// Taken FROM the user (negative, user-perspective delta).
-        consumed: I256,
-        /// Given TO the user (unsigned magnitude).
-        delivered: U256,
-    },
+    /// A V4 amount-modifying hook invalidates the standard math: the payload
+    /// is an explicit approximation, never a swap result.
+    HookedPool(HookedSwapApproximation),
     /// Staging failed, the walk was not computable, or the payload is a
     /// constant-product family the concentrated liquidity 5-tuple seam cannot represent — the
     /// legacy bare-`None` contract.
@@ -192,8 +199,13 @@ pub fn stage_missing_words(
         let staged = {
             let guard = state.write_at(LockSite::Orchestrator);
             let mut staged = Vec::with_capacity(missing.len());
+            let context = if pass == 0 {
+                WordFetchContext::Companion(block)
+            } else {
+                WordFetchContext::PoolClock
+            };
             for word in &missing {
-                match guard.stage_word_fetch_by_pool_id(pool_id, *word, block, pass > 0) {
+                match guard.stage_word_fetch_by_pool_id(pool_id, *word, context) {
                     Some(staged_word) => staged.push(staged_word),
                     // No stored read handle (or the pool cannot receive a
                     // word): recovery is impossible for this word.
@@ -459,10 +471,10 @@ pub fn simulate_swap_with_fetch(
     // An amount-modifying hook may have invalidated the standard-math result:
     // surface the approximation instead of a silently wrong number.
     if payload.caveats.contains(Caveats::HOOKED_POOL) {
-        return StagedSwapOutcome::HookedPool {
+        return StagedSwapOutcome::HookedPool(HookedSwapApproximation {
             consumed: payload.consumed,
             delivered: payload.delivered.into_raw(),
-        };
+        });
     }
     let (amount0, amount1) = payload.raw_token_amounts(request.zero_for_one);
     StagedSwapOutcome::Computed(ConcentratedLiquiditySwapPayload {
@@ -935,6 +947,60 @@ mod tests {
             payload.tick
         );
         assert!(payload.sqrt_price_x96 < U256::from(1u128) << 96);
+    }
+
+    #[test]
+    fn simulate_swap_with_fetch_returns_a_typed_approximation_for_a_hooked_v4_pool() {
+        let state = StateLock::new(BotState::new());
+        let v4_id = {
+            let mut guard = state.write_at(LockSite::Core);
+            let mut hook_bytes = [0u8; 20];
+            hook_bytes[19] = 0x80; // BeforeSwap: an amount-modifying permission
+            let mut tick_data = HashMap::new();
+            for (tick, net) in [(-20i32, 1_000_000i128), (10, -1_000_000), (20, 1_000_000)] {
+                tick_data.insert(
+                    tick,
+                    degenbot_pools::TickInfo {
+                        liquidity_gross: alloy::primitives::U128::from(1_000_000u64),
+                        liquidity_net: net,
+                        block: 0,
+                    },
+                );
+            }
+            guard
+                .register_v4_pool(&degenbot_pools::RegisterV4PoolParams {
+                    pool_manager: Address::from([0x44u8; 20]),
+                    pool_id: [0xabu8; 32],
+                    pool_key: degenbot_pools::V4PoolKey {
+                        currency0: Address::from([0xa0u8; 20]),
+                        currency1: Address::from([0xa1u8; 20]),
+                        fee: 500,
+                        tick_spacing: 10,
+                        hooks: Address::from(hook_bytes),
+                    },
+                    state_view: Address::ZERO,
+                    protocol_fee: 0,
+                    sqrt_price_x96: U256::from(1u128) << 96,
+                    liquidity: 1_000_000,
+                    tick: 0,
+                    tick_data,
+                    update_block: 100,
+                    tick_data_block: None,
+                    coverage: degenbot_pools::PoolTickCoverage::Tracked,
+                    fetcher: None,
+                    known_bitmap_words: Vec::new(),
+                })
+                .expect("V4 hooked pool registration")
+        };
+        match simulate_swap_with_fetch(&state, v4_id, &exact_in_request(true), 100) {
+            StagedSwapOutcome::HookedPool(approximation) => {
+                assert!(
+                    approximation.consumed.is_negative(),
+                    "the approximation is typed, never a Computed swap result"
+                );
+            }
+            other => panic!("expected the typed hooked approximation, got {other:?}"),
+        }
     }
 
     #[test]

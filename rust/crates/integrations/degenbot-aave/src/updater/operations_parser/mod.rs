@@ -149,9 +149,6 @@ pub enum ParseError {
     /// market has no aToken for the reserve the Supply event named).
     #[error("substrate lookup failed: {0}")]
     Substrate(String),
-    /// An RPC-style `ray_div` math error from the `MintToTreasury` v8 branch.
-    #[error("ray-div math error: {0}")]
-    RayMath(#[from] crate::WadRayError),
     /// The transaction's receipt could not be given exactly one owner per log:
     /// two operations claim one log, an operation claims a log the receipt
     /// settled as a role, an Aave log ended the parse unowned, or a market
@@ -170,6 +167,23 @@ pub enum ParseError {
     /// complete read position, so a miss refuses (ADR-105 D4).
     #[error("{0}")]
     IncompleteSeed(#[from] crate::updater::run::seed::IncompleteChunkSeed),
+    /// A receipt log carries no `logIndex`: its only identity is its position,
+    /// so absence refuses instead of colliding with the legal log 0.
+    #[error("log emitted by {emitter:?} carries no logIndex")]
+    MissingLogIndex {
+        /// The contract that emitted the log.
+        emitter: Address,
+    },
+    /// An operation missed a constituent event its kind requires.
+    #[error("operation {operation_id} ({operation}) validation failed: {errors}")]
+    Validation {
+        /// The failed operation's id.
+        operation_id: u32,
+        /// The operation kind, for the operator.
+        operation: String,
+        /// The validator messages.
+        errors: String,
+    },
     /// A decoded event states a field the protocol cannot emit, or a debt-burn
     /// set the `SINGLE`/`COMBINED_BURN`/`SEPARATE_BURNS` classification cannot
     /// place (a `DebtBurn` whose ray-scale `index` is absent or zero, a burn
@@ -287,7 +301,7 @@ impl<'a, 's> TransactionOperationsParser<'a, 's> {
         decoded: &[DecodedReceiptLog<'_>],
     ) -> Result<BTreeMap<Address, TokenType>, ParseError> {
         let mut tokens: BTreeMap<Address, TokenType> =
-            self.substrate.market_token_census().into_iter().collect();
+            self.substrate.market_token_census()?.into_iter().collect();
         if let Some(gho_vtoken) = self.gho_vtoken_address {
             tokens.insert(gho_vtoken, TokenType::Vtoken);
         }
@@ -374,9 +388,8 @@ impl<'a, 's> TransactionOperationsParser<'a, 's> {
         );
         let block_number = events.first().and_then(|l| l.block_number).unwrap_or(0);
 
-        // Step 1: identify pool events (anchors). .
-        let pool_events = extract_pool_events(events, self.pool_address);
-        // Step 2: decode every log ONCE — the receipt's ownership census and the
+        let pool_events = extract_pool_events(events, self.pool_address)?;
+        // Decode every log ONCE — the receipt's ownership census and the
         // market's scaled events read the same decode. A token event emitted by a
         // series this market does not track is another market's (or an
         // underlying's) movement: out of scope, never an operation source.
@@ -415,13 +428,13 @@ impl<'a, 's> TransactionOperationsParser<'a, 's> {
         }
         scaled_events.sort_by_key(|e| e.log_index);
 
-        // Step 2b: classify each decoded log's ownership ONCE — the semantic
+        // Classify each decoded log's ownership ONCE — the semantic
         // Mint/Burn carrying a delta, a zero-address companion of one, or a
         // movement report (index-less ERC20 carrier + scaled `BalanceTransfer`).
         // Builders consume these dispositions instead of re-deriving pairing
         // rules or coordinating through the claim set.
-        let ownership = EventOwnership::classify(&scaled_events);
-        // Step 2c: the receipt's total census — every log is an operation's, a
+        let ownership = EventOwnership::classify(&scaled_events)?;
+        // The receipt's total census — every log is an operation's, a
         // recognized role, or deliberately out of scope, before any operation
         // exists. The catalog is read against the market's own identity: its
         // Pool, the emitter roles its rows track, and the Pool revision it
@@ -437,16 +450,18 @@ impl<'a, 's> TransactionOperationsParser<'a, 's> {
         let mut receipt =
             ReceiptOwnership::classify(&decoded, &scaled_events, &ownership, &context)?;
 
-        // Step 3: group into operations. The claim set starts with every log the
+        // Group into operations. The claim set starts with every log the
         // receipt already settled as a terminal role: a builder that consults it
         // skips those logs by construction, and a builder that would claim one
         // is refused when the ledger is closed.
         let mut operations: Vec<Operation<'a>> = Vec::new();
-        let mut assigned_log_indices: HashSet<u64> = events
-            .iter()
-            .map(|event| log_idx_value(event))
-            .filter(|log_index| receipt.is_terminal_role(*log_index))
-            .collect();
+        let mut assigned_log_indices: HashSet<u64> = HashSet::new();
+        for event in events {
+            let log_index = log_idx_value(event)?;
+            if receipt.is_terminal_role(log_index) {
+                assigned_log_indices.insert(log_index);
+            }
+        }
         let mut next_op_id: u32 = 0;
 
         for pool_event in pool_events {
@@ -459,12 +474,12 @@ impl<'a, 's> TransactionOperationsParser<'a, 's> {
                 calls,
                 &mut assigned_log_indices,
             )?;
-            op.claim_into(&mut assigned_log_indices);
+            op.claim_into(&mut assigned_log_indices)?;
             operations.push(op);
             next_op_id += 1;
         }
 
-        // Step 4b: MintToTreasury (mirrors `_create_mint_to_treasury_operations`).
+        // Standalone MintToTreasury events become operations of their own.
         let minted_to_treasury_events: Vec<&Log> = events
             .iter()
             .copied()
@@ -477,33 +492,33 @@ impl<'a, 's> TransactionOperationsParser<'a, 's> {
             &minted_to_treasury_events,
         )?;
         for op in &mint_to_treasury_ops {
-            op.claim_into(&mut assigned_log_indices);
+            op.claim_into(&mut assigned_log_indices)?;
         }
         operations.extend(mint_to_treasury_ops);
 
-        // Step 4c: DeficitCoverage (BalanceTransfer + Burn pairs).
+        // DeficitCoverage (BalanceTransfer + Burn pairs).
         let deficit_coverage_ops = self.create_deficit_coverage_operations(
             &scaled_events,
             &mut assigned_log_indices,
             &mut next_op_id,
-        );
+        )?;
         for op in &deficit_coverage_ops {
-            op.claim_into(&mut assigned_log_indices);
+            op.claim_into(&mut assigned_log_indices)?;
         }
         operations.extend(deficit_coverage_ops);
 
-        // Step 4d: InterestAccrual.
+        // Interest accrual operations.
         let interest_accrual_ops = self.create_interest_accrual_operations(
             &scaled_events,
             &mut assigned_log_indices,
             &mut next_op_id,
         );
         for op in &interest_accrual_ops {
-            op.claim_into(&mut assigned_log_indices);
+            op.claim_into(&mut assigned_log_indices)?;
         }
         operations.extend(interest_accrual_ops);
 
-        // Step 4e: standalone transfer reports (leftover handling).
+        // Standalone transfer reports (leftover handling).
         let transfer_ops = Self::create_transfer_operations(
             self.pool_revision,
             &scaled_events,
@@ -512,12 +527,12 @@ impl<'a, 's> TransactionOperationsParser<'a, 's> {
             &mut next_op_id,
         );
         for op in &transfer_ops {
-            op.claim_into(&mut assigned_log_indices);
+            op.claim_into(&mut assigned_log_indices)?;
         }
         operations.extend(transfer_ops);
 
-        // Step 5: every operation claims the logs it consumed, then the receipt
-        // must be owned exactly once: a log two operations claim, a log an
+        // Every operation claims the logs it consumed, then the receipt must be
+        // owned exactly once: a log two operations claim, a log an
         // operation claims that the receipt settled as a role, and a log still
         // expecting an owner are all refusals (ADR-105 D5).
         for op in &operations {
@@ -525,9 +540,9 @@ impl<'a, 's> TransactionOperationsParser<'a, 's> {
         }
         receipt.conclude()?;
 
-        // Step 6: validators (per-op).
+        // Per-op validators — a miss refuses the parse.
         for op in &mut operations {
-            Self::validate_operation(op);
+            Self::validate_operation(op)?;
         }
 
         Ok(TransactionOperations {

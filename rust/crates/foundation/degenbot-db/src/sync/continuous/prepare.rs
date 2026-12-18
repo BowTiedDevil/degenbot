@@ -299,12 +299,13 @@ pub trait AavePreparation {
     /// [`DbError::Sqlite`] on a query or write failure.
     fn intern_reserve(&self, reserve: ReserveIdentity) -> Result<i64, DbError>;
 
-    /// Intern one user identity with the row defaults the resolution's own
-    /// get-or-create would have written.
+    /// Insert one user identity row by `(market_id, address)` with the row
+    /// defaults. Insert-only: the door does not look up an existing row, so a
+    /// caller must intern each `(market_id, address)` at most once.
     ///
     /// # Errors
     ///
-    /// [`DbError::Sqlite`] on a write failure.
+    /// [`DbError::Sqlite`] on a query or write failure.
     fn intern_user(&self, market_id: i64, address: &str) -> Result<i64, DbError>;
 
     /// Intern one position identity for `(user_id, asset_id)`.
@@ -623,6 +624,95 @@ impl AavePreparation for AavePreparationTx<'_> {
     }
 }
 
+/// The same preparation surface over an open chunk/recovery apply transaction:
+/// recovery replays retained frames in the chunk's write transaction, with no
+/// separate preparation window, so its substrate seeds the market's asset,
+/// contract, and GHO families over the restored rows through these typed doors.
+#[cfg(any(test, feature = "writer"))]
+impl AavePreparation for crate::sync::AaveChunkApply<'_> {
+    fn asset_rows(&self, market_id: i64) -> Result<Vec<AssetRow>, DbError> {
+        market_asset_rows(self.transaction, market_id)
+    }
+
+    fn contract_roles(&self, market_id: i64) -> Result<Vec<AaveContractRoleRow>, DbError> {
+        market_contract_roles(self.transaction, market_id)
+    }
+
+    fn gho_asset(&self, chain_id: i64) -> Result<Option<AaveGhoAsset>, DbError> {
+        DegenbotDb::fetch_aave_gho_asset_on_conn(self.transaction, chain_id)
+    }
+
+    fn user_rows(
+        &self,
+        market_id: i64,
+        addresses: &[String],
+    ) -> Result<Vec<AaveSeedUserRow>, DbError> {
+        seed_user_rows(self.transaction, market_id, addresses)
+    }
+
+    fn position_rows(
+        &self,
+        market_id: i64,
+        position: ScaledTokenPosition,
+        addresses: &[String],
+    ) -> Result<Vec<AaveSeedPositionRow>, DbError> {
+        seed_position_rows(self.transaction, market_id, position, addresses)
+    }
+
+    fn collateral_config_rows(
+        &self,
+        market_id: i64,
+        addresses: &[String],
+    ) -> Result<Vec<AaveCollateralConfigRow>, DbError> {
+        seed_collateral_config_rows(self.transaction, market_id, addresses)
+    }
+
+    fn intern_erc20_token(
+        &self,
+        chain_id: i64,
+        address: &str,
+        name: Option<&str>,
+        symbol: Option<&str>,
+        decimals: Option<i64>,
+    ) -> Result<i64, DbError> {
+        DegenbotDb::get_or_create_erc20_token_on_conn(
+            self.transaction,
+            chain_id,
+            address,
+            name,
+            symbol,
+            decimals,
+        )
+    }
+
+    fn intern_reserve(&self, reserve: ReserveIdentity) -> Result<i64, DbError> {
+        DegenbotDb::apply_reserve_initialized_on_conn(
+            self.transaction,
+            reserve.market_id,
+            reserve.underlying_id,
+            reserve.a_token_id,
+            reserve.a_token_revision,
+            reserve.v_token_id,
+            reserve.v_token_revision,
+            None,
+            reserve.gho_link_token_id,
+        )
+    }
+
+    fn intern_user(&self, market_id: i64, address: &str) -> Result<i64, DbError> {
+        seed_user_insert(self.transaction, market_id, address)
+    }
+
+    fn intern_position(
+        &self,
+        position: ScaledTokenPosition,
+        user_id: i64,
+        asset_id: i64,
+    ) -> Result<i64, DbError> {
+        seed_position_insert(self.transaction, position, user_id, asset_id)
+    }
+}
+
 /// The FIXTURE-ONLY preparation surface over a caller's own connection: the same
 /// doors [`AavePreparationTx`] exposes, so an in-crate fixture with no writer
 /// drives the production read and interning bodies instead of a parallel copy.
@@ -723,8 +813,9 @@ fn market_asset_rows(conn: &Connection, market_id: i64) -> Result<Vec<AssetRow>,
     Ok(assets)
 }
 
-/// One row of the asset projection (the substrate lookups' exact column order +
-/// NULL-revision rule).
+/// One row of the asset projection (the substrate lookups' exact column order).
+/// A NULL revision decodes to 0 (the schema's absent encoding); a revision
+/// outside `u32` also decodes to 0.
 #[cfg(any(test, feature = "writer"))]
 fn decode_asset_row(row: &rusqlite::Row<'_>) -> Result<AssetRow, rusqlite::Error> {
     Ok(AssetRow {
@@ -852,23 +943,11 @@ fn seed_collateral_config_rows(
     Ok(configs)
 }
 
-/// Intern one user row with the row defaults, without a get-or-create read.
+/// Intern one user row by `(market_id, address)`: get-or-create with the row
+/// defaults the resolution's own get-or-create writes.
 #[cfg(any(test, feature = "writer"))]
 fn seed_user_insert(conn: &Connection, market_id: i64, address: &str) -> Result<i64, DbError> {
-    crate::identity::create_identity_row_on_conn(
-        conn,
-        crate::identity::IdentityTable::Users,
-        |id| {
-            conn.execute(
-                "INSERT INTO aave_v3_users \
-                     (id, market_id, address, e_mode, gho_discount, stk_aave_balance, \
-                      isolation_mode_collateral_asset_id, isolation_mode_debt) \
-                 VALUES (?1, ?2, ?3, 0, 0, NULL, NULL, '0')",
-                rusqlite::params![id, market_id, address],
-            )?;
-            Ok(())
-        },
-    )
+    DegenbotDb::get_or_create_user_on_conn(conn, market_id, address, 0)
 }
 
 /// Intern one position row for `(user_id, asset_id)`.

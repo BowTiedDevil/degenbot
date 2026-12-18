@@ -5,7 +5,9 @@ use degenbot_core::canonical_head::{ChainAnchor, LogRef, TxRef};
 use degenbot_db::ScaledTokenPosition;
 
 use super::*;
-use crate::projection::{ContractRole, PositionSubject, DELTA_ENCODING_VERSION};
+use crate::projection::{
+    ContractRole, GenerationEntity, GenerationRef, PositionSubject, DELTA_ENCODING_VERSION,
+};
 
 fn anchor(number: u64) -> ChainAnchor {
     ChainAnchor::new(
@@ -342,6 +344,27 @@ fn a_foreign_market_or_version_is_refused() {
     assert!(
         error.to_string().contains("aave.canonical-delta/v1"),
         "the refusal names the retired vocabulary it will never replay: {error}"
+    );
+}
+
+#[test]
+fn a_market_less_effect_is_explicitly_not_applicable() {
+    // A market-less effect states no market to verify; the classification is
+    // explicit, not a catch-all fallthrough.
+    assert_eq!(
+        super::effect_market(&DeltaEffect::GhoRefreshDiscount { position_id: 1 }),
+        super::EffectMarket::NotApplicable
+    );
+    assert!(super::require_market(&DeltaEffect::GhoRefreshDiscount { position_id: 1 }, 2).is_ok());
+    assert_eq!(
+        super::effect_market(&DeltaEffect::Configuration(
+            ConfigurationEffect::ContractRevisionUpdated {
+                market_id: 7,
+                contract_name: "POOL".to_string(),
+                new_revision: 2,
+            }
+        )),
+        super::EffectMarket::Stated(7)
     );
 }
 

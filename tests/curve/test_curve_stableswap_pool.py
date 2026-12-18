@@ -29,7 +29,6 @@ from degenbot.abi import decode as abi_decode
 from degenbot.abi import encode as abi_encode
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.crypto import function_selector
-from degenbot.curve.abi import CURVE_V1_FACTORY_ABI, CURVE_V1_POOL_ABI, CURVE_V1_REGISTRY_ABI
 from degenbot.curve.curve_stableswap_liquidity_pool import CurveStableswapPool
 from degenbot.exceptions import ContractLogicError, SpecViolationError
 from degenbot.exceptions.arbitrage import NoLiquidity
@@ -42,6 +41,11 @@ from degenbot.exceptions.pool import (
 from degenbot.fork import AnvilFork
 from degenbot.provider import AlloyProvider
 from degenbot.types.rpc_types import TxParams
+from tests.curve.curve_v1_abi import (
+    CURVE_V1_FACTORY_ABI,
+    CURVE_V1_POOL_ABI,
+    CURVE_V1_REGISTRY_ABI,
+)
 from tests.helpers.bot_factory import make_bot_with_provider
 from tests.helpers.contract_compat import ContractCompat, make_contract
 from tests.sweep_pin import SWEEP_FORK_BLOCK

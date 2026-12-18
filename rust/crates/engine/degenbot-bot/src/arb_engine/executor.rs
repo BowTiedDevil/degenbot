@@ -1,13 +1,10 @@
-//! THE Executor seam: the name is
-//! **`Executor`** — the LANEWARDEN vocabulary finalizes here. Since the pooled intake port landed,
-//! this module owns the GLOBAL EXECUTOR TOKEN
-//! FAMILY for `arb_engine` — `global_executor` (the solve-arm seam) plus
+//! THE Executor seam: the one submit seam plus the lane witness/carrier/ledger
+//! vocabulary for `arb_engine` — `global_executor` (the solve-arm seam) plus
 //! the pooled-intake delegate `global_sim_executor` (which hands out
 //! `fleet_intake`'s `FleetIntake` port over the pooled sim executor; the
 //! registration intake arm is served by the `fleet_intake` facade's
-//! `registration_intake`) — and re-exports the shared
-//! seam types (mirroring the degenbot-workers placement of shared types —
-//! no pyo3 in any signature).
+//! `registration_intake`) — and re-exports the shared seam types (mirroring
+//! the degenbot-workers placement of shared types — no pyo3 in any signature).
 use crate::bot_core::solve_anchor::SolveAnchor;
 use degenbot_core::op_error;
 pub(crate) use degenbot_workers::dispatcher::SubmitReceipt;
@@ -143,8 +140,9 @@ impl SolveClamp {
 }
 
 /// The unified solved payload: the solved arm's `(pid, clamp, payload)` data
-/// PLUS the issuing-cycle identity (the exactness-ledger key material + the Q1a
-/// oracle) PLUS the per-merge `merge_one_result` arguments the sidecar reads off
+/// PLUS the issuing-cycle identity (the exactness-ledger key material + the
+/// enqueue-time per-hop staleness oracle) PLUS the per-merge
+/// `merge_one_result` arguments the sidecar reads off
 /// the item. The detached arm fills `cycle_seq`/`update_stamp`/`solve_span` per
 /// enqueue; the in-cycle arm fills them with inert values its drain never reads
 /// (`cycle_seq` 0 — its claims use the cycle's own seq).
@@ -167,7 +165,7 @@ pub(crate) struct SolveOutcome {
     /// Issuing cycle's solve sequence (the ledger's cross-cycle key).
     /// 0 on the in-cycle arm (its claims stamp the cycle's own seq).
     pub cycle_seq: u64,
-    /// Per-hop `pool_update_block` snapshot at the enqueue resolve — the Q1a
+    /// Per-hop `pool_update_block` snapshot at the enqueue resolve — the
     /// staleness oracle. Empty on the in-cycle arm (its stamps are live by
     /// construction: the cycle holds the Mutex through the merge).
     pub update_stamp: Vec<u64>,

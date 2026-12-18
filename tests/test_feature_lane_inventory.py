@@ -38,7 +38,7 @@ _FIXTURES = _REPO_ROOT / "tests" / "fixtures" / "feature_lane"
 # The lane's feature set: the justfile's `gated_features` list plus the
 # observability family this lane adds. The justfile recipe passes the same list,
 # and ci.yml DELEGATES to that recipe rather than copying it; the remaining hand
-# lists are the justfile's own check-dev-tools lane table and CI576E's wiring
+# lists are the justfile's own check-dev-tools lane table and the CI wiring
 # audit.
 LANE_FEATURES = (
     "degenbot-pools/capture-fixtures,"

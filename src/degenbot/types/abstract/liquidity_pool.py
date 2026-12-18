@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 
 class AbstractLiquidityPool(AddressComparable, ABC):
-    """AbstractLiquidityPool class."""
+    """Shared handle and identity contract for every liquidity pool wrapper."""
 
     address: ChecksummedAddress
     name: str

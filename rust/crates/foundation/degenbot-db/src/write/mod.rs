@@ -1,9 +1,10 @@
-//! Aave V3 lending-market DB writers — the per-event apply fns +
-//! `get_or_create_*` upsert substrate.
+//! DB writers and the `get_or_create_*` upsert substrate for Aave V3
+//! lending-market rows, ERC20/GHO metadata, pools, positions, and purge
+//! helpers.
 //!
-//! The per-event `_process_*` handlers plus the `get_or_create_*` upsert
-//! helpers. The driver shell keeps the `aave_update` loop and the RPC event
-//! fetch; this crate owns the pure-typed upsert substrate: get-or-create +
+//! The per-event `apply_*`/`process_*` writers plus the `get_or_create_*`
+//! upsert helpers. The driver shell keeps the `aave_update` loop and the RPC
+//! event fetch; this crate owns the pure-typed upsert substrate: get-or-create +
 //! event-decode→row-write.
 //!
 //! # The write-capable connection (`open_for_writes`)

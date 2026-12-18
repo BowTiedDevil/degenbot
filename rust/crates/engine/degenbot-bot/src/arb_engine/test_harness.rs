@@ -1,14 +1,8 @@
 //! Test-only free-function harness for the direct-engine drives.
 //!
-//! The test shims (`run_test_cycle`, `merge_detached_for_test`,
-//! `finalize_for_test`, `process_updates`) and the boot-stamp probe
-//! were inherent `ArbitrageEngine` methods. The one-impl-block structural gate
-//! (`just check-engine-impl-blocks`) forbids any inherent engine member outside
-//! `arb_engine/mod.rs`, and these carry no composition work — so they live here
-//! as free functions over `&ArbitrageEngine` / `&mut ArbitrageEngine`.
-//!
 //! Every function is `#[cfg(test)]` (the module is declared behind that gate in
-//! `mod.rs`), so none of this compiles into a production build.
+//! `mod.rs`), so none of this compiles into a production build. Each takes
+//! `&ArbitrageEngine` / `&mut ArbitrageEngine` as a free function.
 use super::boot_stamp::BootStamp;
 use super::solve_cycle::{CycleOutcome, CycleTicket};
 use super::ArbitrageEngine;

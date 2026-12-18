@@ -89,15 +89,8 @@ impl BotState {
     ///
     /// `update_block` is a last-activity clock, NOT a staleness signal: a pool
     /// that last mutated N blocks ago is quiet (its stored state is byte-
-    /// identical to on-chain), not stale. The former solve-time staleness
-    /// gate mis-used it to defer quiet paths and is retired. The ADR-021
-    /// chain-vs-solver tripwire retiree:
-    /// in-process chain-vs-solver-state verification is retired
-    /// with the stage-separated data plane — desync the plane excludes is
-    /// unrepresentable — so `update_block` stays a pure bookkeeping clock
-    /// (used by the Q1a merge staleness oracle and the epoch delta). Upstream
-    /// verification remains at the Published edge (`CompletenessDecision::Verify`
-    /// → `assert_ws_block_complete`).
+    /// identical to on-chain). Upstream verification remains at the Published
+    /// edge (`CompletenessDecision::Verify` → `assert_ws_block_complete`).
     #[must_use]
     pub fn pool_update_block(&self, pool_id: u64) -> u64 {
         self.pools.get(pool_id).map_or(0, PoolEntry::update_block)

@@ -126,7 +126,7 @@ pub fn call_blocking_on_ambient_runtime(
     py: Python<'_>,
     fn_work: Py<PyAny>,
 ) -> PyResult<Bound<'_, PyAny>> {
-    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+    future_into_py(py, async move {
         tokio::task::spawn_blocking(move || {
             Python::attach(|py| {
                 let _guard = degenbot_core::runtime::get_runtime().enter();

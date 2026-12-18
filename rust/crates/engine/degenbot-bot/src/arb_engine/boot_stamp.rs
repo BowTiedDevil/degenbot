@@ -1,4 +1,4 @@
-//! THE construction-stamped fleet boot carrier .
+//! THE construction-stamped fleet boot carrier.
 //!
 //! `ArbitrageEngine::with_core_cfg` derives its `FleetBoot` from the
 //! CALLER's own config (the trajectory completed for the boot path)
@@ -215,6 +215,30 @@ pub(crate) fn refused_ride() -> Option<FleetBootMismatch> {
 #[cfg(test)]
 pub(crate) fn reset_refused_ride() {
     *latch() = None;
+}
+
+/// Test-only RAII scope for the process refusal latch: entering clears any
+/// stale latch and dropping clears whatever this test latched, even when an
+/// assertion panics — a manual reset in a test body leaks the latch and poisons
+/// every later test in the binary.
+#[cfg(test)]
+#[must_use]
+pub(crate) struct RefusedRideGuard;
+
+#[cfg(test)]
+impl RefusedRideGuard {
+    /// Start a clean refusal scope.
+    pub(crate) fn enter() -> Self {
+        reset_refused_ride();
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for RefusedRideGuard {
+    fn drop(&mut self) {
+        reset_refused_ride();
+    }
 }
 /// Record a construction's fleet-boot install for `role` (called at each
 /// `install_boot`'s head). An identical-cfg rider is a legal, silent ride; a
@@ -441,7 +465,8 @@ mod tests {
             fleet_boot_stamp(&engine_a, ).boot(),
             degenbot_workers::dispatcher::FleetBoot::from_config(
                 &<::degenbot_config::BotConfig as Default>::default()
-            ),
+            )
+            .expect("quota detection"),
             "engine A's construction boot is the schema-default boot (the divergent cfg stayed local to B)"
         );
         // The latch is a PROCESS fact: the canonical single-process test lane

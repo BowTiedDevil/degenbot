@@ -176,8 +176,9 @@ class PoolRegistry:
     """Address-keyed pool companions, delegating identity to the session registry.
 
     The non-V4 families are address-keyed, which is why reads here are
-    family-agnostic: the session resolves the address to whichever family
-    registered it first. Registering a pool, by contrast, names the family —
+    family-agnostic: the session resolves the address only when exactly one
+    family claims it and refuses an ambiguous address instead of picking the
+    first-registered family. Registering a pool, by contrast, names the family —
     read off the companion's live handle — so a V3 pool and a Balancer pool at
     one address stay two identities, as they are in the core.
     """
@@ -233,8 +234,12 @@ class PoolRegistry:
     ) -> AbstractLiquidityPool | ConcentratedLiquidityPool | None:
         """Retrieve a pool by chain and address.
 
+        The address-only read resolves only a unique family claimant; an
+        address claimed by several families is refused rather than chosen by
+        registration order, and answers None like an absent address.
+
         Returns:
-            The registered pool, or None if not found.
+            The registered pool, or None if not found or ambiguous.
 
         """
         if isinstance(pool_id, bytes):
@@ -383,13 +388,10 @@ class PoolRegistry:
         V4 pools are Python-only (engine-side unregister is deferred).
 
         When ``propagate_to_rust`` is False (the mid-lifecycle
-        ``release_python_state`` handoff), Rust keeps the pools — the live pump
-        keeps writing V3 Mint/Burn/Swap through the shared ``BotState``, so the
-        release must NOT unregister the very state it is handing canonical
-        ownership to. Unregistering there stranded every live Mint/Burn (the
-        pump routed them to the buffer because ``registered=false``) and
-        dropped every Swap, freezing the tick map (the V3 desync in the
-        permutation run). Only Python storage is dropped; Rust stays canonical.
+        ``release_python_state`` handoff), Rust keeps the pools and stays
+        canonical: the live pump keeps writing through the shared ``BotState``,
+        so the release must NOT unregister the state it is handing ownership to.
+        Only Python storage is dropped.
         """
         if propagate_to_rust:
             # Only address-keyed families are filed here (the V4 branch

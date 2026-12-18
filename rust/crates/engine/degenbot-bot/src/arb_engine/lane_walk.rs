@@ -91,15 +91,13 @@ pub(crate) fn inline_sim_payload(
     crate::arb_engine::inline_sim::run_inline_sim(sim, request, result.profit, parent_span.clone())
 }
 
-/// Per-path solve + diagnostics: the former `solve_fn`
-/// closure moved out verbatim so every dispatch arm (the legacy
-/// the dedicated tokio executor - dispatch a path identically. Takes the
-/// shared per-cycle context by reference; workers touch NO engine state
-/// and NO core.lock (engine-then-core lock ordering preserved unchanged),
-/// and the passed span is re-entered per item exactly as the `par_iter`
-/// closure did (worker threads have no ambient context). Each
-/// item also emits a `degenbot.arb.path` DEBUG child span parented under
-/// that re-entered cycle span (per-path latency as attributes).
+/// Per-path solve + diagnostics: every dispatch arm dispatches a path
+/// identically. Takes the shared per-cycle context by reference; workers
+/// touch NO engine state and NO core.lock (engine-then-core lock ordering
+/// preserved unchanged), and the passed span is re-entered per item (worker
+/// threads have no ambient context). Each item also emits a
+/// `degenbot.arb.path` DEBUG child span parented under that re-entered cycle
+/// span (per-path latency as attributes).
 pub(crate) fn solve_one_path(
     ctx: &SolveCycleShared,
     solve_span: &tracing::Span,
@@ -188,53 +186,34 @@ pub(crate) fn solve_one_path(
     outcome.result.map(|r| (pid, r))
 }
 // ---------------------------------------------------------------------------
+// The lane walk: arm differences are data (`LaneArmPolicy`), and the one drain
+// consumes `LaneOutcome` exactly once (`drain_lane_outcomes`).
 // --------------------------------------------------------------------------
-// THE arm policy + THE one drain ).
-// --------------------------------------------------------------------------
-// The two walk arms (
-//  - detached enqueue, `run_bin` at ~:2291 (tip), 90 code lines,
-//  - in-cycle dispatch, `run_bin` at ~:2528 (tip), 102 code lines
-// ) shared ~64 code lines at the adversarial review (6b281ee49 measured
-// similarity 0.667). The fold deletes them by making every difference DATA:
-// an arm-policy value below (`LaneArmPolicy`) + the one drain consuming
-// `LaneOutcome` exactly once (`drain_lane_outcomes`), so the lane walk body
-// (`drive_lane_walk`) is parameterized entirely by the policy.
-//
-// --------------------------------------------------------------------------
-// THE FOUR SEQUENCING CONTRACTS — each named at its enforcement site below
+// THE SEQUENCING CONTRACTS — each named at its enforcement site below
 // (search "contract 1..4"; the accept conditions).
 // --------------------------------------------------------------------------
-// Contract 1 — admission-draw backpressure: retired the cap-based
-//   enqueue gate (and its in-cycle degrade). Backpressure is now the
-//   admission draw (`budget = max(0, admission_target_depth − in-flight)` in
-//   `on_resolve`); a zero-budget draw SHEDS the cycle before any begin. The
-//   walk's flush path still bumps the gauge at Solved SEND success (never
-//   for Suppressed/Failed), and the sidecar's drain decrements for Solved
-//   only (variant-gated pair — the REV2-Defect-1 rule), which is what the
-//   draw reads.
+// Contract 1 — admission-draw backpressure: the walk's flush path bumps the
+//   in-flight gauge at Solved SEND success (never for Suppressed/Failed), and
+//   the sidecar's drain decrements for Solved only (variant-gated pair). The
+//   draw (`budget = max(0, admission_target_depth − in-flight)` in
+//   `on_resolve`) sheds a cycle at zero budget before any begin.
 // Contract 2 — enqueue-end return: the detached walk runs from 'static bin
 //   threads; the enqueue loop submits and RETURNS with the engine Mutex
 //   released. The merged stragglers re-acquire the Mutex per item on the
 //   sidecar thread.
-// Contract 3 — single lock context: the only drain caller left is
-//   the detached sidecar, which acquires the engine Mutex PER straggler
-//   item. The drain stays a plain `&mut self` method that NEVER locks (the
-//   compile-time `&mut self` signature proves no second lock); the
-//   in-cycle whole-cycle hold, its `LaneDrainLockContext` name plate, and
-//   the lock-context duality retired with the in-cycle arm.
-// Contract 4 — keyless Suppressed/Failed witness: the detached Suppressed
-//   (and Failed) no-claim semantics are the ONLY semantics now. Those
+// Contract 3 — single lock context: the detached sidecar acquires the engine
+//   Mutex PER straggler item. The drain is a plain `&mut self` method that
+//   NEVER locks (the `&mut self` signature proves no second lock).
+// Contract 4 — keyless Suppressed/Failed witness: Suppressed and Failed
 //   witnesses carry `pid` at `suppressed()`/`failed()` but NO faithful
-//   cycle_seq, so a proxy key would either false-trip the fuse against a
-//   same-pid Solved of the next cycle or mask a duplicate. The per-cycle
-//   Suppressed/Failed claim divergence (`claim_all_lanes`) retired with the
-//   in-cycle arm.
+//   cycle_seq, so they never claim a ledger key; a proxy key would either
+//   false-trip the fuse against a same-pid Solved of the next cycle or mask a
+//   duplicate.
 // --------------------------------------------------------------------------
-/// The arm policy (trimmed to the ONE detached arm): the
-/// lane walk body is ONE function; every per-arm behavior rides this value
-/// (the carrier stamps and the drain's ledger seq). The detached gauge hook
-/// stays on the lane itself — fused into `SolveLane::new`, contract
-/// 1's send-success-only bump.
+/// The arm policy: the lane walk body is ONE function; every per-arm behavior
+/// rides this value (the carrier stamps and the drain's ledger seq). The
+/// detached gauge hook stays on the lane itself — fused into `SolveLane::new`,
+/// contract 1's send-success-only bump.
 pub(crate) struct LaneArmPolicy {
     /// The ledger key half (the ONE-domain rule): the exact
     /// `solve_seq` tick the drain claims `(seq, pid)` with on the shared ONE
@@ -411,21 +390,19 @@ pub(crate) struct LaneWalkBinPlan {
     pub(crate) items: std::sync::Arc<Vec<(u64, std::sync::Arc<ResolvedMixedPath>)>>,
     pub(crate) indices: Vec<usize>,
 }
-/// The walk's stamp context (contract 2's 'static carry): the detached
-/// arm hands the enqueue-time stamping halves — the issuing `cycle_seq`,
-/// the Q1a per-hop resolve snapshot, and the cycle span — so `stamp_outcome`
-/// can fill the envelopes inside the 'static bin. The in-cycle arm passes
-/// the inert carrier defaults (seq 0 / no stamps / no span) its drain has
-/// always expected. The Solved DELIVERY itself never rides here: both
-/// arms submit through the ONE lane (`SolveLane::solved`), so contract 1's
-/// gauge hook (a detached-lane setting) stays lane-borne.
+/// The walk's stamp context (contract 2's 'static carry): the enqueue-time
+/// stamping halves — the issuing `cycle_seq`, the Q1a per-hop resolve
+/// snapshot, and the cycle span — so `stamp_outcome` can fill the envelopes
+/// inside the 'static bin. The Solved DELIVERY itself never rides here: it
+/// goes through the ONE lane (`SolveLane::solved`), so contract 1's gauge
+/// hook stays lane-borne.
 pub(crate) struct WalkSubmitCtx {
-    /// The issuing cycle's seq (`0` = the in-cycle arm's inert stamp).
+    /// The issuing cycle's seq.
     pub(crate) cycle_seq: u64,
     /// The enqueue resolve's per-hop `pool_update_block` snapshot (the
-    /// Q1a oracle); `None` on the inert in-cycle stamps.
+    /// Q1a oracle); `None` stamps an empty update stamp.
     pub(crate) update_stamps: Option<std::sync::Arc<HashMap<u64, Vec<u64>>>>,
-    /// The enqueue cycle span; `None` on the in-cycle arm.
+    /// The enqueue cycle span; `None` stamps a no-op span.
     pub(crate) solve_span: Option<tracing::Span>,
 }
 /// What the walk reports to the bin body that drove it: the outcomes still
@@ -436,10 +413,9 @@ pub(crate) struct LaneWalkReads {
     pub(crate) held_unflushed: usize,
 }
 
-/// Stamp ONE outcome from the policy (the carrier-stamp half of the arm
-/// difference). The detached arm fills `cycle_seq`/`update_stamp`/
-/// `solve_span` from the enqueue; the in-cycle arm fills the inert
-/// values its drain never reads (unchanged semantics).
+/// Stamp ONE outcome from the policy: `cycle_seq`/`update_stamp`/
+/// `solve_span` come from the enqueue's `WalkSubmitCtx`; anchor and
+/// metadata ride the policy.
 fn stamp_outcome(
     pid: u64,
     clamp: SolveClamp,

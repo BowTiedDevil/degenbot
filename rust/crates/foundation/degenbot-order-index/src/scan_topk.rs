@@ -8,7 +8,9 @@
 use alloy_primitives::{I256, U256};
 use std::fmt::Debug;
 
-use crate::order_index::{clamp_gas, clamp_gross, net_of, IdKey, OrderIndex};
+use crate::order_index::{
+    net_of, validate_gas_price, validate_point, IdKey, OrderIndex, OrderIndexError,
+};
 
 /// A straightforward, correct order index: store results and re-rank on query.
 #[derive(Clone, Debug, Default)]
@@ -24,13 +26,15 @@ impl<Id> ScanTopK<Id> {
 }
 
 impl<Id: IdKey> OrderIndex<Id> for ScanTopK<Id> {
-    fn insert(&mut self, id: Id, gas: U256, gross: U256) {
+    fn insert(&mut self, id: Id, gas: U256, gross: U256) -> Result<(), OrderIndexError> {
+        let (gas, gross) = validate_point(gas, gross)?;
         if let Some(p) = self.points.iter_mut().find(|(i, ..)| *i == id) {
-            p.1 = clamp_gas(gas);
-            p.2 = clamp_gross(gross);
+            p.1 = gas;
+            p.2 = gross;
         } else {
-            self.points.push((id, clamp_gas(gas), clamp_gross(gross)));
+            self.points.push((id, gas, gross));
         }
+        Ok(())
     }
 
     fn remove(&mut self, id: &Id) -> bool {
@@ -42,29 +46,33 @@ impl<Id: IdKey> OrderIndex<Id> for ScanTopK<Id> {
         }
     }
 
-    fn update(&mut self, id: Id, gas: U256, gross: U256) -> bool {
+    fn update(&mut self, id: Id, gas: U256, gross: U256) -> Result<bool, OrderIndexError> {
+        let (gas, gross) = validate_point(gas, gross)?;
         if let Some(p) = self.points.iter_mut().find(|(i, ..)| *i == id) {
-            p.1 = clamp_gas(gas);
-            p.2 = clamp_gross(gross);
-            true
+            p.1 = gas;
+            p.2 = gross;
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
-    fn best(&self, x: U256) -> Option<Id> {
+    fn best(&self, x: U256) -> Result<Option<Id>, OrderIndexError> {
+        validate_gas_price(x)?;
         // `rank` orders (net desc, id asc); the first element is the best, so
         // take the minimum under `rank`.
-        self.points
+        Ok(self
+            .points
             .iter()
             .map(|(id, gas, gross)| (net_of(*gross, *gas, x), *id))
             .min_by(|a, b| rank(a, b))
-            .map(|(_, id)| id)
+            .map(|(_, id)| id))
     }
 
-    fn top_k(&self, x: U256, k: usize) -> Vec<Id> {
+    fn top_k(&self, x: U256, k: usize) -> Result<Vec<Id>, OrderIndexError> {
+        validate_gas_price(x)?;
         if k == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut ranked: Vec<(I256, Id)> = self
             .points
@@ -73,10 +81,11 @@ impl<Id: IdKey> OrderIndex<Id> for ScanTopK<Id> {
             .collect();
         ranked.sort_by(|a, b| rank(a, b));
         ranked.truncate(k);
-        ranked.into_iter().map(|(_, id)| id).collect()
+        Ok(ranked.into_iter().map(|(_, id)| id).collect())
     }
 
-    fn top_k_floor(&self, x: U256, k: usize, min_net: I256) -> Vec<Id> {
+    fn top_k_floor(&self, x: U256, k: usize, min_net: I256) -> Result<Vec<Id>, OrderIndexError> {
+        validate_gas_price(x)?;
         let mut ranked: Vec<(I256, Id)> = self
             .points
             .iter()
@@ -85,7 +94,7 @@ impl<Id: IdKey> OrderIndex<Id> for ScanTopK<Id> {
             .collect();
         ranked.sort_by(|a, b| rank(a, b));
         ranked.truncate(k);
-        ranked.into_iter().map(|(_, id)| id).collect()
+        Ok(ranked.into_iter().map(|(_, id)| id).collect())
     }
 
     fn len(&self) -> usize {

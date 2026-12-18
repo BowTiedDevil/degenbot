@@ -1,11 +1,9 @@
 //! The solve-result **view contract** (ADR-025 D4).
 //!
-//! Today the per-hop solve amounts do not cross to Python on the clean path —
-//! [`degenbot_pools::solve::SolvePathResult`] carries
-//! `optimal_input` / `hop_outputs` / `consumed_inputs`, and
-//! [`crate::path::PathInfo`] carries the hop descriptors, but neither is
-//! exposed to Python as a typed view. This module owns the one
-//! genuinely new surface: a symmetric, both-consumer view of the solved path.
+//! [`degenbot_pools::solve::SolvePathResult`] carries `optimal_input` /
+//! `hop_outputs` / `consumed_inputs`, and [`crate::path::PathInfo`] carries the
+//! hop descriptors. This module owns a symmetric, both-consumer view of the
+//! solved path over those values.
 //!
 //! **Amounts are integer fixed-point u256, never floats** — decimal place
 //! matters, so the projected view keeps them as `U256` integers.

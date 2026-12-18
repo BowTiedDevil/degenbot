@@ -13,7 +13,7 @@
 //! | Exact OUT  | `< 0` (negative)        | `>= 0` (positive)        |
 //!
 //! For arbitrage (always exact-input mode): V3 uses **positive** values,
-//! V4 uses **negative** values. This is verified in `v3_simulator.py:93`.
+//! V4 uses **negative** values.
 //!
 //! The two `compute_swap_step_v3` / `compute_swap_step_v4` functions handle
 //! this difference while sharing the same core logic.
@@ -200,8 +200,10 @@ pub fn compute_swap_step_v3(
             } else {
                 get_amount0_delta(sqrt_price_current, sqrt_price_next, liquidity, Some(false))?
             };
-            // Fee is the remainder
-            let fee_amount = amount_remaining_u256 - amount_in;
+            // Fee is the remainder. The Solidity contract is pre-0.8 and wraps
+            // this subtraction; wrapping_sub keeps debug and release on that
+            // same outcome instead of panicking in debug at the boundary.
+            let fee_amount = amount_remaining_u256.wrapping_sub(amount_in);
             Ok(SwapStepResult {
                 sqrt_price_next,
                 amount_in,
@@ -846,6 +848,87 @@ mod tests {
     }
 
     /// Python V3: zero-for-one intermediate insufficient liquidity, exact out.
+    /// Regression (SP-4): the V3 exact-in can't-reach remainder matches
+    /// Solidity's wrapping subtraction rather than panicking in debug.
+    #[test]
+    fn v3_cant_reach_wrapping_fee_does_not_panic() {
+        let current = sqrt_price_1_1();
+        let targets = [U256::from(1u64), sqrt_price_10000_100()];
+        let fees = [U256::ZERO, U256::from(600u64)];
+        let mut checked = false;
+        let liquidities = [
+            1_i128,
+            2,
+            3,
+            10,
+            100,
+            1_000,
+            1_000_000,
+            1_000_000_000_000,
+            1_000_000_000_000_000_000,
+            i128::MAX,
+        ];
+        let amounts = [
+            U256::from(1u64),
+            U256::from(100u64),
+            U256::from(1_000u64),
+            U256::from(1u64) << 160,
+            (U256::from(1u64) << 160) + U256::from(1u64),
+            U256::from(1u64) << 200,
+            U256::from(1u64) << 218,
+            U256::from(1u64) << 220,
+            U256::from(1u64) << 222,
+            U256::from(1u64) << 254,
+        ];
+        for zero_for_one in [true, false] {
+            let target = if zero_for_one { targets[0] } else { targets[1] };
+            for fee_pips in fees {
+                for liquidity in liquidities {
+                    for amount_u in amounts {
+                        let less_fee =
+                            muldiv(amount_u, MAX_SWAP_FEE - fee_pips, MAX_SWAP_FEE).unwrap();
+                        let target_delta = if zero_for_one {
+                            get_amount0_delta(target, current, liquidity, Some(true)).unwrap()
+                        } else {
+                            get_amount1_delta(current, target, liquidity, Some(true)).unwrap()
+                        };
+                        if less_fee >= target_delta {
+                            continue;
+                        }
+                        let Ok(sqrt_next) = get_next_sqrt_price_from_input(
+                            current,
+                            liquidity,
+                            less_fee,
+                            zero_for_one,
+                        ) else {
+                            continue;
+                        };
+                        let Ok(amount_in) = (if zero_for_one {
+                            get_amount0_delta(sqrt_next, current, liquidity, Some(true))
+                        } else {
+                            get_amount1_delta(current, sqrt_next, liquidity, Some(true))
+                        }) else {
+                            continue;
+                        };
+                        let result = compute_swap_step_v3(
+                            current,
+                            target,
+                            liquidity,
+                            I256::try_from(amount_u).unwrap(),
+                            fee_pips,
+                        )
+                        .unwrap();
+                        assert_eq!(result.amount_in, amount_in);
+                        assert_eq!(result.fee_amount, amount_u.wrapping_sub(amount_in));
+                        assert_eq!(result.amount_in.wrapping_add(result.fee_amount), amount_u);
+                        checked = true;
+                    }
+                }
+            }
+        }
+        assert!(checked, "the scan must exercise can't-reach V3 steps");
+    }
+
     #[test]
     fn v3_zfo_insufficient_liquidity_exact_out() {
         let sqrt_p = u("20282409603651670423947251286016");

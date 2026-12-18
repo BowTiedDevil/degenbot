@@ -31,7 +31,6 @@ if TYPE_CHECKING:
 class ChainIdentityMismatchError(DegenbotValueError, ValueError):
     """The core's chain-binding refusal, re-homed into this package's hierarchy.
 
-    The check is the core's invariant; only the error class is re-homed here.
     It stays a :class:`ValueError` as well as a
     :class:`~degenbot.exceptions.base.DegenbotValueError`, so a caller that
     already handled a misconfigured endpoint keeps catching it exactly as it
@@ -42,10 +41,8 @@ class ChainIdentityMismatchError(DegenbotValueError, ValueError):
 def _chain_mismatch_message(exc: ChainMismatchError) -> str:
     """Render the core's chain-binding refusal as this package's message.
 
-    The check is the core's invariant; the factory only re-homes the refusal so
-    a caller catching ``DegenbotValueError`` keeps catching it. The
-    disagreement is rendered from the typed attributes, not parsed out of the
-    core's message.
+    The disagreement is rendered from the typed attributes, not parsed out of
+    the core's message.
 
     Args:
         exc: The refusal raised by the core at provider construction.

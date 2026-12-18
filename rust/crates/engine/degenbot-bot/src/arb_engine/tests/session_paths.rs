@@ -558,8 +558,10 @@ fn booted_session() -> (Arc<EngineDriver>, Arc<SessionObjectRegistry>) {
                 .expect("test setup: V2 pool");
         }
     }
-    let cfg = &::degenbot_config::holder::config_arc();
-    let driver = Arc::new(EngineDriver::new(bot, cfg));
+    // A local config value owned by this fixture, never the process-wide
+    // config holder a sibling test or env var could have installed.
+    let cfg = Arc::new(::degenbot_config::BotConfig::default());
+    let driver = Arc::new(EngineDriver::new(bot, &cfg));
     let registry = driver.bot().session_registry();
     for address in [pool_a(), pool_b()] {
         let _ = registry.get_or_create_pool(PoolIdentity::v2(address));
@@ -606,66 +608,39 @@ fn the_production_boot_path_installs_a_live_session_path_owner() {
 }
 
 /// A second driver over one session is a second engine, hence a second path-id
-/// space — the fork the once-installed owner exists to refuse. The session
-/// keeps the FIRST owner (a complete, working identity space) and the second
-/// engine's routes are unnameable from the session, which is exactly the
-/// state the composition site reports at ERROR rather than absorbing.
+/// space — the fork the once-installed owner exists to refuse. The assembly
+/// door REFUSES the second driver by typed error, and the session keeps the
+/// FIRST owner (a complete, working identity space).
 #[test]
-fn a_second_driver_over_one_session_keeps_the_first_path_owner() {
+fn a_second_driver_over_one_session_is_refused_and_keeps_the_first_path_owner() {
     let (first, registry) = booted_session();
     let object = registry
         .get_or_create_path(&Session::route())
         .expect("the first driver's owner answers");
     assert_eq!(first.stages().path_count(), 1);
 
-    // A second driver over the SAME session `Bot`: its engine allocates its own
-    // ids from its own registry.
+    // A second driver over the SAME session `Bot` is refused at assembly.
     let second_stages = EngineStages::with_core(first.core(), Arc::new(EpochDelta::new(0u64)));
-    let second = EngineDriver::from_stages(Arc::clone(first.bot()), Arc::new(second_stages));
-    let first_core = first.core();
-    let (first_pool, second_pool) = {
-        let core = first_core.read_at(LockSite::Registration);
-        (
-            core.pool_id_for_identity(&PoolIdentity::v2(pool_a()))
-                .expect("pool A id"),
-            core.pool_id_for_identity(&PoolIdentity::v2(pool_b()))
-                .expect("pool B id"),
-        )
-    };
-    let foreign_route = vec![
-        PoolHop {
-            pool_id: second_pool,
-            zero_for_one: false,
-        },
-        PoolHop {
-            pool_id: first_pool,
-            zero_for_one: true,
-        },
-    ];
-    second
-        .stages()
-        .register_path(foreign_route)
-        .expect("the second engine registers its own route");
+    let refusal =
+        match EngineDriver::try_from_stages(Arc::clone(first.bot()), Arc::new(second_stages)) {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("a second driver over one session must be refused"),
+        };
+    assert!(
+        matches!(
+            refusal,
+            crate::arb_engine::DriverAssemblyError::PathOwnerAlreadyInstalled { .. }
+        ),
+        "expected the typed path-owner refusal, got {refusal:?}"
+    );
 
-    // The session's owner is still the FIRST engine: its routes answer, and
-    // the second engine's route is unknown to the session.
+    // The session's owner is still the FIRST engine and answers.
     assert!(registry.has_path_owner());
     let again = registry
         .get_or_create_path(&Session::route())
         .expect("the first owner keeps answering");
     assert!(Arc::ptr_eq(&again, &object));
     assert_eq!(first.stages().path_count(), 1);
-    let foreign_hops = [
-        (PoolIdentity::v2(pool_b()), false),
-        (PoolIdentity::v2(pool_a()), true),
-    ];
-    assert!(
-        matches!(
-            registry.resolve_path(&foreign_hops),
-            Err(ObjectRefusal::UnknownPathIdentity { .. })
-        ),
-        "the second engine's route is not in the session's id space"
-    );
 }
 
 /// A simulator that answers nothing: this walk proves the wiring DOOR is the
@@ -676,8 +651,8 @@ impl crate::arb_engine::InlineSimulator for NoInlineSim {
     fn simulate_path(
         &self,
         _request: crate::arb_engine::InlineSimRequest,
-    ) -> Option<crate::arb_engine::SimulatedPathResult> {
-        None
+    ) -> Result<crate::arb_engine::SimulatedPathResult, crate::arb_engine::InlineSimRefusal> {
+        Err(crate::arb_engine::InlineSimRefusal::HookRefused)
     }
 }
 

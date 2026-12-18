@@ -671,7 +671,7 @@ async fn drive_cold(
             &BTreeSet::new(),
             &BTreeSet::new(),
             facts.memo_hits,
-        );
+        )?;
         let storage = storage_accounting(&anchor_keys(rows), &BTreeSet::new(), &BTreeSet::new());
         summary.fold(*block, &facts, hits, storage);
     }
@@ -733,7 +733,7 @@ async fn drive_seed(
             &seeded_keys,
             &BTreeSet::new(),
             facts.memo_hits,
-        );
+        )?;
         let storage = storage_accounting(&anchor_keys(rows), &seeded_keys, &BTreeSet::new());
         summary.fold(*block, &facts, hits, storage);
     }
@@ -867,7 +867,7 @@ async fn drive_carry(
                 &write_keys,
                 &snapshot_keys,
                 facts.memo_hits,
-            );
+            )?;
             let storage = storage_accounting(&keys, &write_keys, &snapshot_keys);
             summary.fold(number, &facts, hits, storage);
             snapshot_keys.extend(keys);

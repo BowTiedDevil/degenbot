@@ -258,14 +258,37 @@ impl CollateralScan<'_, '_> {
     }
 }
 
+/// Extract the `LiquidationCall` `debtToCover` word (data word 0), refusing a
+/// payload too short to carry it.
+///
+/// # Errors
+///
+/// [`ParseError::IllFormedEvent`] when the data payload is shorter than one word.
+pub(super) fn liquidation_debt_to_cover(liquidation_event: &Log) -> Result<U256, ParseError> {
+    let data = liquidation_event.data().data.as_ref();
+    if data.len() < 32 {
+        return Err(ParseError::IllFormedEvent {
+            log_index: log_idx_value(liquidation_event)?,
+            event: "LiquidationCall",
+            detail: format!(
+                "data carries {} bytes, need at least 32 for debtToCover",
+                data.len()
+            ),
+        });
+    }
+    let mut buf = [0u8; 32];
+    buf.copy_from_slice(&data[0..32]);
+    Ok(U256::from_be_bytes::<32>(buf))
+}
+
 impl<'a> TransactionOperationsParser<'a, '_> {
     // ── the liquidation engine ────────────────────────────────────────────
 
     // ── the liquidation engine fns ──────────────────────────────────
 
-    /// pre-analyze
-    /// liquidations to detect multi-liquidation scenarios. Returns a mapping
-    /// of `(user, debt_v_token_address)` → `liquidation_count`. This allows
+    /// Pre-analyze liquidations to detect multi-liquidation scenarios. Returns
+    /// a mapping of `(user, debt_v_token_address)` → `liquidation_count`. This
+    /// allows
     /// proper disambiguation when the same user is liquidated multiple times
     /// with the same debt asset in one transaction.
     ///
@@ -299,9 +322,8 @@ impl<'a> TransactionOperationsParser<'a, '_> {
         Ok(counts)
     }
 
-    /// count total
-    /// liquidations per user (not per user+asset pair). Returns `user` →
-    /// `total_liquidations`.
+    /// Count total liquidations per user (not per user+asset pair). Returns
+    /// `user` → `total_liquidations`.
     ///
     /// When a user has exactly 1 liquidation, ALL debt burns for that user
     /// belong to that single liquidation. This handles bad-debt liquidations
@@ -329,28 +351,31 @@ impl<'a> TransactionOperationsParser<'a, '_> {
         counts
     }
 
-    /// the parity-critical
-    /// `SINGLE/COMBINED_BURN/SEPARATE_BURNS` pattern-detection debt-movement
+    /// The `SINGLE/COMBINED_BURN/SEPARATE_BURNS` pattern-detection debt-movement
     /// collector.
     ///
     /// A movement is a `Burn`, or the interest-exceeds `Mint` whose net effect
     /// is a burn ([`ScaledTokenEvent::is_debt_movement`]): one report per
     /// liquidation leg, whichever shape that leg's `_burnScaled` emitted.
     ///
-    /// Collection strategy (port-EXACT):
-    /// - Single liquidation per user: collect ALL debt burns (no asset filter)
-    ///   → handles bad-debt liquidations where `_burnBadDebt()` burns all debt positions.
-    ///   The interest-exceeds Mint is collected only for this liquidation's own
-    ///   debt vToken, because a borrow elsewhere in the transaction is not a
-    ///   movement.
-    /// - Multiple liquidations per user: use asset filter + sequential matching
-    ///   to disambiguate which movements belong to which liquidation.
+    /// Collection strategy (call-frame bound):
+    /// - A movement belongs to the `LiquidationCall` whose call frame (and
+    ///   descendants) emitted it, before that event closed the frame. The scope
+    ///   is the trace evidence that binds a burn to its liquidation; log order and
+    ///   the caller's iteration order never decide ownership.
+    /// - Single liquidation per user: collect ALL debt burns emitted in that
+    ///   frame (no asset filter) → handles bad-debt liquidations where
+    ///   `_burnBadDebt()` burns all debt positions. The interest-exceeds Mint is
+    ///   collected only for this liquidation's own debt vToken, because a borrow
+    ///   elsewhere in the transaction is not a movement.
+    /// - Multiple liquidations per user: classify the group's shape over its
+    ///   asset-filtered movements and bind each leg's report through its own call
+    ///   scope:
     ///   - **`SEPARATE_BURNS`** (`liquidation_count_for_asset == movement_count`):
-    ///     movement `i` belongs to liquidation `i`; return the movement at
-    ///     `liquidation_position`.
-    ///   - **`COMBINED_BURN`** (`liquidation_count_for_asset > movement_count` +
-    ///     `liquidation_position == 0`): every movement goes to the first
-    ///     liquidation.
+    ///     the scope owns exactly one movement; that movement is this leg's report.
+    ///   - **`COMBINED_BURN`** (`liquidation_count_for_asset > movement_count`):
+    ///     any movement emitted in this scope belongs to this leg's operation;
+    ///     legs whose frames emitted none own no movement.
     ///
     /// # The ray-scale `index` lane
     ///
@@ -371,6 +396,11 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     /// `SEPARATE_BURNS`/`COMBINED_BURN` classification has no answer), and for
     /// a `SEPARATE_BURNS` target an earlier operation already claimed. A
     /// refused movement is never entered in `assigned_indices`.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "one call-frame collector states the shape, scope and claim inputs"
+    )]
     pub(super) fn collect_debt_movements<'b>(
         user: Address,
         debt_v_token_address: Option<Address>,
@@ -378,17 +408,19 @@ impl<'a> TransactionOperationsParser<'a, '_> {
         assigned_indices: &mut HashSet<u64>,
         liquidation_analysis: &HashMap<(Address, Address), usize>,
         user_liquidation_count: usize,
-        liquidation_position: usize,
+        scope: &LiquidationCallScope,
+        calls: &CallOwnership,
     ) -> Result<Vec<&'b ScaledTokenEvent<'a>>, ParseError>
     where
         'a: 'b,
     {
         let mut movements: Vec<&ScaledTokenEvent<'a>> = Vec::new();
         if user_liquidation_count == 1 {
-            // Single liquidation per user: collect ALL debt movements (no asset
-            // filter on the burns). The interest-exceeds Mint IS the liquidation
-            // group's own report, so it is filtered to this liquidation's debt
-            // vToken — a borrow elsewhere in the transaction is not a movement.
+            // Single liquidation per user: collect ALL debt movements emitted in
+            // this call frame (no asset filter on the burns). The interest-exceeds
+            // Mint IS the liquidation group's own report, so it is filtered to
+            // this liquidation's debt vToken — a borrow elsewhere in the
+            // transaction is not a movement.
             let mut candidates: Vec<&ScaledTokenEvent<'a>> = scaled_events
                 .iter()
                 .filter(|ev| {
@@ -401,6 +433,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
                         && (is_burn
                             || (ev.is_debt_movement()
                                 && Some(ev.token_address) == debt_v_token_address))
+                        && scope.owns(ev.log_index, calls)
                 })
                 .collect();
             candidates.sort_by_key(|e| e.log_index);
@@ -419,7 +452,8 @@ impl<'a> TransactionOperationsParser<'a, '_> {
                 .unwrap_or(1);
             let is_multi_liquidation = liquidation_count_for_asset > 1;
             // Every movement of this (user, debt_asset) group states the group's
-            // shape, so the count is read before the claim filter.
+            // shape, so the count is read before the claim filter and without
+            // depending on which call's scope is being collected.
             let mut group_movements: Vec<&ScaledTokenEvent<'a>> = scaled_events
                 .iter()
                 .filter(|ev| {
@@ -427,40 +461,62 @@ impl<'a> TransactionOperationsParser<'a, '_> {
                 })
                 .collect();
             group_movements.sort_by_key(|e| e.log_index);
-            let candidates: Vec<&ScaledTokenEvent<'a>> = group_movements
+            let scoped_movements: Vec<&ScaledTokenEvent<'a>> = group_movements
                 .iter()
                 .copied()
-                .filter(|ev| !assigned_indices.contains(&ev.log_index))
+                .filter(|ev| scope.owns(ev.log_index, calls))
                 .collect();
-            let movement_count = group_movements.len();
-            if is_multi_liquidation && !candidates.is_empty() {
-                if liquidation_count_for_asset < movement_count {
-                    return Err(unplaceable_movement_set(
-                        candidates[0],
+            if is_multi_liquidation && !group_movements.is_empty() {
+                let movement_count = group_movements.len();
+                let pattern = crate::updater::operations::LiquidationPattern::classify(
+                    liquidation_count_for_asset,
+                    movement_count,
+                )
+                .ok_or_else(|| {
+                    unplaceable_movement_set(
+                        group_movements[0],
                         movement_count,
                         liquidation_count_for_asset,
-                    ));
-                }
-                if liquidation_count_for_asset == movement_count {
-                    // One movement per leg: this leg's own movement is its report.
-                    let own = group_movements[liquidation_position];
-                    if assigned_indices.contains(&own.log_index) {
-                        return Err(already_claimed_movement(own, liquidation_position));
+                    )
+                })?;
+                match pattern {
+                    crate::updater::operations::LiquidationPattern::SeparateBurns => {
+                        match scoped_movements.as_slice() {
+                            [] => {}
+                            [own] => {
+                                if assigned_indices.contains(&own.log_index) {
+                                    return Err(already_claimed_movement(own, scope.anchor()));
+                                }
+                                require_debt_movement_index(own)?;
+                                movements.push(own);
+                                assigned_indices.insert(own.log_index);
+                            }
+                            [first, ..] => {
+                                return Err(ambiguous_scoped_movement(
+                                    first,
+                                    scoped_movements.len(),
+                                    scope.anchor(),
+                                ));
+                            }
+                        }
                     }
-                    require_debt_movement_index(own)?;
-                    movements.push(own);
-                    assigned_indices.insert(own.log_index);
-                } else if liquidation_position == 0 {
-                    // Fewer movements than legs: the movements report the whole
-                    // group, so every one of them belongs to the first leg's op.
-                    for ev in candidates {
-                        require_debt_movement_index(ev)?;
-                        movements.push(ev);
-                        assigned_indices.insert(ev.log_index);
+                    crate::updater::operations::LiquidationPattern::CombinedBurn
+                    | crate::updater::operations::LiquidationPattern::Single => {
+                        for ev in scoped_movements {
+                            if assigned_indices.contains(&ev.log_index) {
+                                continue;
+                            }
+                            require_debt_movement_index(ev)?;
+                            movements.push(ev);
+                            assigned_indices.insert(ev.log_index);
+                        }
                     }
                 }
             } else {
-                for ev in candidates {
+                for ev in scoped_movements {
+                    if assigned_indices.contains(&ev.log_index) {
+                        continue;
+                    }
                     require_debt_movement_index(ev)?;
                     movements.push(ev);
                     assigned_indices.insert(ev.log_index);
@@ -499,7 +555,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     /// each in-window candidate was skipped without a second filter.
     pub(super) fn collect_collateral_events<'b>(
         user: Address,
-        collateral_a_token_address: Option<Address>,
+        collateral_a_token_address: Address,
         scaled_events: &'b [ScaledTokenEvent<'a>],
         ownership: &EventOwnership,
         scope: &LiquidationCallScope,
@@ -544,7 +600,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     fn collateral_slot(
         ev: &ScaledTokenEvent<'_>,
         user: Address,
-        collateral_a_token_address: Option<Address>,
+        collateral_a_token_address: Address,
         ownership: &EventOwnership,
         in_call: bool,
         assigned_indices: &HashSet<u64>,
@@ -561,7 +617,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
         // Match collateral events only if they belong to this liquidation's
         // collateral asset (prevents incorrect matching when a user is
         // liquidated multiple times with different collateral assets).
-        if collateral_a_token_address.is_some_and(|expected| ev.token_address != expected) {
+        if ev.token_address != collateral_a_token_address {
             return Err(CollateralSkip::WrongToken);
         }
         match ownership
@@ -608,8 +664,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
         }
     }
 
-    /// the gnarly ~160-LoC
-    /// fn that builds an `Operation { operation_type: Liquidation, ... }` (or
+    /// Build an `Operation { operation_type: Liquidation, ... }` (or
     /// `GhoLiquidation` if the debt asset is GHO). Coordinates:
     /// - `analyze_liquidation_scenarios` + `analyze_user_liquidation_count` (the
     ///   pre-analysis dicts over `all_events`).
@@ -619,7 +674,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     /// # Errors
     ///
     /// Returns [`ParseError::Substrate`] if either the aToken or vToken sibling
-    /// lookup fails (parity: `assert debt_v_token_address is not None`).
+    /// lookup fails.
     ///
     /// Returns [`ParseError::NoMatch`] when the liquidation owns no collateral
     /// event; its payload names the `LiquidationCall` anchor, the liquidation
@@ -643,15 +698,19 @@ impl<'a> TransactionOperationsParser<'a, '_> {
         let collateral_asset = Address::from_word(topics[1]);
         let debt_asset = Address::from_word(topics[2]);
         let user = Address::from_word(topics[3]);
-        // Extract debtToCover from LiquidationCall event data (word 0).
-        let data = liquidation_event.data().data.as_ref();
-        let mut buf = [0u8; 32];
-        if data.len() >= 32 {
-            buf.copy_from_slice(&data[0..32]);
-        }
-        let debt_to_cover = U256::from_be_bytes::<32>(buf);
+        // Extract debtToCover from LiquidationCall event data (word 0). A
+        // truncated payload has no debt word: refuse instead of defaulting to
+        // a zero debt reduction.
+        let debt_to_cover = liquidation_debt_to_cover(liquidation_event)?;
         let is_gho = self.gho_token_address == Some(debt_asset);
-        let collateral_a_token_address = self.get_a_token_for_asset(collateral_asset)?;
+        let collateral_a_token_address =
+            self.get_a_token_for_asset(collateral_asset)?
+                .ok_or_else(|| {
+                    ParseError::Substrate(format!(
+                        "no aToken for collateral_asset {collateral_asset} in market {}",
+                        self.market_id
+                    ))
+                })?;
         let debt_v_token_address = self.get_v_token_for_asset(debt_asset)?.ok_or_else(|| {
             ParseError::Substrate(format!(
                 "no vToken for debt_asset {debt_asset} in market {}",
@@ -663,46 +722,11 @@ impl<'a> TransactionOperationsParser<'a, '_> {
         let user_liquidation_analysis =
             Self::analyze_user_liquidation_count(all_events, self.pool_address);
         let user_liquidation_count = user_liquidation_analysis.get(&user).copied().unwrap_or(1);
-        // Calculate this liquidation's position among all liquidations for
-        // this (user, debt_asset) — sequential matching; burn[i] belongs to
-        // liquidation[i]. Count LiquidationCall events before this one with
-        // the same (user, debt_asset).
-        let this_log_index = log_idx_value(liquidation_event);
-        let mut liquidation_position = 0usize;
-        for ev in all_events {
-            if ev.topics().first() != Some(&aave_event_decoder::AAVE_LIQUIDATION_CALL_TOPIC)
-                || ev.address() != self.pool_address
-            {
-                continue;
-            }
-            if ev.topics().len() < 4 {
-                continue;
-            }
-            if Address::from_word(ev.topics()[3]) != user {
-                continue;
-            }
-            if Address::from_word(ev.topics()[2]) != debt_asset {
-                continue;
-            }
-            if log_idx_value(ev) < this_log_index {
-                liquidation_position += 1;
-            }
-        }
-        // Collect the group's debt movements (SINGLE/COMBINED_BURN/SEPARATE_BURNS
-        // detection).
-        let debt_movements = Self::collect_debt_movements(
-            user,
-            Some(debt_v_token_address),
-            scaled_events,
-            assigned_indices,
-            &liquidation_analysis,
-            user_liquidation_count,
-            liquidation_position,
-        )?;
-        // Collect collateral events (burns + transfers) from the call frame that
-        // emitted this liquidation's `LiquidationCall`. The receipt cannot name
-        // that frame, so a parse without call evidence is refused here rather
-        // than attributed by a log window (ADR-105 D2, D5).
+        // The call frame that emitted this liquidation's `LiquidationCall`
+        // binds both its debt movements and its collateral legs. The receipt
+        // cannot name that frame, so a parse without call evidence is refused
+        // here rather than attributed by a log window (ADR-105 D2, D5).
+        let this_log_index = log_idx_value(liquidation_event)?;
         let Some(calls) = calls else {
             return Err(ParseError::MissingCallEvidence {
                 log_index: this_log_index,
@@ -712,6 +736,18 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             ParseError::MissingCallEvidence {
                 log_index: this_log_index,
             },
+        )?;
+        // Collect the group's debt movements (SINGLE/COMBINED_BURN/SEPARATE_BURNS
+        // detection), bound to this liquidation's call frame.
+        let debt_movements = Self::collect_debt_movements(
+            user,
+            Some(debt_v_token_address),
+            scaled_events,
+            assigned_indices,
+            &liquidation_analysis,
+            user_liquidation_count,
+            &scope,
+            calls,
         )?;
         let scan = Self::collect_collateral_events(
             user,
@@ -806,15 +842,33 @@ fn unplaceable_movement_set(
     }
 }
 
-/// A `SEPARATE_BURNS` target an earlier operation already claimed: the
+/// A `SEPARATE_BURNS` movement an earlier operation already claimed: the
 /// movement/liquidation pairing would attribute one log to two operations.
-fn already_claimed_movement(movement: &ScaledTokenEvent<'_>, position: usize) -> ParseError {
+fn already_claimed_movement(movement: &ScaledTokenEvent<'_>, anchor: u64) -> ParseError {
     ParseError::IllFormedEvent {
         log_index: movement.log_index,
         event: debt_movement_kind(movement),
         detail: format!(
-            "the SEPARATE_BURNS target of liquidation {position} is already claimed: the \
-             movement/liquidation pairing would attribute one log to two operations"
+            "the SEPARATE_BURNS movement in the call closed by LiquidationCall log {anchor} is \
+             already claimed: the movement/liquidation pairing would attribute one log to two \
+             operations"
+        ),
+    }
+}
+
+/// More than one asset-filtered movement sits in a `SEPARATE_BURNS` call frame,
+/// so the frame cannot name the one report the classification requires.
+fn ambiguous_scoped_movement(
+    movement: &ScaledTokenEvent<'_>,
+    movements: usize,
+    anchor: u64,
+) -> ParseError {
+    ParseError::IllFormedEvent {
+        log_index: movement.log_index,
+        event: debt_movement_kind(movement),
+        detail: format!(
+            "{movements} debt movements sit in the call closed by LiquidationCall log {anchor}: \
+             SEPARATE_BURNS requires one movement per liquidation frame"
         ),
     }
 }

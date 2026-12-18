@@ -178,7 +178,6 @@ def test_the_conversion_answers_the_production_defaults_for_unset_seams() -> Non
     assert built.readiness is validate_strategy_readiness
     assert built.settlement_endpoints is settlement_broadcast_endpoints
     assert built.scheduler is asyncio.create_task
-    assert built.stop_engine is None
 
 
 async def test_the_record_carries_the_gate_the_boot_walked() -> None:
@@ -270,14 +269,14 @@ async def test_the_trim_releases_the_injected_bot_from_every_holder() -> None:
 def test_the_resolved_record_carries_no_optional_seam() -> None:
     """The runtime shape is total: only two fields are genuinely optional.
 
-    ``bot`` is the trim's released handle and ``stop_engine`` is ``None`` for the
-    production engine close; every other seam is resolved. An optional seam here
-    would be an opportunity for a downstream fallback to re-resolve the rule the
-    conversion already owns.
+    ``bot`` is the trim's released handle and ``close_snapshot_tx`` is the typed
+    optional snapshot-tx handle the trim calls before releasing the bot; every
+    other seam is resolved. An optional seam here would be an opportunity for a
+    downstream fallback to re-resolve the rule the conversion already owns.
     """
     optional = {field.name for field in fields(ResolvedSessionActors) if "None" in str(field.type)}
 
-    assert optional == {"bot", "stop_engine"}
+    assert optional == {"bot", "close_snapshot_tx"}
 
 
 def test_the_records_are_immutable_and_one_move_exists() -> None:

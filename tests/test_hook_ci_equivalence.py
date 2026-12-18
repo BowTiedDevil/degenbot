@@ -33,6 +33,7 @@ CI_YML = _ROOT / ".github" / "workflows" / "ci.yml"
 CARGO_TOML = _ROOT / "rust" / "Cargo.toml"
 STAGED_RUST_FMT = _ROOT / "scripts" / "hooks" / "rust-fmt-staged.sh"
 STAGED_PY_FMT = _ROOT / "scripts" / "hooks" / "python-fmt-staged.sh"
+TRACKED_PY_FILES = _ROOT / "scripts" / "tracked-python-files.sh"
 
 gate_registry = load_script("gate_registry", _ROOT / "scripts" / "gate_registry.py")
 just_recipe_index = load_script("just_recipe_index", _ROOT / "scripts" / "just_recipe_index.py")
@@ -148,15 +149,18 @@ def test_rust_fmt_staged_slices_the_whole_tree_fmt_check(
 def test_python_fmt_staged_slices_the_whole_tree_sweep(index, gates) -> None:
     """The hook's file list is the tracked python population minus `executor/`.
 
-    `just fmt-check-python` enumerates `git ls-files '*.py'` and drops the
-    vendored tree; prek hands the hook this commit's `.py` files with the same
-    exclusion. Same detector, so a fully staged tree and the push sweep judge
-    one population.
+    `just fmt-check-python` delegates to the shared `tracked-python-files.sh`
+    helper, which enumerates `git ls-files '*.py'` and drops the vendored tree;
+    prek hands the hook this commit's `.py` files with the same exclusion. Same
+    detector, so a fully staged tree and the push sweep judge one population.
     """
     whole_tree = "\n".join(index.body("fmt-check-python"))
-    assert "git ls-files -z '*.py'" in whole_tree
-    assert "grep -zv '^executor/'" in whole_tree
+    assert "scripts/tracked-python-files.sh" in whole_tree
     assert "ruff format --check" in whole_tree
+
+    tracked = TRACKED_PY_FILES.read_text(encoding="utf-8")
+    assert "git ls-files -z '*.py'" in tracked
+    assert "grep -zv '^executor/'" in tracked
 
     hook = _hook(gates, "python-fmt-staged")
     assert hook.triggers["types"] == ["python"]

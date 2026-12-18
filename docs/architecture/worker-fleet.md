@@ -48,9 +48,9 @@ Declared-not-hosted roles are gating only: adding one later is an enum entry plu
 | State | Meaning | Holds in-flight work? |
 |---|---|---|
 | `Idle` | Parked; no lease; zero CPU | no |
-| `Leased { role, key }` | Dispatch granted a unit (or a pin claim; `key` is the pin for pinnable roles) | yes |
-| `Running { role, key }` | Executing the unit; `key` survives from the lease's claim | yes |
-| `Pinned { role, key }` | Steady lease held across cycles; warm arenas intact | yes |
+| `Leased { claim }` | Dispatch granted a unit under a validated `PinClaim` (role + pin key, or absent for a pooled role) | yes |
+| `Running { claim }` | Executing the unit; the `PinClaim` survives from the lease | yes |
+| `Pinned { claim }` | Steady lease held across cycles; `PinnedClaim` is total (role + present key); warm arenas intact | yes |
 | `Draining { role }` | Finishing its in-flight unit under cordon/resize; takes nothing new | no |
 
 `Cordoned` is deliberately NOT a slot state: it is a PROCESS-level posture that gates transitions (§6).
@@ -61,10 +61,10 @@ The FSM is a pure, total function — `transition(from, t, ctx) -> Result<SlotSt
 
 | Row | From | Transition | To | Guard |
 |---|---|---|---|---|
-| T1 | `Idle` | `Lease { role, key }` | `Leased` | posture admits the role; a pinnable role MUST carry its key; a `Merge` claim MUST carry `MERGE_PIN_KEY` |
+| T1 | `Idle` | `Lease { claim }` | `Leased` | posture admits the role; the `PinClaim` constructor already validated the role/key shape (pinnable roles carry a key, `Merge` carries `MERGE_PIN_KEY`, Solver never carries it) |
 | T2 | `Leased` | `Start { unit }` | `Running` | unguarded — intake admitted before a cordon always runs |
 | T3 | `Running` (pooled role) | `CompleteToIdle` | `Idle` | — |
-| T4 | `Running` (pinnable role) | `CompleteToPinned` | `Pinned` | the claim's key is preserved (exactly one merge pin) |
+| T4 | `Running` (pinnable role) | `CompleteToPinned` | `Pinned` | the validated claim is keyed exactly for pinnable roles; `PinnedClaim` preserves it (exactly one merge pin) |
 | T5 | `Pinned` (pooled role) | `CompleteToIdle` | `Idle` | — |
 | T6 | `Pinned` | `Start { unit }` | `Running` | same key by construction — the pin IS the key, host-dispatched |
 | T7 | `Leased`/`Running`/`Pinned` (deferrable) | `BeginDraining` | `Draining` | the in-flight unit ALWAYS completes |
@@ -75,7 +75,7 @@ The named illegal rows, each asserted by exact rejection class in the conformanc
 
 ### §3.4 Pins and arenas
 
-- **Pin key = the LPT bin id.** `Pinned(Solver, k)` is leased only to bin k, across cycles, until an explicit T9 rebalance. Pinning is job→bin task affinity, which survives role switching by construction; tokio exposes no task-to-worker affinity and steals only at yield boundaries, so bin pinning is owned above tokio. A fleet bin unit never yields mid-unit, so it is never migrated; pooled `SimDriver`/`Resolve` units stay freely stealable.
+- **Pin key = the LPT bin id.** `Pinned(Solver, k)` is leased only to bin k, across cycles, until an explicit T9 rebalance. A `PinClaim` carries the role with the key (or absence); the merge key is reserved for `Merge` claims, so it never collides with a Solver bin key. Pinning is job→bin task affinity, which survives role switching by construction; tokio exposes no task-to-worker affinity and steals only at yield boundaries, so bin pinning is owned above tokio. A fleet bin unit never yields mid-unit, so it is never migrated; pooled `SimDriver`/`Resolve` units stay freely stealable.
 - **Exactly one merge pin** exists; its key is fixed and the host verifies the T4 pipe-drain handoff (the table only sees the key).
 - **An arena is never live across a role switch.** `ArenaToken` is minted when a slot FIRST pins, reused as warm identity across every cycle while the pin lives, and released only at T9. `ArenaToken::DETACHED` (0) is the pooled stub and is never minted by the host.
 - **A hot key is granted only onto its own seat.** A Solver unit whose key is pinned or in flight is skipped by cold intake; granting it cold would seat one bin on two workers.

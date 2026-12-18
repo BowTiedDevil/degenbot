@@ -115,10 +115,23 @@ fn opts() -> Vec<(&'static str, EncodeOptions)> {
 }
 
 fn build_hops(combo: &[&str]) -> Vec<HopInfo> {
+    let all_v2 = combo.iter().all(|prot| *prot == "V2");
     let cycle = [WETH, USDC, WBTC];
     (0..combo.len())
         .map(|i| {
-            let (in_t, out_t) = (cycle[i % 3], cycle[(i + 1) % 3]);
+            let (in_t, out_t) = if all_v2 {
+                if combo.len() == 2 {
+                    (
+                        if i == 0 { WETH } else { USDC },
+                        if i == 0 { USDC } else { WETH },
+                    )
+                } else {
+                    let route = [WETH, USDC, WBTC, WETH];
+                    (route[i], route[i + 1])
+                }
+            } else {
+                (cycle[i % 3], cycle[(i + 1) % 3])
+            };
             match combo[i] {
                 "V2" => v2(in_t, out_t, i as u8),
                 "V3" => v3(in_t, out_t, i as u8),
@@ -131,18 +144,18 @@ fn build_hops(combo: &[&str]) -> Vec<HopInfo> {
 /// The frozen byte-identity golden (the pure V2/V3
 /// scaffold extraction). Sorted; every family/config must reproduce exactly.
 const GOLDEN: &[&str] = &[
-    "2hop_V2_V2_base_0 23c218ba470db61a",
-    "2hop_V2_V2_base_1 23c218ba470db61a",
-    "2hop_V2_V2_base_2 a5659e737e0d6a65",
-    "2hop_V2_V2_base_3 a5659e737e0d6a65",
-    "2hop_V2_V2_batch_0 23c218ba470db61a",
-    "2hop_V2_V2_batch_1 23c218ba470db61a",
-    "2hop_V2_V2_batch_2 a5659e737e0d6a65",
-    "2hop_V2_V2_batch_3 a5659e737e0d6a65",
-    "2hop_V2_V2_erc6909_0 23c218ba470db61a",
-    "2hop_V2_V2_erc6909_1 23c218ba470db61a",
-    "2hop_V2_V2_erc6909_2 a5659e737e0d6a65",
-    "2hop_V2_V2_erc6909_3 a5659e737e0d6a65",
+    "2hop_V2_V2_base_0 dff4f05cd5fdfb62",
+    "2hop_V2_V2_base_1 dff4f05cd5fdfb62",
+    "2hop_V2_V2_base_2 885a702a710451d5",
+    "2hop_V2_V2_base_3 885a702a710451d5",
+    "2hop_V2_V2_batch_0 dff4f05cd5fdfb62",
+    "2hop_V2_V2_batch_1 dff4f05cd5fdfb62",
+    "2hop_V2_V2_batch_2 885a702a710451d5",
+    "2hop_V2_V2_batch_3 885a702a710451d5",
+    "2hop_V2_V2_erc6909_0 dff4f05cd5fdfb62",
+    "2hop_V2_V2_erc6909_1 dff4f05cd5fdfb62",
+    "2hop_V2_V2_erc6909_2 885a702a710451d5",
+    "2hop_V2_V2_erc6909_3 885a702a710451d5",
     "2hop_V2_V3_base_0 a6eed6115ae5b8a0",
     "2hop_V2_V3_base_1 9ccf9c10379eff2a",
     "2hop_V2_V3_base_2 27d899abc1b53026",
@@ -563,18 +576,18 @@ const GOLDEN: &[&str] = &[
     "3hop_V4_V4_V4_erc6909_1 b6ef0108100546a6",
     "3hop_V4_V4_V4_erc6909_2 06d233f7b5edcf87",
     "3hop_V4_V4_V4_erc6909_3 5631c23d52d7b783",
-    "4hop_allV2_base_0 c427ec50df8e08ea",
-    "4hop_allV2_base_1 c427ec50df8e08ea",
-    "4hop_allV2_base_2 3127a57c14ec0431",
-    "4hop_allV2_base_3 3127a57c14ec0431",
-    "4hop_allV2_batch_0 c427ec50df8e08ea",
-    "4hop_allV2_batch_1 c427ec50df8e08ea",
-    "4hop_allV2_batch_2 3127a57c14ec0431",
-    "4hop_allV2_batch_3 3127a57c14ec0431",
-    "4hop_allV2_erc6909_0 c427ec50df8e08ea",
-    "4hop_allV2_erc6909_1 c427ec50df8e08ea",
-    "4hop_allV2_erc6909_2 3127a57c14ec0431",
-    "4hop_allV2_erc6909_3 3127a57c14ec0431",
+    "4hop_allV2_base_0 195269f6127f1b4c",
+    "4hop_allV2_base_1 195269f6127f1b4c",
+    "4hop_allV2_base_2 54b7497d0e3dd06b",
+    "4hop_allV2_base_3 54b7497d0e3dd06b",
+    "4hop_allV2_batch_0 195269f6127f1b4c",
+    "4hop_allV2_batch_1 195269f6127f1b4c",
+    "4hop_allV2_batch_2 54b7497d0e3dd06b",
+    "4hop_allV2_batch_3 54b7497d0e3dd06b",
+    "4hop_allV2_erc6909_0 195269f6127f1b4c",
+    "4hop_allV2_erc6909_1 195269f6127f1b4c",
+    "4hop_allV2_erc6909_2 54b7497d0e3dd06b",
+    "4hop_allV2_erc6909_3 54b7497d0e3dd06b",
 ];
 
 #[test]
@@ -638,9 +651,9 @@ fn command_stream_byte_identity_is_pinned() {
     for (label, opt) in opts() {
         for (ci, (optimal, out, consumed)) in configs().iter().enumerate() {
             let mut hops = Vec::new();
-            let cycle = [WETH, USDC, WBTC];
+            let cycle = [WETH, USDC, WETH, USDC, WETH];
             for i in 0..4 {
-                let (in_t, out_t) = (cycle[i % 3], cycle[(i + 1) % 3]);
+                let (in_t, out_t) = (cycle[i], cycle[i + 1]);
                 hops.push(v2(in_t, out_t, i as u8));
             }
             let path = PathInfo::new(hops);

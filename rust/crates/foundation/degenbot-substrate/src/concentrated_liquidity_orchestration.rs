@@ -1,4 +1,4 @@
-//! Concentrated-liquidity (concentrated liquidity) structural family — orchestration capability (V3 + V4).
+//! Concentrated-liquidity structural family — orchestration capability (V3 + V4).
 //!
 //! This module owns the concentrated liquidity family's state surfaces — V3/V4 registration +
 //! apply, the concentrated-liquidity-common dual liquidity buffer, the snapshot seeds, and the
@@ -41,8 +41,8 @@ use degenbot_pools::{
     BufferedV4LiquidityUpdate, BufferedV4SwapEvent, V4PoolKey, V4StateSync, V4_DYNAMIC_FEE_FLAG,
 };
 use degenbot_pools::{
-    PoolRefusal, PoolStateUpdate, TickWordMergeTarget, TickWordReader, WordFetchOutcome,
-    WordFetchPolicy,
+    PoolRefusal, PoolStateUpdate, TickWordMergeTarget, TickWordReader, UnknownBoundaryWord,
+    WordFetchOutcome, WordFetchPolicy,
 };
 
 use super::apply_telemetry::{
@@ -89,15 +89,40 @@ pub enum ConcentratedLiquidityApplyError {
 /// broken provider response. Decoding such a row under a chunk-level fallback
 /// would journal the event at a block it never landed in, so both backfill
 /// paths refuse the batch before decoding or applying any entry.
+/// Why a backfill batch log could not be placed and decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackfillLogProblem {
+    /// The log carried no `block_number`.
+    MissingBlockNumber,
+    /// The log carries a known pool-event topic but failed every decoder.
+    UndecodableKnownEvent {
+        /// The topic0 that named a known pool event.
+        topic0: Option<alloy::primitives::B256>,
+    },
+}
+
+impl std::fmt::Display for BackfillLogProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingBlockNumber => write!(f, "no block_number"),
+            Self::UndecodableKnownEvent { topic0 } => {
+                write!(f, "known pool-event topic {topic0:?} failed to decode")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 #[error(
-    "malformed backfill log at batch position {position}: no block_number \
+    "malformed backfill log at batch position {position}: {problem} \
      (transaction_hash {transaction_hash:?}, log_index {log_index:?}, address {address}); \
      log {log:?}"
 )]
 pub struct MalformedBackfillLog {
     /// The offending log's position within the batch as received.
     pub position: usize,
+    /// What the batch could not do with this log.
+    pub problem: BackfillLogProblem,
     /// `transactionHash` when the response supplied one.
     pub transaction_hash: Option<alloy::primitives::B256>,
     /// `logIndex` when the response supplied one.
@@ -134,6 +159,7 @@ pub fn validate_backfill_blocks(
             None => {
                 return Err(MalformedBackfillLog {
                     position,
+                    problem: BackfillLogProblem::MissingBlockNumber,
                     transaction_hash: log.transaction_hash,
                     log_index: log.log_index,
                     address: log.address(),
@@ -260,8 +286,9 @@ pub(crate) trait LiquidityFamily {
     /// registration and retires one by.
     fn lookup(key: &Self::Key) -> PoolLookup;
 
-    /// Drain this family's retained pump tail for `key`.
-    fn drain_pump(
+    /// Drain this family's retained pump tail for `key` at the
+    /// quarantine→Live transition.
+    fn drain_pump_for_live_transition(
         orch: &mut ConcentratedLiquidityOrchestration,
         key: &Self::Key,
     ) -> Option<Vec<Self::Event>>;
@@ -449,6 +476,20 @@ impl RegistrationState for V4PoolState {
     }
 }
 
+/// The typed fetch context of a staged tick-word fetch.
+///
+/// `Companion(block)` names the companion event's block; `PoolClock` derives
+/// the context from the CURRENT pool clock (the retry shape after a raced
+/// install). The enum makes the unreachable `(stale_companion_block, retried)`
+/// pair unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordFetchContext {
+    /// Fetch at the companion event's pre-event block.
+    Companion(u64),
+    /// Fetch at the current pool clock minus one (post-event context).
+    PoolClock,
+}
+
 /// The address-keyed (V3) family.
 pub(crate) struct V3Family;
 
@@ -461,11 +502,11 @@ impl LiquidityFamily for V3Family {
         PoolLookup::from_address(*key)
     }
 
-    fn drain_pump(
+    fn drain_pump_for_live_transition(
         orch: &mut ConcentratedLiquidityOrchestration,
         key: &Self::Key,
     ) -> Option<Vec<Self::Event>> {
-        orch.v3_buffer.drain_pump(key)
+        orch.v3_buffer.drain_pump_for_live_transition(key)
     }
 
     fn state_mut(reg: &mut PoolTable, pool_id: u64) -> Option<&mut Self::State> {
@@ -652,11 +693,11 @@ impl LiquidityFamily for V4Family {
         }
     }
 
-    fn drain_pump(
+    fn drain_pump_for_live_transition(
         orch: &mut ConcentratedLiquidityOrchestration,
         key: &Self::Key,
     ) -> Option<Vec<Self::Event>> {
-        orch.v4_buffer.drain_pump(key)
+        orch.v4_buffer.drain_pump_for_live_transition(key)
     }
 
     fn state_mut(reg: &mut PoolTable, pool_id: u64) -> Option<&mut Self::State> {
@@ -924,9 +965,6 @@ impl ConcentratedLiquidityOrchestration {
 
         let address = params.address;
 
-        // the `seed_from_store` path is retired — the DB
-        // seeding is handled by the Db arm of `assemble_v3_tick_map` (held
-        // snapshot tx). Just clone + flow the params through.
         let params = params.clone();
         let (identity, state) = V3PoolState::from_params(params, reg.journal_depth());
         reg.register(
@@ -1005,43 +1043,13 @@ impl ConcentratedLiquidityOrchestration {
             });
         PoolPresence::from_lifecycle(lifecycle)
     }
-    /// The strict sparse-word gate's predicate for one tick mutation: the first
-    /// boundary word this pool has not checked, or `None` when the gate is
-    /// disarmed (`pump.strict_sparse_apply` off), every boundary word is known,
-    /// or the pool is `Tracked`/not concentrated liquidity.
-    ///
-    /// Refusing beats applying: the event's boundary ticks would journal priors
-    /// for a region whose other initialized ticks are absent, so a reorg
-    /// rollback would restore a state the chain never had.
-    fn sparse_gate_word(
-        &self,
-        reg: &PoolTable,
-        pool_id: u64,
-        tick_lower: i32,
-        tick_upper: i32,
-    ) -> Option<i32> {
-        if !self.strict_sparse_apply {
-            return None;
-        }
-        match reg.get(pool_id)? {
-            PoolEntry::V3(p) => {
-                p.1.unknown_boundary_word(tick_lower, tick_upper, p.0.tick_spacing)
-            }
-            PoolEntry::V4(p) => {
-                p.1.unknown_boundary_word(tick_lower, tick_upper, p.0.pool_key.tick_spacing)
-            }
-            PoolEntry::AerodromeV2(..)
-            | PoolEntry::Curve(..)
-            | PoolEntry::BalancerWeighted(..)
-            | PoolEntry::BalancerStable(..)
-            | PoolEntry::V2(..) => None,
-        }
-    }
-
-    /// One direct-apply tick mutation onto a registered pool: the strict
-    /// sparse-word gate first (see [`Self::sparse_gate_word`]), then the
-    /// family's `apply_liquidity_update`. `Some(refusal)` when the gate holds —
-    /// the caller backfills the word and re-routes; `None` when it applied.
+    /// One direct-apply tick mutation onto a registered pool through the
+    /// owner's typed liquidity door. With the strict sparse-word gate armed
+    /// (`pump.strict_sparse_apply`) the checked `apply_liquidity_update`
+    /// refuses an unchecked sparse boundary word BEFORE any write and the
+    /// refusal surfaces as [`ApplyOutcome::MissingTickWord`] for the caller to
+    /// backfill and re-route; the disarmed lazy posture names its explicit
+    /// unchecked door. `None` when it applied.
     fn apply_tick_mutation(
         &mut self,
         reg: &mut PoolTable,
@@ -1051,15 +1059,49 @@ impl ConcentratedLiquidityOrchestration {
         liquidity_delta: i128,
         block_number: u64,
     ) -> Option<ApplyOutcome> {
-        if let Some(word) = self.sparse_gate_word(reg, pool_id, tick_lower, tick_upper) {
-            return Some(ApplyOutcome::MissingTickWord { pool_id, word });
-        }
+        let strict = self.strict_sparse_apply;
         match reg.get_mut(pool_id) {
             Some(PoolEntry::V3(p)) => {
-                p.1.apply_liquidity_update(tick_lower, tick_upper, liquidity_delta, block_number);
+                let tick_spacing = p.0.tick_spacing;
+                if strict {
+                    if let Err(UnknownBoundaryWord { word }) = p.1.apply_liquidity_update(
+                        tick_lower,
+                        tick_upper,
+                        liquidity_delta,
+                        block_number,
+                        tick_spacing,
+                    ) {
+                        return Some(ApplyOutcome::MissingTickWord { pool_id, word });
+                    }
+                } else {
+                    p.1.apply_liquidity_update_unchecked(
+                        tick_lower,
+                        tick_upper,
+                        liquidity_delta,
+                        block_number,
+                    );
+                }
             }
             Some(PoolEntry::V4(p)) => {
-                p.1.apply_liquidity_update(tick_lower, tick_upper, liquidity_delta, block_number);
+                let tick_spacing = p.0.pool_key.tick_spacing;
+                if strict {
+                    if let Err(UnknownBoundaryWord { word }) = p.1.apply_liquidity_update(
+                        tick_lower,
+                        tick_upper,
+                        liquidity_delta,
+                        block_number,
+                        tick_spacing,
+                    ) {
+                        return Some(ApplyOutcome::MissingTickWord { pool_id, word });
+                    }
+                } else {
+                    p.1.apply_liquidity_update_unchecked(
+                        tick_lower,
+                        tick_upper,
+                        liquidity_delta,
+                        block_number,
+                    );
+                }
             }
             _ => {}
         }
@@ -1295,19 +1337,7 @@ impl ConcentratedLiquidityOrchestration {
                 // backfill chunk interleaving with a re-register must respect
                 // the lifecycle for the invariant to hold.
                 if state.registration_lifecycle == RegistrationLifecycle::Live {
-                    // Unify the backfill->Live ModifyLiquidity apply through the
-                    // shared, in-range-aware path (Bug-A fix). The prior inline
-                    // `apply_liquidity_to_tick_range` + manual clock advance
-                    // applied the tick map but NEVER adjusted the in-range
-                    // `liquidity()` scalar, so a post-seed in-range event (a late
-                    // backfill chunk on a Live pool) left the active-liquidity
-                    // scalar stale while the tick map advanced — the staged-clock
-                    // desync (fresh tick map, stale in-range liquidity) behind
-                    // path-142603. The shared `apply_liquidity_update` carries
-                    // the historical-replay guard (block <= seed -> tick map only),.
-                    // the in-range scalar adjust, the two-stamp clock advance, and
-                    // reorg journaling in one place.
-                    state.apply_liquidity_update(
+                    state.apply_liquidity_update_unchecked(
                         tick_lower,
                         tick_upper,
                         liquidity_delta,
@@ -1426,16 +1456,6 @@ impl ConcentratedLiquidityOrchestration {
     fn apply_buffered_v3_event(state: &mut V3PoolState, event: BufferedV3PoolEvent) {
         state.apply_event(event);
     }
-    /// Mark `block` as fully processed by the pump (every V3 log for `block`
-    /// Read a registered V3 pool's state by `pool_id`.
-    ///
-    /// The solve engine reads state by reference through this accessor
-    /// (ADR-003: "Pool's authority over its own math") and calls
-    /// Look up a V3 pool's immutable registration identity (address, tokens,
-    /// fee, `tick_spacing`, factory). Returns `None` if the pool is not
-    /// Snapshot all V3 pool state for verification (clones every V3 entry).
-    ///
-    /// Used by `verify_liquidity_maps` so the engine+core locks can be
     /// Snapshot seed block `S` setter — the single source of truth for `S`.
     ///
     /// Production paths set `S` here in three ways:
@@ -1565,22 +1585,19 @@ impl ConcentratedLiquidityOrchestration {
         reg: &PoolTable,
         pool_id: u64,
         word: i32,
-        block: u64,
-        retried: bool,
+        context: WordFetchContext,
     ) -> Option<StagedWordFetch> {
         let entry = reg.get(pool_id)?;
         let reader: TickWordReader = entry.tick_word_reader()?;
-        // The fetch context must reflect the CURRENT
-        // pool clock on a retry, not the (stale) companion block — a fetch
-        // at the original context after an interleaved event snapshots the
-        // word pre-event, and even the stamp guard cannot help a tick the
-        // event added (the guard preserves resident stamps; the word would
-        // otherwise go known-minus-missing-ticks alongside the event's own
-        // later application). First attempt honors the companion context.
-        let fetch_context = if retried {
-            pool_clock(reg, pool_id).map_or(0, |clock| clock.saturating_sub(1))
-        } else {
-            block
+        // The fetch context is a typed choice: a companion context names its
+        // block, while a retry context derives from the CURRENT pool clock
+        // rather than carrying a stale companion block that the stage would
+        // silently ignore.
+        let fetch_context = match context {
+            WordFetchContext::Companion(block) => block,
+            WordFetchContext::PoolClock => {
+                pool_clock(reg, pool_id).map_or(0, |clock| clock.saturating_sub(1))
+            }
         };
         Some(StagedWordFetch {
             pool_id,
@@ -1621,24 +1638,25 @@ impl ConcentratedLiquidityOrchestration {
     /// cache invalidated; a checked-empty fetch marks the word known with no
     /// ticks).
     ///
-    /// Returns `false` when the pool has no stored fetcher OR the fetch
-    /// failed — the caller (the Python companion gate) RAISES on `false`
-    /// rather than applying the event over an unknown word. `true` only on a
-    /// successful merge (checked-empty included).
+    /// Returns the typed [`WordFetchOutcome`]: `Merged` / `KnownEmpty` on a
+    /// success (checked-empty included), `NoSource` when the pool is gone or
+    /// has no stored fetcher, `FetchFailed` on a transient RPC failure, and
+    /// `Raced` when the target changed under the staged fetch — so the caller
+    /// can distinguish permanent misconfiguration from retryable failure.
     pub(crate) fn ensure_word_known_by_pool_id(
         &mut self,
         reg: &mut PoolTable,
         pool_id: u64,
         word: i32,
         block: u64,
-    ) -> bool {
+    ) -> WordFetchOutcome {
         let Some(entry) = reg.get_mut(pool_id) else {
-            return false;
+            return WordFetchOutcome::NoSource;
         };
         let Some(reader) = entry.tick_word_reader() else {
-            return false;
+            return WordFetchOutcome::NoSource;
         };
-        degenbot_pools::fetch_and_merge(entry, word, block, WordFetchPolicy::Armed(&reader)).known()
+        degenbot_pools::fetch_and_merge(entry, word, block, WordFetchPolicy::Armed(&reader))
     }
     /// Merge a fetched tick-bitmap word into a V3/V4 pool's state.
     ///
@@ -1776,9 +1794,6 @@ impl ConcentratedLiquidityOrchestration {
 
         let (pool_manager, v4_pool_id) = (params.pool_manager, params.pool_id);
 
-        // the `seed_from_store` path is retired — the DB
-        // seeding is handled by the Db arm of `assemble_v4_tick_map` (held
-        // snapshot tx). Just clone + flow the params through.
         let params = params.clone();
         let (identity, state) = V4PoolState::from_params(params, reg.journal_depth());
         reg.register(
@@ -1943,12 +1958,7 @@ impl ConcentratedLiquidityOrchestration {
                 // backfill chunk interleaving with a re-register must respect
                 // the lifecycle for the invariant to hold.
                 if state.registration_lifecycle == RegistrationLifecycle::Live {
-                    // V4 twin of the V3 backfill->Live unification (Bug-A fix):
-                    // the shared `apply_liquidity_update` adjusts the in-range
-                    // `liquidity()` scalar for a post-seed event (and carries the
-                    // historical-replay guard + two-stamp clocks + journal), where
-                    // the prior inline `apply_liquidity_to_tick_range` did not.
-                    state.apply_liquidity_update(
+                    state.apply_liquidity_update_unchecked(
                         tick_lower,
                         tick_upper,
                         liquidity_delta,
@@ -2020,11 +2030,12 @@ impl ConcentratedLiquidityOrchestration {
     /// Transition a pool from `Quarantined` to `Live`, flushing the retained
     /// pump tail first, for either key shape.
     ///
-    /// The flush uses `drain_pump` (not `drain_pump_completed`) because the
-    /// retained tail must not be orphaned — there is no second registration
-    /// drain — matching the Live steady-state contract (Live pools receive
-    /// direct apply with no per-block gate; ordering preserved). No-op for an
-    /// unregistered pool.
+    /// The flush uses `drain_pump_for_live_transition` because the retained tail
+    /// already arrived and must not be orphaned — there is no second
+    /// registration drain — matching the Live steady-state contract (Live pools
+    /// receive direct apply with no per-block gate; ordering preserved). This
+    /// is not a pin drain: registration pinning uses `drain_pump_completed`.
+    /// No-op for an unregistered pool.
     pub(crate) fn mark_registration_live<F: LiquidityFamily>(
         &mut self,
         reg: &mut PoolTable,
@@ -2033,7 +2044,7 @@ impl ConcentratedLiquidityOrchestration {
         let Some(pool_id) = reg.pool_id_for(&F::lookup(&key)) else {
             return;
         };
-        if let Some(buffered) = F::drain_pump(self, &key) {
+        if let Some(buffered) = F::drain_pump_for_live_transition(self, &key) {
             let blocks: Vec<u64> = buffered
                 .iter()
                 .map(::degenbot_pools::LiquidityEvent::block_number)
@@ -2059,8 +2070,9 @@ impl ConcentratedLiquidityOrchestration {
     /// pool built via `build_pool`/`build_managed_pool` but never reached by
     /// the driver's `register_v3/v4_pool` (e.g. its path was skipped before
     /// registration) would otherwise defer events to its buffer indefinitely.
-    /// Call once after `build_paths` finishes: flush each still-`Quarantined`
-    /// pool's retained pump tail (same unguarded `drain_pump` as
+    /// Invoked by the crawl's clean-run resolution (and available to an
+    /// explicit debug sweep): flush each still-`Quarantined` pool's retained
+    /// pump tail (same `drain_pump_for_live_transition` as
     /// [`Self::mark_registration_live`]) and mark it `Live`, so no
     /// registered pool is left buffering forever. No-op when nothing is
     /// quarantined.
@@ -2325,9 +2337,7 @@ impl BotState {
     /// `PyLiquidityPool.apply_swap` calls — the registered pool's entry
     /// selects the design (ADR-073 D3: the surface name is family-neutral).
     /// V2/unregistered → `None` (no-op, matching the liquidity-update
-    /// sibling). This preserves the single Python `apply_swap` API while
-    /// routing V4 updates correctly (the prior unconditional V3 routing
-    /// silently dropped every V4 update).
+    /// sibling).
     pub fn apply_swap_by_pool_id(
         &mut self,
         pool_id: u64,
@@ -2423,7 +2433,12 @@ impl BotState {
         block_number: u64,
     ) -> Result<u64, ConcentratedLiquidityApplyError> {
         self.concentrated_state_mut(pool_id, "liquidity update")?
-            .apply_liquidity_update(tick_lower, tick_upper, liquidity_delta, block_number);
+            .apply_liquidity_update_unchecked(
+                tick_lower,
+                tick_upper,
+                liquidity_delta,
+                block_number,
+            );
         Ok(pool_id)
     }
 
@@ -2449,10 +2464,11 @@ impl BotState {
     ///
     /// # Errors
     ///
-    /// [`MalformedBackfillLog`] when any log carries no `block_number`. The
-    /// batch's block numbers are validated before a single entry is decoded or
-    /// applied, so a malformed late row leaves pool state, buffers, and the
-    /// journal exactly as the chunk found them.
+    /// [`MalformedBackfillLog`] when any log carries no `block_number`, or when a
+    /// log carrying a known pool-event topic fails every decoder. The batch's block
+    /// numbers are validated before a single entry is decoded or applied, so a
+    /// malformed late row leaves pool state, buffers, and the journal exactly as the
+    /// chunk found them.
     pub fn process_backfill_logs(
         &mut self,
         dispatcher: &log_dispatcher::LogDispatcher,
@@ -2462,12 +2478,24 @@ impl BotState {
         let blocks = validate_backfill_blocks(logs)?;
         let mut v3_touched = false;
         let mut v4_touched = false;
-        for (log, block_number) in logs.iter().zip(blocks) {
+        for (position, (log, block_number)) in logs.iter().zip(blocks).enumerate() {
             // The decode's block fallback is the log's own validated block, so
             // no event can be stamped with a synthetic chunk value. V2 Sync
             // stays out of backfill scope (concentrated-liquidity-only: scalar
             // state arrives via the snapshot).
             let Some(event) = dispatcher.try_decode_log_with_block(log, block_number) else {
+                if crate::log_dispatcher::is_known_pool_topic(log.topics().first()) {
+                    return Err(MalformedBackfillLog {
+                        position,
+                        problem: BackfillLogProblem::UndecodableKnownEvent {
+                            topic0: log.topics().first().copied(),
+                        },
+                        transaction_hash: log.transaction_hash,
+                        log_index: log.log_index,
+                        address: log.address(),
+                        log: Box::new(log.clone()),
+                    });
+                }
                 continue;
             };
             v3_touched |= matches!(
@@ -2749,22 +2777,19 @@ impl BotState {
         }
     }
 
-    /// Delegates to the concentrated liquidity orchestration capability - see [`ConcentratedLiquidityOrchestration::stage_word_fetch_by_pool_id`].
+    /// Delegates to the concentrated liquidity orchestration capability - see
+    /// [`ConcentratedLiquidityOrchestration::stage_word_fetch_by_pool_id`].
+    /// The fetch context is a typed choice: `Companion(block)` for the first
+    /// attempt and `PoolClock` for a retry after a raced install.
     #[must_use]
     pub fn stage_word_fetch_by_pool_id(
         &self,
         pool_id: u64,
         word: i32,
-        block: u64,
-        retried: bool,
+        context: WordFetchContext,
     ) -> Option<StagedWordFetch> {
-        self.concentrated_liquidity.stage_word_fetch_by_pool_id(
-            &self.pools,
-            pool_id,
-            word,
-            block,
-            retried,
-        )
+        self.concentrated_liquidity
+            .stage_word_fetch_by_pool_id(&self.pools, pool_id, word, context)
     }
 
     /// Delegates to the concentrated liquidity orchestration capability - see [`ConcentratedLiquidityOrchestration::install_word_fetch`].
@@ -2793,7 +2818,12 @@ impl BotState {
     }
 
     /// Delegates to the concentrated liquidity orchestration capability - see [`ConcentratedLiquidityOrchestration::ensure_word_known_by_pool_id`].
-    pub fn ensure_word_known_by_pool_id(&mut self, pool_id: u64, word: i32, block: u64) -> bool {
+    pub fn ensure_word_known_by_pool_id(
+        &mut self,
+        pool_id: u64,
+        word: i32,
+        block: u64,
+    ) -> ::degenbot_pools::WordFetchOutcome {
         self.concentrated_liquidity.ensure_word_known_by_pool_id(
             &mut self.pools,
             pool_id,

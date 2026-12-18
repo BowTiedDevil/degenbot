@@ -5,16 +5,16 @@
 //! Each phase is a synchronous bookend over a shared registry — the parent
 //! module owns why: no guard is ever held across the fan-out's `.await`s.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use degenbot_execution::{CandidateId, PathInfo};
+use degenbot_execution::CandidateId;
 use degenbot_submission::PathSuppression;
 
 use super::outcome::DispatchOutcome;
 use crate::{
     diverging_pool_keys, fot_suspected_token, hop_input_token, hop_output_token,
-    is_solver_calc_failure, FeeOnTransferRegistry, PoolDivergence, SimFailure,
+    is_solver_calc_failure, FeeOnTransferRegistry, PathInfoIndex, PoolDivergence, SimFailure,
 };
 
 /// The divergence feedback phase: record every diverging hop's pool key for a
@@ -31,7 +31,7 @@ use crate::{
 #[expect(clippy::expect_used)] // a poisoned shared memo is a sibling task's bug and must fail loudly
 pub(super) fn record_divergence_feedback(
     failures: &[SimFailure],
-    path_info_by_id: &HashMap<u64, PathInfo>,
+    path_info_by_id: &PathInfoIndex,
     pool_divergence: &Arc<Mutex<PoolDivergence>>,
     current_block: u64,
 ) {
@@ -45,7 +45,7 @@ pub(super) fn record_divergence_feedback(
         // A path dropped by a PRE-sim filter never reaches sim, so it has no
         // failure row here; the lookup hits for every SolverCalc-classified
         // failure (it was simulated).
-        if let Some(path_info) = path_info_by_id.get(&failure.candidate_id.path_id()) {
+        if let Some(path_info) = path_info_by_id.get(failure.candidate_id.path_id()) {
             for key in diverging_pool_keys(failure, &path_info.hops) {
                 pd.record_divergence(key, current_block);
             }
@@ -62,13 +62,13 @@ pub(super) fn record_divergence_feedback(
 #[expect(clippy::expect_used)] // a poisoned shared registry is a sibling task's bug and must fail loudly
 pub(super) fn record_fot_suspicions(
     failures: &[SimFailure],
-    path_info_by_id: &HashMap<u64, PathInfo>,
+    path_info_by_id: &PathInfoIndex,
     fot_registry: &Arc<Mutex<FeeOnTransferRegistry>>,
     current_block: u64,
 ) {
     let mut registry = fot_registry.lock().expect("fot_registry mutex poisoned");
     for failure in failures {
-        if let Some(path_info) = path_info_by_id.get(&failure.candidate_id.path_id()) {
+        if let Some(path_info) = path_info_by_id.get(failure.candidate_id.path_id()) {
             if let Some((token, pool_key)) = fot_suspected_token(failure, &path_info.hops) {
                 registry.record_suspicion(token, pool_key, current_block);
             }
@@ -110,7 +110,7 @@ pub(super) fn record_suppression_outcomes(
 pub(super) fn record_fot_successes(
     candidate_ids: &[CandidateId],
     succeeded: &HashSet<CandidateId>,
-    path_info_by_id: &HashMap<u64, PathInfo>,
+    path_info_by_id: &PathInfoIndex,
     fot_registry: &Arc<Mutex<FeeOnTransferRegistry>>,
     current_block: u64,
 ) {
@@ -120,7 +120,7 @@ pub(super) fn record_fot_successes(
     let mut registry = fot_registry.lock().expect("fot_registry mutex poisoned");
     for &candidate_id in candidate_ids {
         if succeeded.contains(&candidate_id) {
-            if let Some(path_info) = path_info_by_id.get(&candidate_id.path_id()) {
+            if let Some(path_info) = path_info_by_id.get(candidate_id.path_id()) {
                 for hop in &path_info.hops {
                     registry.record_success(hop_input_token(hop), current_block);
                     registry.record_success(hop_output_token(hop), current_block);
@@ -154,7 +154,8 @@ mod tests {
     use crate::dispatch::tests::{
         captured_swap, deployment_id, simulated_result, solver_calc_failure, two_v2_hops, WETH,
     };
-    use crate::SimResult;
+    use crate::{PathInfoIndex, SimResult};
+    use degenbot_execution::PathInfo;
 
     /// The divergence feedback records EVERY diverging hop's pool key against
     /// the block, so the next block's admission drops paths through it.
@@ -167,7 +168,7 @@ mod tests {
             vec![captured_swap(-1_000, 3_000), captured_swap(-500, 1_500)],
             vec![3_000, 1_450],
         )];
-        let path_info_by_id = HashMap::from([(7, two_v2_hops())]);
+        let path_info_by_id = PathInfoIndex::from_iter([(7, two_v2_hops())]);
         let pool_divergence = Arc::new(Mutex::new(crate::PoolDivergence::new()));
 
         record_divergence_feedback(&failures, &path_info_by_id, &pool_divergence, 100);
@@ -200,7 +201,7 @@ mod tests {
             outcome_kind: "revert",
             gas_used: 0,
         });
-        let path_info_by_id = HashMap::from([(8, two_v2_hops())]);
+        let path_info_by_id = PathInfoIndex::from_iter([(8, two_v2_hops())]);
         let fot_registry = Arc::new(Mutex::new(crate::FeeOnTransferRegistry::new()));
 
         record_fot_suspicions(&[failure], &path_info_by_id, &fot_registry, 100);
@@ -274,7 +275,7 @@ mod tests {
         const OTHER_POOL: Address = address!("dddddddddddddddddddddddddddddddddddddddd");
         const OUTPUT_TOKEN: Address = address!("1111111111111111111111111111111111111111");
         let succeeded_id = CandidateId::new(1, deployment_id());
-        let path_info_by_id = HashMap::from([(
+        let path_info_by_id = PathInfoIndex::from_iter([(
             1,
             PathInfo::new(vec![HopInfo::V2(V2HopInfo {
                 pool_address: POOL,

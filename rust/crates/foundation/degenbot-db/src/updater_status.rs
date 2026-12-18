@@ -358,8 +358,8 @@ pub fn read_updater_status(
 ) -> Result<UpdaterStatusSnapshot, ReadError> {
     let _participant = ParticipantGuard::acquire(database)?;
     let (handle, _state) = DegenbotDb::open(database)?;
-    let guard = handle.lock();
-    let transaction = guard.unchecked_transaction()?;
+    let mut guard = handle.lock();
+    let transaction = guard.transaction()?;
     let registry = RunRegistry::new(database)?;
     let registered = registered_on(&transaction)?;
     let records = RunRegistry::records_on(&transaction)?;

@@ -1170,7 +1170,7 @@ fn an_initialize_for_a_committed_row_registers_its_cursor_without_rewriting_it()
     assert_eq!(tick_rows(&path, 2), vec![-240, 240]);
 }
 
-/// ZG4W65 cross-pass: a pool's `Initialize` can arrive in a later pass than
+/// Cross-pass: a pool's `Initialize` can arrive in a later pass than
 /// the one that advanced coverage past its creation block. A scan bounded only
 /// by coverage (starting after block 90) would never fetch a creation at 85;
 /// the explicit lookback below coverage still names it.
@@ -1853,7 +1853,7 @@ fn v4_live_scale_registry_loads_once_and_scans_stay_incremental() {
     );
 }
 
-/// LG5YFP + ADR-119 W8: a scan writes no main-DB pool rows; many new
+/// A scan writes no main-DB pool rows (ADR-119); many new
 /// `Initialize` creations are spooled as candidates and named inside ONE
 /// commit-fold transaction rather than opening a write transaction per pool.
 #[test]
@@ -1978,7 +1978,7 @@ fn multiple_new_creations_are_named_in_one_commit_fold() {
     );
 }
 
-/// LG5YFP: receipt duplicate checks for a scan load exchange evidence once
+/// Receipt duplicate checks for a scan load exchange evidence once
 /// instead of issuing a point query per event (millions of events at live
 /// scale).
 #[test]

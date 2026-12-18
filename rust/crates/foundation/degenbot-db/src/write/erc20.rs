@@ -42,23 +42,20 @@ impl DegenbotDb {
             decimals: Option<i64>,
         ) -> Result<i64, DbError> {
             if let Some(id) = existing_erc20_token(conn, chain, address)? {
-                // backfill any NULL metadata cells on the existing row
-                // with the freshly-passed values (RPC `name()`/`symbol()`/`decimals()`) +
-                // INSERT with metadata. Rust defers the equivalent to drive-time:
-                // when `resolve_reserve_initialized` fetches the metadata via
-                // `fetch_erc20_metadata` + resolves the token here, the existing
-                // row's NULL cells get backfilled. Pre-populated cells are NOT
-                // clobbered (defensive guard — the `WHERE name IS NULL` etc. on
-                // each COALESCE branch ensures only-null cells update).
+                // Fill only NULL metadata cells on the existing row with the
+                // freshly-passed values: COALESCE keeps every populated cell
+                // untouched, and the OR predicate limits the write to rows with
+                // at least one NULL cell. A populated non-NULL value is
+                // permanent.
                 if name.is_some() || symbol.is_some() || decimals.is_some() {
                     conn.execute(
                         "UPDATE erc20_tokens SET \
-                         name = COALESCE(name, ?3), \
-                         symbol = COALESCE(symbol, ?4), \
-                         decimals = COALESCE(decimals, ?5) \
-                         WHERE id = ?2 AND \
+                         name = COALESCE(name, ?2), \
+                         symbol = COALESCE(symbol, ?3), \
+                         decimals = COALESCE(decimals, ?4) \
+                         WHERE id = ?1 AND \
                          (name IS NULL OR symbol IS NULL OR decimals IS NULL)",
-                        params![chain, id, name, symbol, decimals],
+                        params![id, name, symbol, decimals],
                     )?;
                 }
                 return Ok(id);

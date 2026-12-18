@@ -82,14 +82,9 @@ pub struct BackrunStrategyBoot {
     /// client is built by the caller's capability, not by a transport this
     /// module assumes.
     pub(crate) capability: Option<Arc<dyn NodeCapability>>,
-    /// The driver's run-artifact root inside a multi-strategy host, so this
-    /// driver's journal never collides with another strategy's. `None` keeps
-    /// the process-global state root for the standalone single-strategy
-    /// driver (strict parity with any direct caller).
-
-    /// The sign-time nonce seam: the one issuer every runtime shape stamps
-    /// through. The boot is a host of size N around its
-    /// own authority; a hosted driver receives the host's shared nonce lane.
+    /// The typed boot refusal, if any. A refusing boot still hands the host a
+    /// coherent product; the driver reports the error at its driving edge
+    /// instead of running on facts the boot could not resolve.
     pub(crate) boot_error: Option<BackrunBootError>,
 }
 
@@ -175,6 +170,12 @@ pub enum BackrunBootError {
     /// never priced as block zero.
     #[error("wallet gas-price read found no block at {0}")]
     WalletGasPriceMissingBlock(u64),
+
+    /// The block header carried no `baseFeePerGas`. An absent field is not
+    /// proof of a pre-EIP-1559 block, so pricing refuses rather than inventing
+    /// the 30-gwei legacy constant.
+    #[error("wallet gas-price read found no baseFeePerGas at block {0}")]
+    WalletGasPriceMissingBaseFee(u64),
 
     /// The facet declared Aave market DB state and the startup admission
     /// refused it (ADR-112 D7): no healthy continuous updater admits the
@@ -476,7 +477,14 @@ pub async fn resolve_backrun_node_join(
 pub struct BackrunBoot {
     strategy: BackrunStrategyBoot,
     head_source: HeadSubscription,
+    /// The driver's run-artifact root inside a multi-strategy host, so this
+    /// driver's journal never collides with another strategy's. `None` keeps
+    /// the process-global state root for the standalone single-strategy
+    /// driver (strict parity with any direct caller).
     namespace_root: Option<PathBuf>,
+    /// The sign-time nonce seam: the one issuer every runtime shape stamps
+    /// through. The boot is a host of size N around its own authority; a hosted
+    /// driver receives the host's shared nonce lane.
     nonce_lane: Arc<NonceLane<SubmissionLedger>>,
     stream: Option<PendingTxStream>,
 }
@@ -871,32 +879,46 @@ impl BackrunEcosystem {
     }
 }
 
+/// What one frame-trace sink installation did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FrameTraceSink {
+    /// This boot owns the process-global sink at this path.
+    Installed(PathBuf),
+    /// Another driver already owns the sink; this arm's frames are NOT written
+    /// to the first arm's session directory.
+    AlreadyOwnedBy(PathBuf),
+    /// Minting the directory or publishing the sink failed.
+    Failed,
+}
+
 /// Install the process-global frame-trace sink: one session artifact
 /// directory under `logging.runs_dir` per driver boot. The JSONL records
-/// every frame's replay/extract/admit/decision story — without this the
-/// live run's frame evidence is a silent no-op (`set_trace_jsonl_default`
-/// was only ever called by tests). At-most-once per process: with two
-/// hosted ecosystems the SECOND boot's call is the no-op, so both facets
-/// share one session's trace rather than fighting over the sink.
-///
-/// A failure to mint the directory degrades capture only — the boot
-/// proceeds, `trace_jsonl` stays absent, and the WARN says so (the
-/// per-frame INFO + counter still carry the signals).
+/// every frame's replay/extract/admit/decision story. At-most-once per process:
+/// a second hosted ecosystem cannot steal the sink, and the drop of ITS trace
+/// is stated by return value + WARN instead of silently borrowing the first.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "ecosystem names the engine directory without consuming it"
 )]
-fn install_frame_trace_sink(ecosystem: &BackrunEcosystem) {
-    install_frame_trace_sink_under(None, ecosystem);
+fn install_frame_trace_sink(ecosystem: &BackrunEcosystem) -> FrameTraceSink {
+    install_frame_trace_sink_under(None, ecosystem)
 }
 
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "ecosystem names the engine directory without consuming it"
 )]
-fn install_frame_trace_sink_under(root: Option<&Path>, ecosystem: &BackrunEcosystem) {
-    if degenbot_runs::trace_jsonl_default().is_some() {
-        return; // first driver in the process owns the session trace
+fn install_frame_trace_sink_under(
+    root: Option<&Path>,
+    ecosystem: &BackrunEcosystem,
+) -> FrameTraceSink {
+    if let Some(existing) = degenbot_runs::trace_jsonl_default() {
+        tracing::warn!(
+            ecosystem = ?ecosystem,
+            owned_by = %existing.display(),
+            "frame-trace sink already owned by another driver; this arm's frame trace is dropped rather than written into the first arm's session"
+        );
+        return FrameTraceSink::AlreadyOwnedBy(existing.to_path_buf());
     }
     let engine = match ecosystem {
         BackrunEcosystem::Mevblocker => "backrun-mevblocker",
@@ -908,12 +930,35 @@ fn install_frame_trace_sink_under(root: Option<&Path>, ecosystem: &BackrunEcosys
     };
     match run {
         Ok(run) => {
-            let _ = degenbot_runs::set_trace_jsonl_default(run.trace_jsonl_path().to_path_buf());
-            tracing::info!(path = %run.session_dir().display(), "frame trace artifact session created");
+            if publish_trace_sink(&run) {
+                FrameTraceSink::Installed(run.trace_jsonl_path().to_path_buf())
+            } else {
+                FrameTraceSink::Failed
+            }
         }
         Err(error) => {
             tracing::warn!(%error, "frame-trace artifact directory failed - JSONL capture disabled");
+            FrameTraceSink::Failed
         }
+    }
+}
+
+/// Publish `run`'s trace path as the process-global sink; a refused install
+/// (another publisher won the race) is a WARN and `false`, never a success
+/// line claiming capture is live.
+fn publish_trace_sink(run: &degenbot_runs::RunDirectory) -> bool {
+    if degenbot_runs::set_trace_jsonl_default(run.trace_jsonl_path().to_path_buf()) {
+        tracing::info!(
+            path = %run.session_dir().display(),
+            "frame trace artifact session created"
+        );
+        true
+    } else {
+        tracing::warn!(
+            path = %run.session_dir().display(),
+            "frame-trace artifact session created but the trace sink install was refused; JSONL capture disabled"
+        );
+        false
     }
 }
 
@@ -967,14 +1012,17 @@ mod trace_install_tests {
     use super::*;
 
     /// The install mints a session directory + seeds `trace.jsonl`, and the
-    /// second ecosystem's boot cannot steal the at-most-once sink.
+    /// second ecosystem's boot cannot steal the at-most-once sink: it reports
+    /// the drop by typed outcome and log instead of silently sharing the first.
     #[test]
     fn install_marks_the_session_and_is_first_driver_wins() {
         let root = tempfile::tempdir().unwrap();
-        install_frame_trace_sink_under(Some(root.path()), &BackrunEcosystem::Mevblocker);
+        let installed =
+            install_frame_trace_sink_under(Some(root.path()), &BackrunEcosystem::Mevblocker);
         let first = degenbot_runs::trace_jsonl_default()
             .map(std::path::Path::to_path_buf)
             .expect("install installs a session trace default");
+        assert_eq!(installed, FrameTraceSink::Installed(first.clone()));
         assert!(
             first.is_file(),
             "trace.jsonl seeded on disk: {}",
@@ -982,13 +1030,31 @@ mod trace_install_tests {
         );
         assert!(first.to_string_lossy().contains("backrun-mevblocker"));
 
-        install_frame_trace_sink_under(Some(root.path()), &BackrunEcosystem::Txpool);
+        let second = install_frame_trace_sink_under(Some(root.path()), &BackrunEcosystem::Txpool);
+        assert_eq!(
+            second,
+            FrameTraceSink::AlreadyOwnedBy(first.clone()),
+            "the second arm's dropped trace is an observable outcome"
+        );
         let after = degenbot_runs::trace_jsonl_default()
             .map(std::path::Path::to_path_buf)
             .expect("the default stays installed");
         assert_eq!(
             first, after,
             "second ecosystem's boot must not steal the sink"
+        );
+
+        let other_root = tempfile::tempdir().unwrap();
+        let run = degenbot_runs::RunDirectory::create_in(other_root.path(), "backrun-peer")
+            .expect("run directory mints");
+        assert!(
+            !publish_trace_sink(&run),
+            "a refused sink publish reports false instead of claiming capture is live"
+        );
+        assert_eq!(
+            degenbot_runs::trace_jsonl_default().map(std::path::Path::to_path_buf),
+            Some(first),
+            "the existing owner stays the sink after a refused publish"
         );
     }
 }

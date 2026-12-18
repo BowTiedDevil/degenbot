@@ -294,6 +294,74 @@ impl ChunkRefusal {
     }
 }
 
+/// The stored-vocabulary field a `SyncError::Unknown` refusal was reading.
+///
+/// A typed field vocabulary keeps raise sites and operator/test branches on the
+/// same names instead of letting whichever SQL literal a call site wrote define
+/// the classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncField {
+    ProjectionKey,
+    Mode,
+    Lifecycle,
+    StopReason,
+    Disposition,
+    CursorOrigin,
+    ContinuousEligibility,
+    RecordOrigin,
+    RunId,
+    WriterEpoch,
+    FenceDevice,
+    FenceInode,
+    PredecessorRunId,
+    ClearAckPredecessorRunId,
+    ProcessId,
+    BlockHeight,
+    ObservedFinalized,
+    ContinuousObservedFinalized,
+    AaveMarketsChainId,
+    AaveMarketsLastUpdateBlock,
+    AaveMarketsLastUpdateBlockHash,
+    AaveMarketsCursorOrigin,
+}
+
+impl SyncField {
+    /// The column/vocabulary label rendered in refusals.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProjectionKey => "projection key",
+            Self::Mode => "mode",
+            Self::Lifecycle => "lifecycle",
+            Self::StopReason => "stop reason",
+            Self::Disposition => "disposition",
+            Self::CursorOrigin => "cursor origin",
+            Self::ContinuousEligibility => "continuous eligibility",
+            Self::RecordOrigin => "record origin",
+            Self::RunId => "run_id",
+            Self::WriterEpoch => "writer_epoch",
+            Self::FenceDevice => "fence_device",
+            Self::FenceInode => "fence_inode",
+            Self::PredecessorRunId => "predecessor_run_id",
+            Self::ClearAckPredecessorRunId => "clear_ack_predecessor_run_id",
+            Self::ProcessId => "process_id",
+            Self::BlockHeight => "block height",
+            Self::ObservedFinalized => "observed_finalized",
+            Self::ContinuousObservedFinalized => "continuous_observed_finalized",
+            Self::AaveMarketsChainId => "aave_v3_markets.chain_id",
+            Self::AaveMarketsLastUpdateBlock => "aave_v3_markets.last_update_block",
+            Self::AaveMarketsLastUpdateBlockHash => "aave_v3_markets.last_update_block_hash",
+            Self::AaveMarketsCursorOrigin => "aave_v3_markets.cursor_origin",
+        }
+    }
+}
+
+impl std::fmt::Display for SyncField {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// A refusal from the coordination substrate: fence acquisition, run
 /// admission, or a compare-and-swap that no longer holds.
 #[derive(Debug, Error)]
@@ -460,7 +528,7 @@ pub enum SyncError {
     #[error("{field} has an unknown value {value:?}")]
     Unknown {
         /// The field carrying the value.
-        field: &'static str,
+        field: SyncField,
         /// The unrecognized value.
         value: String,
     },
@@ -586,7 +654,8 @@ impl std::fmt::Display for CursorMove {
 impl SyncError {
     /// The terminal stop reason this coordination refusal records: a lost fence
     /// and a moved cursor keep their own classes, a held market and a superseded
-    /// writer are settled by the supervisor's next acquisition, a wrapped
+    /// writer record ordinary writer contention (`ContentionLost`, settled by
+    /// the supervisor's next acquisition) rather than an anchor fault, a wrapped
     /// database failure keeps its own class, a chunk capability's typed refusal
     /// states its own, and every lifecycle, evidence, or record defect needs a
     /// person.
@@ -599,7 +668,7 @@ impl SyncError {
             Self::FenceCompromised { .. } => StopReason::FenceCompromised,
             Self::CursorMoved(_) => StopReason::CursorMoved,
             Self::Refused { refusal, .. } => refusal.stop_reason(),
-            Self::MarketHeld { .. } | Self::StaleWriter { .. } => StopReason::AnchorUnavailable,
+            Self::MarketHeld { .. } | Self::StaleWriter { .. } => StopReason::ContentionLost,
             Self::Db(error) => error.stop_reason(),
             Self::ClearRequired { .. }
             | Self::OperatorActionPending { .. }
@@ -815,12 +884,36 @@ mod tests {
             projection: String::from("aave-market:1"),
             lock_path: String::from("/tmp/degenbot.db.aave-market-1.lock"),
         };
-        assert_eq!(held.stop_reason(), StopReason::AnchorUnavailable);
+        assert_eq!(held.stop_reason(), StopReason::ContentionLost);
         assert_eq!(held.chunk_refusal(), None);
         assert_eq!(
             held.stop_reason().disposition(),
             TerminalDisposition::Retryable
         );
+    }
+
+    /// Ordinary writer contention has its own stop reason: a held market and a
+    /// superseded writer never report an unavailable resume anchor.
+    #[test]
+    fn contention_races_record_contention_lost_not_anchor_unavailable() {
+        let projection = String::from("aave-market:1");
+        let held = SyncError::MarketHeld {
+            projection: projection.clone(),
+            lock_path: String::from("/tmp/degenbot.db.aave-market-1.lock"),
+        };
+        let stale = SyncError::StaleWriter {
+            projection,
+            expected_run: 2,
+            expected_epoch: 1,
+        };
+        for error in [held, stale] {
+            assert_eq!(error.stop_reason(), StopReason::ContentionLost);
+            assert_ne!(error.stop_reason(), StopReason::AnchorUnavailable);
+            assert_eq!(
+                error.stop_reason().disposition(),
+                TerminalDisposition::Retryable
+            );
+        }
     }
 
     #[test]
@@ -848,7 +941,7 @@ mod tests {
                     expected_run: 2,
                     expected_epoch: 1,
                 },
-                StopReason::AnchorUnavailable,
+                StopReason::ContentionLost,
             ),
             (
                 SyncError::FenceCompromised {
@@ -875,7 +968,7 @@ mod tests {
             ),
             (
                 SyncError::Unknown {
-                    field: "mode",
+                    field: SyncField::Mode,
                     value: String::from("sideways"),
                 },
                 StopReason::InternalFailure,

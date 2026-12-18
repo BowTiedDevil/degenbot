@@ -153,9 +153,6 @@ fi
 
 # Structural floor: a job without `runs-on:` is an invalid workflow -- it
 # fails at schedule time on the runner, where nothing local can see it.
-# (2026-10-14: a seeded-teeth restore deleted every runs-on line in this
-# file and only a manual diff review caught it. This check makes that
-# damage class visible here instead.)
 mapfile -t jobs_with_runner < <(awk '
     /^jobs:$/ { in_jobs=1; next }
     in_jobs && /^[^ ]/ { in_jobs=0 }
@@ -322,32 +319,86 @@ fi
 tool_list() { printf '%s' "$1" | tr ',' ' '; }
 
 declare -A ci_recipes=()
+declare -A reachable_of=()
+declare -A job_direct=()
+declare -a closure_seeds=()
+declare -A closure_seen=()
 
 load_job_steps
 
+# Every recipe a job invokes DIRECTLY, plus the union used for the one batched
+# transitive-closure query below.
 for job in "${jobs[@]}"; do
     steps="${job_steps_by_job[${job}]:-}"
     mapfile -t recipes_of_job < <(job_recipes "${steps}")
     [ "${#recipes_of_job[@]}" -gt 0 ] || continue
+    job_direct["${job}"]="${recipes_of_job[*]}"
+    for recipe in "${recipes_of_job[@]}"; do
+        if [ -z "${closure_seen[${recipe}]:-}" ]; then
+            closure_seen["${recipe}"]=1
+            closure_seeds+=("${recipe}")
+        fi
+    done
+done
+
+if ((${#closure_seeds[@]} > 0)); then
+    closure_rc=0
+    closure_output="$(python3 "${repo_root}/scripts/just_recipe_index.py" --justfile "${jf}" --closure "${closure_seeds[@]}")" || closure_rc=$?
+    if [ "${closure_rc}" -ne 0 ]; then
+        echo "ci-parity: refusing to pass: ${jf} cannot be asked for recipe closures (recipe index exit ${closure_rc})" >&2
+        exit 2
+    fi
+    while IFS='|' read -r seed deps; do
+        [ -n "${seed}" ] || continue
+        reachable_of["${seed}"]="${deps}"
+    done <<< "${closure_output}"
+fi
+
+for job in "${jobs[@]}"; do
+    steps="${job_steps_by_job[${job}]:-}"
+    [ -n "${job_direct[${job}]:-}" ] || continue
+    read -r -a recipes_of_job <<< "${job_direct[${job}]}"
+    declare -A closure_recipes=()
+    for recipe in "${recipes_of_job[@]}"; do
+        closure_recipes["${recipe}"]=1
+        if [ -n "${reachable_of[${recipe}]:-}" ]; then
+            IFS=',' read -r -a reached <<< "${reachable_of[${recipe}]}"
+            for reachable in "${reached[@]}"; do
+                [ -n "${reachable}" ] || continue
+                closure_recipes["${reachable}"]=1
+            done
+        fi
+    done
     for recipe in "${recipes_of_job[@]}"; do
         ci_recipes["${recipe}"]=1
         if [ -z "${declared[${recipe}]:-}" ]; then
             echo "ci-parity: job '${job}' runs 'just ${recipe}', which has no row in ${tools_file}" >&2
             fail=1
-            continue
         fi
-        for tool in $(tool_list "${requires_of[${recipe}]}"); do
+    done
+    for reachable in "${!closure_recipes[@]}"; do
+        if [ -z "${declared[${reachable}]:-}" ] && ! printf '%s\n' "${recipes_of_job[@]}" | grep -qxF "${reachable}"; then
+            echo "ci-parity: job '${job}' reaches 'just ${reachable}', which has no row in ${tools_file}" >&2
+            fail=1
+        fi
+        ci_recipes["${reachable}"]=1
+        [ -n "${declared[${reachable}]:-}" ] || continue
+        for tool in $(tool_list "${requires_of[${reachable}]}"); do
             if provisions_tool "${steps}" "${tool}"; then
                 continue
             fi
             provided=0
-            for other in "${recipes_of_job[@]}"; do
+            for other in "${!closure_recipes[@]}"; do
                 for given in $(tool_list "${provides_of[${other}]}"); do
                     [ "${given}" = "${tool}" ] && provided=1
                 done
             done
             if [ "${provided}" -eq 0 ]; then
-                echo "ci-parity: job '${job}' runs 'just ${recipe}', which needs '${tool}', and nothing in that job provisions it" >&2
+                if printf '%s\n' "${recipes_of_job[@]}" | grep -qxF "${reachable}"; then
+                    echo "ci-parity: job '${job}' runs 'just ${reachable}', which needs '${tool}', and nothing in that job provisions it" >&2
+                else
+                    echo "ci-parity: job '${job}' reaches 'just ${reachable}', which needs '${tool}', and nothing in that job provisions it" >&2
+                fi
                 printf '%s\n' "${steps}" | grep -E '^[[:space:]]*(- )?(name|uses|run):' | sed 's/^[[:space:]]*/    | /' >&2 || true
                 fail=1
             fi

@@ -39,16 +39,6 @@ pub fn to_checksum_address_str(addr_str: &str) -> Result<String, AddressError> {
 
 /// Parse an Ethereum address from a hex string.
 ///
-/// This is the canonical address parsing function used throughout the codebase.
-///
-/// # Arguments
-///
-/// * `s` - A hex string representing an Ethereum address (e.g., "0x1234...")
-///
-/// # Returns
-///
-/// The parsed `Address`.
-///
 /// # Errors
 ///
 /// Returns `AddressError::InvalidAddress` if the string is not a valid hex address.

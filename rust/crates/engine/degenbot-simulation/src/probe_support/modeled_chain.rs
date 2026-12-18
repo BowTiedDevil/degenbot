@@ -557,20 +557,19 @@ fn derived(tag: u8, seed: B256) -> [u8; 32] {
     keccak256(preimage).0
 }
 
-/// The balance/nonce/code triple the modeled node serves for one account —
-/// accounts carry no modeled history: every leg fetches them at its own anchor,
-/// and the hub's account memo is per anchor.
 /// One `eth_getStorageAt` slot parameter, as the modeled node reads it.
 ///
-/// The strict reader (`degenbot_core::hex_utils`) keeps the historical radix
-/// choice (a `0x`/`0X` prefix selects hex, otherwise decimal) and refuses the
-/// empty body ruint reads as zero — a bare `"0x"` would otherwise answer the
-/// probe with the zero word it never asked for.
+/// The strict reader (`degenbot_core::hex_utils`) refuses the empty body
+/// ruint reads as zero — a bare `"0x"` would otherwise answer the probe with
+/// the zero word it never asked for.
 fn storage_slot(text: &str) -> Result<U256, String> {
     degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text)
         .map_err(|error| format!("member slot: {error}"))
 }
 
+/// The balance/nonce/code triple the modeled node serves for one account —
+/// accounts carry no modeled history: every leg fetches them at its own anchor,
+/// and the hub's account memo is per anchor.
 #[must_use]
 pub fn account_read(address: Address) -> AccountRead {
     let seed = keccak256(address.as_slice());

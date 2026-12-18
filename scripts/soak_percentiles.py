@@ -7,9 +7,9 @@ Examples:
   python3 scripts/soak_percentiles.py                       # 127.0.0.1:9464, all series
   python3 scripts/soak_percentiles.py http://127.0.0.1:9464/metrics
 
-Percentiles are the ceil-index estimate over cumulative `*_bucket` le
-values (same method as stateview-feasibility doc §3), so numbers are
-byte-comparable against the baseline table there.
+Percentiles are the ceil-index estimate over each series' cumulative
+`*_bucket` le values, with labelled histograms merged across series before
+the percentile is computed.
 
 """
 

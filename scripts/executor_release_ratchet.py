@@ -54,8 +54,8 @@ HEAD_PARENT = "HEAD^"
 _HEX_256 = re.compile(r"^[0-9a-f]{64}$")
 
 # ADR-118 D2: the complete Vyper artifact set every build record must pin,
-# method identifiers included (F-53). The solc-built ExecutorV3Harness artifact
-# is package-owned infrastructure and never part of this set.
+# method identifiers included. The solc-built ExecutorV3Harness artifact is
+# package-owned infrastructure and never part of this set.
 BUILD_ARTIFACT_BASENAMES = frozenset({
     "cmd_executor.abi.json",
     "cmd_executor.creation.hex",
@@ -463,6 +463,37 @@ def _preserved(kind: str, previous: dict[str, Any], present: dict[str, Any] | No
     return complaints
 
 
+def explicit_base_index(root: Path, base_index: Path) -> dict[str, Any]:
+    committed_path = root / INDEX_PATH
+    try:
+        same_path = base_index.resolve() == committed_path.resolve()
+    except OSError:
+        same_path = False
+    if same_path:
+        raise GateError(
+            f"release base index {base_index} is the checked-in {INDEX_PATH} and cannot "
+            f"serve as its own base; name a base index independent of HEAD"
+        )
+    _, base = read_index(base_index)
+    if (root / ".git").exists():
+        origin = f"HEAD:{INDEX_PATH.as_posix()}"
+        try:
+            head_payload = json.loads(git(root, "show", origin))
+        except (GateError, json.JSONDecodeError):
+            head_payload = None
+        if head_payload is not None:
+            try:
+                head = validate_index(head_payload, origin)
+            except GateError:
+                head = None
+            if head is not None and base == head:
+                raise GateError(
+                    f"release base index {base_index} matches the committed HEAD index "
+                    f"{origin}; name a base independent of HEAD"
+                )
+    return base
+
+
 def check(root: Path, base_index: Path | None) -> list[str]:
     expected = canonical(build_index(root))
     committed_path = root / INDEX_PATH
@@ -474,7 +505,11 @@ def check(root: Path, base_index: Path | None) -> list[str]:
         )
 
     try:
-        base = read_index(base_index)[1] if base_index is not None else base_index_from_git(root)
+        base = (
+            explicit_base_index(root, base_index)
+            if base_index is not None
+            else base_index_from_git(root)
+        )
     except GateError as error:
         raise GateError(str(error), complaints) from error
     current_packages = {package["release_id"]: package for package in current["packages"]}

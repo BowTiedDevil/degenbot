@@ -56,9 +56,10 @@ impl GapProbe {
         Self { provider }
     }
 
-    /// Sample all four lanes once at the boundary between the chain head' + chr(39) + 's
-    /// account nonce and a relayed frame' + chr(39) + 's claimed nonce. Returns each lane' + chr(39) + 's
-    /// latency + presence evidence.
+    /// Sample all four lanes once at the boundary between the chain head's
+    /// account nonce and a relayed frame's nonce. Returns each lane's latency
+    /// and presence evidence. The relayed claim is not consulted: the lanes
+    /// read the chain's own nonce state.
     pub async fn probe_gap(&self, sender: Address, claimed: u64) -> GapProbeOutcome {
         let _ = claimed;
         let t = Instant::now();

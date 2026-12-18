@@ -1,15 +1,13 @@
-//! `PyBotIo` — the Rust `#[pyclass]` I/O façade that pool builders receive in
-//! place of the Python `SyncPoolIO` adapter.
+//! `PyBotIo` — the Rust `#[pyclass]` I/O façade that pool builders receive.
 //!
 //! ## What it is
 //!
 //! `Bot.build_pool`'s I/O choreography lives in Rust. Builders receive
-//! `PyBotIo` as their `io` parameter; it exposes the 7-method
-//! [`PoolIO`] surface (`get_block_number`, `get_block`, `get_block_timestamp`,
-//! `get_code`, `get_balance`, `call`, `call_raw`) by routing through the core
-//! [`ConstructionIo`] trait (ADR-023 D1/D3), plus the `fetch_*`
-//! encode→call→decode choreography helpers that compose over the same trait's
-//! `call` + DB primitives.
+//! `PyBotIo` as their `io` parameter; it exposes `get_block_number`,
+//! `get_block`, `get_block_timestamp`, `get_code`, `get_balance`, `call`, and
+//! `call_raw` by routing through the core [`ConstructionIo`] trait (ADR-023
+//! D1/D3), plus the `fetch_*` encode→call→decode choreography helpers that
+//! compose over the same trait's `call` + DB primitives.
 //!
 //! ## Single construction-I/O path (ADR-023 D1/D3)
 //!
@@ -31,7 +29,6 @@
 //! process-global tokio runtime (`degenbot_core::runtime`) — detach the GIL,
 //! block the runtime, reacquire. Never `block_on` while holding the GIL.
 //!
-//! [PoolIO]: degenbot/builders/pool_io.py
 //! [ConstructionIo]: degenbot_bot::bot_core::ConstructionIo
 
 use alloy::primitives::U256;
@@ -43,6 +40,23 @@ use std::sync::Arc;
 use crate::provider::AlloyProvider;
 use crate::rpc::provider::PyAlloyProvider;
 use crate::rpc::revert_to_pyerr;
+
+/// Map one provider read result to Python: an execution revert becomes the
+/// typed refusal naming `target`, every other provider error crosses as
+/// itself. The one fold every `fetch_*` arm shares.
+fn provider_result_to_py<T>(
+    py: Python<'_>,
+    target: &str,
+    result: Result<T, ProviderError>,
+) -> PyResult<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(ProviderError::ExecutionReverted { message, .. }) => {
+            Err(revert_to_pyerr(py, target, &message))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
 use degenbot_bot::bot_core::{BlockSelector, PacedRead};
 use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::get_runtime;
@@ -111,10 +125,8 @@ impl PyPoolIdentity {
 }
 
 /// A typed ERC-20 token DB row returned by [`PyBotIo::fetch_erc20_token`].
-/// Mirrors the `SQLAlchemy` `Erc20TokenTable` ORM object's
-/// attributes (`.id` / `.chain` / `.address` / `.name` / `.symbol` /
-/// `.decimals`) so the builder's downstream attribute reads stay unchanged
-/// in place of the `session.scalar(select(Erc20TokenTable)...)` read.
+/// Carries the columns `degenbot-db` returns: `id`, `chain`, `address`,
+/// `name`, `symbol`, and `decimals`.
 #[cfg(feature = "db")]
 #[pyclass(name = "Erc20TokenRow", module = "degenbot._ffi")]
 pub struct PyErc20TokenRow {
@@ -174,26 +186,25 @@ impl PyErc20TokenRow {
     }
 }
 
-/// The Rust `#[pyclass]` I/O façade pool builders receive in place of the
-/// Python `SyncPoolIO` adapter — delegates the 7-method `PoolIO` surface
-/// through the core `ConstructionIo` handle (see module docs). Exposed to
-/// Python as `degenbot._ffi.BotIo`.
+/// The Rust `#[pyclass]` I/O façade pool builders receive — delegates the
+/// RPC and DB helpers through the core `degenbot_bot::bot_core::ConstructionIo`
+/// handle (see module docs). Exposed to Python as `degenbot._ffi.BotIo`.
 ///
 /// Construct with an existing `ProviderAdapter` (the `Bot.provider`):
 /// ```python
 /// io = PyBotIo(provider=bot.provider, database_path=str(bot.database_path))
 /// ```
-/// then pass `io` where a builder expects an `io: PoolIO`.
+/// then pass `io` where a builder expects the construction-I/O handle.
 #[pyclass(name = "BotIo", module = "degenbot._ffi")]
 pub struct PyBotIo {
     /// Native Rust `AlloyProvider` extracted from the held Python provider
     /// (live alloy, or the O2 `OfflineProvider` shell). Construction refuses a
-    /// provider that yields none, so every `PyBotIo` carries one; the `Option`
-    /// is the shape the Chain-arm tick-source seam reads
+    /// provider that yields none, so every constructed `PyBotIo` carries one;
+    /// the `Option` exists only for the Chain-arm tick-source seam's signature
     /// (`bot::pool::make_tick_bootstrap_rpc`). The `fetch_*` choreography
     /// methods run entirely in Rust via the core
-    /// [`ConstructionIo`](crate::bot::py_bot_io::PyBotIo) handle (no GIL
-    /// round-trip); `get_block_timestamp` derives from `get_block(n).header.timestamp`.
+    /// `degenbot_bot::bot_core::ConstructionIo` handle (no GIL round-trip);
+    /// `get_block_timestamp` derives from `get_block(n).header.timestamp`.
     alloy: Option<Arc<AlloyProvider>>,
     /// The on-disk `SQLite` database path. Retained for the `getter` (Python
     /// introspection); the file is opened ONCE, at construction, into the
@@ -294,9 +305,8 @@ impl PyBotIo {
     ///
     /// Returns a [`PyErc20TokenRow`] with `(id, chain, address, name, symbol,
     /// decimals)`, or `None` when the row is absent. Returns `None` (no error)
-    /// when no `database_path` is configured — the session declared no DB,
-    /// the shape the caller's `contextlib.suppress(Exception)` arm expects.
-    /// DB failures propagate as `ValueError`.
+    /// when no `database_path` is configured — the session declared no DB.
+    /// DB failures propagate as typed `DbError` Python conversions.
     #[pyo3(signature = (chain_id, address))]
     #[cfg(feature = "db")]
     fn fetch_erc20_token(
@@ -509,7 +519,6 @@ impl PyBotIo {
     /// Fetch a V2-style pool's reserves via `getReserves()`, performing the
     /// encode -> call -> decode choreography in Rust.
     ///
-    /// Mirrors the reserves-RPC block of `V2BuilderBase._fetch_v2_common_data`.
     /// Selector `0x0902f1ac`; no args; ABI-decodes a `(uint256, uint256)` tuple.
     /// Returns `(reserves0, reserves1)` as Python ints (preserved through
     /// [`crate::conversion::alloy::u256_to_py`] — large values stay exact).
@@ -531,13 +540,7 @@ impl PyBotIo {
                 Ok::<_, ProviderError>((reserves.reserve0, reserves.reserve1))
             })
         });
-        let (r0, r1) = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                Err(revert_to_pyerr(py, pool_address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let (r0, r1) = provider_result_to_py(py, pool_address, r)?;
         Ok((
             crate::conversion::alloy::u256_to_py(py, &r0)?.unbind(),
             crate::conversion::alloy::u256_to_py(py, &r1)?.unbind(),
@@ -547,10 +550,9 @@ impl PyBotIo {
     /// Fetch a V3-style pool's `slot0()` + `liquidity()` state — the 2-call
     /// encode -> call -> decode choreography in Rust.
     ///
-    /// Mirrors `V3PoolBuilder.build`'s slot0+liquidity RPC block. `slot0()`
-    /// returns `(uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, uint8,
-    /// bool)` — only the first two values are needed (the rest are ignored,
-    /// matching Python `decode_slot0`). `liquidity()` returns `uint128`.
+    /// `slot0()` returns `(uint160 sqrtPriceX96, int24 tick, uint16, uint16,
+    /// uint16, uint8, bool)` — only the first two values are needed (the rest
+    /// are ignored). `liquidity()` returns `uint128`.
     ///
     /// Returns `(sqrt_price_x96, tick, liquidity)`: sqrtPriceX96 + liquidity as
     /// Python ints (via [`crate::conversion::alloy::u256_to_py`] —> large values
@@ -577,13 +579,7 @@ impl PyBotIo {
                 Ok::<_, ProviderError>((slot0.sqrt_price_x96, slot0.tick, U256::from(liquidity)))
             })
         });
-        let (sqrt, tick, liq) = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                Err(revert_to_pyerr(py, pool_address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let (sqrt, tick, liq) = provider_result_to_py(py, pool_address, r)?;
         Ok((
             crate::conversion::alloy::u256_to_py(py, &sqrt)?.unbind(),
             crate::conversion::alloy::i256_to_py(py, &tick)?.unbind(),
@@ -594,14 +590,13 @@ impl PyBotIo {
     /// Fetch a V4 pool's slot0 + liquidity via `getSlot0(bytes32)` +
     /// `getLiquidity(bytes32)` on the state-view contract.
     ///
-    /// Mirrors `degenbot/builders/v4_pool_builder.py`'s slot0/liquidity RPC
-    /// block in `_build_pool`. V4 differs from V3 in two ways:
+    /// V4 differs from V3 in two ways:
     /// 1. Methods take a `bytes32 pool_id` prefix argument (like the V4 tick
     ///    RPCs).
     /// 2. `getSlot0` returns `(uint160 sqrtPriceX96, int24 tick, uint24
     ///    protocolFee, uint24 lpFee)` — 4 fields, not 6. The protocolFee word
     ///    packs two uint12 fees; we return the raw `uint24` and leave that
-    ///    interpretation to Python's `decode_slot0` callers.
+    ///    interpretation to the caller.
     ///
     /// Returns a 5-tuple `(sqrtPriceX96, tick, protocolFee, lpFee, liquidity)`.
     ///
@@ -642,13 +637,8 @@ impl PyBotIo {
                 ))
             })
         });
-        let (sqrt, tick, protocol_fee, lp_fee, liq) = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                Err(revert_to_pyerr(py, state_view_address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let (sqrt, tick, protocol_fee, lp_fee, liq) =
+            provider_result_to_py(py, state_view_address, r)?;
         Ok((
             crate::conversion::alloy::u256_to_py(py, &sqrt)?.unbind(),
             crate::conversion::alloy::i256_to_py(py, &tick)?.unbind(),
@@ -660,7 +650,6 @@ impl PyBotIo {
 
     /// Fetch all Curve pool balances via `balances(uint256)` in a loop.
     ///
-    /// Mirrors `curve_pool_builder.py::_fetch_balances`'s snapshot-update loop.
     /// Issues `count` RPCs, indexing 0..count, gathering `uint256` results into
     /// a Python list. New pattern: unsigned-integer-arg encoding (the index is
     /// ABI-encoded as a 32-byte big-endian `uint256` word).
@@ -682,13 +671,7 @@ impl PyBotIo {
                 degenbot_bot::bot_core::fetch_curve_balances(&io, pool, count, block_num).await
             })
         });
-        let balances = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                Err(revert_to_pyerr(py, pool_address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let balances = provider_result_to_py(py, pool_address, r)?;
         let list = PyList::empty(py);
         for b in balances {
             list.append(crate::conversion::alloy::u256_to_py(py, &b)?.unbind())?;
@@ -734,13 +717,7 @@ impl PyBotIo {
                     .await
             })
         });
-        let bitmap = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                Err(revert_to_pyerr(py, pool_address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let bitmap = provider_result_to_py(py, pool_address, r)?;
         crate::conversion::alloy::u256_to_py(py, &bitmap).map(pyo3::Bound::unbind)
     }
 
@@ -773,13 +750,7 @@ impl PyBotIo {
                     .map(|l| (l.gross, l.net))
             })
         });
-        let (gross, net) = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                Err(revert_to_pyerr(py, pool_address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let (gross, net) = provider_result_to_py(py, pool_address, r)?;
         Ok((
             crate::conversion::alloy::u256_to_py(py, &alloy::primitives::U256::from(gross))?
                 .unbind(),
@@ -827,13 +798,7 @@ impl PyBotIo {
                     .await
             })
         });
-        let bitmap = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                Err(revert_to_pyerr(py, state_view_address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let bitmap = provider_result_to_py(py, state_view_address, r)?;
         crate::conversion::alloy::u256_to_py(py, &bitmap).map(pyo3::Bound::unbind)
     }
 
@@ -876,13 +841,7 @@ impl PyBotIo {
                 .map(|l| (l.gross, l.net))
             })
         });
-        let (gross, net) = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                Err(revert_to_pyerr(py, state_view_address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let (gross, net) = provider_result_to_py(py, state_view_address, r)?;
         Ok((
             crate::conversion::alloy::u256_to_py(py, &alloy::primitives::U256::from(gross))?
                 .unbind(),
@@ -892,7 +851,7 @@ impl PyBotIo {
 
     /// Fetch a Balancer pool's swap fee via `getSwapFeePercentage()`.
     ///
-    /// Mirrors `balancer_builder_base.py::_fetch_swap_fee`. Returns `uint256`.
+    /// Returns `uint256`.
     ///
     /// Errors propagate.
     #[pyo3(signature = (address, block=None))]
@@ -911,21 +870,15 @@ impl PyBotIo {
                     .await
             })
         });
-        let val = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                Err(revert_to_pyerr(py, address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let val = provider_result_to_py(py, address, r)?;
         crate::conversion::alloy::u256_to_py(py, &val).map(pyo3::Bound::unbind)
     }
 
     /// Fetch a Balancer pool's amplification parameter via
     /// `getAmplificationParameter()`.
     ///
-    /// Mirrors `balancer_builder_base.py::_fetch_amp`. The full struct is
-    /// `(uint256, bool, uint256)`; we only need the first word (amp value).
+    /// The full struct is `(uint256, bool, uint256)`; we only need the first
+    /// word (amp value).
     ///
     /// Errors propagate.
     #[pyo3(signature = (address, block=None))]
@@ -949,21 +902,15 @@ impl PyBotIo {
                 .map(|r| r.value)
             })
         });
-        let val = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                Err(revert_to_pyerr(py, address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let val = provider_result_to_py(py, address, r)?;
         crate::conversion::alloy::u256_to_py(py, &val).map(pyo3::Bound::unbind)
     }
 
     /// Fetch a Balancer weighted pool's normalized weights via
     /// `getNormalizedWeights()`.
     ///
-    /// Mirrors `balancer_builder_base.py::_fetch_weights`. Returns `uint256[]`
-    /// as a Python list of ints. New decode pattern: ABI-encoded dynamic array
+    /// Returns `uint256[]` as a Python list of ints. Decode pattern:
+    /// ABI-encoded dynamic array
     /// = offset (32) + length (32) + N 32-byte elements.
     ///
     /// Errors propagate.
@@ -983,13 +930,7 @@ impl PyBotIo {
                     .await
             })
         });
-        let weights = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                Err(revert_to_pyerr(py, address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let weights = provider_result_to_py(py, address, r)?;
         let list = PyList::empty(py);
         for w in weights {
             list.append(crate::conversion::alloy::u256_to_py(py, &w)?.unbind())?;
@@ -999,10 +940,8 @@ impl PyBotIo {
 
     /// Fetch a Balancer pool's rate providers via `getRateProviders()`.
     ///
-    /// Mirrors `balancer_builder_base.py::_fetch_rate_providers`. Returns
-    /// `address[]` as a Python list of lowercase hex strings. Reverts propagate
-    /// (the Python caller's `except (Web3Exception, DecodingError): return []`
-    /// handles `WeightedPool2Tokens` / `MetaStablePools` that don't expose this).
+    /// Returns `address[]` as a Python list of lowercase hex strings. Reverts
+    /// propagate; pools that do not expose this getter refuse loudly.
     ///
     /// Errors propagate.
     #[pyo3(signature = (address, block=None))]
@@ -1021,15 +960,7 @@ impl PyBotIo {
                     .await
             })
         });
-        let providers = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                // Callers read a refusal as an empty list (WeightedPool2Tokens /
-                // MetaStable pools that don't expose getRateProviders revert).
-                Err(revert_to_pyerr(py, address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let providers = provider_result_to_py(py, address, r)?;
         let list = PyList::empty(py);
         for p in providers {
             list.append(address_lower_hex(p))?;
@@ -1040,8 +971,7 @@ impl PyBotIo {
     /// Fetch a Balancer vault's pool tokens + balances via `getPoolTokens(
     /// bytes32)` on the vault contract.
     ///
-    /// Mirrors `balancer_builder_base.py::_fetch_vault_tokens`. The hardest
-    /// Balancer decode: an ABI-encoded tuple `(address[], uint256[], uint256)`
+    /// An ABI-encoded tuple `(address[], uint256[], uint256)`
     /// — a tuple with TWO nested dynamic arrays and one static field. We only
     /// return the first two members (tokens, balances); the third (last
     /// block number) is dropped because the Python caller ignores it.
@@ -1077,13 +1007,7 @@ impl PyBotIo {
                 .map(|r| (r.tokens, r.balances))
             })
         });
-        let (tokens, balances) = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                Err(revert_to_pyerr(py, vault_address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let (tokens, balances) = provider_result_to_py(py, vault_address, r)?;
         let tokens_list = PyList::empty(py);
         for t in tokens {
             tokens_list.append(address_lower_hex(t))?;
@@ -1100,10 +1024,8 @@ impl PyBotIo {
 
     /// Fetch a single Balancer rate provider's rate via `getRate()`.
     ///
-    /// Mirrors the per-provider loop body of `balancer_builder_base.py::
-    /// _fetch_rates`. Each rate provider exposes a `getRate()` no-arg call
-    /// returning `uint256`. The sentinel check (zero address → `ONE`) stays
-    /// Python-side.
+    /// Each rate provider exposes a `getRate()` no-arg call returning
+    /// `uint256`. The sentinel check (zero address → `ONE`) stays Python-side.
     ///
     /// Errors propagate.
     #[pyo3(signature = (provider_address, block=None))]
@@ -1122,13 +1044,7 @@ impl PyBotIo {
                     .await
             })
         });
-        let val = match r {
-            Ok(v) => Ok(v),
-            Err(ProviderError::ExecutionReverted { message, .. }) => {
-                Err(revert_to_pyerr(py, provider_address, &message))
-            }
-            Err(e) => Err(e.into()),
-        }?;
+        let val = provider_result_to_py(py, provider_address, r)?;
         crate::conversion::alloy::u256_to_py(py, &val).map(pyo3::Bound::unbind)
     }
 

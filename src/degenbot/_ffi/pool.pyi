@@ -56,9 +56,11 @@ def run_pool_update(
     report rather than raising; only a real coordinator/transport failure or an
     incomplete one-shot raises `ValueError`.
 
-    The GIL is released across the whole run (`py.detach`). This entry must not
-    be called from within an existing tokio runtime; the core drives the shared
-    runtime.
+    The GIL is released across the whole run (`py.detach`). The provider build
+    and coordinator drive go through `provider_seam::drive`'s bridge: an ambient
+    multi-threaded runtime is driven in place through `block_in_place`, and an
+    off-runtime thread drives the process-wide shared runtime. A current-thread
+    runtime is refused by the bridge.
     """
 
 def verify_liquidity_map(

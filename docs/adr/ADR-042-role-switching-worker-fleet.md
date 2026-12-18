@@ -182,3 +182,13 @@ the stranded-pipe tripwire. Never runtime-selectable.
 *User checkpoint: sign off on the role/state table and the budget allocation
 Table in [worker-fleet.md](../architecture/worker-fleet.md) before fleet-core
 implementation begins.*
+
+## Operational notes
+
+Moved from `degenbot-bot/src/lib.rs` (2026-12-11): the process-global rayon pool
+(`configure_rayon_solver_pool`) retired with the rayon dispatch arms it served —
+every solve bin rides the fleet-hosted executor or the dedicated private tokio
+runtime, and the resolve fan-out runs on scoped std threads. The two-runtime
+contract stands: the ambient I/O runtime keeps the headroom cores; the
+solve-executor bins are sized from `solve_worker_count()` and its leftover,
+never from raw `available_parallelism`.

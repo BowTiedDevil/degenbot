@@ -1,4 +1,4 @@
-"""Curve contract ABI definitions and decoders."""
+"""Test-only Curve V1 contract ABI definitions for the stableswap pool tests."""
 
 from typing import Any
 

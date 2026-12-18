@@ -115,7 +115,6 @@ impl BlockPump {
             pump,
             SubscribeState {
                 first_block: boundary.first_block,
-                first_timestamp: boundary.first_timestamp,
                 combined_stream: Some(boundary.stream),
             },
         ))

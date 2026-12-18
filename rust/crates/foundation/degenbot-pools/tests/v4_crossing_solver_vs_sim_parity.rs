@@ -385,7 +385,7 @@ fn build_fee1_tiny_state(
 /// path must be byte-exact to `v4_simulate_swap` (== the on-chain PoolManager)
 /// on the real fee-1 pool, in BOTH swap directions.
 ///
-/// SOURCE OF THE ROUNDING ERROR (found via the revm-powered V4 parity harness,
+/// SOURCE OF THE ROUNDING ERROR (found via the V4 parity harness,
 /// grounded by the tier-3 `v4_simulate_swap` == on-chain PoolManager oracle):
 /// the int-solve crossing path over-predicted output on **zero-for-one** concentrated liquidity
 /// hops by a few wei because its `build_int_v4_sequence` → `compute_crossing` /

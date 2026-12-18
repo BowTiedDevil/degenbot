@@ -18,8 +18,7 @@ from __future__ import annotations
 from abc import abstractmethod
 from typing import TYPE_CHECKING, cast
 
-from degenbot.types.price_ladder import PriceLadder
-from degenbot.uniswap.v3_functions import exchange_rate_from_sqrt_price_x96
+from degenbot.types.price_ladder import PriceLadder, sqrt_price_absolute_rate
 
 if TYPE_CHECKING:
     from fractions import Fraction
@@ -140,8 +139,6 @@ class UniswapV3PoolCalc(PriceLadder):
 
         """
         sqrt_price_x96 = cast("UniswapV3PoolState", state).sqrt_price_x96
-        return (
-            exchange_rate_from_sqrt_price_x96(sqrt_price_x96)
-            if token == self._token1
-            else 1 / exchange_rate_from_sqrt_price_x96(sqrt_price_x96)
+        return sqrt_price_absolute_rate(
+            token_is_token1=token == self._token1, sqrt_price_x96=sqrt_price_x96
         )

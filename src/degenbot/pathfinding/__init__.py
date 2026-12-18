@@ -8,19 +8,17 @@ the deep pathfinding logic from :mod:`._pathfinding`. Importers should use::
 
 rather than reaching into ``degenbot._ffi`` directly.
 
-# The initialization seam
+The initialization seam
+-----------------------
 
 Both private modules read their names back through this package (the one cycle in
 the domain: the taxonomy is minted from the core's exported tag/label lists, and
-the driver composes the graph seams re-exported here). That means this barrier
-must be COMPLETE before either of them runs — a rule that, as a statement order,
-was one careless edit away from an ``ImportError` and lived only in a comment.
-
-The two private modules are therefore deferred to the first attribute access
-(PEP 562, :func:`__getattr__` below). A submodule can only be imported after this
-module has finished executing, so the barrier is complete by construction and no
-statement order carries the contract. The ``_ffi`` bindings stay right here, in
-the domain's one barrel, for the same reason the ADR-013 rule exists.
+the driver composes the graph seams re-exported here). The two private modules
+are deferred to the first attribute access (PEP 562, :func:`__getattr__`
+below): a submodule can only be imported after this module has finished
+executing, so the barrier is complete by construction and no statement order
+carries the contract. The ``_ffi`` bindings stay right here, in the domain's one
+barrel, for the same reason the ADR-013 rule exists.
 """
 
 from __future__ import annotations

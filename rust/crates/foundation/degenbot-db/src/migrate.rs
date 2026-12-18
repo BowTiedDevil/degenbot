@@ -73,10 +73,9 @@ pub enum SchemaState {
 }
 
 /// The result of [`convert_alembic_to_rust_owned`] — the DB is now Rust-owned
-/// at [`RUST_SCHEMA_VERSION`]. A struct (vs. a bare `u32`) so future fields
-/// (e.g. an "`alembic_revision_at_cutover`" audit stamp) can land without
-/// breaking the signature — matching the crate's struct-return idiom (see
-/// [`crate::rows::ExchangeRow`] / [`crate::rows::PoolManagerRow`]).
+/// at [`RUST_SCHEMA_VERSION`]. A struct (vs. a bare `u32`), matching the
+/// crate's struct-return idiom (see [`crate::rows::ExchangeRow`] /
+/// [`crate::rows::PoolManagerRow`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustOwnedInfo {
     /// The value now stamped in [`SCHEMA_VERSION_TABLE`].
@@ -275,8 +274,9 @@ fn log_heal_report(report: &HealReport) {
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlite`] on a query failure (never refuses — returns the
-/// state for ALL cases including `LegacyAlembic` / `Unrecognized`).
+/// Returns [`DbError::Sqlite`] on a query failure and [`DbError::Decode`] when
+/// the stored schema stamp is outside the `u32` domain (a corrupt stamp is
+/// refused, not reported as version 0).
 pub(crate) fn classify_schema(conn: &Connection) -> Result<SchemaState, DbError> {
     if table_exists(conn, "alembic_version")? {
         // ADR-052 D6: presence of the legacy marker table is the whole test.
@@ -314,9 +314,12 @@ pub(crate) fn classify_schema(conn: &Connection) -> Result<SchemaState, DbError>
                     [],
                     |row| row.get(0),
                 )?;
-                Ok(SchemaState::RustOwned {
-                    schema_version: u32::try_from(v).unwrap_or(0),
-                })
+                let schema_version = u32::try_from(v).map_err(|_| {
+                    DbError::Decode(format!(
+                        "schema version out of range in {SCHEMA_VERSION_TABLE}: {v}"
+                    ))
+                })?;
+                Ok(SchemaState::RustOwned { schema_version })
             } else {
                 Ok(SchemaState::Unrecognized)
             }
@@ -1471,5 +1474,18 @@ mod open_tests {
             .query_row("SELECT COUNT(*) FROM erc20_tokens", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn a_corrupt_schema_stamp_is_refused_not_reported_as_version_zero() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE dummy (id INTEGER);\n\
+             CREATE TABLE {SCHEMA_VERSION_TABLE} (schema_version INTEGER NOT NULL);\n\
+             INSERT INTO {SCHEMA_VERSION_TABLE} (schema_version) VALUES (-1);"
+        ))
+        .unwrap();
+        let err = classify_schema(&conn).unwrap_err();
+        assert!(matches!(err, DbError::Decode(_)), "got {err:?}");
     }
 }

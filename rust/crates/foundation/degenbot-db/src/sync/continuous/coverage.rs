@@ -507,7 +507,13 @@ fn validate_deltas(
     })?;
     let mut expected = 0_u64;
     for sequence in sequences {
-        let found = u64::try_from(sequence?).unwrap_or(u64::MAX);
+        let stored = sequence?;
+        let found = u64::try_from(stored).map_err(|_| {
+            CoverageError::Evidence(EvidenceError::NegativeColumn {
+                field: "delta sequence",
+                value: stored,
+            })
+        })?;
         if found < expected {
             return Err(CoverageError::DeltaDuplicate {
                 height: frame.number,
@@ -546,4 +552,43 @@ pub(super) fn column(value: u64) -> Result<i64, CoverageError> {
 
 pub(super) fn hex(value: B256) -> String {
     alloy::hex::encode_prefixed(value)
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_negative_delta_sequence_is_a_corrupt_column_not_a_gap() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE aave_v3_continuous_deltas (\
+                     market_id INTEGER, frame_hash TEXT, delta_sequence INTEGER);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO aave_v3_continuous_deltas VALUES (1, ?1, -1)",
+                params![hex(B256::ZERO)],
+            )
+            .unwrap();
+        let frame = FrameRow {
+            number: 10,
+            hash: B256::ZERO,
+            parent_hash: B256::ZERO,
+        };
+        let err = validate_deltas(&connection, 1, frame).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CoverageError::Evidence(EvidenceError::NegativeColumn {
+                    field: "delta sequence",
+                    value: -1
+                })
+            ),
+            "a negative sequence must name the corrupt column, not DeltaGap: got {err:?}"
+        );
+    }
 }

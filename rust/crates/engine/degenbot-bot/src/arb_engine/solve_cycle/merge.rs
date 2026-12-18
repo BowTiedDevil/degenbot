@@ -748,9 +748,6 @@ pub(super) fn merge_detached_item(
             "straggler merged (unchanged intake)"
         );
     }
-    // ADR-021 publish-verifier scoping retired : the
-    // solver-state verifier (and its publish change set) is gone
-    // merges apply the Q1a stale policy only.
 }
 
 /// The drain: one claim and one merge per solved lane outcome, with the

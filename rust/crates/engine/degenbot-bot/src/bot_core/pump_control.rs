@@ -2,7 +2,7 @@
 //!
 //! ADR-041's seam retirement landed the pump↔engine coordination on the ONE
 //! `StageHandlers` trait, mixing two vocabularies: the eight pure stage hooks
-//! (fact-carrying, product-shaped) and seven driver pokes (bookkeeping and
+//! (fact-carrying, product-shaped) and eight driver pokes (bookkeeping and
 //! liveness). The candidate-2 deepening splits those layers:
 //!
 //! - **`StageHandlers`** stays the pure product/facts seam — exactly the
@@ -67,7 +67,7 @@ pub trait PumpControl: Send + Sync + 'static {
 
     /// The pump ended (WS stream dead or pump task exited): make the
     /// Python-facing streams END so the bot fails loudly. No default — every
-    /// engine answers the liveness question explicitly, and the arb engine's
-    /// answer carries the 2026-08-20 loud-close log.
+    /// engine answers the liveness question explicitly: every accepted header
+    /// is delivered 1:1 and a dead pump closes the stream.
     fn on_pump_ended(&self);
 }

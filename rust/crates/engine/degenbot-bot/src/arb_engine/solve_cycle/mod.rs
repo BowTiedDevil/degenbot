@@ -1,4 +1,4 @@
-//! The solve cycle as a deep module .
+//! The solve cycle as a deep module.
 //!
 //! ## Scope (this file)
 //!
@@ -226,7 +226,7 @@ pub(crate) struct SolveCycleShared {
     /// Every per-path cost sink — the pipeline instruments, the K-slowest
     /// retention, the two capture hooks, and the next-cycle LPT cost history —
     /// behind ONE record call from the lane walk, plus the ONE typed snapshot
-    /// the bin packer reads (commits 2-3 of PR C4).
+    /// the bin packer reads.
     pub(crate) path_cost_ledger: super::path_cost_ledger::PathCostLedger,
     /// Test-only deterministic per-path delay hook.
     #[cfg(test)]
@@ -261,6 +261,10 @@ pub(crate) struct SolveCycleShared {
     /// dropped — see `crate::arb_engine::hooked_leg_requote`.
     pub(crate) hooked_leg_requote:
         Option<std::sync::Arc<dyn crate::arb_engine::hooked_leg_requote::HookedLegReQuote>>,
+    /// One loud line per cycle context for the sticky sim-fleet boot refusal:
+    /// the materializer surfaces the typed Err on every dispatch, and this
+    /// owner-scoped latch keeps the log from spamming the per-block cadence.
+    pub(crate) sim_boot_refusal_logged: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -305,6 +309,7 @@ impl SolveCycleShared {
             posture,
             inline_sim,
             hooked_leg_requote: None,
+            sim_boot_refusal_logged: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -386,7 +391,7 @@ impl CycleTicket {
     }
 }
 
-/// The solve cycle's owned state .
+/// The solve cycle's owned state.
 ///
 /// The resolve companions, the cycle-transient stash, the solve output,
 /// the admissions stance, the detached-arm collaborator, the
@@ -407,9 +412,9 @@ impl CycleTicket {
 pub(crate) struct SolveCycle {
     // --- Resolve companions -------------------------------------------
     /// Resolved path states (mutated on each solve). Entries are Arc-shared
-    /// into the parallel solve dispatch (f701ccd3 staging fix) — immutable
-    /// between resolve passes, so staging is refcount bumps, not deep clones
-    /// of the concentrated liquidity tick-range sequences.
+    /// into the parallel solve dispatch — immutable between resolve passes, so
+    /// staging is refcount bumps, not deep clones of the concentrated
+    /// liquidity tick-range sequences.
     pub(crate) path_resolved: HashMap<u64, Arc<ResolvedMixedPath>>,
     /// Path solve-eligibility state machine: per registered path the
     /// [`PathSolveStatus`] that decides whether a dirty-pool fan-out must
@@ -649,6 +654,58 @@ pub(crate) struct EpochContext<'a> {
     pub(crate) metadata: &'a BlockMetadata,
 }
 
+/// Build the epoch workspace from a cycle's disjoint fields.
+///
+/// A macro (not a `&mut self` helper) because `run_epoch` still takes a
+/// disjoint `&mut` to the cycle's arm latch while the context is alive: field
+/// expressions can borrow both, a method borrows the whole cycle.
+macro_rules! epoch_context_literal {
+    ($cycle:expr, $registry:expr, $metadata:expr) => {{
+        let posture = $cycle.inline_sim_posture();
+        EpochContext {
+            path_status: &mut $cycle.path_status,
+            path_resolved: &mut $cycle.path_resolved,
+            cursor: &mut $cycle.cursor,
+            solve_admission: $cycle.solve_admission,
+            admission_target_depth: $cycle.admission_target_depth,
+            detached_cycle: &mut $cycle.detached_cycle,
+            pending_new_paths: &mut $cycle.transients.pending_new_paths,
+            paths_same_state_this_cycle: &mut $cycle.transients.paths_same_state_this_cycle,
+            deferred_re_record: &$cycle.deferred_re_record,
+            force_deferred: &$cycle.force_deferred,
+            resolved_update_snapshot: &mut $cycle.resolved_update_snapshot,
+            hop_projection_cache: &$cycle.hop_projection_cache,
+            concentrated_liquidity_projection_memo: $cycle.concentrated_liquidity_projection_memo,
+            results: &$cycle.results,
+            cfg: &$cycle.cfg,
+            runtime_cfg: $cycle.runtime_cfg,
+            path_cost_history: &$cycle.path_cost_history,
+            min_profit_floor: $cycle.min_profit_floor,
+            clamp_margin: $cycle.clamp_margin,
+            posture,
+            inline_sim: &$cycle.inline_sim,
+            hooked_leg_requote: &$cycle.hooked_leg_requote,
+            resolve_par_stance: $cycle.resolve_par_stance,
+            scope: &mut $cycle.scope,
+            core: &$cycle.core,
+            hop_projection_count: &mut $cycle.hop_projection_count,
+            inline_payloads: &$cycle.inline_payloads,
+            streaming_delivery: $cycle.streaming_delivery,
+            path_description_cache: &$cycle.path_description_cache,
+            #[cfg(test)]
+            merge_probe: &$cycle.merge_probe,
+            #[cfg(test)]
+            test_merge_panic: &$cycle.test_merge_panic,
+            #[cfg(test)]
+            test_solve_delay: &$cycle.test_solve_delay,
+            #[cfg(test)]
+            test_solve_panic: &$cycle.test_solve_panic,
+            registry: $registry,
+            metadata: $metadata,
+        }
+    }};
+}
+
 /// The per-cycle resolve census — the submission/resolve counts the stage
 /// hooks and telemetry read off a [`CycleOutcome`] (ADR-045).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -845,57 +902,15 @@ impl SolveCycle {
     /// The epoch's explicit workspace (ADR-076 D1/D2): the four state
     /// clusters plus the epoch inputs, borrowed for exactly one epoch.
     ///
-    /// The merge doors build it here. `run_epoch` spells the same literal
-    /// inline instead: the shed arm still takes a disjoint `&mut` to the
-    /// cycle's arm latch, and only field expressions (not a `&mut self`
-    /// method) can borrow two cycle fields at once.
+    /// The merge doors build it here; `run_epoch` expands the same
+    /// [`epoch_context_literal`] macro so the field list has one home while
+    /// the shed arm can still take a disjoint `&mut` to the cycle's arm latch.
     fn epoch_context<'a>(
         &'a mut self,
         registry: &'a PathRegistry,
         metadata: &'a BlockMetadata,
     ) -> EpochContext<'a> {
-        let posture = self.inline_sim_posture();
-        EpochContext {
-            path_status: &mut self.path_status,
-            path_resolved: &mut self.path_resolved,
-            cursor: &mut self.cursor,
-            solve_admission: self.solve_admission,
-            admission_target_depth: self.admission_target_depth,
-            detached_cycle: &mut self.detached_cycle,
-            pending_new_paths: &mut self.transients.pending_new_paths,
-            paths_same_state_this_cycle: &mut self.transients.paths_same_state_this_cycle,
-            deferred_re_record: &self.deferred_re_record,
-            force_deferred: &self.force_deferred,
-            resolved_update_snapshot: &mut self.resolved_update_snapshot,
-            hop_projection_cache: &self.hop_projection_cache,
-            concentrated_liquidity_projection_memo: self.concentrated_liquidity_projection_memo,
-            results: &self.results,
-            cfg: &self.cfg,
-            runtime_cfg: self.runtime_cfg,
-            path_cost_history: &self.path_cost_history,
-            min_profit_floor: self.min_profit_floor,
-            clamp_margin: self.clamp_margin,
-            posture,
-            inline_sim: &self.inline_sim,
-            hooked_leg_requote: &self.hooked_leg_requote,
-            resolve_par_stance: self.resolve_par_stance,
-            scope: &mut self.scope,
-            core: &self.core,
-            hop_projection_count: &mut self.hop_projection_count,
-            inline_payloads: &self.inline_payloads,
-            streaming_delivery: self.streaming_delivery,
-            path_description_cache: &self.path_description_cache,
-            #[cfg(test)]
-            merge_probe: &self.merge_probe,
-            #[cfg(test)]
-            test_merge_panic: &self.test_merge_panic,
-            #[cfg(test)]
-            test_solve_delay: &self.test_solve_delay,
-            #[cfg(test)]
-            test_solve_panic: &self.test_solve_panic,
-            registry,
-            metadata,
-        }
+        epoch_context_literal!(self, registry, metadata)
     }
 
     /// The merge of ONE solved result (ADR-076 D1): the body lives in
@@ -998,48 +1013,7 @@ impl SolveCycle {
         // Every phase reads and mutates THROUGH the context, so the phase
         // bodies live in their own submodules without moving ownership of the
         // cycle's flat state (the engine's lifecycle surface reads it too).
-        let posture = self.inline_sim_posture();
-        let mut ctx = EpochContext {
-            path_status: &mut self.path_status,
-            path_resolved: &mut self.path_resolved,
-            cursor: &mut self.cursor,
-            solve_admission: self.solve_admission,
-            admission_target_depth: self.admission_target_depth,
-            detached_cycle: &mut self.detached_cycle,
-            pending_new_paths: &mut self.transients.pending_new_paths,
-            paths_same_state_this_cycle: &mut self.transients.paths_same_state_this_cycle,
-            deferred_re_record: &self.deferred_re_record,
-            force_deferred: &self.force_deferred,
-            resolved_update_snapshot: &mut self.resolved_update_snapshot,
-            hop_projection_cache: &self.hop_projection_cache,
-            concentrated_liquidity_projection_memo: self.concentrated_liquidity_projection_memo,
-            results: &self.results,
-            cfg: &self.cfg,
-            runtime_cfg: self.runtime_cfg,
-            path_cost_history: &self.path_cost_history,
-            min_profit_floor: self.min_profit_floor,
-            clamp_margin: self.clamp_margin,
-            posture,
-            inline_sim: &self.inline_sim,
-            hooked_leg_requote: &self.hooked_leg_requote,
-            resolve_par_stance: self.resolve_par_stance,
-            scope: &mut self.scope,
-            core: &self.core,
-            hop_projection_count: &mut self.hop_projection_count,
-            inline_payloads: &self.inline_payloads,
-            streaming_delivery: self.streaming_delivery,
-            path_description_cache: &self.path_description_cache,
-            #[cfg(test)]
-            merge_probe: &self.merge_probe,
-            #[cfg(test)]
-            test_merge_panic: &self.test_merge_panic,
-            #[cfg(test)]
-            test_solve_delay: &self.test_solve_delay,
-            #[cfg(test)]
-            test_solve_panic: &self.test_solve_panic,
-            registry,
-            metadata,
-        };
+        let mut ctx = epoch_context_literal!(self, registry, metadata);
         // worker threads (executor bins, resolve chunk threads,
         // solve executor's workers, AND the detached solve-bin std-threads)
         // have no ambient tracing context — any span emitted inside a
@@ -1117,13 +1091,35 @@ impl SolveCycle {
             same_state: same_state_total,
             projections: projections_total,
             deferred: deferred_paths,
-        } = resolve::resolve_epoch(
+        } = match resolve::resolve_epoch(
             &mut ctx,
             &anchor,
             solve_block,
             &affected_path_ids,
             cycle_start,
-        );
+        ) {
+            Ok(phase) => phase,
+            Err(error) => {
+                op_error!(
+                    domain = solver,
+                    error = %error,
+                    "epoch resolve refused — the cycle publishes no results rather than silently dropping a deferred path"
+                );
+                let arm = CycleArm::Refused;
+                self.transients.last_arm = Some(arm);
+                return CycleOutcome {
+                    solved_block: solve_block,
+                    census: ResolveCensus {
+                        affected: affected.len() as u64,
+                        // fact-fallback: a count beyond u64 saturates to the ceiling, never to a plausible count
+                        resolved: u64::try_from(affected_path_ids.len()).unwrap_or(u64::MAX),
+                        same_state: 0,
+                        projections: 0,
+                    },
+                    arm,
+                };
+            }
+        };
         let solve::SolvePhase {
             staged,
             invalid,
@@ -1216,9 +1212,9 @@ impl SolveCycle {
         let solve_span = tracing::Span::current();
         // Pre-collect work items (path_id + Arc-shared resolved). The Arc
         // clones drop the immutable borrow on self.path_resolved so the
-        // 'static bin jobs don't capture &self at all (f701ccd3 staging fix:
-        // Arc clones are refcount bumps, not deep clones of the concentrated liquidity
-        // tick-range sequences).
+        // 'static bin jobs don't capture &self at all: Arc clones are refcount
+        // bumps, not deep clones of the concentrated liquidity tick-range
+        // sequences.
         let to_solve: Vec<(u64, std::sync::Arc<ResolvedMixedPath>)> = self
             .path_resolved
             .iter()
@@ -1419,7 +1415,8 @@ impl SolveCycle {
                 &self.hop_projection_cache,
                 Some(&mut self.hop_projection_count),
                 self.concentrated_liquidity_projection_memo,
-            );
+            )
+            .map_err(|error| PathRegistrationError::Invalid(format!("register_path: {error}")))?;
             // The SAME projection the composer, the apply-time relevance
             // derivation, and the inline-sim hook read (ADR-107 D3): the
             // whole-route gate must judge the representation the producer
@@ -1432,7 +1429,7 @@ impl SolveCycle {
                 "register_path: {error} (the family capability declaration and the encoder roster disagree)"
             ))
         })?;
-        compose_capability::assess_route(&hop_types, &path_info)
+        compose_capability::assess_route(&path_info)
             .map_err(PathRegistrationError::UnsupportedCapability)?;
         if let Some(unroutable) = deficits
             .iter()
@@ -1451,7 +1448,7 @@ impl SolveCycle {
         let path_id = registry.commit(PathRegistration {
             signature: sig,
             pool_refs,
-        });
+        })?;
         // Store the resolve snapshot and the eligibility row it produced.
         // Arc-shared: the solve dispatch stages Arc clones.
         let status = PathSolveStatus::resolved(&deficits);
@@ -1573,14 +1570,25 @@ impl SolveCycle {
                 .read_at(degenbot_substrate::state_lock::LockSite::Solver);
             for (&path_id, path) in registry.iter() {
                 let mut resolved = ResolvedMixedPath::default();
-                let deficits = resolve_hops(
+                let deficits = match resolve_hops(
                     &core,
                     &path.pools,
                     &mut resolved,
                     &self.hop_projection_cache,
                     Some(&mut self.hop_projection_count),
                     self.concentrated_liquidity_projection_memo,
-                );
+                ) {
+                    Ok(deficits) => deficits,
+                    Err(error) => {
+                        op_error!(
+                            domain = solver,
+                            %path_id,
+                            %error,
+                            "cold-start resolve_hops refused path"
+                        );
+                        continue;
+                    }
+                };
                 self.path_resolved
                     .insert(path_id, std::sync::Arc::new(resolved));
                 // The cold-start full sweep writes the same row the dirty
@@ -1661,15 +1669,17 @@ impl SolveCycle {
             parent_gas_used: metadata.gas_used,
             parent_gas_limit: metadata.gas_limit,
         };
-        sim.simulate_path(request)
+        sim.simulate_path(request).ok()
     }
 }
 impl SolveCycle {
     /// The admission DRAW - the SINGLE consumption decision of the
-    /// epoch ledger. `budget = max(0, target - in-flight)` keys freshest-first,
-    /// the overflow RETAINED for a later cycle; a zero budget is the SHED
-    /// verdict, carried on the returned [`CycleTicket`] (never stashed on the
-    /// cycle) so only the epoch that consumes that ticket can act on it.
+    /// epoch ledger. Leads older than `admission_retention_blocks` expire first;
+    /// `budget = max(0, target - in-flight)` keys the rest freshest-first, so
+    /// the overflow inside the retention window is RETAINED for a later cycle.
+    /// A zero budget is the SHED verdict, carried on the returned
+    /// [`CycleTicket`] (never stashed on the cycle) so only the epoch that
+    /// consumes that ticket can act on it.
     #[must_use]
     pub(crate) fn draw(&mut self, delta: &EpochDelta, head: u64) -> CycleTicket {
         shed::draw(

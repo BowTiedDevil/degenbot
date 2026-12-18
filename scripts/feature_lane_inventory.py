@@ -10,9 +10,11 @@ drag a live probe or an abort-by-design repro into an offline gate. This script
 is the one inventory and the one filter:
 
 * the inventory is mechanical -- cargo metadata names the targets and their
-  `required-features`, and a module walker derives every module-level or inline
-  item's full test path and effective gate. No hand-maintained list exists to
-  fall out of date.
+  `required-features`, and a line-oriented module walker derives module-level
+  or inline item paths and effective gates for the constructs it models (a
+  modifier token between attributes and `fn`, or a `mod` whose file is absent,
+  is skipped). It is a modeled subset, not a parser; `verify` reconciles only
+  the units the walker reports.
 * `scripts/feature-lane-dispositions.txt` classifies the units that must not run
   in the offline lane (`live`, `ignored`, `measurement`), each with its owning
   ADR. Everything not named there is `offline`, so a newly added offline test is

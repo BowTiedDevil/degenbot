@@ -28,8 +28,7 @@ impl Caveats {
     /// hop is sparse.
     pub const SPARSE_COVERAGE: Self = Self(1 << 0);
     /// The pool carries an amount-modifying V4 hook — standard concentrated
-    /// liquidity math may mis-price the swap. (Reachable since hooked pools
-    /// were admitted.)
+    /// liquidity math may mis-price the swap.
     pub const HOOKED_POOL: Self = Self(1 << 1);
 
     /// No caveats — the outcome is trustworthy.

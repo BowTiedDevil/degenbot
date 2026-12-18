@@ -1,40 +1,8 @@
 //! The engine block cursor — the ONE owner of the
 //! engine-side block-coordinate residue of the arb engine.
 //!
-//! Completes ADR-041 §3 item 5's anchor-soup fold on the engine side (no ADR
-//! change — the §3 data-plane answer, one block coordinate carried on the
-//! epoch context, already landed; what remained was
-//! exactly this engine-side residue). The four block coordinates that used
-//! to live as free-floating engine fields move into one [`BlockCursor`],
-//! and every advance rule lives in one place.
-//!
-//! ## Folded sites (each was a hand-written advance)
-//!
-//! - engine struct (`arb_engine/mod.rs`): the four field defs + their
-//!   init (`results_block`, `last_processed_block`, `last_solved_block`,
-//!   `has_logs_this_block`) → one `cursor: BlockCursor`.
-//! - the retired `event_routing.rs::finalize_block` (now
-//!   `engine_stages.rs::StageHandlers::on_finalize`): the hand-written
-//!   guarded four-field transition → [`BlockCursor::finalize`].
-//! - the retired `event_routing.rs::solve_dirty` / `process_updates` tails
-//!   (now `engine_stages.rs::run_engine_cycle` / the `mod.rs` `process_updates`
-//!   test harness) and `lifecycle.rs::set_last_processed_block`: unconditional
-//!   `last_processed_block = Some(n)` writes →
-//!   [`BlockCursor::advance_processed`].
-//! - `solve_cycle/` solve stamps (the empty-fanout early return, the
-//!   detached enqueue tail, the in-cycle tail) and
-//!   `lifecycle.rs::solve_all_paths`: unconditional `results_block = n`
-//!   writes → [`BlockCursor::advance_solved`].
-//! - `lifecycle.rs::set_solve_anchor`: the resume-time cold-start
-//!   only-if-zero seed → a plain [`BlockCursor::advance_solved`] (monotone
-//!   subsumes the only-if-zero semantics).
-//! - `lifecycle.rs::set_last_solved_block` (ADR-006 D4 mid-flight inherit)
-//!   → monotone [`BlockCursor::advance_solved_boundary`]
-//!   (behavior-preserving: the engine starts at 0 and production stamps
-//!   are non-decreasing).
-//! - `delivery_policy.rs::diff_and_send`: re-derived
-//!   `anchored = results_block != 0` → consumes
-//!   [`BlockCoordinates::is_anchored`] handed over by the engine.
+//! The four block coordinates live in one [`BlockCursor`], and every
+//! advance rule lives in one place.
 //!
 //! ## The monotone discipline
 //!
@@ -42,20 +10,8 @@
 //! never backward. The resume-time cold-start anchor seed is a plain
 //! advance — "never regress" by construction, including a late detached
 //! stamp.
-//!
-//! ## The ONE intentional behavior strengthening
-//!
-//! A late/stale stamp can no longer regress `results_block` (the
-//! review's Q6 decision; pinned by
-//! `tests::late_solve_stamp_cannot_regress_results_anchor`): the solve
-//! stamps were unconditional writes, so a stale cycle (a lagging drain
-//! entry, a re-fired boundary, a detached straggler) could drag the publish
-//! anchor backwards and re-emit a batch at a regressed `solve_block`.
-//! [`BlockCursor::advance_solved`] clamps at the max. Everything else here
-//! is behavior-preserving.
 /// The engine block cursor — one owner of the engine-side block-coordinate
-/// residue (the module docs carry the fold map, the monotone
-/// discipline, and the one intentional strengthening).
+/// residue (the module docs carry the monotone discipline).
 //
 // The field names are the settled interface — the pre-cursor engine
 // field names carried over verbatim (GLOSSARY.md "Engine block cursor"). The
@@ -155,10 +111,9 @@ pub(crate) struct BlockCoordinates {
 
 impl BlockCoordinates {
     /// Whether a real solve has anchored `results_block` (`!= 0`): the
-    /// delivery policy's publish gate (a 0 anchor would sim at block 0 —
-    /// the 0x841820 code-less panic) and the sim-diag solve-block fallback
-    /// condition. The cursor owns the derivation; no reader re-derives it
-    /// from the raw integer.
+    /// delivery policy's publish gate (a 0 anchor would sim at block 0) and
+    /// the sim-diag solve-block fallback condition. The cursor owns the
+    /// derivation; no reader re-derives it from the raw integer.
     #[must_use]
     pub(crate) const fn is_anchored(&self) -> bool {
         self.results_block != 0
@@ -211,8 +166,7 @@ impl BlockCursor {
         self.last_processed_block = Some(prev.max(block));
     }
     /// The solve-anchor stamp (`results_block`): monotone-max, so a
-    /// late/stale stamp can never regress a real solve's anchor (the ONE
-    /// intentional strengthening — see the module docs).
+    /// late/stale stamp can never regress a real solve's anchor.
     ///
     /// This also subsumes the resume-time cold-start seed
     /// (`set_solve_anchor`'s old only-if-zero guard): seeding the settled

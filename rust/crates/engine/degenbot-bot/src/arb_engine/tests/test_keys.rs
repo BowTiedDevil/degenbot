@@ -1,13 +1,10 @@
+//! Test-side affected-key plumbing: per-family key sets assembled into the
+//! sorted `AffectedKey` list the solve-shaped tests pass to `run_epoch` /
+//! `solve_dirty`. No production caller.
 use ::degenbot_pools::solve::HopType;
 use ::degenbot_pools::AffectedKey;
-/// Test-side affected-key plumbing (the trivial remainder of the deleted
-/// (`EpochDelta` is sole authority), so the per-family sets below are
-/// just a sorted `AffectedKey` builder the solve-shaped tests use to
-/// call `run_epoch` / `solve_dirty`. No production
-/// caller, no parity claim.
 use hashbrown::HashSet;
-/// Convert per-family key sets into delta-shaped affected keys
-/// (sorted, retired `take_all` order).
+/// Convert per-family key sets into the sorted affected-key list.
 #[must_use]
 pub(crate) fn affected_keys(
     v2: &HashSet<u64>,

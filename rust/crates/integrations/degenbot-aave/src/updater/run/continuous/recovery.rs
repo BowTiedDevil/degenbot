@@ -37,7 +37,7 @@ use degenbot_db::sync::{
     RecoveryOutcome, ResetRequired, RetainedAnchor,
 };
 use degenbot_db::DbError;
-use degenbot_rpc::chain_evidence::resolve_anchor_at;
+use degenbot_rpc::chain_evidence::resolve_anchor_at_for_chain;
 
 use super::ContinuousBlockEngine;
 use crate::updater::run::{
@@ -84,7 +84,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         if branch.height() > observed_height(observation)? {
             return Ok(BranchVerdict::Noncanonical);
         }
-        let anchor = resolve_anchor_at(&self.provider, branch.height())
+        let anchor = resolve_anchor_at_for_chain(&self.provider, self.chain, branch.height())
             .await
             .map_err(RunError::TerminalAnchor)?;
         self.require_chain(anchor)?;
@@ -173,7 +173,6 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         };
         self.fetch =
             super::super::fetch::build_fetch_spec(self.db, self.market_id, self.chain_id)?.0;
-        self.endpoints_dirty = false;
         self.progress
             .report_transition(&ContinuousTransition::CatchingUp {
                 branch_height: recovered.branch().height(),
@@ -191,7 +190,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         let mut index = 0;
         while index < positions.len() {
             let height = positions[index].height();
-            let anchor = resolve_anchor_at(&self.provider, height)
+            let anchor = resolve_anchor_at_for_chain(&self.provider, self.chain, height)
                 .await
                 .map_err(RunError::TerminalAnchor)?;
             self.require_chain(anchor)?;
@@ -217,7 +216,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     ) -> Result<CanonicalSegment, RunError> {
         let mut anchors = vec![ancestor];
         for number in ancestor.number().saturating_add(1)..=head {
-            let anchor = resolve_anchor_at(&self.provider, number)
+            let anchor = resolve_anchor_at_for_chain(&self.provider, self.chain, number)
                 .await
                 .map_err(RunError::TerminalAnchor)?;
             self.require_chain(anchor)?;

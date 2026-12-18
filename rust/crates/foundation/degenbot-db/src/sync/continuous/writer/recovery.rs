@@ -40,7 +40,7 @@ use crate::sync::continuous::recovery::{
 use crate::sync::continuous::retained::retained_evidence;
 use crate::sync::continuous::span::delete_above;
 use crate::sync::continuous::{BranchCursor, CheckpointError, CheckpointRecord, RetainedEvidence};
-use crate::sync::error::{CursorClaim, SyncError};
+use crate::sync::error::{CursorClaim, SyncError, SyncField};
 use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle, StopReason};
 use crate::sync::registry::{ContinuousObservation, RunRecord, RunRegistry, StatusUpdate};
 use crate::sync::tx;
@@ -390,7 +390,7 @@ impl ContinuousWriter<'_> {
             plan_recovery(&conn, market_id, chain_id, input).map_err(RecoveryError::of_plan)?
         };
         let ancestor = plan.ancestor();
-        let finalized = column("observed_finalized", input.finalized())?;
+        let finalized = column(SyncField::ObservedFinalized, input.finalized())?;
         let continuous = ContinuousObservation {
             eligibility: ContinuousEligibility::Eligible,
             observed_finalized: Some(finalized),
@@ -429,7 +429,7 @@ impl ContinuousWriter<'_> {
             &projection,
             market_id,
             &market_claim,
-            column("block height", ancestor.height())?,
+            column(SyncField::BlockHeight, ancestor.height())?,
             ancestor.hash(),
             CursorOrigin::Continuous,
         )?;
@@ -437,7 +437,7 @@ impl ContinuousWriter<'_> {
         let retained = retained_evidence(&transaction, market_id)?;
         let status = StatusUpdate {
             lifecycle: Some(Lifecycle::CatchingUp),
-            cursor: Some(column("block height", ancestor.height())?),
+            cursor: Some(column(SyncField::BlockHeight, ancestor.height())?),
             cursor_hash: Some(alloy::hex::encode_prefixed(ancestor.hash())),
             cursor_origin: Some(CursorOrigin::Continuous),
             observed_head: Some(input.observation().chain_head()),
@@ -493,7 +493,7 @@ fn prove_recovery<E>(
     RunRegistry::preflight_on(transaction, writer.run(), mirror).map_err(RecoveryError::Sync)
 }
 
-fn column(field: &'static str, value: u64) -> Result<i64, SyncError> {
+fn column(field: SyncField, value: u64) -> Result<i64, SyncError> {
     crate::integer_column::integer_column(value).map_err(|_| SyncError::Unknown {
         field,
         value: value.to_string(),

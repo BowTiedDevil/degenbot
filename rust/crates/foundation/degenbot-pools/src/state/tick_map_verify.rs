@@ -30,10 +30,6 @@ pub struct TickDivergence {
     pub on_chain: Option<(u128, i128)>,
 }
 
-/// The concentrated liquidity slot0 head scalars — the same fact family the
-/// `[sim-revert-swap]` diagnostic records as fix-enablers. Shared so the
-/// log surfaces speak one type language.
-///
 /// Compare a stored tick map against an observed on-chain (or post-sim)
 /// tick set. Pure: no reads, no env, no logging — the caller supplies the
 /// coverage (which tick set to read) and owns the reaction to the verdict.
@@ -66,6 +62,9 @@ pub fn compare_tick_maps<S: std::hash::BuildHasher>(
     out
 }
 
+/// The concentrated liquidity slot0 head scalars — the same fact family the
+/// `[sim-revert-swap]` diagnostic records as fix-enablers. Shared so the
+/// log surfaces speak one type language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Slot0HeadScalars {
     /// Post-swap (or at-block) `sqrtPriceX96`.

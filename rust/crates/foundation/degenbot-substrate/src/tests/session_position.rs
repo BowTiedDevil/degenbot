@@ -95,12 +95,12 @@ impl PositionObserver for ScriptedObserver {
         _freshness: &Freshness,
     ) -> Result<PositionReading, PositionRefusal> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let scripted = self
-            .answers
-            .lock()
-            .expect("script mutex")
-            .pop_front()
-            .expect("a scripted answer per call");
+        let Some(scripted) = self.answers.lock().expect("script mutex").pop_front() else {
+            return Err(PositionRefusal::TransientRead {
+                identity: *identity,
+                reason: String::from("unexpected observer call: script exhausted"),
+            });
+        };
         match scripted {
             Scripted::Reading {
                 observed_block,
@@ -191,7 +191,7 @@ fn a_position_identity_is_the_chain_scoped_market_and_account() {
 /// fabricated position.
 #[test]
 fn a_position_read_for_another_chain_is_refused_before_the_observer_is_asked() {
-    let (registry, observer) = session_with([healthy(100), healthy(100)]);
+    let (registry, observer) = session_with([]);
     let foreign = PositionIdentity::new(CHAIN_ID + 7, market(), account());
 
     let refusal = registry
@@ -335,8 +335,9 @@ fn a_second_position_observer_is_refused_and_the_fork_is_reported() {
 
 /// A caller states the freshness it requires, and an observation older than
 /// that is refused as stale rather than handed back as if it were current. The
-/// requirement is enforced by the session, so a lax observer cannot pass a
-/// decaying snapshot through as fresh.
+/// session enforces the caller-supplied requirement (`AtOrAfter { block }` or
+/// `AtMost { max_age, head }`); freshness is only as current as the head the
+/// caller supplies.
 #[test]
 fn a_read_older_than_the_required_freshness_is_refused_as_stale() {
     let (registry, observer) =

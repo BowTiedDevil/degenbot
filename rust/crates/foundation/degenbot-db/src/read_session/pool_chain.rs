@@ -581,8 +581,8 @@ impl DegenbotDb {
         read: impl FnOnce(&PoolChainReadSession<'_>) -> Result<R, ReadError>,
     ) -> Result<R, ReadError> {
         let participant = ParticipantGuard::acquire(scope.database())?;
-        let guard = self.conn.lock();
-        let transaction = guard.unchecked_transaction()?;
+        let mut guard = self.conn.lock();
+        let transaction = guard.transaction()?;
         let session = PoolChainReadSession {
             transaction,
             _participant: participant,

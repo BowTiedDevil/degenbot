@@ -159,10 +159,14 @@ pub enum AbiTypeError {
     UnknownType(String),
     #[error("Invalid array size: {0}")]
     InvalidArraySize(String),
-    #[error("Invalid bit width for {type_name}: {}", if *bits == 0 { "expected number after 'int'/'uint'".to_string() } else { format!("{bits} (must be 8-256, multiple of 8)") })]
+    #[error("Invalid bit width for {type_name}: {bits} (must be 8-256, multiple of 8)")]
     InvalidBitWidth { type_name: String, bits: usize },
-    #[error("Invalid byte size for {type_name}: {}", if *size == 0 { "expected number after 'bytes'".to_string() } else { format!("{size} (must be 1-32)") })]
+    #[error("Invalid bit width for {type_name}: expected number after 'int'/'uint'")]
+    MissingBitWidthDigits { type_name: String },
+    #[error("Invalid byte size for {type_name}: {size} (must be 1-32)")]
     InvalidByteSize { type_name: String, size: usize },
+    #[error("Invalid byte size for {type_name}: expected number after 'bytes'")]
+    MissingByteSizeDigits { type_name: String },
 }
 
 #[inline]
@@ -175,7 +179,13 @@ fn normalize_type(abi_type: &str) -> &str {
     }
 }
 
-#[expect(clippy::missing_errors_doc)]
+/// Parse a comma-separated ABI type list into its element types.
+///
+/// # Errors
+///
+/// Returns [`AbiTypeError`] when any element is not a valid ABI type: an
+/// unknown base type, a malformed tuple or array suffix, an invalid array
+/// size, or an invalid integer/bytes width.
 pub fn parse_type_list(types_str: &str) -> Result<Vec<AbiType>, AbiTypeError> {
     if types_str.is_empty() {
         return Ok(Vec::new());
@@ -202,7 +212,7 @@ pub fn parse_type_list(types_str: &str) -> Result<Vec<AbiType>, AbiTypeError> {
 }
 
 fn parse_abi_type(s: &str) -> Result<AbiType, AbiTypeError> {
-    // Handle array types - find the last '[' to support nested arrays
+    // Find the last '[' so a nested array resolves its innermost suffix first.
     if let Some(bracket_idx) = s.rfind('[') {
         let base = &s[..bracket_idx];
         let rest = &s[bracket_idx..];
@@ -236,8 +246,6 @@ fn parse_abi_type(s: &str) -> Result<AbiType, AbiTypeError> {
 }
 
 fn parse_tuple_type(maybe_tuple: &str) -> Result<AbiType, AbiTypeError> {
-    // Parse a tuple type string `(t1,t2,...)` (no array suffix - those are
-    // stripped by `parse_abi_type` before this is reached).
     let mut depth = 0;
     let mut close = None;
     for (i, c) in maybe_tuple.char_indices() {
@@ -301,9 +309,8 @@ fn parse_byte_size(type_name: &str, n_str: &str) -> Result<AbiType, AbiTypeError
             type_name: type_name.to_string(),
             size: n,
         }),
-        Err(_) => Err(AbiTypeError::InvalidByteSize {
+        Err(_) => Err(AbiTypeError::MissingByteSizeDigits {
             type_name: type_name.to_string(),
-            size: 0,
         }),
     }
 }
@@ -318,9 +325,8 @@ fn parse_uint_bits(type_name: &str, n_str: &str) -> Result<AbiType, AbiTypeError
                     bits,
                 })
         }
-        Err(_) => Err(AbiTypeError::InvalidBitWidth {
+        Err(_) => Err(AbiTypeError::MissingBitWidthDigits {
             type_name: type_name.to_string(),
-            bits: 0,
         }),
     }
 }
@@ -335,9 +341,8 @@ fn parse_int_bits(type_name: &str, n_str: &str) -> Result<AbiType, AbiTypeError>
                     bits,
                 })
         }
-        Err(_) => Err(AbiTypeError::InvalidBitWidth {
+        Err(_) => Err(AbiTypeError::MissingBitWidthDigits {
             type_name: type_name.to_string(),
-            bits: 0,
         }),
     }
 }
@@ -508,7 +513,11 @@ mod tests {
         ));
         assert!(matches!(
             AbiType::parse("bytes0"),
-            Err(AbiTypeError::InvalidByteSize { .. })
+            Err(AbiTypeError::InvalidByteSize { size: 0, .. })
+        ));
+        assert!(matches!(
+            AbiType::parse("uint0"),
+            Err(AbiTypeError::InvalidBitWidth { bits: 0, .. })
         ));
         assert!(matches!(
             AbiType::parse("uint7"),
@@ -531,16 +540,50 @@ mod tests {
     #[test]
     fn test_parse_invalid_types_error_messages() {
         let err = AbiType::parse("bytesfoo").unwrap_err();
+        assert!(
+            matches!(err, AbiTypeError::MissingByteSizeDigits { .. }),
+            "Got unexpected error variant: {err:?}",
+        );
         let msg = err.to_string();
         assert!(msg.contains("expected number"), "Error message: {msg}");
 
         let err = AbiType::parse("uintbar").unwrap_err();
+        assert!(
+            matches!(err, AbiTypeError::MissingBitWidthDigits { .. }),
+            "Got unexpected error variant: {err:?}",
+        );
         let msg = err.to_string();
         assert!(msg.contains("expected number"), "Error message: {msg}");
 
         let err = AbiType::parse("intbaz").unwrap_err();
+        assert!(
+            matches!(err, AbiTypeError::MissingBitWidthDigits { .. }),
+            "Got unexpected error variant: {err:?}",
+        );
         let msg = err.to_string();
         assert!(msg.contains("expected number"), "Error message: {msg}");
+
+        let err = AbiType::parse("uint0").unwrap_err();
+        assert!(
+            matches!(err, AbiTypeError::InvalidBitWidth { bits: 0, .. }),
+            "Got unexpected error variant: {err:?}",
+        );
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("expected number") && msg.contains('0') && msg.contains("multiple of 8"),
+            "Error message: {msg}"
+        );
+
+        let err = AbiType::parse("bytes0").unwrap_err();
+        assert!(
+            matches!(err, AbiTypeError::InvalidByteSize { size: 0, .. }),
+            "Got unexpected error variant: {err:?}",
+        );
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("expected number") && msg.contains('0') && msg.contains("must be 1-32"),
+            "Error message: {msg}"
+        );
 
         let err = AbiType::parse("bytes33").unwrap_err();
         let msg = err.to_string();

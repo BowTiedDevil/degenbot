@@ -85,12 +85,12 @@ pub struct RegisterBalancerWeightedPoolParams {
     /// decimals.
     pub scaling_factors: Vec<U256>,
     /// Swap fee as a fraction of `FEE_DENOMINATOR = 1e18`
-    /// (`int(fee_fraction * 1e18)`). Applied by the (future, 12e) Rust
-    /// `WeightedMath` swap; opaque to this sub-slice.
+    /// (`int(fee_fraction * 1e18)`). Applied by the Rust weighted-math swap
+    /// (`weighted_math::subtract_swap_fee_amount`).
     pub swap_fee: u128,
     /// `PowVersion` discriminator (V1=1 = `WeightedPool2Tokens` general path;
-    /// V2=2 = `WeightedPool` fast paths). Opaque `u8` for the future Rust
-    /// math port; this sub-slice doesn't dispatch on it.
+    /// V2=2 = `WeightedPool` fast paths). Resolved through
+    /// `PowVersion::from_u8` by the Rust weighted-math swap.
     pub pow_version: u8,
 
     // --- Mutable state at registration ---
@@ -226,6 +226,14 @@ impl ReorgPoolState for BalancerWeightedPoolState {
 
     fn newest_block(&self) -> Option<u64> {
         self.journal.newest_block()
+    }
+
+    fn has_genesis_anchor(&self) -> bool {
+        true
+    }
+
+    fn earliest_block(&self) -> Option<u64> {
+        self.journal.earliest_block()
     }
 }
 

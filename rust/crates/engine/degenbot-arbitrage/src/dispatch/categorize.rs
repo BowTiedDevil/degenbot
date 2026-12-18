@@ -14,13 +14,6 @@ use degenbot_execution::CandidateId;
 use super::fanout::SimulatedCandidate;
 use super::outcome::DispatchOutcome;
 
-/// The categorization phase: merge each row's failure tally, bucket its result,
-/// and answer the identities whose sim returned one.
-///
-/// Simulation answers `Ok(Some(result))` for a path it executed, `Ok(None)`
-/// for a failure it already tallied into the row's buckets, and `Err(_)` for an
-/// unrecoverable RPC failure — counted as an exception, because one broken path
-/// must not sink a batch.
 pub(super) fn categorize_sim_results(
     sim_results: Vec<SimulatedCandidate>,
     outcome: &mut DispatchOutcome,

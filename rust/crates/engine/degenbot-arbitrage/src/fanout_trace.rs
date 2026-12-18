@@ -186,7 +186,6 @@ mod tests {
     use alloy::primitives::{Address, B256};
     use alloy::rpc::types::eth::{AccessList, AccessListItem};
     use degenbot_execution::{HopInfo, PathInfo, V2HopInfo, V4HopInfo};
-    use degenbot_executor::compute_simulation_warmup_slots;
     use degenbot_simulation::sim::{PrefetchFacts, SettlementWarmup};
 
     use super::{fanout_trace_row, TRACE_SCHEMA_VERSION};
@@ -358,11 +357,7 @@ mod tests {
     #[test]
     fn the_relevance_field_is_the_path_derivation_not_the_post_read_access_list() {
         let facts = PrefetchFacts {
-            settlement: Some(SettlementWarmup {
-                weth_address: WETH,
-                pool_manager_address: Some(POOL_MANAGER),
-                slots: compute_simulation_warmup_slots(EXECUTOR, WETH),
-            }),
+            settlement: Some(SettlementWarmup::new(WETH, Some(POOL_MANAGER), EXECUTOR)),
         };
         let mut v4 = v4_hop();
         if let HopInfo::V4(ref mut hop) = v4 {

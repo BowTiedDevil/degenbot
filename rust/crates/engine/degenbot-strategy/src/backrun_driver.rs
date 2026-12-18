@@ -11,7 +11,7 @@
 //! handed the already-minted hub, registry, node join, and its arm's stream
 //! and does not own them.
 //!
-//! This module is the seam map, not the home. The internals live in three
+//! This module is the seam map, not the home. The internals live in four
 //! partitions, each carrying its own invariant header:
 //!
 //! - `driver_boot` - the boot handoff: the resolved node join, the route
@@ -24,6 +24,8 @@
 //! - `driver_policy` - the bid's economics: the pricing reads, the
 //!   broadcast relay fan-out, and the bundle target a decided frame is
 //!   submitted against.
+//! - `node_capability` - the node's request/transport capability
+//!   (`NodeCapability`, re-exported), the seam the boot and loop share.
 //!
 //! [`BackrunDriver::start`] performs the driver boot, then returns a
 //! [`DriverHandle`] whose [`wait`](DriverHandle::wait) drives the loop. The

@@ -15,13 +15,14 @@
 //! disagreement between the digest and the row is a refusal rather than a
 //! plausible-looking reconstruction.
 
-use alloy::primitives::{I256, U256};
-use degenbot_core::canonical_head::{ChainAnchor, LogRef};
+use alloy::primitives::{B256, I256, U256};
+use degenbot_core::canonical_head::{ChainAnchor, LogRef, TxRef};
 use degenbot_db::ScaledTokenPosition;
 
 use super::configuration::ConfigurationEffect;
 use super::{
-    CanonicalDelta, DeltaEffect, GenerationEntity, GenerationRef, PositionSubject, ProjectionError,
+    CanonicalDelta, DeltaEffect, GenerationActivation, GenerationEntity, GenerationRef,
+    PositionSubject, ProjectionError,
 };
 
 /// What a journal row states: the exact position, the generation relationship,
@@ -44,17 +45,18 @@ pub struct JournaledDelta<'a> {
 /// next comma unless it is taken as the remainder, which is how a free-text label
 /// round-trips.
 struct Fields<'a> {
+    encoding: &'a str,
     rest: &'a str,
 }
 
 impl<'a> Fields<'a> {
-    const fn new(rest: &'a str) -> Self {
-        Self { rest }
+    const fn new(encoding: &'a str, rest: &'a str) -> Self {
+        Self { encoding, rest }
     }
 
     fn bad(&self) -> ProjectionError {
         ProjectionError::DeltaEncoding {
-            encoding: self.rest.to_string(),
+            encoding: self.encoding.to_string(),
         }
     }
 
@@ -200,25 +202,133 @@ fn revisioned_token(text: &str, encoding: &str) -> Result<(i64, i64), Projection
     ))
 }
 
-fn anchor_text(anchor: ChainAnchor) -> String {
-    format!(
-        "{chain}/{number}/{hash}",
-        chain = anchor.chain_id(),
-        number = anchor.number(),
-        hash = alloy::hex::encode(anchor.hash()),
-    )
+/// Split one canonical delta encoding into its position, generation, and
+/// effect texts. The one home for the encoding format's separators.
+pub(super) fn split_delta_encoding(encoding: &str) -> Result<(&str, &str, &str), ProjectionError> {
+    let (position, rest) = encoding
+        .split_once(" generation ")
+        .ok_or_else(|| encoding_error(encoding))?;
+    let (generation, effect) = rest
+        .split_once(" effect=")
+        .ok_or_else(|| encoding_error(encoding))?;
+    Ok((position, generation, effect))
 }
 
-/// The position prefix every canonical encoding starts with.
-fn position_text(source: LogRef) -> String {
-    let tx = source.tx();
-    format!(
-        "{anchor}/{tx_hash}/{tx_index}/{log_index}",
-        anchor = anchor_text(*tx.anchor()),
-        tx_hash = alloy::hex::encode(tx.hash()),
-        tx_index = tx.index(),
-        log_index = source.index(),
-    )
+/// One position's parsed text: the block identity, the transaction identity,
+/// and the block-wide log index.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PositionText {
+    chain: u64,
+    number: u64,
+    block_hash: B256,
+    tx_hash: B256,
+    tx_index: u64,
+    log_index: u64,
+}
+
+impl PositionText {
+    /// Prove this position belongs to `frame` and build its `LogRef`.
+    pub(super) fn into_log_ref(
+        self,
+        frame: ChainAnchor,
+        encoding: &str,
+    ) -> Result<LogRef, ProjectionError> {
+        if self.chain != frame.chain_id()
+            || self.number != frame.number()
+            || self.block_hash != frame.hash()
+        {
+            return Err(ProjectionError::DeltaSource {
+                encoding: encoding.to_string(),
+                frame: format!(
+                    "{}/{}/{}",
+                    frame.chain_id(),
+                    frame.number(),
+                    alloy::hex::encode(frame.hash())
+                ),
+            });
+        }
+        let tx =
+            TxRef::new(frame, self.tx_hash, self.tx_index).map_err(|_| encoding_error(encoding))?;
+        Ok(LogRef::new(tx, self.log_index))
+    }
+}
+
+/// Split `chain/number/block_hash/tx_hash/tx_index/log_index` into its parts,
+/// refusing any other shape.
+pub(super) fn parse_position(text: &str, encoding: &str) -> Result<PositionText, ProjectionError> {
+    let bad = || encoding_error(encoding);
+    let mut parts = text.split('/');
+    let chain = parse_u64(parts.next().ok_or_else(bad)?).ok_or_else(bad)?;
+    let number = parse_u64(parts.next().ok_or_else(bad)?).ok_or_else(bad)?;
+    let block_hash = parse_hash(parts.next().ok_or_else(bad)?).ok_or_else(bad)?;
+    let tx_hash = parse_hash(parts.next().ok_or_else(bad)?).ok_or_else(bad)?;
+    let tx_index = parse_u64(parts.next().ok_or_else(bad)?).ok_or_else(bad)?;
+    let log_index = parse_u64(parts.next().ok_or_else(bad)?).ok_or_else(bad)?;
+    if parts.next().is_some() {
+        return Err(bad());
+    }
+    Ok(PositionText {
+        chain,
+        number,
+        block_hash,
+        tx_hash,
+        tx_index,
+        log_index,
+    })
+}
+
+fn parse_u64(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// One unprefixed 32-byte hex hash, as the encoding writes hashes.
+fn parse_hash(text: &str) -> Option<B256> {
+    if text.len() != 64 {
+        return None;
+    }
+    let bytes = alloy::hex::decode(text).ok()?;
+    <[u8; 32]>::try_from(bytes.as_slice()).ok().map(B256::from)
+}
+
+/// Parse one generation relationship text against `frame`.
+pub(super) fn parse_generation(
+    text: &str,
+    frame: ChainAnchor,
+    encoding: &str,
+) -> Result<Option<GenerationRef>, ProjectionError> {
+    if text == "none" {
+        return Ok(None);
+    }
+    let bad = || encoding_error(encoding);
+    let (entity_text, rest) = text.split_once(" activated=").ok_or_else(bad)?;
+    let (activation_text, revision_text) = rest.split_once(" revision=").ok_or_else(bad)?;
+    let entity = GenerationEntity::decode(entity_text)?;
+    let revision = match revision_text {
+        "none" => None,
+        value => Some(value.parse::<u32>().map_err(|_| bad())?),
+    };
+    let activation = match activation_text {
+        "seed" => GenerationActivation::Seed,
+        position => {
+            let stated = parse_position(position, encoding)?;
+            let log = stated.into_log_ref(frame, encoding).map_err(|_| {
+                ProjectionError::DeltaGeneration {
+                    generation: text.to_string(),
+                    frame: format!(
+                        "{}/{}/{}",
+                        frame.chain_id(),
+                        frame.number(),
+                        alloy::hex::encode(frame.hash())
+                    ),
+                }
+            })?;
+            GenerationActivation::Event(log)
+        }
+    };
+    Ok(Some(GenerationRef::restored(entity, activation, revision)))
 }
 
 /// The generation relationship a journal row states, in the view's vocabulary.
@@ -240,7 +350,7 @@ pub(super) fn decode_effect(
     market_id: i64,
 ) -> Result<DeltaEffect, ProjectionError> {
     let (name, body) = split_effect(encoding)?;
-    let mut fields = Fields::new(body);
+    let mut fields = Fields::new(encoding, body);
     let effect = match name {
         "scaled-balance" => {
             let (subject_text, index) = body
@@ -494,22 +604,22 @@ impl CanonicalDelta {
             });
         }
         let bad = || encoding_error(journaled.encoding);
-        let (position, rest) = journaled
-            .encoding
-            .split_once(" generation ")
-            .ok_or_else(bad)?;
-        if position != position_text(journaled.source) {
+        let (position, generation_text, effect_text) = split_delta_encoding(journaled.encoding)?;
+        let frame = *journaled.source.tx().anchor();
+        let stated_source = parse_position(position, journaled.encoding)?
+            .into_log_ref(frame, journaled.encoding)
+            .map_err(|_| bad())?;
+        if stated_source != journaled.source {
             return Err(bad());
         }
-        let (generation_text, effect_text) = rest.split_once(" effect=").ok_or_else(bad)?;
-        let generation = journaled
+        let generation =
+            parse_generation(generation_text, frame, journaled.encoding).map_err(|_| bad())?;
+        let expected = journaled
             .generation
             .as_ref()
             .map(generation_ref)
             .transpose()?;
-        let stated =
-            generation.map_or_else(|| "none".to_string(), |generation| generation.encode());
-        if generation_text != stated {
+        if generation != expected {
             return Err(bad());
         }
         let effect = decode_effect(effect_text, journaled.source, journaled.market_id)?;

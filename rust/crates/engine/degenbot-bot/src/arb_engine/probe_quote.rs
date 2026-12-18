@@ -70,7 +70,7 @@
 //! this seam must never make:
 //!
 //! ```sh
-//! DEGENBOT_RPC_CHAINID_1=<archive endpoint> cargo nextest run \
+//! DEGENBOT_RPC_CHAINID_1=<archive endpoint> just test-rust-nextest \
 //!   -p degenbot-bot -E 'test(live_hooked_v4_quote)' --run-ignored only --nocapture
 //! ```
 //!
@@ -109,22 +109,81 @@ pub struct ProbeBlockContext {
     pub timestamp: u64,
 }
 
+/// A registered reserve-pair entry (Uniswap V2 or Aerodrome V2): the only
+/// pool states whose reserves this seam can re-anchor with `getReserves()`.
+///
+/// Construction enforces the family at the type boundary, so an in-process
+/// hop can never hold a family with no reserve-pair anchor (the builder's old
+/// filter was a caller convention the anchor path silently no-oped past).
+#[derive(Debug, Clone)]
+pub struct ReservePairEntry(PoolEntry);
+
+impl ReservePairEntry {
+    /// Admit a reserve-pair snapshot, or return the foreign entry unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original entry when its family carries no `getReserves`
+    /// reserve-pair state.
+    pub fn try_new(entry: PoolEntry) -> Result<Self, PoolEntry> {
+        match &entry {
+            PoolEntry::V2(_) | PoolEntry::AerodromeV2(_) => Ok(Self(entry)),
+            _ => Err(entry),
+        }
+    }
+
+    /// The underlying pool snapshot (read-only).
+    #[must_use]
+    pub const fn pool_entry(&self) -> &PoolEntry {
+        &self.0
+    }
+
+    /// The `(pair address, snapshot block)` this entry binds.
+    fn anchor(&self) -> (Address, u64) {
+        match &self.0 {
+            PoolEntry::V2(pair) => (pair.0.address, pair.1.update_block),
+            PoolEntry::AerodromeV2(pair) => (pair.0.address, pair.1.update_block),
+            _ => unreachable!("ReservePairEntry construction admits only reserve-pair variants"),
+        }
+    }
+
+    /// A clone carrying the anchor's reserves and block stamp; identity, fees,
+    /// decimals, nonce and reorg journal stay the snapshot's.
+    fn re_anchored(&self, reserve0: U112, reserve1: U112, block: u64) -> PoolEntry {
+        let mut anchored_entry = self.0.clone();
+        match &mut anchored_entry {
+            PoolEntry::V2(pair) => {
+                pair.1.reserve0 = reserve0;
+                pair.1.reserve1 = reserve1;
+                pair.1.update_block = block;
+            }
+            PoolEntry::AerodromeV2(pair) => {
+                pair.1.reserve0 = reserve0;
+                pair.1.reserve1 = reserve1;
+                pair.1.update_block = block;
+            }
+            _ => unreachable!("ReservePairEntry construction admits only reserve-pair variants"),
+        }
+        anchored_entry
+    }
+}
+
 /// One V2-family hop: the registered pool, the direction, and the pool state the
 /// hop prices against.
 ///
-/// The [`PoolEntry`] is a CLONE taken when the plan was built, under the one core
-/// read the plan owns — so a quote's in-process hops cannot straddle a state
-/// change, and the shared read lock is never held across an `await`.
+/// The reserve-pair snapshot is a CLONE taken when the plan was built, under the
+/// one core read the plan owns — so a quote's in-process hops cannot straddle a
+/// state change, and the shared read lock is never held across an `await`.
 #[derive(Debug, Clone)]
 pub struct InProcessHop {
     /// The `BotState` pool id this hop prices (the error report's subject).
     pub pool_id: u64,
     /// `true` when the path trades `token0` → `token1` through this pool.
     pub zero_for_one: bool,
-    /// The pool state snapshot the hop starts from: it prices as it stands when
-    /// its own block stamp IS the plan's block, and is otherwise replaced by the
-    /// pair's reserves at that block.
-    pub entry: PoolEntry,
+    /// The reserve-pair snapshot the hop starts from: it prices as it stands
+    /// when its own block stamp IS the plan's block, and is otherwise replaced
+    /// by the pair's reserves at that block.
+    pub entry: ReservePairEntry,
 }
 
 /// One V3 hop: everything the canonical v3-periphery `Quoter` needs.
@@ -298,10 +357,17 @@ impl ProbeQuoteTransport for AlloyProvider {
                 .ok_or_else(|| ProviderError::InvalidResponse {
                     message: format!("block {block} is not available"),
                 })?;
+        let base_fee_next = block_data.header.inner.base_fee_per_gas.ok_or_else(|| {
+            ProviderError::InvalidResponse {
+                message: format!(
+                    "block {block} header carries no baseFeePerGas: a probe price needs the \
+                     block's real base fee, never an invented zero"
+                ),
+            }
+        })?;
         Ok(ProbeBlockContext {
             block,
-            // fact-fallback: a pre-London header carries no base fee, and zero is the fee it charged
-            base_fee_next: u128::from(block_data.header.inner.base_fee_per_gas.unwrap_or(0)),
+            base_fee_next: u128::from(base_fee_next),
             timestamp: block_data.header.inner.timestamp,
         })
     }
@@ -420,14 +486,9 @@ async fn anchored_reserve_pair<T: ProbeQuoteTransport>(
     spec: &InProcessHop,
     transport: &T,
 ) -> Result<PoolEntry, ExactInputQuoteError> {
-    let Some((pool, update_block)) = reserve_pair_anchor(&spec.entry) else {
-        // `path_info::exact_input_hop` builds this arm only from a reserve-pair
-        // entry: a family with no `getReserves` state has no anchor to read, and
-        // its own quoter arm prices it.
-        return Ok(spec.entry.clone());
-    };
+    let (pool, update_block) = reserve_pair_anchor(&spec.entry);
     if update_block == plan.block {
-        return Ok(spec.entry.clone());
+        return Ok(spec.entry.pool_entry().clone());
     }
     let answer = V2Reserves::read(transport, pool, Some(plan.block))
         .await
@@ -442,40 +503,12 @@ async fn anchored_reserve_pair<T: ProbeQuoteTransport>(
     // `uint112` fields, so this is the typed projection into the snapshot's
     // fields — a wider word never leaves `V2Reserves::read`.
     let (reserve0, reserve1) = (answer.reserve0.to::<U112>(), answer.reserve1.to::<U112>());
-    Ok(re_anchored(&spec.entry, reserve0, reserve1, plan.block))
+    Ok(spec.entry.re_anchored(reserve0, reserve1, plan.block))
 }
 
-/// The `(pair address, snapshot block)` a reserve-pair entry binds — `None` for a
-/// family whose state carries no `getReserves`.
-fn reserve_pair_anchor(pool_entry: &PoolEntry) -> Option<(Address, u64)> {
-    match pool_entry {
-        PoolEntry::V2(pair) => Some((pair.0.address, pair.1.update_block)),
-        PoolEntry::AerodromeV2(pair) => Some((pair.0.address, pair.1.update_block)),
-        _ => None,
-    }
-}
-
-/// A clone of `pool_entry` carrying the anchor's reserves and block stamp.
-///
-/// Only the two fields the anchor read owns are written: the identity (family,
-/// fees, decimals), the state nonce, and the reorg journal stay the snapshot's,
-/// because a quote is a read-only projection and never a state transition.
-fn re_anchored(pool_entry: &PoolEntry, reserve0: U112, reserve1: U112, block: u64) -> PoolEntry {
-    let mut anchored_entry = pool_entry.clone();
-    match &mut anchored_entry {
-        PoolEntry::V2(pair) => {
-            pair.1.reserve0 = reserve0;
-            pair.1.reserve1 = reserve1;
-            pair.1.update_block = block;
-        }
-        PoolEntry::AerodromeV2(pair) => {
-            pair.1.reserve0 = reserve0;
-            pair.1.reserve1 = reserve1;
-            pair.1.update_block = block;
-        }
-        _ => {}
-    }
-    anchored_entry
+/// The `(pair address, snapshot block)` a reserve-pair entry binds.
+fn reserve_pair_anchor(entry: &ReservePairEntry) -> (Address, u64) {
+    entry.anchor()
 }
 
 #[cfg(test)]
@@ -488,7 +521,7 @@ mod tests {
     use alloy::primitives::{address, aliases::U112, Address, Bytes, U256};
     use degenbot_core::errors::{ProviderError, ProviderResult};
     use degenbot_core::fee::fee_fraction;
-    use degenbot_pools::solve::{HopType, MixedPoolRef, PoolHop};
+    use degenbot_pools::solve::PoolHop;
     use degenbot_pools::{
         PoolTickCoverage, RegisterAerodromeV2PoolParams, RegisterV3PoolParams,
         RegisterV4PoolParams, V3PoolIdentity, V4PoolIdentity, V4PoolKey,
@@ -503,13 +536,46 @@ mod tests {
     use degenbot_uniswap::dex_identity::DexVariant;
 
     use crate::arb_engine::path_info::exact_input_quote_plan;
-    use crate::arb_engine::path_registry::PathRegistration;
+    use crate::arb_engine::path_registry::PathRegistrationError;
     use crate::arb_engine::{ArbitrageEngine, EngineStages};
 
     use super::{
         quote_exact_input_hops, reserve_pair_anchor, ExactInputHop, ExactInputQuoteError,
         ProbeBlockContext, ProbeQuoteTransport,
     };
+
+    /// The pinned-offline provider plus an explicit test base fee, so the
+    /// quote-vector parity tests do not depend on the omitted header field.
+    struct PinnedContext<'a> {
+        provider: &'a degenbot_rpc::provider::AlloyProvider,
+        base_fee_next: u128,
+    }
+
+    impl ContractRead for PinnedContext<'_> {
+        async fn call(
+            &self,
+            to: Address,
+            data: Bytes,
+            block: Option<u64>,
+        ) -> ProviderResult<Bytes> {
+            self.provider.call(to, data, block).await
+        }
+    }
+
+    impl ProbeQuoteTransport for PinnedContext<'_> {
+        async fn block_context(&self, block: u64) -> ProviderResult<ProbeBlockContext> {
+            let block_data = self.provider.get_block(block).await?.ok_or_else(|| {
+                ProviderError::InvalidResponse {
+                    message: format!("block {block} is not available"),
+                }
+            })?;
+            Ok(ProbeBlockContext {
+                block,
+                base_fee_next: self.base_fee_next,
+                timestamp: block_data.header.inner.timestamp,
+            })
+        }
+    }
 
     // ── the pinned mainnet corpora ──
 
@@ -843,27 +909,32 @@ mod tests {
                 tick: 0,
                 tick_data: HashMap::new(),
                 coverage: PoolTickCoverage::Tracked,
-                ..Default::default()
+                state_view: alloy::primitives::Address::ZERO,
+                protocol_fee: 0,
+                update_block: 0,
+                tick_data_block: None,
+                fetcher: None,
+                known_bitmap_words: Vec::new(),
             })
             .expect("register the V4 pool")
     }
 
-    /// Store a path of the given hops directly in the engine registry — the
-    /// exact shape `register_path` commits, without the solve-cycle's
-    /// routability gate (this seam quotes the refs it is given; path SHAPE is
-    /// the solver's subject, not this one's).
-    fn store_path(engine: &mut ArbitrageEngine, hops: &[(HopType, u64, bool)]) -> u64 {
-        engine.registry.commit(PathRegistration {
-            signature: hops.iter().map(|(_, key, zfo)| (*key, *zfo)).collect(),
-            pool_refs: hops
-                .iter()
-                .map(|(hop_type, pool_key, zero_for_one)| MixedPoolRef {
-                    hop_type: *hop_type,
-                    pool_key: *pool_key,
-                    zero_for_one: *zero_for_one,
-                })
-                .collect(),
-        })
+    /// Register a fixture path through production's validated registration
+    /// seam, so every quote test exercises only a shape the engine admits.
+    fn register_valid_path(engine: &mut ArbitrageEngine, hops: &[(u64, bool)]) -> u64 {
+        engine
+            .cycle
+            .register_path(
+                hops.iter()
+                    .map(|&(pool_id, zero_for_one)| PoolHop {
+                        pool_id,
+                        zero_for_one,
+                    })
+                    .collect(),
+                &mut engine.registry,
+            )
+            .expect("the fixture path is a valid production registration")
+            .path_id
     }
 
     fn plan_at(engine: &ArbitrageEngine, path_id: u64, block: u64) -> super::ExactInputQuotePlan {
@@ -887,14 +958,7 @@ mod tests {
         let v3 = register_v3(&mut engine, WBTC, WETH);
         let key = v4_key(USDC, WETH, HOOK);
         let v4 = register_v4(&mut engine, key.clone());
-        let path_id = store_path(
-            &mut engine,
-            &[
-                (HopType::V2, v2, true),
-                (HopType::V3, v3, true),
-                (HopType::V4, v4, true),
-            ],
-        );
+        let path_id = register_valid_path(&mut engine, &[(v2, true), (v3, true), (v4, true)]);
 
         let amount_in = U256::from(1_000_000u64);
         let v2_out = constant_product(
@@ -983,10 +1047,7 @@ mod tests {
         let v3 = register_v3(&mut engine, WBTC, WETH);
         let key = v4_key(USDC, WETH, HOOK);
         let v4 = register_v4(&mut engine, key.clone());
-        let path_id = store_path(
-            &mut engine,
-            &[(HopType::V3, v3, false), (HopType::V4, v4, false)],
-        );
+        let path_id = register_valid_path(&mut engine, &[(v3, false), (v4, false)]);
 
         let amount_in = U256::from(1_000_000_000_000_000_000u64);
         let v3_out = U256::from(3_011_444u64);
@@ -1103,37 +1164,73 @@ mod tests {
         assert_eq!(transport.calls(), [] as [(Address, Bytes, u64); 0]);
     }
 
-    /// A hop whose family has no exact-input arm is refused, never priced by a
-    /// substitutable approximation.
+    /// A family with no exact-input arm is refused at registration, so no
+    /// unpriceable hop can reach the quote seam through a production path.
     #[tokio::test]
-    async fn a_hop_without_an_exact_input_arm_is_refused() {
+    async fn a_solidly_stable_path_is_refused_at_registration() {
         let mut engine = ArbitrageEngine::new();
         let v2 = register_v2(&mut engine);
-        let path_id = store_path(&mut engine, &[(HopType::SolidlyStable, v2, true)]);
-        let error = exact_input_quote_plan(&engine, path_id, PIN).unwrap_err();
+        let stable = engine
+            .core()
+            .write_at(LockSite::Solver)
+            .register_aerodrome_pool(&RegisterAerodromeV2PoolParams {
+                address: address!("0x00000000000000000000000000000000000000ae"),
+                token0: WBTC,
+                token1: WETH,
+                factory: Address::ZERO,
+                variant: DexVariant::AerodromeV2Stable,
+                stable: true,
+                fee: fee_fraction(3, FEE_DENOM_03),
+                token0_decimals: 8,
+                token1_decimals: 18,
+                reserve0: u112(1_000_000),
+                reserve1: u112(2_000_000),
+                update_block: PIN,
+            })
+            .expect("register the Aerodrome stable fixture");
+        let result = engine.cycle.register_path(
+            vec![
+                PoolHop {
+                    pool_id: stable,
+                    zero_for_one: true,
+                },
+                PoolHop {
+                    pool_id: v2,
+                    zero_for_one: true,
+                },
+            ],
+            &mut engine.registry,
+        );
         assert!(
             matches!(
-                error,
-                ExactInputQuoteError::UnsupportedHop {
-                    hop: 0,
-                    hop_type: HopType::SolidlyStable,
-                    ..
-                }
+                result,
+                Err(PathRegistrationError::Invalid(_)
+                    | PathRegistrationError::UnsupportedCapability(_))
             ),
-            "expected the unsupported-arm refusal, got {error:?}"
+            "a SolidlyStable hop must be refused at registration, got {result:?}"
         );
     }
 
-    /// A hop whose pool id is not in the shared state is refused by id.
+    /// A path whose pool was retired after registration is refused by id.
     #[tokio::test]
     async fn a_hop_without_its_pool_is_refused() {
         let mut engine = ArbitrageEngine::new();
-        let path_id = store_path(&mut engine, &[(HopType::V3, 4_242, true)]);
+        let v3 = register_v3(&mut engine, WBTC, WETH);
+        let v2 = register_v2(&mut engine);
+        let path_id = register_valid_path(&mut engine, &[(v3, true), (v2, true)]);
+        assert!(
+            engine.core().write_at(LockSite::Solver).unregister_pool(
+                degenbot_substrate::PoolLookup::Address(address!(
+                    "0x0000000000000000000000000000000000000003"
+                ))
+            ),
+            "the fixture V3 pool retires"
+        );
         let error = exact_input_quote_plan(&engine, path_id, PIN).unwrap_err();
         assert!(
             matches!(
                 error,
-                ExactInputQuoteError::PoolNotRegistered { pool_id: 4_242, .. }
+                ExactInputQuoteError::PoolNotRegistered { pool_id, .. } if pool_id == v3
             ),
             "expected the missing-pool refusal, got {error:?}"
         );
@@ -1146,7 +1243,8 @@ mod tests {
     async fn a_quoter_refusal_is_reported_as_its_hop() {
         let mut engine = ArbitrageEngine::new();
         let v3 = register_v3(&mut engine, WBTC, WETH);
-        let path_id = store_path(&mut engine, &[(HopType::V3, v3, true)]);
+        let v2 = register_v2(&mut engine);
+        let path_id = register_valid_path(&mut engine, &[(v3, true), (v2, true)]);
         let amount_in = U256::from(1_000_000u64);
         let transport = ScriptedTransport::new(PIN).fail(
             V3_QUOTER,
@@ -1189,7 +1287,8 @@ mod tests {
     async fn an_in_process_hop_passes_the_family_answer_through() {
         let mut engine = ArbitrageEngine::new();
         let v2 = register_v2(&mut engine);
-        let path_id = store_path(&mut engine, &[(HopType::V2, v2, true)]);
+        let twin = register_v2_twin(&mut engine);
+        let path_id = register_valid_path(&mut engine, &[(v2, true), (twin, true)]);
         let quote = quote_exact_input_hops(
             &plan(&engine, path_id),
             &ScriptedTransport::new(PIN),
@@ -1197,7 +1296,7 @@ mod tests {
         )
         .await
         .expect("the family answers a zero amount with zero");
-        assert_eq!(quote.hop_outputs, vec![U256::ZERO]);
+        assert_eq!(quote.hop_outputs, vec![U256::ZERO, U256::ZERO]);
     }
 
     // ── pinned-mainnet parity against the recorded quoter corpora ──
@@ -1207,9 +1306,13 @@ mod tests {
     /// calldata the corpora were recorded under (so the replay finds them).
     #[tokio::test]
     async fn a_v3_vector_matches_the_pinned_mainnet_quoter_both_directions() {
-        let provider = OfflineProvider::from_json_str(V3_QUOTER_CORPUS)
+        let offline = OfflineProvider::from_json_str(V3_QUOTER_CORPUS)
             .expect("the committed V3 quoter corpus parses")
             .as_alloy_provider();
+        let provider = PinnedContext {
+            provider: &offline,
+            base_fee_next: 7,
+        };
 
         for (zero_for_one, amount_in, expected) in [
             (true, 1_000_000u64, 330_067_345_350_494_671u128),
@@ -1217,36 +1320,68 @@ mod tests {
         ] {
             let mut engine = ArbitrageEngine::new();
             let v3 = register_v3(&mut engine, WBTC, WETH);
-            let path_id = store_path(&mut engine, &[(HopType::V3, v3, zero_for_one)]);
+            let v2 = register_v2(&mut engine);
+            let path_id = register_valid_path(&mut engine, &[(v3, zero_for_one), (v2, true)]);
             let quote =
                 quote_exact_input_hops(&plan(&engine, path_id), &provider, U256::from(amount_in))
                     .await
                     .expect("the recorded corpus answers the quote");
+            let first_out = U256::from(expected);
+            let second_out = constant_product(
+                first_out,
+                U256::from(usdc(1_500_000)),
+                U256::from(weth(800)),
+            );
             assert_eq!(
                 quote.hop_outputs,
-                vec![U256::from(expected)],
+                vec![first_out, second_out],
                 "the core's V3 vector must equal the recorded quoter answer (zfo={zero_for_one})"
             );
-            assert_eq!(quote.consumed_inputs, vec![U256::from(amount_in)]);
+            assert_eq!(
+                quote.consumed_inputs,
+                vec![U256::from(amount_in), first_out]
+            );
             assert_eq!(
                 quote.block_context,
                 ProbeBlockContext {
                     block: PIN,
-                    base_fee_next: 0,
+                    base_fee_next: 7,
                     timestamp: 1_770_494_987,
                 },
-                "the block context is the pinned block's own"
+                "the block context is the pinned block's own (with the test base fee injected)"
             );
         }
+    }
+
+    /// A header that omits `baseFeePerGas` is refused by the transport
+    /// adapter, never reported as an invented zero base fee.
+    #[tokio::test]
+    async fn an_absent_base_fee_header_is_refused_not_priced_at_zero() {
+        let provider = OfflineProvider::from_json_str(V3_QUOTER_CORPUS)
+            .expect("the committed V3 quoter corpus parses")
+            .as_alloy_provider();
+        let error = provider
+            .block_context(PIN)
+            .await
+            .expect_err("a header with no base fee must refuse");
+        assert!(
+            matches!(error, ProviderError::InvalidResponse { .. }),
+            "expected InvalidResponse, got {error:?}"
+        );
+        assert!(error.to_string().contains("baseFeePerGas"), "{error}");
     }
 
     /// At the same pinned block the core's V4 vector equals the recorded
     /// canonical-quoter answers for the ETH/USDC pool, in BOTH directions.
     #[tokio::test]
     async fn a_v4_vector_matches_the_pinned_mainnet_quoter_both_directions() {
-        let provider = OfflineProvider::from_json_str(V4_QUOTER_CORPUS)
+        let offline = OfflineProvider::from_json_str(V4_QUOTER_CORPUS)
             .expect("the committed V4 quoter corpus parses")
             .as_alloy_provider();
+        let provider = PinnedContext {
+            provider: &offline,
+            base_fee_next: 7,
+        };
         let key = v4_key(Address::ZERO, USDC, Address::ZERO);
 
         for (zero_for_one, amount_in, expected) in [
@@ -1255,14 +1390,21 @@ mod tests {
         ] {
             let mut engine = ArbitrageEngine::new();
             let v4 = register_v4(&mut engine, key.clone());
-            let path_id = store_path(&mut engine, &[(HopType::V4, v4, zero_for_one)]);
+            let v2 = register_v2(&mut engine);
+            let path_id = register_valid_path(&mut engine, &[(v4, zero_for_one), (v2, true)]);
             let quote =
                 quote_exact_input_hops(&plan(&engine, path_id), &provider, U256::from(amount_in))
                     .await
                     .expect("the recorded corpus answers the quote");
+            let first_out = U256::from(expected);
+            let second_out = constant_product(
+                first_out,
+                U256::from(usdc(1_500_000)),
+                U256::from(weth(800)),
+            );
             assert_eq!(
                 quote.hop_outputs,
-                vec![U256::from(expected)],
+                vec![first_out, second_out],
                 "the core's V4 vector must equal the recorded quoter answer (zfo={zero_for_one})"
             );
             assert_eq!(quote.block, PIN);
@@ -1279,7 +1421,8 @@ mod tests {
             .as_alloy_provider();
         let mut engine = ArbitrageEngine::new();
         let hooked = register_v4(&mut engine, v4_key(Address::ZERO, USDC, HOOK));
-        let path_id = store_path(&mut engine, &[(HopType::V4, hooked, true)]);
+        let v2 = register_v2(&mut engine);
+        let path_id = register_valid_path(&mut engine, &[(hooked, true), (v2, true)]);
 
         let error = quote_exact_input_hops(
             &plan(&engine, path_id),
@@ -1311,7 +1454,17 @@ mod tests {
         )
         .await
         .expect("the hooked key quotes when the transport answers it");
-        assert_eq!(quote.hop_outputs, vec![U256::from(9u64)]);
+        assert_eq!(
+            quote.hop_outputs,
+            vec![
+                U256::from(9u64),
+                constant_product(
+                    U256::from(9u64),
+                    U256::from(usdc(1_500_000)),
+                    U256::from(weth(800)),
+                ),
+            ]
+        );
         let calls = transport.calls();
         assert_eq!(
             &calls[0].1.as_ref()[4 + 5 * 32 + 12..4 + 6 * 32],
@@ -1332,14 +1485,7 @@ mod tests {
         let v3 = register_v3(&mut engine, WBTC, WETH);
         let key = v4_key(USDC, WETH, HOOK);
         let v4 = register_v4(&mut engine, key.clone());
-        let path_id = store_path(
-            &mut engine,
-            &[
-                (HopType::V2, v2, true),
-                (HopType::V3, v3, false),
-                (HopType::V4, v4, true),
-            ],
-        );
+        let path_id = register_valid_path(&mut engine, &[(v2, true), (v3, false), (v4, true)]);
 
         let plan = plan(&engine, path_id);
         assert_eq!(plan.path_id, path_id);
@@ -1349,7 +1495,10 @@ mod tests {
             ExactInputHop::InProcess(hop) => {
                 assert_eq!(hop.pool_id, v2);
                 assert!(hop.zero_for_one);
-                assert!(matches!(hop.entry, degenbot_pools::PoolEntry::V2(_)));
+                assert!(matches!(
+                    hop.entry.pool_entry(),
+                    degenbot_pools::PoolEntry::V2(_)
+                ));
             }
             other => panic!("expected an in-process hop, got {other:?}"),
         }
@@ -1392,12 +1541,13 @@ mod tests {
     async fn a_v2_hop_stamped_with_the_plan_block_prices_with_no_io() {
         let mut engine = ArbitrageEngine::new();
         let v2 = register_v2(&mut engine);
-        let path_id = store_path(&mut engine, &[(HopType::V2, v2, true)]);
+        let twin = register_v2_twin(&mut engine);
+        let path_id = register_valid_path(&mut engine, &[(v2, true), (twin, true)]);
         let plan = plan(&engine, path_id);
         match &plan.hops[0] {
             ExactInputHop::InProcess(hop) => assert_eq!(
-                reserve_pair_anchor(&hop.entry).map(|(_, stamp)| stamp),
-                Some(PIN),
+                reserve_pair_anchor(&hop.entry).1,
+                PIN,
                 "the fixture snapshot is stamped with the plan's block"
             ),
             other => panic!("expected an in-process hop, got {other:?}"),
@@ -1408,14 +1558,17 @@ mod tests {
         let quote = quote_exact_input_hops(&plan, &transport, amount_in)
             .await
             .expect("the V2 hop prices in process");
-        assert_eq!(
-            quote.hop_outputs,
-            vec![constant_product(
-                amount_in,
-                U256::from(usdc(1_500_000)),
-                U256::from(weth(800))
-            )]
+        let first_out = constant_product(
+            amount_in,
+            U256::from(usdc(1_500_000)),
+            U256::from(weth(800)),
         );
+        let second_out = constant_product(
+            first_out,
+            U256::from(usdc(1_600_000)),
+            U256::from(weth(820)),
+        );
+        assert_eq!(quote.hop_outputs, vec![first_out, second_out]);
         assert!(
             transport.calls().is_empty(),
             "a snapshot already stamped with the plan's block needs no read"
@@ -1450,10 +1603,7 @@ mod tests {
             u112(HOP1_RESERVES.1),
             HEAD,
         );
-        let path_id = store_path(
-            &mut engine,
-            &[(HopType::V2, first, true), (HopType::V2, second, true)],
-        );
+        let path_id = register_valid_path(&mut engine, &[(first, true), (second, true)]);
         let amount_in = U256::from(1_000_000_000_000_000u64);
 
         // What the snapshots alone produce: the vector the failing request
@@ -1550,7 +1700,15 @@ mod tests {
                 update_block: HEAD,
             })
             .expect("register the Aerodrome fixture");
-        let path_id = store_path(&mut engine, &[(HopType::V2, pool_id, true)]);
+        let bridge_reserves = (1_000_000u128, 2_000_000u128);
+        let bridge = register_v2_at(
+            &mut engine,
+            address!("0x00000000000000000000000000000000000000be"),
+            u112(bridge_reserves.0),
+            u112(bridge_reserves.1),
+            ANCHOR,
+        );
+        let path_id = register_valid_path(&mut engine, &[(pool_id, true), (bridge, true)]);
         let amount_in = U256::from(1_000_000u64);
 
         let transport = ScriptedTransport::new(ANCHOR).answer(
@@ -1574,10 +1732,15 @@ mod tests {
             U256::from(snapshot_reserves.1),
         );
         assert_ne!(anchor_out, snapshot_out, "the two states price differently");
+        let bridged_out = constant_product(
+            anchor_out,
+            U256::from(bridge_reserves.0),
+            U256::from(bridge_reserves.1),
+        );
         assert_eq!(
             quote.hop_outputs,
-            vec![anchor_out],
-            "the hop prices the anchor state, not the snapshot"
+            vec![anchor_out, bridged_out],
+            "the hopping pool prices the anchor state, not the snapshot; the bridged snapshot needs no read"
         );
         let calls = transport.calls();
         assert_eq!(calls.len(), 1);
@@ -1598,7 +1761,8 @@ mod tests {
             u112(HOP0_HEAD_RESERVES.1),
             HEAD,
         );
-        let path_id = store_path(&mut engine, &[(HopType::V2, pair, true)]);
+        let bridge = register_v2(&mut engine);
+        let path_id = register_valid_path(&mut engine, &[(pair, true), (bridge, true)]);
         let amount_in = U256::from(1_000_000_000_000_000u64);
         let transport = ScriptedTransport::new(ANCHOR).fail(
             WETH_USDC_PAIR,
@@ -1657,7 +1821,8 @@ mod tests {
             u112(HOP0_HEAD_RESERVES.1),
             HEAD,
         );
-        let path_id = store_path(&mut engine, &[(HopType::V2, pair, true)]);
+        let bridge = register_v2(&mut engine);
+        let path_id = register_valid_path(&mut engine, &[(pair, true), (bridge, true)]);
         let transport = ScriptedTransport::new(ANCHOR).answer(
             WETH_USDC_PAIR,
             get_reserves_calldata(),

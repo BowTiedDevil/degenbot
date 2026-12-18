@@ -14,9 +14,20 @@ path:
   * `test_every_retained_shape_fires_on_its_own_red_source` drives every retained
     shape on its own source, so one that stops matching cannot hide behind the
     others.
-  * `test_review_owned_narration_passes` and `test_review_owned_bare_tokens_pass`
-    pin the classes review owns instead of the detector: broad past-voice narration
-    and bare six-character tokens.
+  * `test_review_owned_narration_passes` and
+    `test_review_owned_unresolvable_labels_pass` pin the classes review owns
+    instead of the detector: broad past-voice narration and unresolvable labels.
+  * `test_legitimate_bare_tokens_pass` pins the word/acronym/opcode/standard
+    neighbors of the mixed letter+digit tracker-token shape.
+  * `test_dangling_citation_neighbors_pass` and
+    `test_deleted_seam_neighbors_pass` pin the valid neighbors of the ratcheted
+    residue classes.
+  * `test_a_recorded_review_class_hit_passes_and_a_fresh_one_fails`,
+    `test_the_ratchet_fails_a_second_copy_of_a_recorded_line`,
+    `test_a_missing_ratchet_baseline_refuses`, and
+    `test_a_stale_baseline_row_is_reported_without_blocking` prove the residue
+    ratchet: existing hits pass only through the checked-in baseline, a new hit
+    or count increase fails, and a missing baseline refuses.
   * `test_legitimate_prose_passes` pins the shapes the patterns must not trip on.
   * `test_the_scan_scope_is_the_index_not_the_working_tree` proves the population.
   * `test_a_worktree_deletion_does_not_fail_the_gate` pins the deletion edge: an
@@ -92,6 +103,15 @@ _SHAPES = [
     pytest.param("LW-" + "T2", id="step-lw-t"),
     pytest.param("[" + "DIAG" + "]", id="diag-tag"),
     pytest.param("[" + "DIAG" + "] newHeads-stall", id="diag-tag-with-subject"),
+    pytest.param("x" + ",  )", id="dangling-comma-paren"),
+    pytest.param("path " + "— )", id="dangling-emdash-paren"),
+    pytest.param("registry " + ".", id="dangling-terminal-period"),
+    pytest.param("block.timestamp` " + ").", id="dangling-word-paren"),
+    pytest.param("the re" + "vm seam", id="retired-revm-seam"),
+    pytest.param("sim::ev" + "m::frame_replay", id="retired-sim-evm-path"),
+    pytest.param("BotStateDb::storage_" + "ref", id="retired-storage-ref"),
+    pytest.param("fall back to eth_" + "abi", id="retired-eth-abi-fallback"),
+    pytest.param("O" + "7RNJD", id="bare-tracker-token"),
 ]
 
 # Review-owned: the change's voice, which no anchor word separates from live
@@ -110,10 +130,23 @@ _PAST_VOICE = [
     "used to " + "live",
 ]
 
-# Review-owned: bare tokens with no anchor word — six-character words and a
-# commit hash. A legit identifier, an acronym and a tracker citation share one
-# surface form.
-_BARE_TOKENS = ["SI" + "GINT", "WE" + "TH", "SELF" + "DESTRUCT", "ABC" + "XYZ", "9e8db" + "621e"]
+# All-letter words, shorter identifiers, commit hashes and structured
+# opcode/standard/token-order/version spellings stay out of the mixed
+# letter+digit tracker-token shape.
+_LEGITIMATE_BARE_TOKENS = [
+    "SI" + "GINT",
+    "WE" + "TH",
+    "SELF" + "DESTRUCT",
+    "ABC" + "XYZ",
+    "9e8db" + "621e",
+    "PUSH" + "20",
+    "V2" + "V4V3",
+    "TOKEN" + "0",
+    "TOKEN" + "1",
+    "PEP" + "440",
+    "SHA" + "256",
+    "EIP" + "155",
+]
 
 # Review-owned: labels that resolve to nothing a reader can look up (a probe
 # question, a finding ordinal, a change's decision letter, a test unit number).
@@ -141,17 +174,25 @@ def _fixture(tmp_path: Path, *lines: str) -> Path:
 
 
 def _environment(**overrides: str) -> dict[str, str]:
-    """This process's environment with HCR removed, then `overrides` applied."""
-    env = {key: value for key, value in os.environ.items() if key != "HCR"}
+    """This process's environment with the fixture overrides removed."""
+    env = {key: value for key, value in os.environ.items() if key not in {"HCR", "HCR_BASELINE"}}
     env.update(overrides)
     return env
 
 
-def _run(tree: Path) -> subprocess.CompletedProcess[str]:
+def _run(
+    tree: Path,
+    *,
+    baseline: Path | None = None,
+    args: tuple[str, ...] = (),
+) -> subprocess.CompletedProcess[str]:
     """Run the real hook over `tree`, its documented fixture-root override."""
+    overrides = {"HCR": str(tree)}
+    if baseline is not None:
+        overrides["HCR_BASELINE"] = str(baseline)
     return subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
-        [_BASH, str(_HOOK)],
-        env=_environment(HCR=str(tree)),
+        [_BASH, str(_HOOK), *args],
+        env=_environment(**overrides),
         check=False,
         capture_output=True,
         text=True,
@@ -242,9 +283,9 @@ def test_review_owned_narration_passes(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_review_owned_bare_tokens_pass(tmp_path: Path) -> None:
-    """A bare six-character token has no anchor word to judge it by."""
-    tree = _fixture(tmp_path, *_BARE_TOKENS)
+def test_legitimate_bare_tokens_pass(tmp_path: Path) -> None:
+    """Words, acronyms, opcodes and standard spellings survive the mixed shape."""
+    tree = _fixture(tmp_path, *_LEGITIMATE_BARE_TOKENS)
 
     result = _run(tree)
 
@@ -267,6 +308,111 @@ def test_legitimate_prose_passes(tmp_path: Path) -> None:
     result = _run(tree)
 
     assert result.returncode == 0, result.stderr
+
+
+def test_dangling_citation_neighbors_pass(tmp_path: Path) -> None:
+    """Code-block closers, quoted signatures and spaced math stay prose."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    body = (
+        "//! )\n"
+        "//! ) -> Result<()>;\n"
+        "//! ( bI + aI )\n"
+        "//! returns ( uint256 )\n"
+        "//! See the following:\n"
+        "///     ) -> Result<(), DbError> {\n"
+    )
+    (tree / "mod.rs").write_text(body, encoding="utf-8")
+
+    result = _run(tree)
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_deleted_seam_neighbors_pass(tmp_path: Path) -> None:
+    """Parity pins, negative no-fallback contracts and live names pass."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    body = (
+        "// Pinned from eth_abi 5.x parity probe.\n"
+        "/// Byte-identical to eth_abi.\n"
+        "/// Mirrors eth_abi's permissive encoder.\n"
+        "/// There is no eth_abi fallback here.\n"
+        "//! The evm2 session drives BotStateDb::get_storage.\n"
+    )
+    (tree / "mod.rs").write_text(body, encoding="utf-8")
+
+    result = _run(tree)
+
+    assert result.returncode == 0, result.stderr
+
+
+def _write_baseline(path: Path, *rows: str) -> Path:
+    """A fixture ratchet baseline with one row per argument."""
+    path.write_text("# fixture ratchet\n" + "".join(f"{row}\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def test_a_recorded_review_class_hit_passes_and_a_fresh_one_fails(tmp_path: Path) -> None:
+    """A baseline row admits its exact hit; a fresh hit outside it fails."""
+    tree = _fixture(tmp_path, "the re" + "vm seam")
+    baseline = _write_baseline(tmp_path / "ratchet.txt", "mod.py\t# the re" + "vm seam")
+
+    recorded = _run(tree, baseline=baseline)
+    assert recorded.returncode == 0, recorded.stderr
+
+    (tree / "mod.py").write_text(
+        "# the re" + "vm seam\n# another re" + "vm seam\n",
+        encoding="utf-8",
+    )
+    fresh = _run(tree, baseline=baseline)
+    assert fresh.returncode == 1, fresh.stderr
+    assert "mod.py:2:" in fresh.stderr, fresh.stderr
+    assert "fresh [retired]" in fresh.stderr, fresh.stderr
+
+
+def test_the_ratchet_fails_a_second_copy_of_a_recorded_line(tmp_path: Path) -> None:
+    """The baseline is a multiset: a duplicate occurrence is a count increase."""
+    line = "# the re" + "vm seam"
+    tree = _fixture(tmp_path, "the re" + "vm seam")
+    baseline = _write_baseline(tmp_path / "ratchet.txt", "mod.py\t" + line)
+
+    (tree / "mod.py").write_text(line + "\n" + line + "\n", encoding="utf-8")
+    result = _run(tree, baseline=baseline)
+
+    assert result.returncode == 1, result.stderr
+    assert "fresh [retired]" in result.stderr, result.stderr
+
+
+def test_a_missing_ratchet_baseline_refuses(tmp_path: Path) -> None:
+    """An absent baseline is a refusal, not a green over an empty ratchet."""
+    tree = _fixture(tmp_path, "the two-" + "slice intake")
+
+    result = _run(tree, baseline=tmp_path / "missing.txt")
+
+    assert result.returncode == 1, result.stderr
+    assert "ratchet baseline missing" in result.stderr, result.stderr
+
+
+def test_a_stale_baseline_row_is_reported_without_blocking(tmp_path: Path) -> None:
+    """A baseline row with no live hit is reported for deletion, not a failure."""
+    tree = _fixture(tmp_path, "the two-" + "slice intake")
+    baseline = _write_baseline(tree / "ratchet.txt", "mod.py\t# gone")
+
+    result = _run(tree, baseline=baseline)
+
+    assert result.returncode == 0, result.stderr
+    assert "stale baseline row" in result.stderr, result.stderr
+
+
+def test_ratchet_rows_prints_candidate_rows(tmp_path: Path) -> None:
+    """The maintenance seam prints paste-and-review rows for the current hits."""
+    tree = _fixture(tmp_path, "the re" + "vm seam")
+
+    result = _run(tree, args=("--ratchet-rows",))
+
+    assert result.returncode == 0, result.stderr
+    assert "mod.py\t# the re" + "vm seam" in result.stdout, result.stdout
 
 
 def test_an_unlabelled_epic_word_is_prose(tmp_path: Path) -> None:
@@ -376,7 +522,7 @@ def test_the_scan_scope_is_the_index_not_the_working_tree(tmp_path: Path) -> Non
         f"the gate scans git's index; its registered population is not {gate.scope!r}"
     )
     assert gate.pass_filenames is False
-    assert gate.data == ()
+    assert gate.data == ("scripts/hooks/comment-hygiene-ratchet.txt",)
     assert "git ls-files -z --cached" in _HOOK.read_text(encoding="utf-8")
 
 
@@ -435,6 +581,9 @@ def test_the_trigger_covers_every_scanned_file_class() -> None:
     for extension in classes:
         assert trigger.search(f"src/degenbot/probe.{extension}"), f"the trigger skips *.{extension}"
     assert trigger.search("justfile"), "the trigger skips the root justfile"
+    assert trigger.search("scripts/hooks/comment-hygiene-ratchet.txt"), (
+        "the trigger skips the ratchet baseline"
+    )
     assert not trigger.search("docs/gates.md"), "markdown is out of scope"
 
     # The rendered hook line git actually loads carries the same trigger: a

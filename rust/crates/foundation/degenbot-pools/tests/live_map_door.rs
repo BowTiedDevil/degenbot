@@ -72,7 +72,7 @@ fn the_live_map_advances_through_the_module_door() {
     let mut pool = live_pool();
     let mut map = seeded_map();
     for delta in movements() {
-        pool.apply_liquidity_update(
+        pool.apply_liquidity_update_unchecked(
             delta.tick_lower,
             delta.tick_upper,
             i128::try_from(delta.liquidity_delta).expect("delta fits i128"),
@@ -91,7 +91,7 @@ fn the_live_mid_flight_state_matches_the_map() {
     let mut map = seeded_map();
     let movements = movements();
     for delta in &movements[..3] {
-        pool.apply_liquidity_update(
+        pool.apply_liquidity_update_unchecked(
             delta.tick_lower,
             delta.tick_upper,
             i128::try_from(delta.liquidity_delta).expect("delta fits i128"),

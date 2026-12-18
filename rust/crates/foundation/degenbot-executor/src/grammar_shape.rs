@@ -106,6 +106,28 @@ pub(crate) fn native_capture_declines(
     capture == ProfitCapture::Native && terminal != weth && terminal != NATIVE_CURRENCY_ADDRESS
 }
 
+/// Why the terminal capture emits an explicit `V4TakeDelta`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalTakeRule {
+    /// A bridge gap defeats the batch path, so the take stays explicit.
+    BatchOrGap { any_gap: bool },
+    /// A non-WETH/non-native token terminal always takes explicitly, even in a
+    /// batch; a WETH/native terminal lets the batch auto-settle.
+    TokenTerminal { explicit_take: bool },
+}
+
+impl TerminalTakeRule {
+    const fn requires_explicit_take(self, use_v4_batch: bool) -> bool {
+        if !use_v4_batch {
+            return true;
+        }
+        match self {
+            Self::BatchOrGap { any_gap } => any_gap,
+            Self::TokenTerminal { explicit_take } => explicit_take,
+        }
+    }
+}
+
 /// Build the terminal-capture `PlanStep`s for a V4-crossing family (mirrors the
 /// emitters' terminal-capture block): `capture = ProfitCapture::Erc6909` (WETH terminal) → an
 /// ERC6909 mint; otherwise a physical `V4TakeDelta` unless `use_v4_batch`
@@ -117,7 +139,7 @@ pub(crate) fn v4_terminal_capture_steps(
     terminal_idx: u8,
     capture: ProfitCapture,
     use_v4_batch: bool,
-    any_gap: bool,
+    take_rule: TerminalTakeRule,
     profit: u128,
     weth: Address,
 ) -> Vec<PlanStep> {
@@ -131,7 +153,7 @@ pub(crate) fn v4_terminal_capture_steps(
                 amount: profit,
             });
         }
-    } else if (!use_v4_batch || any_gap) && profit > 0 {
+    } else if take_rule.requires_explicit_take(use_v4_batch) && profit > 0 {
         steps.push(PlanStep::V4TakeDelta {
             currency_idx: terminal_idx,
             currency_addr: terminal,
@@ -275,8 +297,7 @@ fn build_plan_bytes(path: &PathInfo, build: BuildPlan, inputs: &ComposerInputs<'
         return Derive::Declined;
     };
     let ops = plan_to_ledger_ops(&plan);
-    let mut v = crate::grammar_ledger::LedgerValidator::default();
-    if let Err(e) = v.validate_full(&ops) {
+    if let Err(e) = crate::grammar_ledger::LedgerValidator::default().validate_full(&ops) {
         return Derive::Rejected(e);
     }
     let encoded = match plan_to_bytes(&plan, &at) {
@@ -367,9 +388,10 @@ pub fn derive_shape_detailed(path: &PathInfo, inputs: &ComposerInputs<'_>) -> De
         return Derive::Declined;
     };
     let ops = plan_to_ledger_ops(&plan);
-    let mut v = crate::grammar_ledger::LedgerValidator::default()
-        .with_initial_capital(inputs.opts.initial_capital);
-    match v.validate_capital(&ops) {
+    match crate::grammar_ledger::LedgerValidator::default()
+        .with_initial_capital(inputs.opts.initial_capital)
+        .validate_capital(&ops)
+    {
         Ok(()) => {}
         Err(crate::grammar_ledger::CapitalError::InsolventZeroCapital(deficit)) => {
             return Derive::InsolventZeroCapital(deficit);
@@ -463,43 +485,8 @@ mod tests {
     use crate::composers::EncodeOptions;
     use crate::encoders::enc_preamble;
     use crate::grammar_walker::build_walk;
-    use alloy::primitives::{address, Address, U256};
+    use alloy::primitives::{address, Address};
     use degenbot_execution::{V2HopInfo, V3HopInfo};
-
-    // Per-family aliases — every former `build_*_walk` delegate is now the
-    // single `build_walk` (facts_for dispatches internally). Kept as local
-    // wrappers so the test bodies that reference the per-family name are
-    // unchanged.
-    fn build_all_v2_chain(
-        path: &PathInfo,
-        inputs: &ComposerInputs<'_>,
-    ) -> Option<(Vec<u8>, Plan, AddressTable)> {
-        build_walk(path, inputs)
-    }
-    fn build_v2v3_plan(
-        path: &PathInfo,
-        inputs: &ComposerInputs<'_>,
-    ) -> Option<(Vec<u8>, Plan, AddressTable)> {
-        build_walk(path, inputs)
-    }
-    fn build_v3v2_plan(
-        path: &PathInfo,
-        inputs: &ComposerInputs<'_>,
-    ) -> Option<(Vec<u8>, Plan, AddressTable)> {
-        build_walk(path, inputs)
-    }
-    fn build_v3v3_plan(
-        path: &PathInfo,
-        inputs: &ComposerInputs<'_>,
-    ) -> Option<(Vec<u8>, Plan, AddressTable)> {
-        build_walk(path, inputs)
-    }
-    fn build_v4v4_plan(
-        path: &PathInfo,
-        inputs: &ComposerInputs<'_>,
-    ) -> Option<(Vec<u8>, Plan, AddressTable)> {
-        build_walk(path, inputs)
-    }
 
     // ── Derive outcomes (ADR-030) ──
 
@@ -749,23 +736,65 @@ mod tests {
     }
 
     #[test]
-    fn funding_source_is_derived_from_leading_hop() {
-        // V2-leading → in-path flash; V3-leading → self-fund (D0-forced).
-        let cases: [(Prot, FundingSource); 2] = [
-            (Prot::V2, FundingSource::InPathFlash),
-            (Prot::V3, FundingSource::SelfFund),
-        ];
-        for (_p, expected) in cases {
-            // The assignment rule is the match in `derive_shape`; assert the
-            // two funding values are distinct (the spike's contract).
-            assert_ne!(
-                expected,
-                match expected {
-                    FundingSource::InPathFlash => FundingSource::SelfFund,
-                    _ => FundingSource::InPathFlash,
-                }
-            );
-        }
+    fn funding_axis_changes_plans_only_for_families_that_honor_it() {
+        // The walker branches `opts.funding`: a funding family builds a
+        // different Plan for SelfFund than for InPathFlash, while a family
+        // whose declared axes exclude funding ignores the option.
+        let (path, inputs) = v2_v3_path_inputs();
+        assert!(
+            family_axis_support(&path)
+                .expect("v2_v3 is a recognized family")
+                .is_honored(Axis::Funding),
+            "v2_v3 declares the funding axis"
+        );
+        let with_funding = |funding: FundingSource, inputs: ComposerInputs<'_>| {
+            build_walk(
+                &path,
+                &ComposerInputs {
+                    opts: EncodeOptions {
+                        funding,
+                        initial_capital: InitialCapital::Held,
+                        ..inputs.opts
+                    },
+                    ..inputs
+                },
+            )
+            .expect("v2_v3 builds")
+            .1
+        };
+        assert_ne!(
+            with_funding(FundingSource::InPathFlash, inputs),
+            with_funding(FundingSource::SelfFund, inputs),
+            "the funding axis changes a funding family's Plan"
+        );
+
+        let (path, inputs) = v3_v3_path_inputs();
+        assert!(
+            !family_axis_support(&path)
+                .expect("v3_v3 is a recognized family")
+                .is_honored(Axis::Funding),
+            "v3_v3 does not declare the funding axis"
+        );
+        let inert = |funding: FundingSource, inputs: ComposerInputs<'_>| {
+            build_walk(
+                &path,
+                &ComposerInputs {
+                    opts: EncodeOptions {
+                        funding,
+                        initial_capital: InitialCapital::Held,
+                        ..inputs.opts
+                    },
+                    ..inputs
+                },
+            )
+            .expect("v3_v3 builds")
+            .1
+        };
+        assert_eq!(
+            inert(FundingSource::InPathFlash, inputs),
+            inert(FundingSource::SelfFund, inputs),
+            "a non-funding family ignores the funding option"
+        );
     }
 
     // POC: the v2_v3 InPathFlash flash-credit chain exercises the
@@ -811,11 +840,10 @@ mod tests {
     #[test]
     fn v2_v3_plan_projects_a_validating_trace() {
         let (path, inputs) = v2_v3_path_inputs();
-        let (_preamble, plan, _at) =
-            build_v2v3_plan(&path, &inputs).expect("v2_v3 must build a Plan");
+        let (_preamble, plan, _at) = build_walk(&path, &inputs).expect("v2_v3 must build a Plan");
         let ops = plan_to_ledger_ops(&plan);
         assert_eq!(ops.len(), 4, "v2_v3 Plan projects to 4 LedgerOps");
-        let mut v = crate::grammar_ledger::LedgerValidator::default();
+        let v = crate::grammar_ledger::LedgerValidator::default();
         assert!(
             v.validate_full(&ops).is_ok(),
             "canonical v2_v3 Plan must project a validating trace"
@@ -826,7 +854,7 @@ mod tests {
     fn v2_v3_plan_misordered_callback_rejects() {
         let (path, inputs) = v2_v3_path_inputs();
         let (_preamble, mut plan, _at) =
-            build_v2v3_plan(&path, &inputs).expect("v2_v3 must build a Plan");
+            build_walk(&path, &inputs).expect("v2_v3 must build a Plan");
         // Corrupt the Plan: make the outer WETH repayment (sibling #1 of the
         // V2 flash's callback) fire BEFORE the V3 flash (sibling #0) that
         // credits WETH. Depth-first walk: V2 flash (credits t1) → WETH repay
@@ -842,7 +870,7 @@ mod tests {
             panic!("expected outer V2 FlashSwap");
         }
         let ops = plan_to_ledger_ops(&plan);
-        let mut v = crate::grammar_ledger::LedgerValidator::default();
+        let v = crate::grammar_ledger::LedgerValidator::default();
         assert!(
             matches!(
                 v.validate_full(&ops),
@@ -852,7 +880,6 @@ mod tests {
             ),
             "misordered Plan must be rejected: WETH repay before V3 flash credits WETH"
         );
-        let _ = U256::ZERO;
     }
 
     // Increment 2: the remaining V2/V3 2-hop families on the Plan.
@@ -946,7 +973,7 @@ mod tests {
         let (_preamble, plan, _at) =
             build(path, inputs).unwrap_or_else(|| panic!("[{name}] build None"));
         let ops = plan_to_ledger_ops(&plan);
-        let mut v = crate::grammar_ledger::LedgerValidator::default();
+        let v = crate::grammar_ledger::LedgerValidator::default();
         assert!(
             v.validate_full(&ops).is_ok(),
             "[{name}] Plan must validate clean"
@@ -1069,12 +1096,12 @@ mod tests {
     #[test]
     fn v3_v2_plan_byte_parity_and_validates() {
         let (path, inputs) = v3_v2_path_inputs();
-        plan_builds_and_validates(build_v3v2_plan, &path, &inputs, "v3_v2");
+        plan_builds_and_validates(build_walk, &path, &inputs, "v3_v2");
     }
     #[test]
     fn v3_v3_plan_byte_parity_and_validates() {
         let (path, inputs) = v3_v3_path_inputs();
-        plan_builds_and_validates(build_v3v3_plan, &path, &inputs, "v3_v3");
+        plan_builds_and_validates(build_walk, &path, &inputs, "v3_v3");
     }
 
     /// Build an `n`-hop all-V2 path closing on WETH: hop `i` is
@@ -1085,13 +1112,17 @@ mod tests {
         let usdc = address!("A0b86991c6218b36c1D19D4a2e9Eb0cE3606eB48");
         let wbtc = address!("2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599");
         let dai = address!("6B175474E89094C44Da98b954EedeAC495271d0F");
-        let cycle = [weth, usdc, wbtc, dai];
+        let tokens = [weth, usdc, wbtc, dai];
         (0..n)
             .map(|i| {
                 HopInfo::V2(V2HopInfo {
                     pool_address: Address::from([0xD0 + u8::try_from(i).expect("2..=4 hops"); 20]),
-                    token0_address: cycle[i % 4],
-                    token1_address: cycle[(i + 1) % 4],
+                    token0_address: if i == 0 { weth } else { tokens[i % 4] },
+                    token1_address: if i + 1 == n {
+                        weth
+                    } else {
+                        tokens[(i + 1) % 4]
+                    },
                     fee: 30,
                     zfo: true,
                 })
@@ -1161,10 +1192,10 @@ mod tests {
                 assert!(derive_all_v2(&path, &inputs).is_none());
                 continue;
             }
-            let (_preamble, plan, _at) = build_all_v2_chain(&path, &inputs)
-                .unwrap_or_else(|| panic!("[{flabel}] build None"));
+            let (_preamble, plan, _at) =
+                build_walk(&path, &inputs).unwrap_or_else(|| panic!("[{flabel}] build None"));
             let ops = plan_to_ledger_ops(&plan);
-            let mut v = crate::grammar_ledger::LedgerValidator::default();
+            let v = crate::grammar_ledger::LedgerValidator::default();
             assert!(
                 v.validate_full(&ops).is_ok(),
                 "losing SelfFund stream must still validate (no flash debt)"
@@ -1177,7 +1208,7 @@ mod tests {
         // The terminal-V2 pre-fund rule: a `V2SwapCalc` before its
         // `Erc20Transfer` pair-seed must be rejected (the über-draw class).
         let (path, inputs) = v3_v2_path_inputs();
-        let (_preamble, mut plan, _at) = build_v3v2_plan(&path, &inputs).expect("v3_v2 build None");
+        let (_preamble, mut plan, _at) = build_walk(&path, &inputs).expect("v3_v2 build None");
         // The V3 flash's callback is [WETH repay, forward seed, V2SwapCalc].
         // Move V2SwapCalc to the front (before the seed) → SwapCalcBeforeCredit.
         let outer = plan.last_mut().unwrap();
@@ -1189,7 +1220,7 @@ mod tests {
             panic!("expected outer V3 FlashSwap");
         }
         let ops = plan_to_ledger_ops(&plan);
-        let mut v = crate::grammar_ledger::LedgerValidator::default();
+        let v = crate::grammar_ledger::LedgerValidator::default();
         assert!(
             matches!(
                 v.validate_full(&ops),
@@ -1197,7 +1228,6 @@ mod tests {
             ),
             "misordered Plan: V2SwapCalc before its pair seed must be rejected"
         );
-        let _ = U256::ZERO;
     }
 
     // Increment 3: the V4 container (`v4_v4`) on the Plan — the
@@ -1210,7 +1240,7 @@ mod tests {
     #[test]
     fn v4_v4_plan_byte_parity_and_validates() {
         let (path, inputs) = v4_v4_path_inputs();
-        plan_builds_and_validates(build_v4v4_plan, &path, &inputs, "v4_v4");
+        plan_builds_and_validates(build_walk, &path, &inputs, "v4_v4");
     }
 
     #[test]
@@ -1218,7 +1248,7 @@ mod tests {
         // D0 on the PM ledger: a `V4TakeDelta` before any swap created PM
         // credit must be rejected (the `v2_v2_v4` bug class on the PM ledger).
         let (path, inputs) = v4_v4_path_inputs();
-        let (_preamble, mut plan, _at) = build_v4v4_plan(&path, &inputs).expect("v4_v4 build None");
+        let (_preamble, mut plan, _at) = build_walk(&path, &inputs).expect("v4_v4 build None");
         // The V4Unlock's inner is [Swap a, Swap b, TakeDelta, SettleAll].
         // Move TakeDelta to the front (before both swaps) → TakeBeforeCredit.
         let outer = plan.get_mut(0).unwrap();
@@ -1229,7 +1259,7 @@ mod tests {
             panic!("expected outer V4Unlock");
         }
         let ops = plan_to_ledger_ops(&plan);
-        let mut v = crate::grammar_ledger::LedgerValidator::default();
+        let v = crate::grammar_ledger::LedgerValidator::default();
         assert!(
             matches!(
                 v.validate_full(&ops),
@@ -1237,7 +1267,6 @@ mod tests {
             ),
             "misordered v4_v4 Plan: TakeDelta before the swap credits PM must be rejected"
         );
-        let _ = U256::ZERO;
     }
 
     #[test]
@@ -1249,11 +1278,11 @@ mod tests {
         // Force an UNSETTLED t1 DEBT: b_swap_in (1_150_000) > forward_out
         // (1_100_000), so removing the trailing SettleAll leaves a NEGATIVE t1
         // delta (the executor owes the V4 input) → PmDeltaNonzero at V4UnlockEnd.
-        // (A POSITIVE residual is on-chain-valid — the unlock-close auto-settles
-        // it to the executor — so the rejection is specifically the unpaid debt.)
+        // The PM rejects a POSITIVE residual too (`CurrencyNotSettled:<cur>:+<n>`),
+        // so no direction of unsettled delta may leave the unlock.
         static CLAMPED: [u128; 2] = [1_000_000, 1_150_000];
         inputs.consumed_inputs = &CLAMPED;
-        let (_preamble, mut plan, _at) = build_v4v4_plan(&path, &inputs).expect("v4_v4 build None");
+        let (_preamble, mut plan, _at) = build_walk(&path, &inputs).expect("v4_v4 build None");
         let outer = plan.get_mut(0).unwrap();
         if let PlanStep::V4Unlock { inner, .. } = outer {
             // Remove the trailing SettleAll — the t1 delta (forward_out −
@@ -1263,7 +1292,7 @@ mod tests {
             panic!("expected outer V4Unlock");
         }
         let ops = plan_to_ledger_ops(&plan);
-        let mut v = crate::grammar_ledger::LedgerValidator::default();
+        let v = crate::grammar_ledger::LedgerValidator::default();
         assert!(
             matches!(
                 v.validate_full(&ops),
@@ -1271,7 +1300,6 @@ mod tests {
             ),
             "v4_v4 Plan missing its settle must be rejected: nonzero PM delta at unlock end"
         );
-        let _ = U256::ZERO;
     }
 
     // ── opts: `use_v4_batch` + `capture` (within the WETH-only
@@ -1317,10 +1345,9 @@ mod tests {
             use_v4_batch: true,
             ..Default::default()
         });
-        plan_builds_and_validates(build_v4v4_plan, &path, &inputs, "v4_v4 batch");
+        plan_builds_and_validates(build_walk, &path, &inputs, "v4_v4 batch");
         // Spot-check the Plan shape: outer `V4Unlock { inner: [V4Batch, V4SettleAll] }`.
-        let (_preamble, plan, _at) =
-            build_v4v4_plan(&path, &inputs).expect("v4_v4 batch build None");
+        let (_preamble, plan, _at) = build_walk(&path, &inputs).expect("v4_v4 batch build None");
         let outer = &plan[0];
         let PlanStep::V4Unlock { inner, .. } = outer else {
             panic!("expected outer V4Unlock");
@@ -1334,7 +1361,6 @@ mod tests {
             matches!(inner[1], PlanStep::V4SettleAll),
             "trailing SettleAll"
         );
-        let _ = U256::ZERO;
     }
 
     #[test]
@@ -1346,9 +1372,8 @@ mod tests {
             use_v4_batch: false,
             ..Default::default()
         });
-        plan_builds_and_validates(build_v4v4_plan, &path, &inputs, "v4_v4 erc6909");
-        let (_preamble, plan, _at) =
-            build_v4v4_plan(&path, &inputs).expect("v4_v4 erc6909 build None");
+        plan_builds_and_validates(build_walk, &path, &inputs, "v4_v4 erc6909");
+        let (_preamble, plan, _at) = build_walk(&path, &inputs).expect("v4_v4 erc6909 build None");
         let PlanStep::V4Unlock { inner, .. } = &plan[0] else {
             panic!("expected outer V4Unlock");
         };
@@ -1361,7 +1386,6 @@ mod tests {
             matches!(inner[2], PlanStep::V4Mint { .. }),
             "profit step is V4Mint"
         );
-        let _ = U256::ZERO;
     }
 
     #[test]
@@ -1378,7 +1402,7 @@ mod tests {
             ..Default::default()
         });
         let (_preamble, plan, _at) =
-            build_v4v4_plan(&path, &inputs).expect("batch + erc6909 WETH-terminal must build");
+            build_walk(&path, &inputs).expect("batch + erc6909 WETH-terminal must build");
         let PlanStep::V4Unlock { inner, .. } = &plan[0] else {
             panic!("expected outer V4Unlock");
         };
@@ -1420,7 +1444,7 @@ mod tests {
             ..Default::default()
         });
         let (_preamble, mut plan, _at) =
-            build_v4v4_plan(&path, &inputs).expect("v4_v4 erc6909 build None");
+            build_walk(&path, &inputs).expect("v4_v4 erc6909 build None");
         // The V4Unlock's inner is [Swap a, Swap b, V4Mint, SettleAll].
         // Move V4Mint to the front (before both swaps) → TakeBeforeCredit.
         let outer = plan.get_mut(0).unwrap();
@@ -1431,7 +1455,7 @@ mod tests {
             panic!("expected outer V4Unlock");
         }
         let ops = plan_to_ledger_ops(&plan);
-        let mut v = crate::grammar_ledger::LedgerValidator::default();
+        let v = crate::grammar_ledger::LedgerValidator::default();
         assert!(
             matches!(
                 v.validate_full(&ops),
@@ -1439,7 +1463,6 @@ mod tests {
             ),
             "misordered v4_v4 erc6909 Plan: V4Mint before the swap credits PM must be rejected"
         );
-        let _ = U256::ZERO;
     }
 
     // ── slice-broaden: the v4_v4 Plan across all 3 terminal currencies
@@ -1485,10 +1508,9 @@ mod tests {
                 let (path, inputs) = v4_v4_inputs(terminal, opts);
                 // The WETH-terminal batch+erc6909 cell composes
                 // (0x43 open-weth batch feeds the mint) — no decline special case.
-                plan_builds_and_validates(build_v4v4_plan, &path, &inputs, &label);
+                plan_builds_and_validates(build_walk, &path, &inputs, &label);
             }
         }
-        let _ = U256::ZERO;
     }
 
     #[test]
@@ -1505,7 +1527,7 @@ mod tests {
             },
         );
         let (_preamble, plan, _at) =
-            build_v4v4_plan(&path, &inputs).expect("v4_v4 native+batch build None");
+            build_walk(&path, &inputs).expect("v4_v4 native+batch build None");
         let PlanStep::V4Unlock { inner, .. } = &plan[0] else {
             panic!("expected outer V4Unlock");
         };
@@ -1516,7 +1538,6 @@ mod tests {
         );
         assert!(matches!(inner[0], PlanStep::V4Batch { .. }));
         assert!(matches!(inner[1], PlanStep::V4SettleAll));
-        let _ = U256::ZERO;
     }
 
     // ── currency-gap slice: native↔WETH bridge at the mid. Byte-parity
@@ -1529,9 +1550,8 @@ mod tests {
         for (name, gap) in [("wrap", Gap::Wrap), ("unwrap", Gap::Unwrap)] {
             let label = format!("v4_v4 gap {name}");
             let (path, inputs) = v4_v4_gap_inputs(gap, crate::composers::EncodeOptions::default());
-            plan_builds_and_validates(build_v4v4_plan, &path, &inputs, &label);
+            plan_builds_and_validates(build_walk, &path, &inputs, &label);
         }
-        let _ = U256::ZERO;
     }
 
     #[test]
@@ -1577,10 +1597,9 @@ mod tests {
             for (m_name, opts) in modes {
                 let label = format!("v4_v4 gap {g_name}+{m_name}");
                 let (path, inputs) = v4_v4_gap_inputs(gap, opts);
-                plan_builds_and_validates(build_v4v4_plan, &path, &inputs, &label);
+                plan_builds_and_validates(build_walk, &path, &inputs, &label);
             }
         }
-        let _ = U256::ZERO;
     }
 
     #[test]
@@ -1590,7 +1609,7 @@ mod tests {
         //  V4SettleDelta, V4TakeDelta, V4SettleAll].
         let (path, inputs) =
             v4_v4_gap_inputs(Gap::Wrap, crate::composers::EncodeOptions::default());
-        let (_preamble, plan, _at) = build_v4v4_plan(&path, &inputs).expect("v4_v4 gap build None");
+        let (_preamble, plan, _at) = build_walk(&path, &inputs).expect("v4_v4 gap build None");
         let PlanStep::V4Unlock { inner, .. } = &plan[0] else {
             panic!("expected outer V4Unlock");
         };
@@ -1614,7 +1633,6 @@ mod tests {
             "5: profit take"
         );
         assert!(matches!(inner[6], PlanStep::V4SettleAll), "6: settle all");
-        let _ = U256::ZERO;
     }
     // ── ProfitCapture::Native on v4_v4 (ADR-029 D1) ──────────
     // The capture axis is now load-bearing in the encoder: a WETH-terminal
@@ -1624,57 +1642,50 @@ mod tests {
     // cannot convert an arbitrary ERC-20 to native). A native terminal +
     // Native is a no-op (already native custody).
 
-    /// Collect every `WETH_WITHDRAW` (0x13) command's 32-byte amount payload
-    /// in `bytes` (scans all windows; `0x13` may appear in address bytes, so
-    /// the caller asserts the expected profit is among the payloads).
-    fn weth_withdraw_amounts(bytes: &[u8]) -> Vec<u128> {
-        bytes
-            .windows(33)
-            .filter(|w| w[0] == 0x13)
-            .map(|w| {
-                let mut a = [0u8; 16];
-                a.copy_from_slice(&w[17..33]);
-                u128::from_be_bytes(a)
-            })
-            .collect()
-    }
-
-    /// Count `V4_TAKE_DELTA` (0x50) commands in `bytes`.
-    fn count_v4_take_delta(bytes: &[u8]) -> usize {
-        bytes.iter().filter(|&&b| b == 0x50).count()
-    }
-
     #[test]
     fn v4_v4_native_capture_weth_terminal_appends_weth_withdraw() {
         // capture=Native: WETH-terminal path takes WETH to custody, then
-        // WETH_WITHDRAW(profit) converts it to native. profit = weth_out -
-        // optimal_input = 1_200_000 - 1_000_000 = 200_000.
+        // WethWithdraw(profit) converts it to native. profit = weth_out -
+        // optimal_input = 1_200_000 - 1_000_000 = 200_000. The Plan's ledger
+        // projection carries the command structurally and in order.
         let (path, inputs) = v4_v4_opts_inputs(crate::composers::EncodeOptions {
             capture: crate::grammar_ledger::ProfitCapture::Native,
             ..Default::default()
         });
-        let bytes =
-            derive_shape(&path, &inputs).expect("v4_v4 native-capture WETH terminal must derive");
+        let (_preamble, plan, _at) =
+            build_walk(&path, &inputs).expect("v4_v4 native-capture WETH terminal must build");
+        let ops = plan_to_ledger_ops(&plan);
+        let withdraw = ops
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    crate::grammar_ledger::LedgerOp::WethWithdraw { weth, amount }
+                        if *weth == inputs.weth_address && *amount == 200_000
+                )
+            })
+            .expect("Native capture must append WethWithdraw of the profit");
+        let take = ops
+            .iter()
+            .position(|op| matches!(op, crate::grammar_ledger::LedgerOp::V4TakeDelta { .. }))
+            .expect("the V4 custody take is emitted");
         assert!(
-            weth_withdraw_amounts(&bytes).contains(&200_000),
-            "Native capture must append WETH_WITHDRAW of the profit; got {:?}",
-            weth_withdraw_amounts(&bytes)
-        );
-        // The custody take is still emitted (WETH taken to executor first).
-        assert!(
-            count_v4_take_delta(&bytes) >= 1,
-            "V4_TAKE_DELTA custody take must precede the withdraw"
+            take < withdraw,
+            "V4TakeDelta custody take must precede the withdraw"
         );
     }
 
     #[test]
     fn v4_v4_custody_capture_emits_no_weth_withdraw() {
-        // Default (Custody): no WETH_WITHDRAW — profit held as WETH.
+        // Default (Custody): no WethWithdraw — profit held as WETH.
         let (path, inputs) = v4_v4_opts_inputs(crate::composers::EncodeOptions::default());
-        let bytes = derive_shape(&path, &inputs).expect("v4_v4 custody WETH terminal must derive");
+        let (_preamble, plan, _at) =
+            build_walk(&path, &inputs).expect("v4_v4 custody WETH terminal must build");
+        let ops = plan_to_ledger_ops(&plan);
         assert!(
-            !weth_withdraw_amounts(&bytes).contains(&200_000),
-            "Custody capture must NOT append a WETH_WITHDRAW of the profit"
+            !ops.iter()
+                .any(|op| matches!(op, crate::grammar_ledger::LedgerOp::WethWithdraw { .. })),
+            "Custody capture must NOT append a WethWithdraw"
         );
     }
 
@@ -1707,10 +1718,12 @@ mod tests {
                 ..Default::default()
             },
         );
-        let bytes = derive_shape(&path, &inputs)
-            .expect("v4_v4 native-capture native terminal must derive (no-op)");
+        let (_preamble, plan, _at) = build_walk(&path, &inputs)
+            .expect("v4_v4 native-capture native terminal must build (no-op)");
+        let ops = plan_to_ledger_ops(&plan);
         assert!(
-            !weth_withdraw_amounts(&bytes).iter().any(|&a| a > 0),
+            !ops.iter()
+                .any(|op| matches!(op, crate::grammar_ledger::LedgerOp::WethWithdraw { .. })),
             "Native terminal + Native capture is already native; no withdraw"
         );
     }
@@ -1725,6 +1738,6 @@ mod tests {
             capture: ProfitCapture::Native,
             ..Default::default()
         });
-        plan_builds_and_validates(build_v4v4_plan, &path, &inputs, "v4_v4 native-capture");
+        plan_builds_and_validates(build_walk, &path, &inputs, "v4_v4 native-capture");
     }
 }

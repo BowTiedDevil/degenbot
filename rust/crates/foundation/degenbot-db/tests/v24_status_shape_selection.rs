@@ -1,4 +1,4 @@
-//! Q3DRQE benchmark-selected v24 sync-status shape: target indexes, the
+//! Benchmark-selected v24 sync-status shape: target indexes, the
 //! restructured subject-union view, query-plan evidence, and the v23 upgrade.
 
 #![expect(clippy::unwrap_used)]

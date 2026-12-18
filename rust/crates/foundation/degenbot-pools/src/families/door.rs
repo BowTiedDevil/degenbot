@@ -25,7 +25,7 @@ use crate::state::v3_state::{PoolTickCoverage, SimulateSwapError, V3SwapOutcome}
 #[derive(Clone, Copy, Debug)]
 pub enum SwapReadRequest<'a> {
     /// Exact-input swap (on-chain `getAmountOut`); a zero request answers the
-    /// legacy `Ok(U256::ZERO)` sentinel (retired by C6, not here).
+    /// `Ok(U256::ZERO)` sentinel.
     ExactIn {
         /// Direction of the swap (token0 → token1 when `true`).
         zero_for_one: bool,
@@ -88,6 +88,51 @@ pub enum SwapReadRequest<'a> {
     },
 }
 
+impl SwapReadRequest<'_> {
+    /// Whether this is a zero exact-input request — the one zero-request
+    /// verdict every family door answers with [`ReadOutcome::ZeroInput`].
+    #[must_use]
+    pub fn is_zero_input(&self) -> bool {
+        match self {
+            Self::ExactIn { amount_in, .. } | Self::PairExactIn { amount_in, .. } => {
+                amount_in.is_zero()
+            }
+            Self::ConcentratedLiquidity {
+                amount_specified, ..
+            } => amount_specified.is_zero(),
+            Self::ExactOut { .. } | Self::PairExactOut { .. } => false,
+        }
+    }
+
+    /// A stable name for the request variant, used in a refusal that names the
+    /// unsupported request kind.
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::ExactIn { .. } => "exact-in",
+            Self::ExactOut { .. } => "exact-out",
+            Self::PairExactIn { .. } => "pair-exact-in",
+            Self::PairExactOut { .. } => "pair-exact-out",
+            Self::ConcentratedLiquidity { .. } => "concentrated-liquidity",
+        }
+    }
+}
+
+/// A simple-door read failure: either the arithmetic/invariant refused, or a
+/// NAMED refusal (an unsupported request / missing construction input) that
+/// must not collapse into [`SimulateSwapError::NotComputable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimpleReadError {
+    NotComputable,
+    Refused(SwapReadRefusal),
+}
+
+impl From<SimulateSwapError> for SimpleReadError {
+    fn from(_: SimulateSwapError) -> Self {
+        Self::NotComputable
+    }
+}
+
 /// Why a door cannot price a request from the state slice it was handed — a
 /// refusal that NAMES the missing input, never a bare "not computable".
 ///
@@ -108,6 +153,9 @@ pub enum SwapReadRefusal {
         /// Token1's decimal count is unknown.
         token1: bool,
     },
+    /// This family door does not answer that request variant; the payload
+    /// names the request kind (never an arithmetic verdict).
+    UnsupportedRequest(&'static str),
 }
 
 /// The ONE swap-read outcome vocabulary — the family doors' verdicts, which
@@ -120,6 +168,9 @@ pub enum SwapReadRefusal {
 pub enum ReadOutcome {
     /// A completed simple read: the math's `U256` output.
     Amount(U256),
+    /// A zero exact-input request: every family answers the same zero-request
+    /// verdict, distinct from a genuine zero-output read.
+    ZeroInput,
     /// Arithmetic overflow / invariant violation / non-positive amount — the
     /// simple doors' arithmetic error verdict.
     NotComputable,
@@ -168,6 +219,15 @@ impl ReadOutcome {
         }
     }
 
+    /// The simple families' door constructor that preserves a NAMED refusal.
+    pub(crate) fn from_simple(read: Result<U256, SimpleReadError>) -> Self {
+        match read {
+            Ok(amount) => Self::Amount(amount),
+            Err(SimpleReadError::NotComputable) => Self::NotComputable,
+            Err(SimpleReadError::Refused(reason)) => Self::Refused(reason),
+        }
+    }
+
     /// The simple families' verdict as the stateless dispatch's `Result`
     /// contract (the inverse of [`ReadOutcome::simple`]).
     ///
@@ -188,18 +248,21 @@ impl ReadOutcome {
     pub fn amount(self) -> Result<U256, SimulateSwapError> {
         match self {
             Self::Amount(amount) => Ok(amount),
+            Self::ZeroInput => Ok(U256::ZERO),
             Self::NotComputable | Self::Refused(_) => Err(SimulateSwapError::NotComputable),
-            _ => unreachable!("the simple doors answer only Amount/NotComputable/Refused"),
+            _ => {
+                unreachable!("the simple doors answer only Amount/ZeroInput/NotComputable/Refused")
+            }
         }
     }
 
-    /// The discovery word list (empty for every other variant — call only on
-    /// a discovery read).
+    /// The discovery word list, `None` for every non-discovery verdict so
+    /// "nothing missing" and "not a discovery read" cannot collide.
     #[must_use]
-    pub fn missing_words(self) -> Vec<i32> {
+    pub fn missing_words(self) -> Option<Vec<i32>> {
         match self {
-            Self::MissingWords(words) => words,
-            _ => Vec::new(),
+            Self::MissingWords(words) => Some(words),
+            _ => None,
         }
     }
 }
@@ -266,4 +329,33 @@ pub trait FamilyApply {
     /// One buffered event lands on the slice; the journal + clock discipline
     /// lives on the slice itself (ADR-017).
     fn apply_event(&mut self, event: Self::Event);
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy::primitives::U256;
+
+    use super::*;
+
+    #[test]
+    fn zero_input_and_missing_words_have_explicit_verdicts() {
+        let zero_in = SwapReadRequest::ExactIn {
+            zero_for_one: true,
+            amount_in: U256::ZERO,
+        };
+        assert!(zero_in.is_zero_input());
+        assert!(!SwapReadRequest::ExactOut {
+            zero_for_one: true,
+            amount_out: U256::ZERO,
+        }
+        .is_zero_input());
+        assert_eq!(ReadOutcome::ZeroInput.amount(), Ok(U256::ZERO));
+        assert_eq!(
+            ReadOutcome::MissingWords(vec![3]).missing_words(),
+            Some(vec![3])
+        );
+        assert_eq!(ReadOutcome::Amount(U256::ONE).missing_words(), None);
+        let refused = ReadOutcome::Refused(SwapReadRefusal::UnsupportedRequest("exact-out"));
+        assert_eq!(refused.missing_words(), None);
+    }
 }

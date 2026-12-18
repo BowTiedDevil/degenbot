@@ -170,6 +170,12 @@ struct Session {
 /// The ONE process-global capture slot (see module docs for why it exists).
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
+/// Unit-test builds serialize `LedgerDb` instances so a forgotten per-test
+/// guard cannot race a sibling into `LedgerArmed`. A LedgerDb holds the guard
+/// for its lifetime; integration-test binaries have process isolation instead.
+#[cfg(test)]
+static LEDGER_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
 /// The `trace_v2` callback: STMT opens a pending record, PROFILE finalizes it.
 fn trace_hook(evt: TraceEvent<'_>) {
     let Ok(mut slot) = SESSION.lock() else {
@@ -223,6 +229,8 @@ fn trace_hook(evt: TraceEvent<'_>) {
 /// (the run seam's specs load, the chunk apply, the stamp advance).
 pub struct LedgerDb {
     db: FixtureDb,
+    #[cfg(test)]
+    _serial: std::sync::MutexGuard<'static, ()>,
 }
 
 impl LedgerDb {
@@ -235,6 +243,10 @@ impl LedgerDb {
     /// Same conditions as [`FixtureDb::open_for_writes`], plus
     /// [`DbError::LedgerArmed`] for a double arm.
     pub fn open_for_writes(path: &Path) -> Result<(Self, SchemaState), DbError> {
+        #[cfg(test)]
+        let serial = LEDGER_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (db, state) = FixtureDb::open_for_writes(path)?;
         {
             let mut guard = db.lock();
@@ -255,7 +267,14 @@ impl LedgerDb {
                 records: Vec::new(),
             });
         }
-        Ok((Self { db }, state))
+        Ok((
+            Self {
+                db,
+                #[cfg(test)]
+                _serial: serial,
+            },
+            state,
+        ))
     }
 
     /// The traced handle a fixture-lane run borrows (`PoolUpdaterDb::borrow_fixture`
@@ -687,17 +706,140 @@ pub fn normalize_sql(sql: &str) -> String {
     out
 }
 
+/// Every keyword at SQL depth zero, skipping comments, quoted identifiers, and
+/// parenthesized sub-statements.
+fn top_level_keywords(sql: &str) -> Vec<String> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut keywords = Vec::new();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\'' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        if chars.get(i + 1) == Some(&'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '"' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '"' {
+                        if chars.get(i + 1) == Some(&'"') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '`' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '`' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '[' => {
+                i += 1;
+                while i < chars.len() && chars[i] != ']' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            '-' if chars.get(i + 1) == Some(&'-') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+            }
+            '(' => {
+                depth += 1;
+                i += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let start = i;
+                i += 1;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                if depth == 0 {
+                    keywords.push(
+                        chars[start..i]
+                            .iter()
+                            .collect::<String>()
+                            .to_ascii_uppercase(),
+                    );
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    keywords
+}
+
 /// Whether a statement can change rows (`sqlite3_changes64` is only defined
 /// for these — a SELECT would otherwise inherit the previous write's count).
 fn statement_mutates(sql: &str) -> bool {
-    let trimmed = sql.trim_start();
-    let head = trimmed
-        .split(|c: char| c.is_whitespace() || c == '(')
-        .next()
-        .unwrap_or("");
+    let mut keywords = top_level_keywords(sql).into_iter();
+    let Some(first) = keywords.next() else {
+        return false;
+    };
+    let statement = match first.as_str() {
+        "EXPLAIN" => {
+            let mut next = keywords.next();
+            if next.as_deref() == Some("QUERY") {
+                next = keywords.next();
+            }
+            if next.as_deref() == Some("PLAN") {
+                next = keywords.next();
+            }
+            next
+        }
+        "WITH" => keywords.find(|keyword| {
+            matches!(
+                keyword.as_str(),
+                "INSERT"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "REPLACE"
+                    | "SELECT"
+                    | "VALUES"
+                    | "PRAGMA"
+                    | "CREATE"
+                    | "DROP"
+                    | "ALTER"
+            )
+        }),
+        _ => Some(first),
+    };
     matches!(
-        head.to_ascii_uppercase().as_str(),
-        "INSERT" | "UPDATE" | "DELETE" | "REPLACE"
+        statement.as_deref(),
+        Some("INSERT" | "UPDATE" | "DELETE" | "REPLACE")
     )
 }
 
@@ -793,6 +935,61 @@ mod tests {
             normalize_sql("SELECT 1 -- the count\nFROM t"),
             "SELECT ? FROM t"
         );
+    }
+
+    #[test]
+    fn statement_mutates_sees_through_with_comments_and_explain() {
+        assert!(statement_mutates("INSERT INTO t VALUES (1)"));
+        assert!(statement_mutates(
+            "  -- leading comment\nUPDATE t SET a = 1"
+        ));
+        assert!(statement_mutates("/* block */ DELETE FROM t"));
+        assert!(statement_mutates(
+            "WITH v(x) AS (VALUES (1)) INSERT INTO t SELECT x FROM v"
+        ));
+        assert!(statement_mutates(
+            "WITH RECURSIVE v(x) AS (SELECT 1) UPDATE t SET a = 1"
+        ));
+        assert!(statement_mutates(
+            "WITH v(x) AS (SELECT 1) REPLACE INTO t VALUES (1)"
+        ));
+        assert!(statement_mutates(
+            "EXPLAIN QUERY PLAN INSERT INTO t VALUES (1)"
+        ));
+        assert!(statement_mutates("EXPLAIN DELETE FROM t"));
+        assert!(!statement_mutates("SELECT 1"));
+        assert!(!statement_mutates(
+            "WITH v(x) AS (SELECT 1) SELECT x FROM v"
+        ));
+        assert!(!statement_mutates("EXPLAIN QUERY PLAN SELECT 1"));
+        assert!(!statement_mutates(""));
+    }
+
+    #[test]
+    fn armed_ledger_counts_rows_changed_for_with_insert() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ledger.db");
+        crate::ops::create_new_database(&path).unwrap();
+        let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
+        {
+            let connection = ledger.db().lock();
+            connection
+                .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            connection
+                .execute(
+                    "WITH vals(id) AS (VALUES (1), (2)) \
+                     INSERT INTO t(id, v) SELECT id, 'x' FROM vals",
+                    [],
+                )
+                .unwrap();
+        }
+        let records = ledger.records().unwrap();
+        let record = records
+            .iter()
+            .find(|record| record.normalized_sql.starts_with("WITH"))
+            .expect("the WITH INSERT statement is captured");
+        assert_eq!(record.rows_changed, 2, "a WITH INSERT changes rows");
     }
 
     #[test]

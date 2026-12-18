@@ -34,11 +34,8 @@
 //! The `Deref` to [`DegenbotDb`] is what keeps a fixture's TYPED reads on the
 //! production doors: `fixture.fetch_exchange(..)` is the same typed read a bot
 //! issues, resolved through the handle this module owns. It is a bridge, not
-//! the contract. [`DegenbotDb`]'s raw doors are expected to become
-//! crate-private once every production consumer has a typed capability, and
-//! every fixture call site already names a fixture type this module owns:
-//! [`FixtureDb::lock`] and the `_on_conn` wrappers below are that surface, so
-//! the closure narrows visibility here instead of rewriting the fixture lanes.
+//! the contract. [`FixtureDb::lock`] and the `_on_conn` wrappers below are the
+//! fixture surface; production consumers use typed capabilities.
 
 use std::ops::Deref;
 use std::path::Path;

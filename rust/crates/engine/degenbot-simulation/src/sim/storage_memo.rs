@@ -1,13 +1,11 @@
 //! `StorageMemo` - a per-anchor read memo in front of the RPC fallback.
 
-//! The CacheDb/WarmCodeCache stack caches basic +
-//! code, but `storage_ref` always forwards to RPC BY DESIGN - the engine
-//! deliberately does not serve engine-carried slots (a partial serve
-//! reintroduces the K-invariant / `LOK` reverts; see `bot_state_db.rs`).
-//! The result: every payload sim pays ~20 cold storage RPC round-trips, and
-//! the FFI-era per-fanout warmed handle never made it to the inline arms,
-//! so ~N paths on the same pools refetch the same slots N times per cycle.
-
+//! The CacheDb/WarmCodeCache stack caches basic + code, but `storage_ref`
+//! always forwards to RPC BY DESIGN - the engine deliberately does not serve
+//! engine-carried slots (a partial serve reintroduces the K-invariant / `LOK`
+//! reverts; see `bot_state_db.rs`), so paths on the same pools refetch the
+//! same slots per cycle.
+//!
 //! This memo is NOT the (refuted, gated) engine-serve seam: it caches the
 //! SAME RPC pre-state for the lifetime of ONE sim block. All sims of a block
 //! run at the same height on the same pre-state, and `execute()` writes are
@@ -53,17 +51,32 @@ struct Inner {
     map: HashMap<(Address, U256), StorageValue>,
 }
 
-#[derive(Default)]
 pub struct StorageMemo {
+    /// The read anchor every value in this memo was fetched at. The memo is
+    /// minted for one anchor and the owner retires it when the anchor moves.
+    anchor: ReadAnchor,
     inner: Mutex<Inner>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
 
 impl StorageMemo {
+    /// Mint a memo anchored at `anchor` (number plus canonical hash when the
+    /// anchor is identified).
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(anchor: ReadAnchor) -> Self {
+        Self {
+            anchor,
+            inner: Mutex::new(Inner::default()),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    /// The read anchor every value in this memo was fetched at.
+    #[must_use]
+    pub const fn anchor(&self) -> ReadAnchor {
+        self.anchor
     }
 
     /// Memo hit at this anchor (the memo is anchor-scoped: the owner mints a
@@ -86,11 +99,10 @@ impl StorageMemo {
     /// Seed an entry with a value the caller read AT this memo's anchor — the
     /// prefetch lane's intake (see [`crate::sim::prefetch`]).
     ///
-    /// The anchoring contract is the caller's to keep: a seeded entry is
-    /// indistinguishable from one the fallback learned here, so it must be the
-    /// node's answer at the anchor this memo is installed for. A value read at
-    /// any other height belongs in that height's memo (the owner mints one per
-    /// anchor), never in this one.
+    /// The entry belongs to [`Self::anchor`]: a value read at another block or
+    /// hash belongs in that anchor's memo (the owner mints one per anchor), and
+    /// [`MemoizedStorage::new`](crate::sim::evm2::memoized_storage::MemoizedStorage::new)
+    /// refuses a memo whose anchor does not match the wrapped reads.
     pub fn seed(&self, address: Address, index: U256, value: StorageValue) {
         self.put(address, index, value);
     }
@@ -245,7 +257,7 @@ impl From<ChainAnchor> for ReadAnchor {
 /// the lag window, not the steady state.
 #[derive(Default)]
 pub struct StorageMemoCache {
-    current: Mutex<Option<(ReadAnchor, Arc<StorageMemo>)>>,
+    current: Mutex<Option<Arc<StorageMemo>>>,
 }
 
 impl StorageMemoCache {
@@ -265,13 +277,13 @@ impl StorageMemoCache {
     /// invalidation contract in one line (see the module docs).
     pub fn for_anchor(&self, anchor: ReadAnchor) -> Arc<StorageMemo> {
         let mut current = self.current.lock();
-        if let Some((installed, memo)) = current.as_ref() {
-            if *installed == anchor {
+        if let Some(memo) = current.as_ref() {
+            if memo.anchor() == anchor {
                 return Arc::clone(memo);
             }
         }
-        let memo = Arc::new(StorageMemo::new());
-        *current = Some((anchor, Arc::clone(&memo)));
+        let memo = Arc::new(StorageMemo::new(anchor));
+        *current = Some(Arc::clone(&memo));
         memo
     }
 
@@ -279,7 +291,7 @@ impl StorageMemoCache {
     /// invalidation seam's observable state.
     #[must_use]
     pub fn anchor(&self) -> Option<ReadAnchor> {
-        self.current.lock().as_ref().map(|(anchor, _)| *anchor)
+        self.current.lock().as_ref().map(|memo| memo.anchor())
     }
 }
 
@@ -291,7 +303,9 @@ mod tests {
 
     #[test]
     fn round_trip_and_stats() {
-        let memo = StorageMemo::new();
+        let anchor = ReadAnchor::identified(100, B256::new([0xaa; 32]));
+        let memo = StorageMemo::new(anchor);
+        assert_eq!(memo.anchor(), anchor, "the memo carries its own anchor");
         let addr = Address::ZERO;
         let key = U256::from(7u64);
         assert_eq!(memo.get(addr, key), None);
@@ -357,7 +371,7 @@ mod tests {
     /// a fallback-learned entry does: no forward, one hit.
     #[test]
     fn a_seeded_entry_serves_the_read() {
-        let memo = StorageMemo::new();
+        let memo = StorageMemo::new(ReadAnchor::unresolved(100));
         assert!(!memo.holds(Address::ZERO, SLOT));
         memo.seed(Address::ZERO, SLOT, StorageValue::from(42u64));
         assert!(
@@ -375,7 +389,7 @@ mod tests {
     /// perturb the hit/miss profile the run itself shapes.
     #[test]
     fn holds_does_not_move_the_counters() {
-        let memo = StorageMemo::new();
+        let memo = StorageMemo::new(ReadAnchor::unresolved(100));
         memo.seed(Address::ZERO, SLOT, StorageValue::from(7u64));
         assert!(memo.holds(Address::ZERO, SLOT));
         assert!(!memo.holds(Address::ZERO, U256::from(99u64)));

@@ -2,7 +2,7 @@
 
 import dataclasses
 
-from degenbot.types.abstract import AbstractPoolState, AbstractSimulationResult
+from degenbot.types.abstract import AbstractPoolState, UniswapSimulationResult
 from degenbot.types.aliases import BlockNumber
 from degenbot.uniswap.concentrated.types import LiquidityAtTick
 
@@ -12,11 +12,6 @@ type Liquidity = int
 type SqrtPriceX96 = int
 type Tick = int
 type TickBitmap = int
-
-
-@dataclasses.dataclass(slots=True, frozen=True)
-class UniswapSimulationResult(AbstractSimulationResult):
-    """Common attributes for Uniswap V2 & V3 simulations."""
 
 
 @dataclasses.dataclass(slots=True)

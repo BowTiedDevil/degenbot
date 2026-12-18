@@ -53,7 +53,7 @@ impl DbConstruction for FakeDb {
     async fn fetch_pool_kind(
         &self,
         _kind: &str,
-        _pool_id: i64,
+        _pool_id: degenbot_db::PoolRowId,
     ) -> Result<Option<PoolKindRow>, degenbot_db::error::DbError> {
         Ok(None)
     }
@@ -192,8 +192,7 @@ async fn composite_routes_call_to_rpc_half() {
 }
 
 /// A number passes through resolution untouched; a tag resolves against the
-/// RPC clock the trait owns (`latest` is the head, `pending` the head + 1,
-/// `earliest` block 0).
+/// RPC clock the trait owns (`latest` is the head, `earliest` block 0).
 #[tokio::test]
 async fn block_selector_resolves_numbers_and_tags_against_the_clock() {
     let io = ConstructionIo::new(Arc::new(FakeDb), Arc::new(FakeRpc { block_number: 42 }));
@@ -209,12 +208,23 @@ async fn block_selector_resolves_numbers_and_tags_against_the_clock() {
         42
     );
     assert_eq!(
-        io.resolve_block_selector(parse("pending")).await.unwrap(),
-        43
-    );
-    assert_eq!(
         io.resolve_block_selector(parse("earliest")).await.unwrap(),
         0
+    );
+}
+
+/// `pending` is a node-defined block, not a concrete height: the seam refuses
+/// it instead of minting `head + 1` (a height that may not exist).
+#[tokio::test]
+async fn block_selector_refuses_pending_instead_of_minting_head_plus_one() {
+    let io = ConstructionIo::new(Arc::new(FakeDb), Arc::new(FakeRpc { block_number: 42 }));
+    let err = io
+        .resolve_block_selector(BlockSelector::parse_tag("pending").unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ProviderError::InvalidResponse { .. }),
+        "pending cannot be flattened to a concrete number: {err:?}"
     );
 }
 
@@ -248,7 +258,7 @@ async fn no_db_returns_none_and_empty_everywhere() {
         .unwrap()
         .is_none());
     assert!(no_db
-        .fetch_pool_kind("uniswap_v3", 1)
+        .fetch_pool_kind("uniswap_v3", degenbot_db::PoolRowId::Pools(1))
         .await
         .unwrap()
         .is_none());
@@ -288,6 +298,22 @@ async fn construction_io_with_no_db_returns_none_on_db_call() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// `NoDb` is distinguishable from a real database adapter at the handle, so a
+/// caller never mistakes "there is no database" for "this row is absent".
+#[tokio::test]
+async fn db_presence_distinguishes_nodb_from_a_real_database_adapter() {
+    let no_db = ConstructionIo::new(Arc::new(NoDb), Arc::new(FakeRpc { block_number: 0 }));
+    assert_eq!(
+        no_db.db_presence(),
+        crate::bot_core::construction_io::DbPresence::Absent
+    );
+    let real = ConstructionIo::new(Arc::new(FakeDb), Arc::new(FakeRpc { block_number: 0 }));
+    assert_eq!(
+        real.db_presence(),
+        crate::bot_core::construction_io::DbPresence::Present
+    );
 }
 
 // ───────────────────── DegenbotDbConstruction ─────────────────────

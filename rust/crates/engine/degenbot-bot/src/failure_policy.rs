@@ -1,11 +1,9 @@
 //! The per-bucket failure policy (ADR-040) — one closed taxonomy in which
 //! every failure bucket declares its `Severity`, taint `Scope`, and default
 //! `Action`. Reactions are a pure function of the bucket: there is no
-//! process-wide mode to reconcile (the `exit|harden|continue` lattice
-//! is retired — it was a second channel that could contradict the bucket
-//! table). Supply-side dedup (the [`CooldownRegistry`] behind
-//! `telemetry::record_exception_keyed`) is orthogonal to reaction choice and
-//! survives unchanged.
+//! process-wide mode to reconcile. Supply-side dedup (the [`CooldownRegistry`]
+//! behind `telemetry::record_exception_keyed`) is orthogonal to reaction
+//! choice.
 //!
 //! # Completeness contract
 //!

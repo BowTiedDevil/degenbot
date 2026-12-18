@@ -5,10 +5,6 @@ use super::active_set::WalkSolution;
 use super::entries::MixedHopView;
 use super::IntV3TickRangeSequence;
 
-// ---------------------------------------------------------------------------
-// Cross-block composition memo (walk_climb_fork follow-up)
-// ---------------------------------------------------------------------------
-
 /// One epoch's walk-composition memo accounting. `hits` = probes whose
 /// fingerprint appeared in the PREVIOUS epoch (= solves a same-state
 /// composition again, the usable cross-block reuse); `distinct` = unique
@@ -16,9 +12,12 @@ use super::IntV3TickRangeSequence;
 /// whenever the memo is active — `memo_on` OR `stats_on` — so it is
 /// populated in memo-on/stats-off runs too); `negatives_played` = probes
 /// answered from a cached unprofitable entry (the inner walk skipped).
-/// Every field except `negative_entries` is reset by `take_stats`:
+///
+/// `take_stats` snapshots the epoch and resets the per-epoch counters
+/// (`probes`, `hits`, `cache_plays`, `negatives_played`, `probes_sims`,
+/// `hits_sims`). `epoch` and `distinct` are reported from live state, and
 /// `negative_entries` is a running gauge of the `None` values currently
-/// cached and mirrors live cache state across epochs.
+/// cached, mirroring live cache state across epochs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WalkMemoStats {
     pub epoch: u64,
@@ -178,20 +177,16 @@ impl WalkMemo {
     /// before any census swap, so a caller cannot drain the wrong epoch or
     /// drain twice.
     ///
-    /// # Epoch contract (monotone, forward-only)
+    /// # Epoch contract (reorg-safe)
     ///
-    /// `epoch` is the solved block number the engine passes, and it must
-    /// advance monotonically. The equal-epoch call is an idempotent no-op;
-    /// an advance swaps the census per the eviction rules below. A
-    /// REGRESSION (a reorg rewind to a lower block number — the block pump
-    /// carries a rewind generation) is warn-and-hold: a `tracing::warn!`
-    /// names both epochs and the reorg path, then the call returns WITHOUT
-    /// swapping — the census, costs, and cache keep the higher epoch's
-    /// state, exactly like the equal-epoch early return. The memo never
-    /// swaps its census backwards (a backwards swap would serve entries
-    /// stamped from a future epoch). Full reorg-rollback semantics
-    /// (restoring the rewound-to block's state) are a separate concern and
-    /// explicitly out of scope here.
+    /// `epoch` is the solved block number the engine passes. The equal-epoch
+    /// call is an idempotent no-op; an advance swaps the census per the
+    /// eviction rules below. A REGRESSION (a reorg rewind to a lower block
+    /// number — the block pump carries a rewind generation) INVALIDATES the
+    /// memo: every cached solution, negative, census row, and cost computed
+    /// against the now-noncanonical higher epoch is dropped, and the memo
+    /// restarts at the rewound epoch. Entries stamped from a future epoch can
+    /// never be served for the rewound block.
     ///
     /// The composition cache is bounded by the census, not a fixed entry
     /// cap: after the prev/curr swap the cache is pruned to fingerprints
@@ -211,20 +206,23 @@ impl WalkMemo {
             return out;
         }
         if epoch < st.epoch {
-            // Reorg rewind: the block pump rewound to a lower block
-            // number. Forward-only contract — hold the higher epoch's
-            // state (the same early-return shape as the equal-epoch path)
-            // instead of swapping the census backwards, which would leave
-            // the memo serving entries stamped from a future epoch. Rollback
-            // past a reorg is not modelled: the higher epoch's state is held
-            // until a block at or above it arrives.
+            // Reorg rewind: the higher epoch's state was built against blocks
+            // that are no longer canonical, so invalidate it completely and
+            // restart at the rewound epoch.
             tracing::warn!(
-                held_epoch = st.epoch,
+                discarded_epoch = st.epoch,
                 regressed_epoch = epoch,
                 "WalkMemo::begin_block epoch regression (reorg rewind to a \
-                 lower block number): holding the higher epoch's census, \
-                 costs, and cache; not swapping backwards"
+                 lower block number): discarding the higher epoch's census, \
+                 costs, and cache"
             );
+            st.prev.clear();
+            st.curr.clear();
+            st.prev_costs.clear();
+            st.curr_costs.clear();
+            st.cache.clear();
+            st.negative_entries = 0;
+            st.epoch = epoch;
             return out;
         }
         st.epoch = epoch;
@@ -415,10 +413,9 @@ fn fold_v2_hop(lane_a: &mut u64, lane_b: &mut u64, hop: &IntHopState) {
     mix_u256(lane_b, hop.reserve_out);
 }
 
-/// The unified entry's memo key for an all-concentrated-liquidity composition: the mixed key
-/// projected over concentrated-liquidity-only positions. Production folds every all-concentrated-liquidity path
-/// through this projection (the all-concentrated-liquidity-only key was retired with the
-/// duplicated solve body), so the fingerprint suites pin exactly this fold.
+/// The test-only unified memo key for an all-concentrated-liquidity
+/// composition: the mixed key projected over concentrated-liquidity-only
+/// positions, so the fingerprint suites pin this fold.
 #[cfg(test)]
 #[must_use]
 pub(crate) fn walk_concentrated_liquidity_path_fingerprint(

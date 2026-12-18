@@ -122,7 +122,9 @@ fn memo_replay(memo: &WalkMemo, fp: u128) -> Option<WalkOutcome> {
 /// that is what turns a later identical probe into a cached negative).
 fn memo_commit(memo: &WalkMemo, fp: u128, outcome: &WalkOutcome) {
     memo.note_cost(fp, outcome.stats.sims as u64);
-    memo.store(fp, outcome.result.as_ref());
+    if outcome.refusal.is_none() {
+        memo.store(fp, outcome.result.as_ref());
+    }
 }
 
 /// Convenience for callers that only have sequences (tests, examples,
@@ -245,12 +247,47 @@ pub fn solve_piecewise(
 
     // Hop assembly, after the memo probe: each view becomes its `PieceView`
     // (V2 borrows the state; concentrated liquidity O(1)-clones the projection's `Arc` tables, so
-    // nothing is derived or rebuilt per solve).
-    let pieces: Vec<PieceView> = hops.iter().map(|h| h.piece_view()).collect();
+    // nothing is derived or rebuilt per solve). Constant-product hop state is
+    // validated here so a degenerate projection is refused, never priced as a
+    // zero-profit path.
+    let mut pieces = Vec::with_capacity(hops.len());
+    for hop in hops {
+        if let MixedHopView::V2(state) = hop {
+            if state.validate().is_err() {
+                return WalkOutcome::refused(WalkRefusal::InvalidConstantProductHop);
+            }
+        }
+        pieces.push(hop.piece_view());
+    }
 
     let outcome = solve_active_set_path(&pieces, cfg, env, tele);
     if let Some((memo, fp)) = commit {
         memo_commit(memo, fp, &outcome);
     }
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::U256;
+
+    #[test]
+    fn degenerate_constant_product_hop_is_refused_at_projection() {
+        let good = IntHopState::new(
+            U256::from(1_000_000u64),
+            U256::from(1_000_000u64),
+            997,
+            1_000,
+        );
+        let bad = IntHopState::new(U256::ZERO, U256::from(1_000_000u64), 997, 1_000);
+        let hops = [MixedHopView::V2(&good), MixedHopView::V2(&bad)];
+        let cfg = SolveRuntimeConfig::default();
+        let outcome = solve_piecewise(&hops, None, None, &cfg, None);
+        assert_eq!(
+            outcome.refusal,
+            Some(WalkRefusal::InvalidConstantProductHop),
+            "a degenerate V2 hop must refuse at projection, not price as zero profit"
+        );
+    }
 }

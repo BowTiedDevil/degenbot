@@ -29,8 +29,17 @@ use degenbot_bot::strategy_host::{
 use degenbot_eventhub::{Head, Hub};
 use degenbot_submission::{SubmissionLedger, SubmissionState};
 use degenbot_substrate::driver_spawn::{DriverExit, DriverSpawnFactory};
-use degenbot_substrate::nonce::{LanePolicy, NonceAuthority, StrategyId};
+use degenbot_substrate::nonce::{BroadcastExpiryVerdict, LanePolicy, NonceAuthority, StrategyId};
 use degenbot_substrate::RouteRegistry;
+
+/// The monitor expiry verdict capability the vacate step presents.
+struct TestVerdict(u64);
+
+impl BroadcastExpiryVerdict for TestVerdict {
+    fn nonce(&self) -> u64 {
+        self.0
+    }
+}
 
 /// The mock third strategy family. A real family is named by its config facet
 /// and the operator's `strategy.name`; the mock keeps only the name the host
@@ -161,6 +170,7 @@ async fn mock_family_registers_enables_runs_and_stops_through_the_host() {
     let authority = Arc::new(NonceAuthority::new(7));
     let ledger = Arc::new(SubmissionLedger::new());
     let mut host = StrategyHost::new(Arc::clone(&hub), registry(), Arc::clone(&authority));
+    host.set_state_root("/test-fixture/state");
     host.attach_reconciler(Arc::clone(&ledger) as Arc<dyn HeadReconciler>);
 
     let family = MockThirdFamily::new();
@@ -374,7 +384,7 @@ fn mock_family_ledger_classifies_terminal_miss_and_observed_orphan() {
         .expect("ledger broadcast 11");
 
     authority
-        .release_broadcast(family.id(), 10)
+        .release_broadcast(family.id(), &TestVerdict(10))
         .expect("vacate the predecessor broadcast");
 
     let notices = host.on_head(10);

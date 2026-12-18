@@ -127,6 +127,13 @@ pub enum ClaimRefusal {
 /// Deliberately not `Clone` and deliberately not cheap to mint: the only door is
 /// [`EventHandoff`]'s, and the only use is [`EngineDriver::run`]'s
 /// ([`crate::arb_engine::EngineDriver::run`]), which consumes it.
+///
+/// A claim cannot be duplicated by construction:
+///
+/// ```compile_fail
+/// fn assert_clone<T: Clone>() {}
+/// assert_clone::<degenbot_bot::arb_engine::ConsumerClaim>();
+/// ```
 #[derive(Debug)]
 pub struct ConsumerClaim(());
 
@@ -554,16 +561,5 @@ mod tests {
             }
         }
         assert_eq!(blocks, vec![42], "the admitted batch went out");
-    }
-
-    #[test]
-    fn the_claim_is_not_cloneable_by_construction() {
-        // A `ConsumerClaim` has no `Clone` impl, so a consumer cannot stand a
-        // clone in for the attached-consumer fact. This is a compile-time
-        // property; the assertion that it holds is the absence of the impl.
-        fn assert_not_clone<T: ?Sized>() {}
-        assert_not_clone::<ConsumerClaim>();
-        let claim = ConsumerClaim::mint();
-        let _ = EventHandoff::new(SessionStream::new(mpsc::unbounded_channel().1), claim);
     }
 }

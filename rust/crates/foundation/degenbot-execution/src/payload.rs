@@ -35,9 +35,8 @@ use crate::path::PathInfo;
 ///
 /// Deliberately **not** `degenbot_executor::composers::EncodeOptions` (which
 /// carries `capture` / `use_v4_batch` — cmd_executor-specific opcode
-/// toggles). This is an empty, defaulted placeholder a foreign composer may
-/// ignore; extend it if a future user contract needs its own encode-time
-/// switches. Decoupled from `cmd_executor` opcodes by construction.
+/// toggles). An empty, defaulted placeholder carried through the composer
+/// signatures; no encode-time switch is read in this crate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ComposeOptions;
 

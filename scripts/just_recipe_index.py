@@ -267,6 +267,27 @@ class RecipeIndex:
                     pending.append(state)
         return False
 
+    def closure(self, seeds: Iterable[str]) -> set[str]:
+        """The transitive recipe closure reachable from `seeds` (including them).
+
+        Args:
+            seeds: The recipes an execution starts from.
+
+        Returns:
+            Every recipe reachable through declared dependencies and body calls.
+
+        """
+        seen: set[str] = set()
+        pending = list(seeds)
+        while pending:
+            recipe = pending.pop()
+            if recipe in seen:
+                continue
+            seen.add(recipe)
+            for invocation in self.invocations(recipe):
+                pending.append(invocation.recipe)
+        return seen
+
     def _extract_invocations(self, recipe: str) -> tuple[Invocation, ...]:
         """Collect one recipe's declared and body-level calls."""
         entry = self.dump().get("recipes", {}).get(recipe)
@@ -380,9 +401,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="check every NAME from one dump and print only the unknown names",
     )
+    parser.add_argument(
+        "--closure",
+        action="store_true",
+        help="print NAME|reachable-recipes for each seed NAME",
+    )
     parser.add_argument("names", nargs="+", metavar="NAME", help="recipe name(s)")
     args = parser.parse_args(argv)
     index = RecipeIndex(Path(args.justfile))
+    if args.closure:
+        try:
+            for name in args.names:
+                reachable = sorted(index.closure([name]))
+                print(f"{name}|{','.join(reachable)}")
+        except RecipeIndexRefusal as error:
+            print(f"just-recipe-index: {error}", file=sys.stderr)
+            return EXIT_REFUSAL
+        return EXIT_EXISTS
     if args.batch:
         try:
             answers = index.exists_many(args.names)

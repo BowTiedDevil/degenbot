@@ -23,7 +23,7 @@ use crate::sync::continuous::{
     AavePreparation, AavePreparationTx, ChunkPreparationError, ContinuousDriver, ResumeVerdict,
     StartupObservation,
 };
-use crate::sync::error::{ChunkRefusal, SyncError};
+use crate::sync::error::{ChunkRefusal, SyncError, SyncField};
 use crate::sync::registry::{ContinuousObservation, RunRecord, RunRegistry, RunStart};
 use crate::sync::{
     terminate, ContinuousEligibility, CursorOrigin, Lifecycle, Mode, ProjectionId,
@@ -118,18 +118,38 @@ fn acquire<'db>(
     catch_up(holder)
 }
 
-/// The catch-up capability over one admitted holder, with the startup evidence a
-/// baseline states: the cases below drive the chunk, its preparation, and the
-/// terminal stop, none of which read that evidence.
+/// One standard catch-up test rig: fresh post-cutover DB (market 1, no stored
+/// cursor), its registry/updater, and the admitted writer.
+macro_rules! rig {
+    ($dir:ident, $db:ident, $conn:ident, $registry:ident, $handle:ident, $writer:ident, $cutover:expr, $now:expr) => {
+        let $dir = TempDir::new().unwrap();
+        let ($db, $conn) = post_cutover($dir.path(), 1, $cutover);
+        let $registry = RunRegistry::new(&$db).unwrap();
+        let $handle = updater(&$db);
+        let mut $writer = acquire(&$handle, &$registry, &$db, 1, $now);
+    };
+}
+
+/// The same rig with fixture setup run between the cutover row and acquisition
+/// (cursor stamping, trigger installation, extra rows).
+macro_rules! rig_with {
+    ($dir:ident, $db:ident, $conn:ident, $registry:ident, $handle:ident, $writer:ident, $cutover:expr, $now:expr, $setup:block) => {
+        let $dir = TempDir::new().unwrap();
+        let ($db, $conn) = post_cutover($dir.path(), 1, $cutover);
+        $setup
+        let $registry = RunRegistry::new(&$db).unwrap();
+        let $handle = updater(&$db);
+        let mut $writer = acquire(&$handle, &$registry, &$db, 1, $now);
+    };
+}
+
+/// The catch-up capability over one admitted holder, with coherent startup
+/// evidence: the fixture observes chain head 1_000 with finalized watermark
+/// 1_000 and its canonical anchor, matching the status assertions below.
 fn catch_up(holder: RunHolder<'_>) -> CatchUpWriter<'_> {
-    let finalized = holder.cursor.height().unwrap_or(0) + 2;
     let startup = StartupObservation::new(
-        crate::read_session::Observation::finalized_at(
-            1_000,
-            i64::try_from(finalized).unwrap(),
-            finalized,
-        ),
-        linked(finalized),
+        crate::read_session::Observation::finalized_at(1_000, 1_000, 1_000),
+        linked(1_000),
         ResumeVerdict::Canonical,
     )
     .unwrap();
@@ -179,18 +199,33 @@ fn digest(conn: &Connection, query: &str) -> String {
     out
 }
 
+/// The digest of every committed table except `skip` — one table list shared by
+/// [`committed_state`] and [`progress_state`], so a table added here appears in
+/// both guards automatically.
+fn state_without(conn: &Connection, skip: &str) -> String {
+    const TABLES: [(&str, &str); 3] = [
+        (
+            "aave_v3_markets",
+            "SELECT * FROM aave_v3_markets ORDER BY id",
+        ),
+        (
+            "updater_run_registry",
+            "SELECT * FROM updater_run_registry ORDER BY projection_key",
+        ),
+        ("aave_v3_users", "SELECT * FROM aave_v3_users ORDER BY id"),
+    ];
+    TABLES
+        .iter()
+        .filter(|(table, _)| *table != skip)
+        .map(|(_, sql)| digest(conn, sql))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Every row a chunk may touch: the market cursor, the run registry, and the
 /// relational table the tests' closures write.
 fn committed_state(conn: &Connection) -> String {
-    [
-        digest(conn, "SELECT * FROM aave_v3_markets ORDER BY id"),
-        digest(
-            conn,
-            "SELECT * FROM updater_run_registry ORDER BY projection_key",
-        ),
-        digest(conn, "SELECT * FROM aave_v3_users ORDER BY id"),
-    ]
-    .join("\n")
+    state_without(conn, "")
 }
 
 fn apply_user(conn: &Connection, user_id: i64, market_id: i64) {
@@ -205,12 +240,7 @@ fn apply_user(conn: &Connection, user_id: i64, market_id: i64) {
 
 #[test]
 fn a_cold_boot_chunk_commits_the_range_end_triple_and_the_registry_mirror() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     assert_eq!(writer.cursor().origin(), CursorOrigin::ColdBoot);
     assert_eq!(writer.cursor().height(), None);
     assert_eq!(writer.cursor().chain_id(), CHAIN);
@@ -240,7 +270,12 @@ fn a_cold_boot_chunk_commits_the_range_end_triple_and_the_registry_mirror() {
     assert_eq!(mirrored.cursor, Some(1010));
     assert_eq!(mirrored.cursor_hash, Some(rendered(hash_at(1010))));
     assert_eq!(mirrored.cursor_origin, Some(CursorOrigin::Forward));
-    assert_eq!(mirrored.lifecycle, Lifecycle::CatchingUp);
+    assert_eq!(
+        mirrored.lifecycle,
+        Lifecycle::Following,
+        "terminal 1010 is within LAG_THRESHOLD_BLOCKS of observed head 1000"
+    );
+    assert_eq!(mirrored.observed_head, Some(1_000));
     assert_eq!(mirrored.heartbeat_at_ms, Some(1_500));
     assert_eq!(mirrored.run_id, Some(committed.record().run_id.unwrap()));
     assert_eq!(mirrored.evidence.rows, None, "backfill writes no evidence");
@@ -257,14 +292,39 @@ fn a_cold_boot_chunk_commits_the_range_end_triple_and_the_registry_mirror() {
 }
 
 #[test]
-fn a_forward_chunk_continues_the_stored_terminal_hash() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, Some(1000));
-    set_forward(&conn, 1, 1000, hash_at(1000));
-    let registry = RunRegistry::new(&db).unwrap();
+fn a_chunk_far_behind_the_observed_head_mirrors_catching_up() {
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
 
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    writer
+        .chunk(ChunkEvidence::new(linked(500), linked(505)))
+        .unwrap()
+        .commit(|_conn| Ok(()), 1_200)
+        .unwrap();
+
+    let mirrored = record(&registry, &conn, &db, 1);
+    assert_eq!(
+        mirrored.lifecycle,
+        Lifecycle::CatchingUp,
+        "a cursor far behind the observed head is catching up"
+    );
+    assert_eq!(mirrored.observed_head, Some(1_000));
+}
+
+#[test]
+fn a_forward_chunk_continues_the_stored_terminal_hash() {
+    rig_with!(
+        dir,
+        db,
+        conn,
+        registry,
+        handle,
+        writer,
+        Some(1000),
+        1_000,
+        {
+            set_forward(&conn, 1, 1000, hash_at(1000));
+        }
+    );
     assert_eq!(writer.cursor().origin(), CursorOrigin::Forward);
     assert_eq!(writer.cursor().height(), Some(1000));
 
@@ -290,11 +350,7 @@ fn a_forward_chunk_continues_the_stored_terminal_hash() {
 
 #[test]
 fn an_empty_relational_chunk_commits_and_needs_no_legacy_evidence() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
 
     writer
         .chunk(ChunkEvidence::new(linked(500), linked(500)))
@@ -303,15 +359,28 @@ fn an_empty_relational_chunk_commits_and_needs_no_legacy_evidence() {
         .unwrap();
 
     assert_eq!(cursor_row(&conn, 1).0, Some(500));
+    for table in [
+        "aave_v3_continuous_checkpoints",
+        "aave_v3_continuous_frames",
+        "aave_v3_continuous_deltas",
+        "aave_v3_continuous_cursor",
+        "aave_v3_identity_creations",
+    ] {
+        let rows: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            rows, 0,
+            "{table} stays empty: catch-up writes no legacy evidence"
+        );
+    }
 }
 
 #[test]
 fn the_relational_apply_shares_the_chunk_transaction() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let applied = Cell::new(false);
 
     writer
@@ -337,29 +406,25 @@ fn the_relational_apply_shares_the_chunk_transaction() {
 
 #[test]
 fn acquisition_repairs_a_stale_registry_mirror_from_the_market_row() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, Some(130));
-    set_forward(&conn, 1, 130, hash_at(130));
-    conn.execute(
-        "UPDATE aave_v3_markets SET continuous_eligibility = 'eligible', \
+    rig_with!(dir, db, conn, registry, handle, writer, Some(130), 1_000, {
+        set_forward(&conn, 1, 130, hash_at(130));
+        conn.execute(
+            "UPDATE aave_v3_markets SET continuous_eligibility = 'eligible', \
          continuous_observed_finalized = 128, continuous_observed_at_ms = 999 WHERE id = 1",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO updater_run_registry (projection_key, database_identity, lifecycle, \
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO updater_run_registry (projection_key, database_identity, lifecycle, \
          stop_reason, cursor, cursor_hash, cursor_origin, heartbeat_at_ms, disposition, \
          continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, \
          record_origin, record_version) \
          VALUES (?1, 'identity', 'stopped', 'target_complete', 99, ?2, 'forward', 10, \
          'clean', 'continuous_reset_required', NULL, NULL, 'run_owned', 4)",
-        params!["aave-market:1", rendered(hash_at(99))],
-    )
-    .unwrap();
-    let registry = RunRegistry::new(&db).unwrap();
-
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+            params!["aave-market:1", rendered(hash_at(99))],
+        )
+        .unwrap();
+    });
 
     assert_eq!(writer.cursor().height(), Some(130));
     assert_eq!(
@@ -403,11 +468,7 @@ fn acquisition_repairs_a_stale_registry_mirror_from_the_market_row() {
 
 #[test]
 fn an_unknown_origin_refuses_toward_reset() {
-    let dir = TempDir::new().unwrap();
-    let (db, _conn) = post_cutover(dir.path(), 1, Some(120));
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, _conn, registry, handle, writer, Some(120), 1_000);
     assert_eq!(writer.cursor().origin(), CursorOrigin::Unknown);
 
     let error = writer
@@ -429,17 +490,14 @@ fn an_unknown_origin_refuses_toward_reset() {
 
 #[test]
 fn a_continuous_origin_is_not_a_catch_up_claim() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    set_forward(&conn, 1, 100, hash_at(100));
-    conn.execute(
-        "UPDATE aave_v3_markets SET cursor_origin = 'continuous' WHERE id = 1",
-        [],
-    )
-    .unwrap();
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig_with!(dir, db, conn, registry, handle, writer, None, 1_000, {
+        set_forward(&conn, 1, 100, hash_at(100));
+        conn.execute(
+            "UPDATE aave_v3_markets SET cursor_origin = 'continuous' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    });
 
     let error = writer
         .chunk(ChunkEvidence::new(linked(101), linked(110)))
@@ -448,7 +506,7 @@ fn a_continuous_origin_is_not_a_catch_up_claim() {
     assert!(
         matches!(
             error,
-            SyncError::Unknown { field, .. } if field == "aave_v3_markets.cursor_origin"
+            SyncError::Unknown { field, .. } if field == SyncField::AaveMarketsCursorOrigin
         ),
         "a continuous claim is not a catch-up claim, got {error:?}"
     );
@@ -457,12 +515,19 @@ fn a_continuous_origin_is_not_a_catch_up_claim() {
 
 #[test]
 fn a_chunk_that_does_not_advance_is_refused() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, Some(1000));
-    set_forward(&conn, 1, 1000, hash_at(1000));
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig_with!(
+        dir,
+        db,
+        conn,
+        registry,
+        handle,
+        writer,
+        Some(1000),
+        1_000,
+        {
+            set_forward(&conn, 1, 1000, hash_at(1000));
+        }
+    );
 
     let overlap = writer
         .chunk(ChunkEvidence::new(linked(1000), linked(1010)))
@@ -489,12 +554,19 @@ fn a_chunk_that_does_not_advance_is_refused() {
 
 #[test]
 fn a_chunk_on_another_chain_is_refused() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, Some(1000));
-    set_forward(&conn, 1, 1000, hash_at(1000));
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig_with!(
+        dir,
+        db,
+        conn,
+        registry,
+        handle,
+        writer,
+        Some(1000),
+        1_000,
+        {
+            set_forward(&conn, 1, 1000, hash_at(1000));
+        }
+    );
 
     let first = writer
         .chunk(ChunkEvidence::new(on_chain(5, 1001), linked(1010)))
@@ -527,12 +599,19 @@ fn a_chunk_on_another_chain_is_refused() {
 
 #[test]
 fn a_chunk_that_does_not_build_on_the_stored_hash_is_refused() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, Some(1000));
-    set_forward(&conn, 1, 1000, hash_at(1000));
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig_with!(
+        dir,
+        db,
+        conn,
+        registry,
+        handle,
+        writer,
+        Some(1000),
+        1_000,
+        {
+            set_forward(&conn, 1, 1000, hash_at(1000));
+        }
+    );
 
     let forked = ChainAnchor::new(CHAIN, 1001, hash_at(1001), hash_at(999)).unwrap();
     let error = writer
@@ -550,17 +629,24 @@ fn a_chunk_that_does_not_build_on_the_stored_hash_is_refused() {
 
 #[test]
 fn a_forward_claim_without_its_terminal_hash_is_refused() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, Some(1000));
-    set_forward(&conn, 1, 1000, hash_at(1000));
-    conn.execute(
-        "UPDATE aave_v3_markets SET last_update_block_hash = NULL WHERE id = 1",
-        [],
-    )
-    .unwrap();
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig_with!(
+        dir,
+        db,
+        conn,
+        registry,
+        handle,
+        writer,
+        Some(1000),
+        1_000,
+        {
+            set_forward(&conn, 1, 1000, hash_at(1000));
+            conn.execute(
+                "UPDATE aave_v3_markets SET last_update_block_hash = NULL WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        }
+    );
 
     let error = writer
         .chunk(ChunkEvidence::new(linked(1001), linked(1010)))
@@ -580,16 +666,13 @@ fn a_forward_claim_without_its_terminal_hash_is_refused() {
 
 #[test]
 fn the_activation_stamp_beside_a_cold_boot_origin_is_inert_and_the_commit_replaces_it() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    conn.execute(
-        "UPDATE aave_v3_markets SET last_update_block = 40 WHERE id = 1",
-        [],
-    )
-    .unwrap();
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig_with!(dir, db, conn, registry, handle, writer, None, 1_000, {
+        conn.execute(
+            "UPDATE aave_v3_markets SET last_update_block = 40 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    });
     assert_eq!(writer.cursor().origin(), CursorOrigin::ColdBoot);
 
     writer
@@ -611,19 +694,16 @@ fn the_activation_stamp_beside_a_cold_boot_origin_is_inert_and_the_commit_replac
 
 #[test]
 fn a_terminal_hash_beside_a_cold_boot_origin_is_refused() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    conn.execute(
-        &format!(
-            "UPDATE aave_v3_markets SET last_update_block_hash = '{}' WHERE id = 1",
-            rendered(hash_at(40))
-        ),
-        [],
-    )
-    .unwrap();
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig_with!(dir, db, conn, registry, handle, writer, None, 1_000, {
+        conn.execute(
+            &format!(
+                "UPDATE aave_v3_markets SET last_update_block_hash = '{}' WHERE id = 1",
+                rendered(hash_at(40))
+            ),
+            [],
+        )
+        .unwrap();
+    });
 
     let error = writer
         .chunk(ChunkEvidence::new(linked(1000), linked(1010)))
@@ -643,11 +723,7 @@ fn a_terminal_hash_beside_a_cold_boot_origin_is_refused() {
 
 #[test]
 fn a_terminal_block_below_the_first_block_is_refused() {
-    let dir = TempDir::new().unwrap();
-    let (db, _conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, _conn, registry, handle, writer, None, 1_000);
 
     let error = writer
         .chunk(ChunkEvidence::new(linked(900), linked(800)))
@@ -667,11 +743,7 @@ fn a_terminal_block_below_the_first_block_is_refused() {
 
 #[test]
 fn a_failing_apply_rolls_back_the_relational_and_cursor_writes() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let before = committed_state(&conn);
 
     let error = writer
@@ -693,12 +765,19 @@ fn a_failing_apply_rolls_back_the_relational_and_cursor_writes() {
 
 #[test]
 fn a_moved_market_cursor_rolls_back_without_applying() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, Some(1000));
-    set_forward(&conn, 1, 1000, hash_at(1000));
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig_with!(
+        dir,
+        db,
+        conn,
+        registry,
+        handle,
+        writer,
+        Some(1000),
+        1_000,
+        {
+            set_forward(&conn, 1, 1000, hash_at(1000));
+        }
+    );
     let chunk = writer
         .chunk(ChunkEvidence::new(linked(1001), linked(1010)))
         .unwrap();
@@ -734,12 +813,19 @@ fn a_moved_market_cursor_rolls_back_without_applying() {
 
 #[test]
 fn a_superseded_run_identity_rolls_back_without_applying() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, Some(1000));
-    set_forward(&conn, 1, 1000, hash_at(1000));
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig_with!(
+        dir,
+        db,
+        conn,
+        registry,
+        handle,
+        writer,
+        Some(1000),
+        1_000,
+        {
+            set_forward(&conn, 1, 1000, hash_at(1000));
+        }
+    );
     let chunk = writer
         .chunk(ChunkEvidence::new(linked(1001), linked(1010)))
         .unwrap();
@@ -773,11 +859,7 @@ fn a_superseded_run_identity_rolls_back_without_applying() {
 
 #[test]
 fn a_replaced_fence_rolls_back_every_write() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let chunk = writer
         .chunk(ChunkEvidence::new(linked(800), linked(810)))
         .unwrap();
@@ -812,11 +894,7 @@ fn a_replaced_fence_rolls_back_every_write() {
 
 #[test]
 fn a_missing_fence_rolls_back_every_write() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let chunk = writer
         .chunk(ChunkEvidence::new(linked(800), linked(810)))
         .unwrap();
@@ -831,11 +909,7 @@ fn a_missing_fence_rolls_back_every_write() {
 
 #[test]
 fn a_clean_terminal_stop_lands_the_outcome_and_releases_the_fence() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     writer
         .chunk(ChunkEvidence::new(linked(100), linked(110)))
         .unwrap()
@@ -885,12 +959,19 @@ fn a_guard_that_is_not_one_aave_market_is_refused() {
 
 #[test]
 fn a_backward_or_replayed_whole_chunk_is_already_advanced() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, Some(1000));
-    set_forward(&conn, 1, 1000, hash_at(1000));
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig_with!(
+        dir,
+        db,
+        conn,
+        registry,
+        handle,
+        writer,
+        Some(1000),
+        1_000,
+        {
+            set_forward(&conn, 1, 1000, hash_at(1000));
+        }
+    );
 
     let replayed = writer
         .chunk(ChunkEvidence::new(linked(1000), linked(1000)))
@@ -931,12 +1012,19 @@ fn a_backward_or_replayed_whole_chunk_is_already_advanced() {
 
 #[test]
 fn the_stored_height_plus_one_is_a_forward_chunk() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, Some(1000));
-    set_forward(&conn, 1, 1000, hash_at(1000));
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig_with!(
+        dir,
+        db,
+        conn,
+        registry,
+        handle,
+        writer,
+        Some(1000),
+        1_000,
+        {
+            set_forward(&conn, 1, 1000, hash_at(1000));
+        }
+    );
 
     writer
         .chunk(ChunkEvidence::new(linked(1001), linked(1001)))
@@ -949,12 +1037,19 @@ fn the_stored_height_plus_one_is_a_forward_chunk() {
 
 #[test]
 fn a_height_gap_with_the_matching_parent_hash_is_refused() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, Some(1000));
-    set_forward(&conn, 1, 1000, hash_at(1000));
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig_with!(
+        dir,
+        db,
+        conn,
+        registry,
+        handle,
+        writer,
+        Some(1000),
+        1_000,
+        {
+            set_forward(&conn, 1, 1000, hash_at(1000));
+        }
+    );
 
     let gap = ChainAnchor::new(CHAIN, 1002, hash_at(1002), hash_at(1000)).unwrap();
     let error = writer
@@ -989,7 +1084,7 @@ fn a_zero_stored_forward_hash_is_malformed() {
     let error = RunHolder::admit(&updater(&db), &registry, guard, &request(1_000)).unwrap_err();
 
     assert!(
-        matches!(error, SyncError::Unknown { field, .. } if field == "aave_v3_markets.last_update_block_hash"),
+        matches!(error, SyncError::Unknown { field, .. } if field == SyncField::AaveMarketsLastUpdateBlockHash),
         "the zero hash names no block, got {error:?}"
     );
     let rows: i64 = conn
@@ -1002,11 +1097,7 @@ fn a_zero_stored_forward_hash_is_malformed() {
 
 #[test]
 fn a_chain_move_after_chunk_creation_rolls_back_without_applying() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let chunk = writer
         .chunk(ChunkEvidence::new(linked(600), linked(610)))
         .unwrap();
@@ -1039,11 +1130,7 @@ fn a_chain_move_after_chunk_creation_rolls_back_without_applying() {
 
 #[test]
 fn a_chain_move_during_the_apply_rolls_the_chunk_back() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let chunk = writer
         .chunk(ChunkEvidence::new(linked(700), linked(710)))
         .unwrap();
@@ -1068,12 +1155,19 @@ fn a_chain_move_during_the_apply_rolls_the_chunk_back() {
 
 #[test]
 fn an_origin_move_during_the_apply_rolls_the_chunk_back() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, Some(1000));
-    set_forward(&conn, 1, 1000, hash_at(1000));
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig_with!(
+        dir,
+        db,
+        conn,
+        registry,
+        handle,
+        writer,
+        Some(1000),
+        1_000,
+        {
+            set_forward(&conn, 1, 1000, hash_at(1000));
+        }
+    );
     let chunk = writer
         .chunk(ChunkEvidence::new(linked(1001), linked(1010)))
         .unwrap();
@@ -1108,11 +1202,7 @@ fn an_origin_move_during_the_apply_rolls_the_chunk_back() {
 
 #[test]
 fn a_registry_only_cursor_move_rolls_back_without_applying() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let chunk = writer
         .chunk(ChunkEvidence::new(linked(400), linked(410)))
         .unwrap();
@@ -1151,11 +1241,7 @@ fn a_registry_only_cursor_move_rolls_back_without_applying() {
 
 #[test]
 fn a_registry_cursor_move_during_the_apply_rolls_the_chunk_back() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let chunk = writer
         .chunk(ChunkEvidence::new(linked(400), linked(410)))
         .unwrap();
@@ -1195,11 +1281,7 @@ fn a_registry_cursor_move_during_the_apply_rolls_the_chunk_back() {
 
 #[test]
 fn a_run_identity_move_during_the_apply_rolls_the_chunk_back() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let chunk = writer
         .chunk(ChunkEvidence::new(linked(450), linked(460)))
         .unwrap();
@@ -1235,11 +1317,7 @@ fn a_run_identity_move_during_the_apply_rolls_the_chunk_back() {
 
 #[test]
 fn a_fence_replacement_during_the_apply_rolls_back_every_write() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let chunk = writer
         .chunk(ChunkEvidence::new(linked(800), linked(810)))
         .unwrap();
@@ -1301,11 +1379,7 @@ fn a_mirror_refresh_failure_rolls_back_the_new_run_row() {
 
 #[test]
 fn a_cursor_that_moves_during_the_apply_rolls_the_chunk_back() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let chunk = writer
         .chunk(ChunkEvidence::new(linked(300), linked(310)))
         .unwrap();
@@ -1350,11 +1424,7 @@ fn a_typed_apply_refusal_keeps_its_own_error_and_rolls_the_chunk_back() {
         VerificationFailed(u64),
     }
 
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let before = committed_state(&conn);
 
     let error = writer
@@ -1391,11 +1461,7 @@ fn a_typed_apply_refusal_keeps_its_own_error_and_rolls_the_chunk_back() {
 /// apply failure, and the closure never runs.
 #[test]
 fn a_coordination_refusal_stays_a_sync_error_and_never_runs_the_apply() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let chunk = writer
         .chunk(ChunkEvidence::new(linked(400), linked(410)))
         .unwrap();
@@ -1427,32 +1493,29 @@ fn a_coordination_refusal_stays_a_sync_error_and_never_runs_the_apply() {
 /// one door is readable through another before the commit, and lands with it.
 #[test]
 fn a_typed_apply_reads_its_own_uncommitted_writes() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    conn.execute(
-        "INSERT INTO erc20_tokens (id, chain, address) VALUES (1, 1, '0xu1')",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO aave_v3_assets \
+    rig_with!(dir, db, conn, registry, handle, writer, None, 1_000, {
+        conn.execute(
+            "INSERT INTO erc20_tokens (id, chain, address) VALUES (1, 1, '0xu1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO aave_v3_assets \
             (id, market_id, underlying_asset_id, a_token_id, a_token_revision, \
              v_token_id, v_token_revision, liquidity_index, liquidity_rate, \
              borrow_index, borrow_rate) \
          VALUES (1, 1, 1, 1, 1, 1, 1, '0', '0', '1', '0')",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, \
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, \
          stk_aave_balance, isolation_mode_collateral_asset_id, isolation_mode_debt) \
          VALUES (1, 1, '0xuser', 0, 0, NULL, NULL, '0')",
-        [],
-    )
-    .unwrap();
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+            [],
+        )
+        .unwrap();
+    });
     let read_back = Cell::new(None);
 
     writer
@@ -1503,11 +1566,7 @@ fn a_typed_apply_reads_its_own_uncommitted_writes() {
 /// apply already made successfully.
 #[test]
 fn a_typed_door_refusal_rolls_the_chunk_back_with_its_own_error() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let before = committed_state(&conn);
 
     let error = writer
@@ -1550,18 +1609,15 @@ fn a_typed_door_refusal_rolls_the_chunk_back_with_its_own_error() {
 /// apply has written and not yet committed.
 #[test]
 fn the_typed_apply_serves_the_verification_reads_its_own_writes() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    conn.execute(
-        "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, \
+    rig_with!(dir, db, conn, registry, handle, writer, None, 1_000, {
+        conn.execute(
+            "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, \
          stk_aave_balance, isolation_mode_collateral_asset_id, isolation_mode_debt) \
          VALUES (1, 1, '0xuser', 0, 0, NULL, NULL, '0')",
-        [],
-    )
-    .unwrap();
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+            [],
+        )
+        .unwrap();
+    });
     let observed = Cell::new(None);
 
     writer
@@ -1647,16 +1703,9 @@ fn position_count(conn: &Connection) -> i64 {
 }
 
 /// The writer's coordination progress: the authoritative market row and the run
-/// registry. A preparation may move neither.
+/// registry (the committed set minus users). A preparation may move neither.
 fn progress_state(conn: &Connection) -> String {
-    [
-        digest(conn, "SELECT * FROM aave_v3_markets ORDER BY id"),
-        digest(
-            conn,
-            "SELECT * FROM updater_run_registry ORDER BY projection_key",
-        ),
-    ]
-    .join("\n")
+    state_without(conn, "aave_v3_users")
 }
 
 /// One seed-shaped preparation: a reserve's three token rows and asset row, a
@@ -1702,11 +1751,7 @@ fn bootstrap_interning(prepare: &AavePreparationTx<'_>) -> Result<(), DbError> {
 
 #[test]
 fn a_preparation_interns_the_bootstrap_roles_once_and_never_rewrites_them() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let before = progress_state(&conn);
 
     writer
@@ -1768,11 +1813,7 @@ fn a_preparation_interns_the_bootstrap_roles_once_and_never_rewrites_them() {
 
 #[test]
 fn a_refused_bootstrap_preparation_rolls_back_every_resolved_role() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let before = progress_state(&conn);
 
     let error = writer
@@ -1797,11 +1838,7 @@ fn a_refused_bootstrap_preparation_rolls_back_every_resolved_role() {
 
 #[test]
 fn a_preparation_commits_its_identities_and_leaves_progress_alone() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let before = progress_state(&conn);
     let before_record = record(&registry, &conn, &db, 1);
 
@@ -1841,11 +1878,7 @@ fn a_preparation_commits_its_identities_and_leaves_progress_alone() {
 
 #[test]
 fn a_refused_preparation_rolls_back_every_identity_it_interned() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let before = progress_state(&conn);
 
     let error = writer
@@ -1870,11 +1903,7 @@ fn a_refused_preparation_rolls_back_every_identity_it_interned() {
 
 #[test]
 fn a_fence_replaced_during_a_preparation_rolls_back_its_interning() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     let before = progress_state(&conn);
 
     let error = writer
@@ -1910,11 +1939,7 @@ fn a_fence_replaced_during_a_preparation_rolls_back_its_interning() {
 
 #[test]
 fn a_moved_cursor_refuses_the_preparation_before_its_body_runs() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     set_forward(&conn, 1, 1_000, hash_at(1_000));
     let before = progress_state(&conn);
     let ran = Cell::new(false);
@@ -1939,11 +1964,7 @@ fn a_moved_cursor_refuses_the_preparation_before_its_body_runs() {
 
 #[test]
 fn a_moved_registry_mirror_refuses_the_preparation_before_its_body_runs() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     conn.execute(
         "UPDATE updater_run_registry SET cursor = 399, cursor_hash = ?1 \
          WHERE projection_key = 'aave-market:1'",
@@ -1973,11 +1994,7 @@ fn a_moved_registry_mirror_refuses_the_preparation_before_its_body_runs() {
 
 #[test]
 fn a_superseded_run_refuses_the_preparation_before_its_body_runs() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
     conn.execute(
         "UPDATE updater_run_registry SET run_id = 424242, writer_epoch = 424242 \
          WHERE projection_key = 'aave-market:1'",
@@ -2007,11 +2024,7 @@ fn a_superseded_run_refuses_the_preparation_before_its_body_runs() {
 
 #[test]
 fn prepared_identities_survive_a_later_refused_chunk() {
-    let dir = TempDir::new().unwrap();
-    let (db, conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let handle = updater(&db);
-    let mut writer = acquire(&handle, &registry, &db, 1, 1_000);
+    rig!(dir, db, conn, registry, handle, writer, None, 1_000);
 
     writer
         .prepare(interning_preparation)

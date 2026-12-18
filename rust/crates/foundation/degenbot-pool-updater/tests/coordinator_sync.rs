@@ -1327,7 +1327,7 @@ fn reorg_orphaned_pool_resnapshots_while_canonical_sibling_is_untouched() {
     assert_eq!(coordinator.adapter().persisted, vec![(a, coord(110), 110)]);
 }
 
-/// LG5YFP: millions of legacy cursors share the same snapshot/coverage
+/// Millions of legacy cursors share the same snapshot/coverage
 /// coordinates. The reorg scan must ask the chain for a block hash once per
 /// unique block, not once per cursor, while still inspecting every cursor.
 #[test]
@@ -1373,7 +1373,7 @@ fn many_cursors_sharing_coordinates_share_one_canonical_hash_lookup_per_block() 
     assert_eq!(queries.len(), 3, "one lookup per unique block: {queries:?}");
 }
 
-/// LG5YFP: deduping by block must still compare each block's own canonical
+/// Deduping by block must still compare each block's own canonical
 /// hash; a differing hash orphans only the cursors on that block.
 #[test]
 fn a_differing_hash_on_one_shared_block_orphans_only_that_groups_cursors() {
@@ -2334,7 +2334,7 @@ fn a_discovery_without_a_creation_row_is_refused_like_the_real_door() {
 
 /// A zero batch limit is refused at construction, never preserved as
 /// a silent no-op.
-/// LG5YFP/RYSCU2: a live ~80k-pool discovery backlog fits inside the production
+/// A live ~80k-pool discovery backlog fits inside the production
 /// 8,192-pool batch plan (10 snapshot steps) and the coordinator's 256-step
 /// budget instead of returning an honest `StepBudget` short of completion.
 #[test]
@@ -2587,7 +2587,7 @@ fn bounded_catch_up_resumes_from_a_committed_chunk_without_reapplying() {
     assert_eq!(second.store().cursor(subject).state(), PoolSyncState::Ready);
 }
 
-/// RRR2AK: an empty-registry scan has no events and no pools, yet its
+/// An empty-registry scan has no events and no pools, yet its
 /// verified scan frontier still persists atomically on every step.
 #[test]
 fn an_empty_registry_scan_advances_the_durable_frontier() {
@@ -2606,7 +2606,7 @@ fn an_empty_registry_scan_advances_the_durable_frontier() {
     );
 }
 
-/// RRR2AK: a live no-event scan advances coverage AND the frontier in one
+/// A live no-event scan advances coverage AND the frontier in one
 /// atomic commit; a later windowed scan keeps the frontier's sticky genesis
 /// origin.
 #[test]
@@ -2638,7 +2638,7 @@ fn a_no_event_live_scan_commits_coverage_and_frontier_with_sticky_genesis() {
     assert_eq!(coordinator.adapter().applied, []);
 }
 
-/// RRR2AK: a stored frontier above the selected head or with a noncanonical
+/// A stored frontier above the selected head or with a noncanonical
 /// hash is explicitly rewound to the newly verified coordinate. Unaffected
 /// pools are not resnapshotted by the frontier mismatch alone.
 #[test]
@@ -2695,7 +2695,7 @@ fn a_stale_frontier_rewinds_without_resnapshotting_unaffected_pools() {
     );
 }
 
-/// RRR2AK: a refused unavailable range and an unverified head never advance
+/// A refused unavailable range and an unverified head never advance
 /// (or rewrite) the durable frontier.
 #[test]
 fn unavailable_range_and_unverified_head_leave_the_frontier_unchanged() {
@@ -2739,7 +2739,7 @@ fn unavailable_range_and_unverified_head_leave_the_frontier_unchanged() {
     );
 }
 
-/// RRR2AK: a family apply refusal rolls the frontier back with the chunk's
+/// A family apply refusal rolls the frontier back with the chunk's
 /// family rows, receipts and coverage.
 #[test]
 fn a_refused_family_apply_rolls_back_the_frontier_with_the_chunk() {

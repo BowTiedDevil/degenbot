@@ -12,10 +12,14 @@ use crate::state::int_v3_hop::IntV3TickRangeSequence;
 use crate::state::state_history::{ReorgJournal, V3BlockDelta};
 use crate::state::v3_state::{PoolTickCoverage, RegistrationLifecycle};
 use crate::TickInfo;
-use alloy::primitives::{U128, U256};
+use alloy::primitives::{U128, U160, U256};
+use degenbot_math::concentrated_liquidity::tick_math::{
+    get_sqrt_ratio_at_tick_internal, get_tick_at_sqrt_ratio_internal,
+};
 use hashbrown::{HashMap, HashSet};
 
 impl ClStateFixture for V4PoolState {
+    #[expect(clippy::expect_used, reason = "the fixture liquidity fits i128")]
     fn with_position(liq: u128) -> Self {
         let sp_0 = U256::from(1u128) << 96;
         let liq_u128 = U256::from(liq).to::<U128>();
@@ -24,7 +28,7 @@ impl ClStateFixture for V4PoolState {
             -60,
             TickInfo {
                 liquidity_gross: liq_u128,
-                liquidity_net: i128::try_from(liq).unwrap_or(0),
+                liquidity_net: i128::try_from(liq).expect("fixture liquidity fits i128"),
                 block: 0,
             },
         );
@@ -32,7 +36,7 @@ impl ClStateFixture for V4PoolState {
             60,
             TickInfo {
                 liquidity_gross: liq_u128,
-                liquidity_net: -i128::try_from(liq).unwrap_or(0),
+                liquidity_net: -i128::try_from(liq).expect("fixture liquidity fits i128"),
                 block: 0,
             },
         );
@@ -59,7 +63,9 @@ impl ClStateFixture for V4PoolState {
 
     fn pool_state() -> Self {
         // The rewind battery's registration-state pool: same shape, but an
-        // empty depth-16 journal (the original battery's construction).
+        // empty depth-16 journal. The battery holds at most the registration
+        // anchor plus five scripted events, so depth 16 never evicts a rewind
+        // target under test.
         let mut state = Self::with_position(LIQ);
         state.journal = ReorgJournal::<V3BlockDelta>::new(16);
         state
@@ -92,7 +98,9 @@ impl ClStateFixture for V4PoolState {
     }
 
     fn apply_liquidity_update(&mut self, lower: i32, upper: i32, delta: i128, block: u64) {
-        ConcentratedLiquidityPoolMut::apply_liquidity_update(self, lower, upper, delta, block);
+        ConcentratedLiquidityPoolMut::apply_liquidity_update_unchecked(
+            self, lower, upper, delta, block,
+        );
     }
 
     fn replace_tick_data(
@@ -144,12 +152,20 @@ impl ClStateFixture for V4PoolState {
         }
     }
 
+    #[expect(clippy::expect_used, reason = "fixture tick is in the valid range")]
     fn set_tick(&mut self, tick: i32) {
         self.tick = tick;
+        self.sqrt_price_x96 =
+            U256::from(get_sqrt_ratio_at_tick_internal(tick).expect("fixture tick in range"));
     }
 
     fn set_sqrt_price(&mut self, sqrt_price_x96: U256) {
         self.sqrt_price_x96 = sqrt_price_x96;
+        if let Some(tick) = U160::checked_from_limbs_slice(sqrt_price_x96.as_limbs())
+            .and_then(|sqrt_u160| get_tick_at_sqrt_ratio_internal(sqrt_u160).ok())
+        {
+            self.tick = tick.as_i32();
+        }
     }
 
     fn set_initial_state_block(&mut self, block: u64) {

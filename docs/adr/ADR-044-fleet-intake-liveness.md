@@ -144,3 +144,14 @@ gauge: a held backlog is visible and must be driven to zero by the backstop.
 - `src/degenbot/runner/build_paths.py` — `run_registration` window,
   `_consume` operator path.
 - the terminal-receipt spike write-up (since removed).
+
+## Operational notes
+
+Moved from the crawl controller's constant docs (2026-12-11): a live boot showed
+a crawl window filling inside a posture cordon whose release edge (throttle
+clean-window hysteresis, ten seconds by default with no floor under sustained
+cgroup throttling) outlived the 60-second idle deadline and aborted a healthy
+queued crawl — not one unit had run, and not one was lost. A seat-reported hold
+therefore has its own 300-second budget and ends as a named posture failure
+rather than keeping the window open. The whole 1M-path boot averaged 257 µs per
+unit, so the idle deadline measures parked work, not slow work.

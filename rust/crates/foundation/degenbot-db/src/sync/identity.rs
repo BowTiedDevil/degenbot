@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ops::canonical_database_path;
-use crate::sync::error::SyncError;
+use crate::sync::error::{SyncError, SyncField};
 
 /// Which projection family a scope belongs to, on one canonical database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -55,7 +55,7 @@ impl ProjectionFamily {
         let parts: Vec<&str> = key.split(':').collect();
         let number = |value: &str| {
             value.parse::<i64>().map_err(|_| SyncError::Unknown {
-                field: "projection key",
+                field: SyncField::ProjectionKey,
                 value: key.to_string(),
             })
         };
@@ -66,7 +66,7 @@ impl ProjectionFamily {
                 exchange_id: number(exchange_id)?,
             }),
             _ => Err(SyncError::Unknown {
-                field: "projection key",
+                field: SyncField::ProjectionKey,
                 value: key.to_string(),
             }),
         }

@@ -1,4 +1,4 @@
-//! `degenbot-execution-sample` — TLQ5VH: a **standalone-Rust user-defined
+//! `degenbot-execution-sample` — a **standalone-Rust user-defined
 //! strategy** for a FOREIGN contract.
 //!
 //! This crate is a sample consumer of the [`degenbot_execution`] seam
@@ -319,7 +319,7 @@ impl ExecutionAdapter for SimpleExecutorStrategy {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// Tests — distinct-payload doctrine + four-part wiring (UQ6WOG seed corpus)
+// Tests — distinct-payload doctrine + four-part wiring (seed corpus)
 // ════════════════════════════════════════════════════════════════════════════
 
 #[cfg(test)]

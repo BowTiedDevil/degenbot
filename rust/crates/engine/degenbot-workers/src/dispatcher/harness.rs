@@ -28,20 +28,32 @@ use crate::budget::BudgetOverrides;
 use crate::gauges::RoleGaugeSample;
 use crate::posture::{PostureOwner, PosturePolicy};
 use crate::role::{WorkerRole, ALL_ROLES};
-use crate::slot::{SlotState, Transition, TransitionContext, MERGE_PIN_KEY};
+use crate::slot::{PinnedClaim, SlotState, Transition, TransitionContext, MERGE_PIN_KEY};
+
+/// A fresh per-test census registry: a boot handed this instance writes its
+/// rows there instead of the process-global table, so census assertions are
+/// isolated from sibling tests and need no process-wide lock.
+pub(super) fn test_census() -> &'static degenbot_core::worker_census::WorkerCensus {
+    std::boxed::Box::leak(std::boxed::Box::new(
+        degenbot_core::worker_census::WorkerCensus::new(),
+    ))
+}
+
+fn claim(role: WorkerRole, key: Option<PinKey>) -> PinClaim {
+    PinClaim::new(role, key).expect("valid test claim")
+}
+
+fn pinned_claim(role: WorkerRole, key: PinKey) -> PinnedClaim {
+    PinnedClaim::new(role, key).expect("valid test pinned claim")
+}
 
 /// The u8 script encoding: a role's position in the sized `ALL_ROLES`
 /// table (the stage-stub idiom).
-#[expect(
-    clippy::expect_used,
-    reason = "a role missing from ALL_ROLES is a conformance bug that must fail loudly"
-)]
 fn role_index(role: WorkerRole) -> u8 {
     role.index_in_all_roles()
-        .expect("scripted role must be in ALL_ROLES")
 }
 
-fn policy() -> PosturePolicy {
+pub(super) fn policy() -> PosturePolicy {
     PosturePolicy {
         enter_events: 2,
         enter_window_ms: 1_000,
@@ -54,11 +66,11 @@ fn policy() -> PosturePolicy {
 
 /// A FRESH hermetic posture owner (leaked to `'static`): every scripted
 /// host gets its own owner, never the process global (isolation).
-fn hermetic_owner() -> &'static PostureOwner {
+pub(super) fn hermetic_owner() -> &'static PostureOwner {
     std::boxed::Box::leak(std::boxed::Box::new(PostureOwner::new(policy())))
 }
 
-fn boot() -> FleetBoot {
+pub(super) fn boot() -> FleetBoot {
     FleetBoot {
         profile: degenbot_config::FleetProfile::Auto,
         quota_cpus: 8.0,
@@ -72,7 +84,8 @@ fn boot() -> FleetBoot {
 /// `NoopStub` pattern (a genuine orchestration core, exercised end-to-end by
 /// the script instead of by production callers, which land in F3–F5).
 fn stub_host() -> FleetHost {
-    FleetHost::boot(boot()).expect("scripted host boots on the worked 8-core quota")
+    FleetHost::boot_with_census(boot(), test_census())
+        .expect("scripted host boots on the worked 8-core quota")
 }
 
 /// Walk ONE role's role-correct legal transition path end to end on a real
@@ -92,26 +105,36 @@ fn every_v1_active_role_walks_its_legal_transition_path() {
                 let slot = u64::try_from(host.layout().solver.start)
                     .expect("the layout hosts a Solver seat");
                 // T1 Idle→Leased(key) → T2 → T3 Pinned(k).
-                host.lease_claim(slot, role, Some(7)).expect("T1");
+                host.lease_claim(slot, claim(role, Some(7))).expect("T1");
                 assert_eq!(
                     host.slot_state(slot),
-                    Some(SlotState::Leased { role, key: Some(7) })
+                    Some(SlotState::Leased {
+                        claim: claim(role, Some(7))
+                    })
                 );
-                host.start(slot, &Unit::noop(1, role, Some(7))).expect("T2");
+                host.start(slot, &Unit::noop(1, claim(role, Some(7))))
+                    .expect("T2");
                 assert_eq!(
                     host.slot_state(slot),
-                    Some(SlotState::Running { role, key: Some(7) })
+                    Some(SlotState::Running {
+                        claim: claim(role, Some(7))
+                    })
                 );
                 host.complete(slot).expect("T3");
                 assert_eq!(
                     host.slot_state(slot),
-                    Some(SlotState::Pinned { role, key: 7 })
+                    Some(SlotState::Pinned {
+                        claim: pinned_claim(role, 7)
+                    })
                 );
                 // T6: next cycle's unit for the SAME key.
-                host.start(slot, &Unit::noop(2, role, Some(7))).expect("T6");
+                host.start(slot, &Unit::noop(2, claim(role, Some(7))))
+                    .expect("T6");
                 assert_eq!(
                     host.slot_state(slot),
-                    Some(SlotState::Running { role, key: Some(7) })
+                    Some(SlotState::Running {
+                        claim: claim(role, Some(7))
+                    })
                 );
                 host.complete(slot).expect("T3 again (warm)");
                 // T9: epoch-boundary release.
@@ -121,16 +144,15 @@ fn every_v1_active_role_walks_its_legal_transition_path() {
                 assert_eq!(host.slot_state(slot), Some(SlotState::Idle));
             }
             WorkerRole::Merge => {
-                // Pinned at boot (T4); T6 continuation then T9 release.
+                // Pinned at boot; one start/complete cycle keeps the pin.
                 let slot = host.merge_slot();
                 assert_eq!(
                     host.slot_state(slot),
                     Some(SlotState::Pinned {
-                        role,
-                        key: MERGE_PIN_KEY
+                        claim: pinned_claim(role, MERGE_PIN_KEY)
                     })
                 );
-                host.start(slot, &Unit::noop(1, role, Some(MERGE_PIN_KEY)))
+                host.start(slot, &Unit::noop(1, claim(role, Some(MERGE_PIN_KEY))))
                     .expect("T6");
                 host.complete(slot).expect("T4 again");
             }
@@ -144,11 +166,14 @@ fn every_v1_active_role_walks_its_legal_transition_path() {
                     _ => unreachable!("pooled v1 roles exhausted above"),
                 };
                 let slot = u64::try_from(seat).expect("the layout hosts the pooled seat");
-                host.lease_claim(slot, role, None).expect("T1");
-                host.start(slot, &Unit::noop(1, role, None)).expect("T2");
+                host.lease_claim(slot, claim(role, None)).expect("T1");
+                host.start(slot, &Unit::noop(1, claim(role, None)))
+                    .expect("T2");
                 assert_eq!(
                     host.slot_state(slot),
-                    Some(SlotState::Running { role, key: None })
+                    Some(SlotState::Running {
+                        claim: claim(role, None)
+                    })
                 );
                 // T5: pooled roles return to idle.
                 assert_eq!(host.complete(slot), Ok(Completion::BackToIdle));
@@ -171,13 +196,34 @@ fn every_illegal_transition_is_rejected_for_every_role() {
         posture_admits_role: true,
     };
     for role in ALL_ROLES {
-        let states = [
+        let (key, pinned_state) = if role.is_pinnable() {
+            let key = if role == WorkerRole::Merge {
+                MERGE_PIN_KEY
+            } else {
+                1
+            };
+            (
+                Some(key),
+                Some(SlotState::Pinned {
+                    claim: pinned_claim(role, key),
+                }),
+            )
+        } else {
+            (None, None)
+        };
+        let mut states = vec![
             SlotState::Idle,
-            SlotState::Leased { role, key: Some(1) },
-            SlotState::Running { role, key: Some(1) },
-            SlotState::Pinned { role, key: 1 },
+            SlotState::Leased {
+                claim: claim(role, key),
+            },
+            SlotState::Running {
+                claim: claim(role, key),
+            },
             SlotState::Draining { role },
         ];
+        if let Some(pinned) = pinned_state {
+            states.push(pinned);
+        }
         for from in states {
             for t in [
                 Transition::Start { unit: 1 },
@@ -251,8 +297,7 @@ fn the_named_illegal_rows_reject_by_class() {
     // Pinned(Solver, k) → Pinned(Solver, k'): re-keying is T9 then T1.
     assert!(crate::slot::transition(
         SlotState::Pinned {
-            role: WorkerRole::Solver,
-            key: 1
+            claim: pinned_claim(WorkerRole::Solver, 1)
         },
         Transition::CompleteToPinned,
         ADMITS
@@ -264,8 +309,7 @@ fn the_named_illegal_rows_reject_by_class() {
             role: WorkerRole::SimDriver
         },
         Transition::Lease {
-            role: WorkerRole::SimDriver,
-            key: None
+            claim: claim(WorkerRole::SimDriver, None)
         },
         ADMITS
     )
@@ -273,8 +317,7 @@ fn the_named_illegal_rows_reject_by_class() {
     // T9 mid-cycle.
     let mid = crate::slot::transition(
         SlotState::Pinned {
-            role: WorkerRole::Solver,
-            key: 1,
+            claim: pinned_claim(WorkerRole::Solver, 1),
         },
         Transition::ReleasePin,
         ADMITS,
@@ -304,9 +347,9 @@ fn budget_sum_invariant_holds_across_a_scripted_quota_resize() {
             })
             .expect("an idle solver seat in the layout range");
         let slot = u64::try_from(seat).expect("solver seat id");
-        host.lease_claim(slot, WorkerRole::Solver, Some(key))
+        host.lease_claim(slot, claim(WorkerRole::Solver, Some(key)))
             .expect("T1");
-        host.start(slot, &Unit::noop(key, WorkerRole::Solver, Some(key)))
+        host.start(slot, &Unit::noop(key, claim(WorkerRole::Solver, Some(key))))
             .expect("T2");
         host.complete(slot).expect("T3");
     }
@@ -341,13 +384,12 @@ fn budget_sum_invariant_holds_across_a_scripted_quota_resize() {
     );
     // Pin 1 was untouched: warm identity preserved across the resize.
     assert_eq!(host.arena(pin_a), warm_before);
-    assert!(matches!(
+    assert_eq!(
         host.slot_state(pin_a),
         Some(SlotState::Pinned {
-            role: WorkerRole::Solver,
-            key: 1
+            claim: pinned_claim(WorkerRole::Solver, 1)
         })
-    ));
+    );
 }
 
 /// Pin/arena stability across N synthetic cycles: same pin key, warm
@@ -357,15 +399,15 @@ fn pin_and_arena_are_stable_across_synthetic_cycles() {
     const N: u64 = 25;
     let mut host = stub_host();
     let slot = u64::try_from(host.layout().solver.start).expect("solver home seat");
-    host.lease_claim(slot, WorkerRole::Solver, Some(5))
+    host.lease_claim(slot, claim(WorkerRole::Solver, Some(5)))
         .expect("T1");
-    host.start(slot, &Unit::noop(1, WorkerRole::Solver, Some(5)))
+    host.start(slot, &Unit::noop(1, claim(WorkerRole::Solver, Some(5))))
         .expect("T2");
     host.complete(slot).expect("T3 (first pin mints the arena)");
     let warm = host.arena(slot).expect("arena minted");
     for cycle in 2..=N {
         // T6: same key only.
-        host.start(slot, &Unit::noop(cycle, WorkerRole::Solver, Some(5)))
+        host.start(slot, &Unit::noop(cycle, claim(WorkerRole::Solver, Some(5))))
             .expect("T6 same key");
         assert_eq!(
             host.arena(slot),
@@ -378,13 +420,12 @@ fn pin_and_arena_are_stable_across_synthetic_cycles() {
             Some(warm),
             "warm token identity survives cycle {cycle}"
         );
-        assert!(matches!(
+        assert_eq!(
             host.slot_state(slot),
             Some(SlotState::Pinned {
-                role: WorkerRole::Solver,
-                key: 5
+                claim: pinned_claim(WorkerRole::Solver, 5)
             })
-        ));
+        );
         // The pin never re-keys in place.
         assert_eq!(host.pin_slot(5), Some(slot));
     }
@@ -397,7 +438,7 @@ fn pin_and_arena_are_stable_across_synthetic_cycles() {
 fn the_stranded_pipe_tripwire_fires_on_host_death_mid_drain() {
     let tripped = Arc::new(AtomicUsize::new(0));
     let observer = Arc::clone(&tripped);
-    let mut host = FleetHost::boot(boot())
+    let mut host = FleetHost::boot_with_census(boot(), test_census())
         .expect("boot")
         .with_tripwire_observer(Arc::new(move |_reason| {
             observer.fetch_add(1, Ordering::SeqCst);
@@ -408,8 +449,7 @@ fn the_stranded_pipe_tripwire_fires_on_host_death_mid_drain() {
         merge,
         &Unit::new(
             1,
-            WorkerRole::Merge,
-            Some(MERGE_PIN_KEY),
+            claim(WorkerRole::Merge, Some(MERGE_PIN_KEY)),
             true,
             Box::new(|_ctx| {}),
         ),
@@ -443,8 +483,7 @@ fn role_work_never_crosses_python_the_fleet_graph_is_pyo3_free() {
     let observer = Arc::clone(&ran);
     let unit = Unit::new(
         1,
-        WorkerRole::SimDriver,
-        None,
+        claim(WorkerRole::SimDriver, None),
         false,
         Box::new(move |_ctx| {
             observer.fetch_add(1, Ordering::SeqCst);
@@ -469,9 +508,10 @@ fn per_role_busy_idle_gauges_exist_for_the_activation_dashboard() {
     fn hook(samples: &[RoleGaugeSample]) {
         ROWS.store(samples.len(), Ordering::SeqCst);
     }
-    let installed = crate::gauges::set_dashboard_hook(hook);
+    let slot = Box::leak(Box::new(crate::gauges::DashboardHookSlot::new()));
+    assert!(slot.install(hook), "the hermetic slot starts uninstalled");
 
-    let mut host = stub_host();
+    let mut host = stub_host().with_dashboard_hook(slot);
     let rows = host.role_gauges();
     assert_eq!(
         rows.len(),
@@ -487,9 +527,9 @@ fn per_role_busy_idle_gauges_exist_for_the_activation_dashboard() {
     }
     // Churn moves the gauge, not the row set (the layout's first sim seat).
     let slot = u64::try_from(host.layout().sim.start).expect("sim home seat");
-    host.lease_claim(slot, WorkerRole::SimDriver, None)
+    host.lease_claim(slot, claim(WorkerRole::SimDriver, None))
         .expect("T1");
-    host.start(slot, &Unit::noop(9, WorkerRole::SimDriver, None))
+    host.start(slot, &Unit::noop(9, claim(WorkerRole::SimDriver, None)))
         .expect("T2");
     let rows = host.role_gauges();
     let sim = rows
@@ -497,13 +537,11 @@ fn per_role_busy_idle_gauges_exist_for_the_activation_dashboard() {
         .find(|r| r.role == WorkerRole::SimDriver)
         .expect("sim row");
     assert_eq!(sim.running, 1, "busy side moves with the churn");
-    if installed {
-        assert_eq!(
-            ROWS.load(Ordering::SeqCst),
-            8,
-            "the dashboard hook saw all 8 rows"
-        );
-    }
+    assert_eq!(
+        ROWS.load(Ordering::SeqCst),
+        8,
+        "the dashboard hook saw all 8 rows"
+    );
 }
 
 /// The declared-but-not-active roles gate loudly in dispatch (Known/planned
@@ -514,7 +552,7 @@ fn declared_roles_gate_in_dispatch_until_their_migration_step() {
     let mut host = stub_host();
     for role in ALL_ROLES.iter().skip(5) {
         let err = host
-            .enqueue(Unit::noop(1, *role, None))
+            .enqueue(Unit::noop(1, claim(*role, None)))
             .expect_err("declared roles do not queue yet");
         assert!(matches!(err, EnqueueError::RoleNotActive(_)), "{err}");
     }
@@ -526,18 +564,24 @@ fn declared_roles_gate_in_dispatch_until_their_migration_step() {
 fn overly_small_quotas_never_boot() {
     // The 2-5-core tier BOOTS the serial plan; the loud
     // refusal moved below the serial floor (HOST_FLOOR_CORES).
-    let host = FleetHost::boot(FleetBoot {
-        profile: degenbot_config::FleetProfile::Auto,
-        quota_cpus: 4.5,
-        ..boot()
-    })
+    let host = FleetHost::boot_with_census(
+        FleetBoot {
+            profile: degenbot_config::FleetProfile::Auto,
+            quota_cpus: 4.5,
+            ..boot()
+        },
+        test_census(),
+    )
     .expect("a 4.5-core auto host boots the serial tier");
     assert_eq!(host.plan().binding, crate::plan::Binding::Serial);
-    let err = FleetHost::boot(FleetBoot {
-        profile: degenbot_config::FleetProfile::Auto,
-        quota_cpus: 1.5,
-        ..boot()
-    })
+    let err = FleetHost::boot_with_census(
+        FleetBoot {
+            profile: degenbot_config::FleetProfile::Auto,
+            quota_cpus: 1.5,
+            ..boot()
+        },
+        test_census(),
+    )
     .expect_err("below the serial floor");
     assert!(matches!(err, BootError::Budget(_)));
 }
@@ -548,16 +592,7 @@ mod pin_derive {
     //! renderer (`pinned_slots` — the one pin representation, the slot
     //! table's `SlotState::Pinned` cells written only by the T-table) must
     //! equal a naive independent scan of those cells, per op, exactly —
-    //! set identity AND the slot-index order contract. RED history: the
-    //! property was written FIRST against the mirror it replaced (the
-    //! hand-maintained `pins` Vec), where a seeded mirror-desync bug
-    //! (`release_pin` skipping its mirror retain) failed it with the
-    //! minimal drive [Enqueue, Pump, Complete, Release] — "stale
-    //! representation entry (1, 0): cell state Idle". The drive also
-    //! surfaced that the mirror modeled pin CLAIMS (outliving the cell
-    //! across a T6 cycle), so the mirror-subject equality held only at
-    //! steady moments; the renderer subject made the equality
-    //! unconditional.
+    //! set identity AND the slot-index order.
 
     use proptest::prelude::*;
 
@@ -566,6 +601,7 @@ mod pin_derive {
 
     use super::super::{pinned_slots, EnqueueError, FleetHost, GrantKind, SlotId, Unit};
     use super::stub_host;
+    use super::{claim, pinned_claim};
 
     /// Keys 1..=KEYS: `MERGE_PIN_KEY` (0) is never driven — the boot merge
     /// pin is never released by the drive, and solve bin keys never collide
@@ -577,7 +613,7 @@ mod pin_derive {
         host.slot_states()
             .into_iter()
             .filter_map(|(slot, state)| match state {
-                SlotState::Pinned { key, .. } => Some((key, slot)),
+                SlotState::Pinned { claim } => Some((claim.key(), slot)),
                 _ => None,
             })
             .collect()
@@ -610,7 +646,7 @@ mod pin_derive {
             let count = host
                 .slot_states()
                 .iter()
-                .filter(|(_, s)| matches!(s, SlotState::Pinned { key: k, .. } if *k == *key))
+                .filter(|(_, s)| matches!(s, SlotState::Pinned { claim } if claim.key() == *key))
                 .count();
             assert_eq!(count, 1, "exactly one Pinned cell for key {key}");
         }
@@ -618,17 +654,12 @@ mod pin_derive {
         let mut claims: Vec<PinKey> = host
             .slot_states()
             .into_iter()
-            .filter_map(|(_, s)| match s {
-                SlotState::Pinned { key, .. } => Some(key),
-                SlotState::Leased {
-                    role: WorkerRole::Solver,
-                    key: Some(k),
-                }
-                | SlotState::Running {
-                    role: WorkerRole::Solver,
-                    key: Some(k),
-                } => Some(k),
-                _ => None,
+            .filter_map(|(_, s)| {
+                s.claim().and_then(|claim| {
+                    (claim.role() == WorkerRole::Solver)
+                        .then_some(claim.key())
+                        .flatten()
+                })
             })
             .collect();
         let claimed = claims.len();
@@ -678,9 +709,7 @@ mod pin_derive {
                         let id = unit_id;
                         unit_id += 1;
                         if let Err(err) = host.enqueue(Unit::noop(
-                            id,
-                            WorkerRole::Solver,
-                            Some(1 + u64::from(key % KEYS)),
+                            id, claim(WorkerRole::Solver, Some(1 + u64::from(key % KEYS))),
                         )) {
                             assert!(
                                 matches!(err, EnqueueError::QueueFull { .. }),
@@ -721,10 +750,7 @@ mod pin_derive {
                             .filter(|(key, slot)| {
                                 *key != MERGE_PIN_KEY
                                     && host.slot_state(*slot)
-                                        == Some(SlotState::Pinned {
-                                            role: WorkerRole::Solver,
-                                            key: *key,
-                                        })
+                                        == Some(SlotState::Pinned { claim: pinned_claim(WorkerRole::Solver, *key) })
                             })
                             .collect();
                         let Some(&(key, slot)) =
@@ -756,9 +782,9 @@ mod pin_derive {
         // Claim two solver pins; dispatch grants queue order onto the
         // lowest idle slots: key 9 → slot 0, key 1 → slot 1 (keys
         // DELIBERATELY out of numeric order).
-        host.enqueue(Unit::noop(1, WorkerRole::Solver, Some(9)))
+        host.enqueue(Unit::noop(1, claim(WorkerRole::Solver, Some(9))))
             .expect("queue");
-        host.enqueue(Unit::noop(2, WorkerRole::Solver, Some(1)))
+        host.enqueue(Unit::noop(2, claim(WorkerRole::Solver, Some(1))))
             .expect("queue");
         let grants = host.dispatch();
         assert_eq!(grants.len(), 2, "two cold claims, two idle solver seats");
@@ -783,7 +809,7 @@ mod pin_derive {
         // order among distinct keys carries no semantics (continuations
         // are per-key to per-key seats), so the normalization is
         // unobservable.
-        host.enqueue(Unit::noop(3, WorkerRole::Solver, Some(9)))
+        host.enqueue(Unit::noop(3, claim(WorkerRole::Solver, Some(9))))
             .expect("queue");
         for (grant, unit) in host.dispatch() {
             assert_eq!(grant.kind, GrantKind::PinContinuation);
@@ -814,9 +840,9 @@ fn lane_ctx_arena_is_minted_at_grant_time_warm_across_cycles_and_fresh_after_t9(
 
     // Cycle 1: the ctx at grant time carries an arena ALREADY (mint at T2,
     // NOT silently deferred to the first completion).
-    host.lease_claim(slot, WorkerRole::Solver, Some(9))
+    host.lease_claim(slot, claim(WorkerRole::Solver, Some(9)))
         .expect("T1");
-    host.start(slot, &Unit::noop(1, WorkerRole::Solver, Some(9)))
+    host.start(slot, &Unit::noop(1, claim(WorkerRole::Solver, Some(9))))
         .expect("T2");
     let first = host
         .ensure_arena(slot)
@@ -825,7 +851,7 @@ fn lane_ctx_arena_is_minted_at_grant_time_warm_across_cycles_and_fresh_after_t9(
     assert_eq!(host.arena(slot), Some(first));
 
     // Cycle 2: same pin — the SAME warm token.
-    host.start(slot, &Unit::noop(2, WorkerRole::Solver, Some(9)))
+    host.start(slot, &Unit::noop(2, claim(WorkerRole::Solver, Some(9))))
         .expect("T6 same key");
     assert_eq!(
         host.ensure_arena(slot),
@@ -838,9 +864,9 @@ fn lane_ctx_arena_is_minted_at_grant_time_warm_across_cycles_and_fresh_after_t9(
     host.begin_epoch();
     host.release_pin(9).expect("T9");
     assert_eq!(host.arena(slot), None, "arena never crosses a role switch");
-    host.lease_claim(slot, WorkerRole::Solver, Some(9))
+    host.lease_claim(slot, claim(WorkerRole::Solver, Some(9)))
         .expect("re-claim (T1)");
-    host.start(slot, &Unit::noop(3, WorkerRole::Solver, Some(9)))
+    host.start(slot, &Unit::noop(3, claim(WorkerRole::Solver, Some(9))))
         .expect("T2");
     let fresh = host
         .ensure_arena(slot)

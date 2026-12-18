@@ -162,8 +162,7 @@ fn read_slot0_decodes_the_fork_word() {
 
 /// A view read observes the shared view and cannot change what the next run
 /// sees: both reads return the same word. evm2's read-through cache DOES warm
-/// on a view read (the second read forwards nothing — a documented engine
-/// difference from revm's never-caching `storage_ref`; safe because the
+/// on a view read (the second read forwards nothing — safe because the
 /// cached word is the same backing answer at the same block).
 #[test]
 fn a_view_read_observes_without_changing_the_view() {

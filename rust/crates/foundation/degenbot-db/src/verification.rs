@@ -1,4 +1,4 @@
-//! Durable liquidity-verification pass records (ADR-111 D13/D14, Q16/Q31).
+//! Durable liquidity-verification pass records (ADR-111 D13/D14).
 //!
 //! A verification gate's GREEN is evidence only if it outlives the run that
 //! produced it: a pass states which pass ran, at which block, over which scope,
@@ -42,7 +42,7 @@ CREATE INDEX IF NOT EXISTS ix_liquidity_verification_passes_scope ON liquidity_v
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerificationPassKind {
     /// The ONE full pass a run takes over the map it inherited, before its first
-    /// commit, because the deltas that built that map were never gated (Q16).
+    /// commit, because the deltas that built that map were never gated.
     FirstRunInherited,
     /// A full pass a run's cadence (or its completion) asked for.
     PeriodicFull,
@@ -168,17 +168,67 @@ pub(crate) fn record_on(conn: &Connection, pass: &VerificationPass) -> Result<i6
     Ok(conn.last_insert_rowid())
 }
 
+fn conversion_failure(
+    index: usize,
+    column: &str,
+    kind: rusqlite::types::Type,
+    detail: String,
+) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        kind,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{column}: {detail}"),
+        )),
+    )
+}
+
 fn decode(row: &rusqlite::Row<'_>) -> Result<VerificationPass, rusqlite::Error> {
+    let kind_text: String = row.get("kind")?;
+    let kind = VerificationPassKind::parse(&kind_text).ok_or_else(|| {
+        conversion_failure(
+            1,
+            "kind",
+            rusqlite::types::Type::Text,
+            format!("unknown verification pass kind {kind_text:?}"),
+        )
+    })?;
+    let block_raw: i64 = row.get("block_number")?;
+    let block_number = u64::try_from(block_raw).map_err(|_| {
+        conversion_failure(
+            3,
+            "block_number",
+            rusqlite::types::Type::Integer,
+            format!("negative block_number {block_raw}"),
+        )
+    })?;
+    let outcome_text: String = row.get("outcome")?;
+    let outcome = VerificationPassOutcome::parse(&outcome_text).ok_or_else(|| {
+        conversion_failure(
+            5,
+            "outcome",
+            rusqlite::types::Type::Text,
+            format!("unknown verification pass outcome {outcome_text:?}"),
+        )
+    })?;
+    let divergence_raw: i64 = row.get("divergence_count")?;
+    let divergence_count = u32::try_from(divergence_raw).map_err(|_| {
+        conversion_failure(
+            6,
+            "divergence_count",
+            rusqlite::types::Type::Integer,
+            format!("divergence_count {divergence_raw} is outside u32"),
+        )
+    })?;
     Ok(VerificationPass {
         chain_id: row.get("chain_id")?,
-        kind: VerificationPassKind::parse(&row.get::<_, String>("kind")?)
-            .unwrap_or(VerificationPassKind::PeriodicFull),
+        kind,
         scope: row.get("scope")?,
-        block_number: u64::try_from(row.get::<_, i64>("block_number")?).unwrap_or(0),
+        block_number,
         verified_at_ms: row.get("verified_at_ms")?,
-        outcome: VerificationPassOutcome::parse(&row.get::<_, String>("outcome")?)
-            .unwrap_or(VerificationPassOutcome::Divergent),
-        divergence_count: u32::try_from(row.get::<_, i64>("divergence_count")?).unwrap_or(0),
+        outcome,
+        divergence_count,
         report: row.get("report")?,
     })
 }
@@ -251,6 +301,35 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(VERIFICATION_PASSES_DDL).unwrap();
         conn
+    }
+
+    #[test]
+    fn corrupt_stored_pass_columns_are_refused_not_defaulted() {
+        let cases = [
+            ("unknown_kind", "ghost", "green", 42_i64, 0_i64),
+            ("negative_block", "periodic_full", "green", -1, 0),
+            ("unknown_outcome", "periodic_full", "ghost", 42, 0),
+            ("negative_divergence", "periodic_full", "green", 42, -1),
+        ];
+        for (label, kind, outcome, block, divergence) in cases {
+            let conn = empty();
+            conn.execute_batch("PRAGMA ignore_check_constraints=ON;")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO liquidity_verification_passes \
+                 (chain_id, kind, scope, block_number, verified_at_ms, outcome, \
+                  divergence_count, report) VALUES (1, ?1, 'chain:1', ?2, 1000, ?3, ?4, NULL)",
+                params![kind, block, outcome, divergence],
+            )
+            .unwrap();
+            let result = conn
+                .query_row(&format!("{SELECT_ROW} WHERE id = 1"), [], decode)
+                .map_err(DbError::Sqlite);
+            assert!(
+                matches!(result, Err(DbError::Sqlite(_))),
+                "{label}: a corrupt stored column must refuse, got {result:?}"
+            );
+        }
     }
 
     #[test]

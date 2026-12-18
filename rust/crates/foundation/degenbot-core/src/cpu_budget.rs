@@ -1,12 +1,9 @@
 //! Container-aware runtime CPU budget detection, shared by every consumer.
 //!
-//! `nproc`/`sched_getaffinity` lie inside containers: the devcontainer caps
-//! the cgroup at `cpu.max = 800000 100000` (8 cores) while the affinity mask
-//! can still show 24 host CPUs. The solve fan-out sized its 8 workers off
-//! `rayon::current_num_threads()` and exhausted the quota
-//! (`/sys/fs/cgroup/cpu.stat`: 967 throttle events / 260s frozen) - the
-//! kernel froze the whole process on heavy solve bursts, the root cause of
-//! the >10s solve p95.
+//! `nproc`/`sched_getaffinity` lie inside containers: the affinity mask can
+//! advertise host CPUs while a cgroup quota admits fewer, and an over-budget
+//! solve fan-out exhausts the quota until the kernel freezes the process on
+//! heavy solve bursts.
 //!
 //! Detection walks UP the cgroup hierarchy (containers nest under slices
 //! whose parents may be tighter) and takes the tightest limit found, min'd
@@ -183,32 +180,77 @@ pub(crate) fn effective_budget_from_with_roots(
     .max(1)
 }
 
-/// Solve-worker count from overrides: `override_cpu` (`DEGENBOT_SOLVE_CPUS`)
-/// wins outright (headroom ignored); otherwise budget minus the headroom
-/// (`override_headroom`, default [`DEFAULT_SOLVE_HEADROOM`]), floored at 1.
+/// Why a textual CPU worker override was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CpuBudgetOverrideError {
+    /// `DEGENBOT_SOLVE_CPUS` carried text that is not a non-negative integer.
+    #[error("DEGENBOT_SOLVE_CPUS override {0:?} is not a non-negative integer")]
+    InvalidSolveCpus(String),
+    /// `DEGENBOT_SOLVE_HEADROOM` carried text that is not a non-negative integer.
+    #[error("DEGENBOT_SOLVE_HEADROOM override {0:?} is not a non-negative integer")]
+    InvalidSolveHeadroom(String),
+}
+
+/// Solve-worker count from overrides, refusing a malformed override instead of
+/// silently discarding the operator's instruction: `override_cpu`
+/// (`DEGENBOT_SOLVE_CPUS`) wins outright (headroom ignored); otherwise budget
+/// minus the headroom (`override_headroom`, default
+/// [`DEFAULT_SOLVE_HEADROOM`]), floored at 1.
 ///
 /// Public so the fleet budget authority can property-test the
-/// cross-authority sizing contract, and so a
-/// standalone (ADR-005) consumer can size solve bins from a budget it
-/// derived itself.
+/// cross-authority sizing contract, and so a standalone (ADR-005) consumer can
+/// size solve bins from a budget it derived itself.
+///
+/// # Errors
+///
+/// Returns [`CpuBudgetOverrideError::InvalidSolveCpus`] or
+/// [`CpuBudgetOverrideError::InvalidSolveHeadroom`] when a supplied override
+/// does not parse as a non-negative integer.
+pub fn try_solve_worker_count_from(
+    override_cpu: Option<&str>,
+    override_headroom: Option<&str>,
+    budget: usize,
+) -> Result<usize, CpuBudgetOverrideError> {
+    // The explicit override is terminal: the operator knows the quota better
+    // than a heuristic (e.g. "give the bot all cores, I tuned elsewhere").
+    if let Some(raw) = override_cpu {
+        let n = raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| CpuBudgetOverrideError::InvalidSolveCpus(raw.to_string()))?;
+        return Ok(n.max(1));
+    }
+    let headroom = match override_headroom {
+        Some(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| CpuBudgetOverrideError::InvalidSolveHeadroom(raw.to_string()))?,
+        None => DEFAULT_SOLVE_HEADROOM,
+    };
+    Ok(budget.saturating_sub(headroom).max(1))
+}
+
+/// Infallible wrapper for callers whose overrides come from the already-typed
+/// config schema; a malformed textual override is refused loudly rather than
+/// silently discarded.
+///
+/// # Panics
+///
+/// Panics when a supplied override is not a non-negative integer; use
+/// [`try_solve_worker_count_from`] at a boundary that must report the
+/// refusal.
 #[must_use]
+#[expect(
+    clippy::panic,
+    reason = "textual wrapper over already-typed config callers; try_solve_worker_count_from reports the refusal"
+)]
 pub fn solve_worker_count_from(
     override_cpu: Option<&str>,
     override_headroom: Option<&str>,
     budget: usize,
 ) -> usize {
-    // The explicit override is terminal: the operator knows the quota better
-    // than a heuristic (e.g. "give the bot all cores, I tuned elsewhere").
-    if let Some(raw) = override_cpu {
-        if let Ok(n) = raw.trim().parse::<usize>() {
-            return n.max(1);
-        }
-        // unparseable override falls through to the budget policy
-    }
-    let headroom = override_headroom
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_SOLVE_HEADROOM);
-    budget.saturating_sub(headroom).max(1)
+    try_solve_worker_count_from(override_cpu, override_headroom, budget)
+        .unwrap_or_else(|error| panic!("{error}"))
 }
 
 pub const DEFAULT_SOLVE_HEADROOM: usize = 2;
@@ -252,13 +294,12 @@ pub fn solve_worker_count() -> usize {
 }
 
 /// Cached solve worker count's leftover: the ambient I/O budget everything
-/// non-solve derives from. Floor 1: one worker always remains for I/O
-/// latency even under a headroom-less operator override.
+/// non-solve derives from. Delegates to the same cached derivation the
+/// ambient runtime is sized with, so a consumer and the runtime agree
+/// (including the `runtime.io_workers` override).
 #[must_use]
 pub fn leftover_worker_budget() -> usize {
-    effective_cpu_budget()
-        .saturating_sub(solve_worker_count())
-        .max(1)
+    ambient_io_worker_count()
 }
 
 /// Ambient I/O runtime worker count from explicit inputs: the
@@ -410,6 +451,11 @@ fn delta_from(prev: Option<(u64, u64)>, cur: Option<(u64, u64)>) -> (u64, u64) {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn leftover_worker_budget_delegates_to_ambient_io_count() {
+        assert_eq!(leftover_worker_budget(), ambient_io_worker_count());
+    }
     use std::process;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -651,8 +697,19 @@ mod tests {
     }
 
     #[test]
-    fn invalid_override_is_ignored() {
-        assert_eq!(solve_worker_count_from(Some("notanumber"), None, 8), 6);
+    fn invalid_override_is_refused() {
+        assert_eq!(
+            try_solve_worker_count_from(Some("notanumber"), None, 8),
+            Err(CpuBudgetOverrideError::InvalidSolveCpus(
+                "notanumber".to_string()
+            ))
+        );
+        assert_eq!(
+            try_solve_worker_count_from(None, Some("bogus"), 8),
+            Err(CpuBudgetOverrideError::InvalidSolveHeadroom(
+                "bogus".to_string()
+            ))
+        );
     }
 
     // ---- ambient I/O worker policy ----
@@ -717,11 +774,35 @@ mod tests {
         }
     }
 
+    /// The boot line is emitted exactly once per process: the first sizing
+    /// call logs the ambient worker count and budget/solve split, and later
+    /// calls do not re-log. Runs in a child process so the `OnceLock` is fresh
+    /// regardless of which other tests initialized it in this harness process.
     #[test]
     fn ambient_sizing_logs_the_cpu_budget_verdict_once() {
+        let exe = std::env::current_exe().expect("the test binary path");
+        let output = std::process::Command::new(exe)
+            .args(["--ignored", "ambient_sizing_boot_log_in_fresh_process"])
+            .output()
+            .expect("the child test process runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child boot-log test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "child boot-log test did not run:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    #[ignore = "child-process helper for ambient_sizing_logs_the_cpu_budget_verdict_once"]
+    fn ambient_sizing_boot_log_in_fresh_process() {
         // First sizing call runs initialization inside a recording subscriber;
         // the line must carry the ambient worker count AND the budget/solve
-        // split it was derived from, The tag is not part of the message:
+        // split it was derived from. The tag is not part of the message:
         // the console derives the area from the record target (ADR-043 s7).
         let rec = std::sync::Arc::new(RecordingSubscriber(std::sync::Mutex::new(String::new())));
         let _ = tracing::subscriber::with_default(rec.clone(), ambient_io_worker_count);
@@ -863,25 +944,50 @@ mod tests {
                 cpu_override in proptest::option::of("[a-z0-9]{0,4}"),
                 headroom_override in proptest::option::of("[a-z0-9]{0,2}"),
             ) {
-                let solve = solve_worker_count_from(
+                let parsed_cpu = cpu_override
+                    .as_deref()
+                    .map(|s| s.trim().parse::<usize>());
+                let parsed_headroom = headroom_override
+                    .as_deref()
+                    .map(|s| s.trim().parse::<usize>());
+                let result = try_solve_worker_count_from(
                     cpu_override.as_deref(),
                     headroom_override.as_deref(),
                     budget,
                 );
-                let parsed_cpu = cpu_override
-                    .as_deref()
-                    .and_then(|s| s.trim().parse::<usize>().ok());
-                if let Some(n) = parsed_cpu {
-                    // The terminal override wins outright (floored at 1).
-                    prop_assert_eq!(solve, n.max(1));
-                } else {
-                    // Unparseable/absent override: budget minus headroom,
-                    // floored at 1.
-                    let headroom = headroom_override
-                        .as_deref()
-                        .and_then(|s| s.trim().parse::<usize>().ok())
-                        .unwrap_or(DEFAULT_SOLVE_HEADROOM);
-                    prop_assert_eq!(solve, budget.saturating_sub(headroom).max(1));
+                match parsed_cpu {
+                    Some(Ok(n)) => {
+                        // The terminal override wins outright (floored at 1).
+                        prop_assert_eq!(result, Ok(n.max(1)));
+                    }
+                    Some(Err(_)) => {
+                        prop_assert!(matches!(
+                            result,
+                            Err(CpuBudgetOverrideError::InvalidSolveCpus(_))
+                        ));
+                    }
+                    None => match parsed_headroom {
+                        Some(Ok(headroom)) => {
+                            prop_assert_eq!(
+                                result,
+                                Ok(budget.saturating_sub(headroom).max(1))
+                            );
+                        }
+                        Some(Err(_)) => {
+                            prop_assert!(matches!(
+                                result,
+                                Err(CpuBudgetOverrideError::InvalidSolveHeadroom(_))
+                            ));
+                        }
+                        None => {
+                            prop_assert_eq!(
+                                result,
+                                Ok(budget
+                                    .saturating_sub(DEFAULT_SOLVE_HEADROOM)
+                                    .max(1))
+                            );
+                        }
+                    },
                 }
             }
         }

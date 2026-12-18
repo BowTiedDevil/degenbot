@@ -2,10 +2,10 @@
 //!
 //! The schema is the consolidated DDL the Alembic head produces, captured as
 //! `CREATE TABLE IF NOT EXISTS` (idempotent — safe to re-assert on the
-//! fresh-standalone path). Columns mirror `src/degenbot/database/models/*.py`
-//! exactly: big-int columns are `VARCHAR(78)` (the decimal string of an EVM
-//! value; mirrors Python's `IntMappedToString` `TypeDecorator`), addresses are
-//! `VARCHAR(42)` checksum strings, V4 `pool_hash` is `VARCHAR(66)` 0x-hex.
+//! fresh-standalone path). The DDL here and in the `schema_*.sql` files is the
+//! canonical shape: big-int columns are `VARCHAR(78)` (the decimal string of
+//! an EVM value), addresses are `VARCHAR(42)` checksum strings, V4
+//! `pool_hash` is `VARCHAR(66)` 0x-hex.
 
 /// The embedded full-schema DDL, applied ONLY on the fresh-standalone open path
 /// (a `cargo add degenbot-db` consumer's own empty file). A legacy DB carrying
@@ -22,7 +22,8 @@
 /// `managed_pools.manager_id`) plus the v25 legacy adoption
 /// baseline/provenance/resolution surface. The selection is recorded against
 /// the immutable `v24-mandatory` arm in
-/// `benches/v24_sync_status_benchmark.json`.
+/// `benches/v24_sync_status_benchmark.json`. v26 adds the
+/// `contention_lost` stop-reason discriminator.
 ///
 /// The continuous-evidence relations live in their own DDL file so the head and
 /// the v12 migration step (`MigrationStep` 12) share one source: a fresh file
@@ -56,7 +57,7 @@ pub const SCHEMA_HEAD: &str = concat!(
 /// this constant refuses [`crate::error::DbError::MigrationRequired`], and a
 /// binary older than the DB refuses
 /// [`crate::error::DbError::SchemaAhead`], each writing nothing.
-pub const RUST_SCHEMA_VERSION: u32 = 25;
+pub const RUST_SCHEMA_VERSION: u32 = 26;
 
 /// Name of the private Rust-owned schema stamp table.
 pub const SCHEMA_VERSION_TABLE: &str = "_degenbot_db_schema_version";
@@ -122,12 +123,14 @@ impl ScaledTokenPosition {
 }
 
 // ---------------------------------------------------------------------------
-// Table-name constants — single source of truth for the SQL strings in `read.rs`
-// and `snapshot.rs`, so a rename touches one place.
+// Table-name constants used by SQL strings in this crate. Not every SQL
+// literal uses them (`identity::SEQUENCED_TABLES`, `digest::MARKET_DIGEST_TABLES`,
+// `snapshot.rs`, `migrations.rs` re-spell names), so a rename must sweep those
+// literals too.
 // ---------------------------------------------------------------------------
 
 pub mod table {
-    //! Canonical table names (mirror `models/*.py` `__tablename__`).
+    //! Canonical table names.
 
     use degenbot_pathfinding::PoolKind;
 
@@ -140,7 +143,7 @@ pub mod table {
 
     /// The V4 pool identity record: one `(manager, pool_hash) -> managed pool`
     /// mapping per managed pool, written with its base row so the identity is
-    /// resolvable BEFORE any detail row exists (ADR-119 D6, card IN5VQV).
+    /// resolvable BEFORE any detail row exists (ADR-119 D6).
     pub const MANAGED_POOL_IDENTITIES: &str = "managed_pool_identities";
     pub const UNISWAP_V4_POOLS: &str = "uniswap_v4_pools";
     pub const MANAGED_POOL_LIQUIDITY_POSITIONS: &str = "managed_pool_liquidity_positions";

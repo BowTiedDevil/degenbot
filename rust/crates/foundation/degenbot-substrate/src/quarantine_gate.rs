@@ -2,10 +2,11 @@
 //!
 //! Quarantine sits in the projection dispatcher rather than in each family's
 //! state type, so a tainted surface is excluded by one set regardless of which
-//! design the pool registered under. Every transition bumps the pool's
-//! `state_nonce` — the gate's whole value is that a cached hop projection or an
-//! in-flight solver snapshot taken before the transition cannot be used after
-//! it, and the nonce is what invalidates those.
+//! design the pool registered under. A transition that changes set membership
+//! bumps the pool's `state_nonce` — the gate's whole value is that a cached
+//! hop projection or an in-flight solver snapshot taken before the transition
+//! cannot be used after it, and the nonce is what invalidates those. A repeat
+//! or unknown-pool call is a no-op and does not bump the nonce.
 //!
 //! The transition itself is `PoolTable`'s: the
 //! set and the nonce bump are identity-table state, and the split-borrow arms

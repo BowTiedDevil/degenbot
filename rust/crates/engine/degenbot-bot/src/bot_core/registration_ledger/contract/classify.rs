@@ -80,6 +80,10 @@ impl RefusalKind {
                 subject: UnsupportedSubject::Pool { address: *address },
                 detail: detail.clone(),
             },
+            ConstructionRefusal::LeaderLost { detail } => Self::LeaderLost {
+                phase: RegistrationPhase::Build,
+                detail: detail.clone(),
+            },
             ConstructionRefusal::Skipped(failure) => Self::BuildRefused {
                 family,
                 phase: RegistrationPhase::Build,
@@ -112,73 +116,34 @@ impl RefusalKind {
         family: Option<RegisteredPoolFamily>,
         phase: RegistrationPhase,
     ) -> Self {
-        match err {
-            PoolBuilderError::Identity(divergence) => {
+        match err.class() {
+            crate::bot_core::pool_builder::builder::BuilderErrorClass::Identity(divergence) => {
                 Self::from_identity_divergence(family, divergence)
             }
-            PoolBuilderError::UnknownVariant { factory } => Self::UnsupportedFamily {
+            crate::bot_core::pool_builder::builder::BuilderErrorClass::UnsupportedFactory {
+                factory,
+            } => Self::UnsupportedFamily {
                 family,
                 phase,
-                subject: UnsupportedSubject::Factory { factory: *factory },
+                subject: UnsupportedSubject::Factory { factory },
                 detail: err.to_string(),
             },
-            PoolBuilderError::UnknownPoolIdentity { address } => Self::UnsupportedFamily {
+            crate::bot_core::pool_builder::builder::BuilderErrorClass::UnsupportedIdentity {
+                address,
+            } => Self::UnsupportedFamily {
                 family,
                 phase,
-                subject: UnsupportedSubject::UnknownIdentity { address: *address },
+                subject: UnsupportedSubject::UnknownIdentity { address },
                 detail: err.to_string(),
             },
-            PoolBuilderError::Rpc(inner) => Self::BuildRefused {
-                family,
-                phase,
-                failure: BuildFailure::Rpc(inner.to_string()),
-            },
-            PoolBuilderError::Spec(reason) => Self::BuildRefused {
-                family,
-                phase,
-                failure: BuildFailure::Spec(*reason),
-            },
-            PoolBuilderError::CamelotStableFee { .. } => Self::BuildRefused {
-                family,
-                phase,
-                failure: BuildFailure::Spec(SpecRefusal::StableSwapZeroGamma),
-            },
-            PoolBuilderError::Decoding { message } => Self::BuildRefused {
-                family,
-                phase,
-                failure: BuildFailure::Decoding(message.clone()),
-            },
-            PoolBuilderError::Db(inner) => Self::BuildRefused {
-                family,
-                phase,
-                failure: BuildFailure::Db(inner.to_string()),
-            },
-            PoolBuilderError::UnverifiedInitHash(refusal) => {
-                Self::unverified_init_hash(family, phase, refusal.to_string())
-            }
-            PoolBuilderError::MissingIdentity { message } => Self::BuildRefused {
-                family,
-                phase,
-                failure: BuildFailure::MissingIdentity(message.clone()),
-            },
-            // An unrepresentable chain id is the same intake rejection: the key
-            // it cannot form is what the row would be looked up by, so no
-            // retry keys it.
-            PoolBuilderError::ChainIdUnrepresentable { .. } => Self::BuildRefused {
-                family,
-                phase,
-                failure: BuildFailure::MissingIdentity(err.to_string()),
-            },
-            PoolBuilderError::TickAssembly(inner) => Self::BuildRefused {
-                family,
-                phase,
-                failure: tick_assembly_failure(inner),
-            },
-            PoolBuilderError::PerPoolFee { .. } | PoolBuilderError::AerodromeFee { .. } => {
+            crate::bot_core::pool_builder::builder::BuilderErrorClass::UnverifiedInitHash(
+                refusal,
+            ) => Self::unverified_init_hash(family, phase, refusal.to_string()),
+            crate::bot_core::pool_builder::builder::BuilderErrorClass::Failure(failure) => {
                 Self::BuildRefused {
                     family,
                     phase,
-                    failure: BuildFailure::Fee(err.to_string()),
+                    failure,
                 }
             }
         }

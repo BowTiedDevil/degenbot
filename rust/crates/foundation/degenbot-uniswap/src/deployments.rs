@@ -1,5 +1,5 @@
 //! `(chain_id, factory)`-keyed deployment-identity lookup — the compile-time
-//! single source (Fork A).
+//! single source of protocol-domain identity.
 //!
 //! The canonical `deployments.json` (the same file the Python loader reads) is
 //! embedded into the Rust binary via `include_str!` and parsed **once** into a
@@ -459,8 +459,8 @@ pub fn resolve_v2_init_hash(chain_id: u64, factory: Address) -> InitHashProvenan
 ///
 /// Returns the factory itself when the `(chain, factory)` is not in the
 /// shipped JSON (non-JSON pools default to factory as deployer). This is the
-/// value the builder stores on the pool identity at registration (Fork A) so the companion reads it off the handle with no runtime
-/// `chain_id` plumbing.
+/// value the builder stores on the pool identity at registration so the
+/// companion reads it off the handle with no runtime `chain_id` plumbing.
 #[must_use]
 pub fn resolve_deployer(chain_id: u64, factory: Address) -> Address {
     lookup(chain_id, factory).map_or(factory, DeploymentRecord::effective_deployer)
@@ -519,7 +519,7 @@ struct RawRecord {
     /// The EIP-1167 master implementation contract Aerodrome factories
     /// clone (V2 `stable`/volatile + V3 Slipstream). Absent for V2/V3
     /// rows that use the standard init-hash CREATE2 path. Aerodrome-only
-    /// field (Fork A follow-on).
+    /// field.
     #[serde(default)]
     implementation_address: Option<String>,
 }
@@ -561,7 +561,7 @@ pub struct DeploymentRecord {
     /// CREATE2 path. A standalone Rust consumer derives an Aerodrome pool
     /// address from `(deployer, tokens, stable|tick_spacing,
     /// implementation_address)` with no Python (ADR-005 standalone
-    /// constraint). (Fork A follow-on.)
+    /// constraint).
     pub implementation_address: Option<Address>,
     /// The resolved DEX name for this deployment (derived from the JSON
     /// `name` label). `None` if the label names no known DEX.
@@ -636,9 +636,9 @@ pub fn effective_deployer(record: &DeploymentRecord) -> Address {
 
 /// Why a deployments JSON text could not become a [`DeploymentTable`].
 ///
-/// The shipped table is validated at commit time, so these variants surface
-/// only for caller-supplied JSON — nothing in the bot silently degrades on a
-/// malformed table.
+/// The shipped table is validated at commit time by the manifest parity gate,
+/// so these variants surface for caller-supplied JSON. A malformed optional
+/// identity field is not reported through this enum by the shipped loader.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeploymentTableError {
     /// The text does not match the deployments schema.
@@ -650,6 +650,27 @@ pub enum DeploymentTableError {
         /// The raw `factory` text that failed to parse.
         value: String,
     },
+    /// A row's non-empty `deployer` is not a parseable address.
+    Deployer {
+        /// The chain id of the offending row.
+        chain_id: u64,
+        /// The raw `deployer` text that failed to parse.
+        value: String,
+    },
+    /// A row's non-empty `init_hash` is not a parseable 32-byte hash.
+    InitHash {
+        /// The chain id of the offending row.
+        chain_id: u64,
+        /// The raw `init_hash` text that failed to parse.
+        value: String,
+    },
+    /// A row's non-empty `implementation_address` is not a parseable address.
+    ImplementationAddress {
+        /// The chain id of the offending row.
+        chain_id: u64,
+        /// The raw `implementation_address` text that failed to parse.
+        value: String,
+    },
 }
 
 impl std::fmt::Display for DeploymentTableError {
@@ -659,6 +680,18 @@ impl std::fmt::Display for DeploymentTableError {
             Self::Factory { chain_id, value } => write!(
                 f,
                 "deployments JSON row on chain {chain_id} has an unparseable factory {value:?}"
+            ),
+            Self::Deployer { chain_id, value } => write!(
+                f,
+                "deployments JSON row on chain {chain_id} has an unparseable deployer {value:?}"
+            ),
+            Self::InitHash { chain_id, value } => write!(
+                f,
+                "deployments JSON row on chain {chain_id} has an unparseable init_hash {value:?}"
+            ),
+            Self::ImplementationAddress { chain_id, value } => write!(
+                f,
+                "deployments JSON row on chain {chain_id} has an unparseable implementation_address {value:?}"
             ),
         }
     }
@@ -686,9 +719,9 @@ impl DeploymentTable {
     /// # Errors
     ///
     /// Returns [`DeploymentTableError::Json`] when the text is not a
-    /// `{"deployments": [...]}` document, and
-    /// [`DeploymentTableError::Factory`] when a row's `factory` is not an
-    /// address.
+    /// `{"deployments": [...]}` document, and a per-field parse error when a
+    /// row's `factory`, `deployer`, `init_hash`, or
+    /// `implementation_address` is present and unparseable.
     pub fn from_json(json: &str) -> Result<Self, DeploymentTableError> {
         let root: Root = serde_json::from_str(json)
             .map_err(|err| DeploymentTableError::Json(err.to_string()))?;
@@ -700,21 +733,39 @@ impl DeploymentTable {
                     value: raw.factory.clone(),
                 }
             })?;
-            let deployer = raw
-                .deployer
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .and_then(|s| Address::from_str(s).ok());
-            let init_hash = raw
-                .init_hash
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .and_then(|s| B256::from_str(s).ok());
-            let implementation_address = raw
+            let deployer = match raw.deployer.as_deref().filter(|s| !s.is_empty()) {
+                Some(s) => {
+                    Some(
+                        Address::from_str(s).map_err(|_| DeploymentTableError::Deployer {
+                            chain_id: raw.chain_id,
+                            value: s.to_string(),
+                        })?,
+                    )
+                }
+                None => None,
+            };
+            let init_hash = match raw.init_hash.as_deref().filter(|s| !s.is_empty()) {
+                Some(s) => Some(
+                    B256::from_str(s).map_err(|_| DeploymentTableError::InitHash {
+                        chain_id: raw.chain_id,
+                        value: s.to_string(),
+                    })?,
+                ),
+                None => None,
+            };
+            let implementation_address = match raw
                 .implementation_address
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .and_then(|s| Address::from_str(s).ok());
+            {
+                Some(s) => Some(Address::from_str(s).map_err(|_| {
+                    DeploymentTableError::ImplementationAddress {
+                        chain_id: raw.chain_id,
+                        value: s.to_string(),
+                    }
+                })?),
+                None => None,
+            };
             let dex = raw
                 .name
                 .as_deref()
@@ -773,12 +824,12 @@ fn table() -> &'static DeploymentTable {
 ///
 /// Aerodrome V2 (stable/volatile) + V3 Slipstream factories deploy pools as
 /// EIP-1167 minimal-proxy clones of a master implementation contract; the
-/// clone address is `keccak256(0x363d…5af43d82803e903d91602b57fd5bf3 ++
-/// deployer ++ salt ++ implementation)[12:]` (the salt encodes the token
-/// pair + `stable`/`tick_spacing`). V2/V3 rows that use the standard
+/// clone address is `create2_address(deployer, salt, eip1167_init_code_hash(implementation))`,
+/// i.e. `keccak256(0xff ++ deployer ++ salt ++ keccak256(0x363d…73 ++ implementation ++ 0x5af4…f3))[12:]`
+/// (the salt encodes the token pair + `stable`/`tick_spacing`). V2/V3 rows that use the standard
 /// init-hash CREATE2 path have no `implementation_address` and this returns
-/// `None`. Used by the Rust builder's registration-time verification + the
-/// standalone clone-address derivation (Fork A follow-on).
+/// `None`. Used by the Rust builder's registration-time verification and the
+/// standalone clone-address derivation.
 #[must_use]
 pub fn implementation_address(chain_id: u64, factory: Address) -> Option<Address> {
     lookup(chain_id, factory).and_then(|rec| rec.implementation_address)
@@ -1202,7 +1253,7 @@ fn reproduce_v3_address(
 }
 
 // ---------------------------------------------------------------------------
-// Registration-time verification (Fork A)
+// Registration-time verification
 // ---------------------------------------------------------------------------
 //
 // The Rust builder recomputes the CREATE2 address from the JSON-sourced
@@ -1480,6 +1531,37 @@ mod tests {
                 value: "0xnot-an-address".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn from_json_reports_malformed_optional_fields_as_table_errors() {
+        let factory = "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f";
+        let deployer_err = DeploymentTable::from_json(&format!(
+            r#"{{"deployments": [{{"chain_id": 1, "factory": "{factory}", "deployer": "0xnot-an-address"}}]}}"#
+        ))
+        .expect_err("malformed deployer is a table fault, not an absent field");
+        assert!(matches!(
+            deployer_err,
+            DeploymentTableError::Deployer { chain_id: 1, .. }
+        ));
+
+        let init_hash_err = DeploymentTable::from_json(&format!(
+            r#"{{"deployments": [{{"chain_id": 1, "factory": "{factory}", "init_hash": "0xnot-a-hash"}}]}}"#
+        ))
+        .expect_err("malformed init_hash is a table fault, not an absent field");
+        assert!(matches!(
+            init_hash_err,
+            DeploymentTableError::InitHash { chain_id: 1, .. }
+        ));
+
+        let impl_err = DeploymentTable::from_json(&format!(
+            r#"{{"deployments": [{{"chain_id": 1, "factory": "{factory}", "implementation_address": "0xnot-an-address"}}]}}"#
+        ))
+        .expect_err("malformed implementation_address is a table fault, not an absent field");
+        assert!(matches!(
+            impl_err,
+            DeploymentTableError::ImplementationAddress { chain_id: 1, .. }
+        ));
     }
 
     #[test]

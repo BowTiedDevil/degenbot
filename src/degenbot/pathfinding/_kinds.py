@@ -20,10 +20,6 @@ from __future__ import annotations
 
 from typing import cast
 
-# ADR-013: Rust symbols enter Python through a `degenbot.<domain>` barrier,
-# and this module sits inside one. Resolve the core vocabulary from the
-# partially-initialized package — the ordering contract lives in
-# `degenbot/pathfinding/__init__.py`.
 from degenbot.pathfinding import PoolKind, pool_family_tags, pool_kind_labels
 
 

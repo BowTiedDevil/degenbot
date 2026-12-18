@@ -74,8 +74,17 @@ impl<'a> PacedRead<'a> {
 
 impl ContractRead for PacedRead<'_> {
     async fn call(&self, to: Address, data: Bytes, block: Option<u64>) -> ProviderResult<Bytes> {
+        // A memo hit never leaves the process, so it must not consume a pace
+        // slot or pay the operator's tick interval: consult the memo BEFORE
+        // waiting, and only pace a read that will actually reach the chain.
+        if let Some(block) = block {
+            if let Some(answered) = self.0.read_memo().get(block, to, &data) {
+                return Ok(answered);
+            }
+        }
         self.0.tick_fetch_pace().wait().await;
-        // The pace belongs to this view; the call itself is the handle's own.
+        // The pace belongs to this view; the call itself is the handle's own
+        // (and re-checks the memo in case a sibling filled it while we waited).
         ConstructionIo::call(self.0, to, data, block).await
     }
 }

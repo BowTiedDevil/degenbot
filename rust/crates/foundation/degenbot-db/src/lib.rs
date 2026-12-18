@@ -265,7 +265,7 @@ pub use pool_lifecycle::{
 };
 pub use pool_updater::PoolUpdaterDb;
 pub use read::{
-    ExchangeClocks, ExchangeFamily, FamilyAnchor, GraphEdition, UnsupportedPoolAddress,
+    ExchangeClocks, ExchangeFamily, FamilyAnchor, GraphEdition, PoolRowId, UnsupportedPoolAddress,
 };
 pub use read_session::{
     AaveAccountSnapshot, AaveMarketSnapshot, AavePositionRead, AavePositionReader, ConnectorRoster,
@@ -304,9 +304,9 @@ pub use sync::{
     ReceiptVerdict, RecordOrigin, RecordedMode, RecoveryError, RecoveryInput, RecoveryInputError,
     RecoveryOutcome, RecoveryPlan, RecoveryPlanError, RefusedRequest, ResetRequired, RetainedFrame,
     RoundOutcome, RoundRefusal, RunId, RunOutcome, RunRecord, RunRegistry, RunStart, SegmentError,
-    StartedRun, StatusUpdate, StopOutcome, StopReason, SyncError, TerminalDisposition, WriterEpoch,
-    AAVE_MARKET_CHECKPOINT_VERSION, FINALIZED_UNSUPPORTED_STRIKES, OBSERVATION_UNAVAILABLE_STRIKES,
-    RECEIPT_RETENTION_BLOCKS, RETRY_DELAY_MS,
+    StartedRun, StatusUpdate, StopOutcome, StopReason, SyncError, SyncField, TerminalDisposition,
+    WriterEpoch, AAVE_MARKET_CHECKPOINT_VERSION, FINALIZED_UNSUPPORTED_STRIKES,
+    OBSERVATION_UNAVAILABLE_STRIKES, RECEIPT_RETENTION_BLOCKS, RETRY_DELAY_MS,
 };
 #[cfg(any(test, feature = "writer"))]
 pub use sync::{UpdaterClear, UpdaterClearError};

@@ -38,7 +38,7 @@
 //! therefore leaks one `Arc<BotConfig>` per reinstall, bounded by the test
 //! that drives it.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::schema::BotConfig;
 
@@ -47,10 +47,11 @@ use crate::schema::BotConfig;
 /// "a boot installed a config" rather than "someone read the default".
 static CFG: RwLock<Option<&'static Arc<BotConfig>>> = RwLock::new(None);
 
-/// The schema-default fallback, built on first read when nothing was
+/// The schema-default fallback, built once on first read when nothing was
 /// installed. Held SEPARATELY from [`CFG`] so reading the default never makes
-/// [`installed`] report a boot.
-static DEFAULT: RwLock<Option<&'static Arc<BotConfig>>> = RwLock::new(None);
+/// [`installed`] report a boot; `OnceLock` makes the first-default publish
+/// atomic (a read-then-write raced two leakers, the loser overwritten).
+static DEFAULT: OnceLock<&'static Arc<BotConfig>> = OnceLock::new();
 
 /// Read a snapshot slot, ignoring a poisoned writer (a panic while swapping
 /// must not brick every later config read).
@@ -60,16 +61,26 @@ fn read_slot(slot: &RwLock<Option<&'static Arc<BotConfig>>>) -> Option<&'static 
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The one leak-and-publish rule: a snapshot is process-lifetime, so it is
+/// leaked to `'static` and stored in the slot.
+fn publish_slot(
+    slot: &mut Option<&'static Arc<BotConfig>>,
+    cfg: Arc<BotConfig>,
+) -> &'static Arc<BotConfig> {
+    let leaked: &'static Arc<BotConfig> = Box::leak(Box::new(cfg));
+    *slot = Some(leaked);
+    leaked
+}
+
 /// Publish `cfg` into `slot` as a process-lifetime reference.
 fn write_slot(
     slot: &RwLock<Option<&'static Arc<BotConfig>>>,
     cfg: Arc<BotConfig>,
 ) -> &'static Arc<BotConfig> {
-    let leaked: &'static Arc<BotConfig> = Box::leak(Box::new(cfg));
-    *slot
+    let mut guard = slot
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(leaked);
-    leaked
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    publish_slot(&mut guard, cfg)
 }
 
 /// Install the loaded config (first caller wins — the boot path installs
@@ -83,8 +94,7 @@ pub fn install(cfg: Arc<BotConfig>) -> bool {
     if slot.is_some() {
         return false;
     }
-    let leaked: &'static Arc<BotConfig> = Box::leak(Box::new(cfg));
-    *slot = Some(leaked);
+    let _ = publish_slot(&mut slot, cfg);
     true
 }
 
@@ -104,10 +114,10 @@ pub fn config_arc() -> &'static Arc<BotConfig> {
     if let Some(installed) = read_slot(&CFG) {
         return installed;
     }
-    if let Some(default) = read_slot(&DEFAULT) {
-        return default;
-    }
-    write_slot(&DEFAULT, Arc::new(BotConfig::default()))
+    *DEFAULT.get_or_init(|| {
+        let leaked: &'static Arc<BotConfig> = Box::leak(Box::new(Arc::new(BotConfig::default())));
+        leaked
+    })
 }
 
 /// Was a config installed by a real boot (vs test defaults)?
@@ -128,50 +138,4 @@ pub fn installed() -> bool {
 #[must_use]
 pub fn reinstall_for_tests(cfg: Arc<BotConfig>) -> &'static Arc<BotConfig> {
     write_slot(&CFG, cfg)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::{config, config_arc, install, installed, reinstall_for_tests};
-    use crate::schema::BotConfig;
-
-    /// install-once stays first-wins; the test seam re-governs future reads.
-    ///
-    /// ONE test owns the process-global slot (the crate's unit tests run on
-    /// parallel threads), so no second writer can interleave.
-    #[test]
-    fn install_is_first_wins_and_the_test_seam_re_governs() {
-        assert!(!installed(), "nothing has installed in this binary yet");
-
-        let first = Arc::new(BotConfig::default());
-        assert!(
-            install(Arc::clone(&first)),
-            "the first install owns the slot"
-        );
-        assert!(installed());
-        assert!(
-            Arc::ptr_eq(config_arc(), &first),
-            "the installed Arc is handed back verbatim"
-        );
-
-        let mut second = BotConfig::default();
-        second.session.chain_id = Some(4242);
-        assert!(
-            !install(Arc::new(second)),
-            "a second install is a no-op (first-wins)"
-        );
-        assert!(
-            Arc::ptr_eq(config_arc(), &first),
-            "the first install still owns the slot"
-        );
-
-        let mut reinstated = BotConfig::default();
-        reinstated.session.chain_id = Some(777);
-        let leaked = reinstall_for_tests(Arc::new(reinstated));
-        assert!(installed());
-        assert!(Arc::ptr_eq(config_arc(), leaked));
-        assert_eq!(config().session.chain_id, Some(777));
-    }
 }

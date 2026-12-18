@@ -23,15 +23,6 @@ use std::time::Duration;
 /// no-activity path uses.
 pub const HEADER_STALENESS_SECS: u64 = 30;
 
-/// The waterfall `log_wait` child is force-closed (with an explicit
-/// stall warning) once it ages past this horizon — the observed failure shape
-/// (trace a1ad51bd, block 25913381) was a 12.7s all-quiet header gap leaving
-/// `log_wait` open until the NEXT header while its parent `pump.block` span
-/// exported at arm-exit (319us), corrupting the waterfall. Degenerate
-/// relative to the 30s staleness watchdog, a fresh 5s bound keeps children
-/// within a healthy block cadence.
-pub const LOG_WAIT_MAX_AGE_SECS: u64 = 5;
-
 /// Window for the logs-subscription liveness watchdog: if headers keep
 /// flowing (`newHeads` fresh) but NO log arrived from the
 /// `eth_subscribe "logs"` arm within this window, the logs subscription is
@@ -42,15 +33,13 @@ pub const LOG_WAIT_MAX_AGE_SECS: u64 = 5;
 pub const LOG_SILENCE_SECS: u64 = 60;
 
 /// The watchdog windows + per-episode alarm accounting the runtime's driver
-/// consults. Default-constructed to the production constants; per-instance
-/// overrides exist for tests (the pump's `set_*_for_test` setters delegate
-/// to these fields, so tests stay immune to the global environment).
+/// consults. Default-constructed to the production constants; the window
+/// fields are public, so a caller (including tests) can retune one per
+/// instance directly. No environment path feeds these fields.
 #[derive(Debug)]
 pub struct Watchdog {
     /// Header-staleness window (dead-`newHeads` recovery).
     pub header_staleness: Duration,
-    /// Max age of the waterfall `log_wait` child before force-close.
-    pub log_wait_max_age: Duration,
     /// Logs-silence window (dead/stalled `logs` arm while headers flow).
     pub log_silence: Duration,
     /// Count of logs-silence alarms fired since the stream started.
@@ -61,13 +50,11 @@ pub struct Watchdog {
 }
 
 impl Watchdog {
-    /// Production windows ([`HEADER_STALENESS_SECS`], [`LOG_WAIT_MAX_AGE_SECS`],
-    /// [`LOG_SILENCE_SECS`]).
+    /// Production windows ([`HEADER_STALENESS_SECS`], [`LOG_SILENCE_SECS`]).
     #[must_use]
     pub fn new() -> Self {
         Self {
             header_staleness: Duration::from_secs(HEADER_STALENESS_SECS),
-            log_wait_max_age: Duration::from_secs(LOG_WAIT_MAX_AGE_SECS),
             log_silence: Duration::from_secs(LOG_SILENCE_SECS),
             silence_alarms: 0,
         }

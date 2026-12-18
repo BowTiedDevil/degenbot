@@ -73,7 +73,7 @@ default = []
 # The scripted-chain harness (`updater::test_chain`): the alloy `Transport` the
 # activation, verification, and continuous acceptance seams read against, with
 # the caller-controlled fault, reorg, and anchor-splice knobs an on-demand soak
-# drives. Opt-in; the shipped crate compiles none of it (C57ERP idiom: the
+# drives. Opt-in; the shipped crate compiles none of it (the
 # sources stay put, the feature gates compilation only).
 test-harness = ["dep:serde_json", "dep:tower"]
 

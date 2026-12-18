@@ -1,10 +1,7 @@
 //! The configuration family of the canonical delta vocabulary (ADR-105 D4,
 //! D7).
 //!
-//! Every effect here was an `ConfigurationEffect` before the vocabulary migrated:
-//! the configuration resolver produced a separate write type whose apply step
-//! was a second pipeline beside the operation family's deltas. A
-//! `ConfigurationEffect` is now the payload of a
+//! A `ConfigurationEffect` is the payload of a
 //! [`DeltaEffect::Configuration`](super::DeltaEffect::Configuration), so a
 //! configuration change states its exact source position and the generation it
 //! activated exactly as a scaled-balance movement does, and both families
@@ -48,7 +45,10 @@ pub enum ConfigurationEffect {
     /// unconditionally set `e_mode_category_id` (`None` when `category_id` is 0).
     EModeAssetCategoryChanged { asset_id: i64, new_category_id: i64 },
     /// `AssetCollateralInEModeChanged(asset, category, is_collateral)` — the
-    /// newer Aave v3.4+ variant.
+    /// newer Aave v3.4+ variant. `is_collateral && category_id > 0` binds the
+    /// asset's `e_mode_category_id` to `category_id`; `!is_collateral` (or
+    /// `category_id <= 0`) removes the binding, clearing the column. The
+    /// removal is applied, never a silent no-op.
     AssetCollateralInEModeChanged {
         asset_id: i64,
         category_id: i64,
@@ -144,7 +144,7 @@ pub enum ConfigurationEffect {
         is_a_token: bool,
         new_revision: i64,
         /// `Some(gho_token_id)` when the upgrade deprecates the GHO discount
-        /// (the GHO vToken reaching revision 4+).
+        /// (the revision threshold owned by `crate::updater::revision`).
         deprecated_gho_token_id: Option<i64>,
     },
     /// `PoolUpdated`/`PoolConfiguratorUpdated(old, new)` — the contract
@@ -330,7 +330,9 @@ impl ConfigurationEffect {
                 revision,
             } => {
                 substrate.record_contract_address(*market_id, name, address);
-                substrate.record_contract_insert(*market_id, name, *revision);
+                substrate
+                    .record_contract_insert(*market_id, name, *revision)
+                    .map_err(|error| ProjectionError::Substrate(error.to_string()))?;
             }
             Self::ContractAddressChanged {
                 market_id,
@@ -342,7 +344,9 @@ impl ConfigurationEffect {
                 market_id,
                 contract_name,
                 new_revision,
-            } => substrate.record_contract_revision(*market_id, contract_name, *new_revision),
+            } => substrate
+                .record_contract_revision(*market_id, contract_name, *new_revision)
+                .map_err(|error| ProjectionError::Substrate(error.to_string()))?,
             Self::Upgraded {
                 asset_id,
                 is_a_token,
@@ -350,7 +354,9 @@ impl ConfigurationEffect {
                 deprecated_gho_token_id,
                 ..
             } => {
-                substrate.record_asset_revision(*asset_id, *is_a_token, *new_revision);
+                substrate
+                    .record_asset_revision(*asset_id, *is_a_token, *new_revision)
+                    .map_err(|error| ProjectionError::Substrate(error.to_string()))?;
                 if deprecated_gho_token_id.is_some() {
                     substrate.project_gho(|gho| {
                         gho.v_gho_discount_token = None;
@@ -388,7 +394,7 @@ impl ConfigurationEffect {
             Self::GhoDiscountPercentUpdated {
                 user_id,
                 new_discount_percent,
-            } => substrate.record_user_gho_discount_by_id(*user_id, *new_discount_percent),
+            } => substrate.record_user_gho_discount_by_id(*user_id, *new_discount_percent)?,
             Self::StkAaveTransfer {
                 from_user_id,
                 to_user_id,
@@ -396,14 +402,10 @@ impl ConfigurationEffect {
             } => {
                 use crate::updater::run::substrate::StkAaveLeg;
                 if let Some(user_id) = from_user_id {
-                    substrate
-                        .project_stk_aave_leg(*user_id, *amount, StkAaveLeg::From)
-                        .map_err(|error| ProjectionError::Substrate(error.to_string()))?;
+                    substrate.project_stk_aave_leg(*user_id, *amount, StkAaveLeg::From)?;
                 }
                 if let Some(user_id) = to_user_id {
-                    substrate
-                        .project_stk_aave_leg(*user_id, *amount, StkAaveLeg::To)
-                        .map_err(|error| ProjectionError::Substrate(error.to_string()))?;
+                    substrate.project_stk_aave_leg(*user_id, *amount, StkAaveLeg::To)?;
                 }
             }
             Self::GhoDiscountRateStrategyUpdated { new_strategy, .. } => {

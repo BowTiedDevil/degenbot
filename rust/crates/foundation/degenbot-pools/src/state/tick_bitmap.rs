@@ -37,6 +37,36 @@ pub enum GenTicksError {
     ZeroTickSpacing,
 }
 
+impl std::fmt::Display for GenTicksError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ZeroTickSpacing => write!(f, "tick_spacing must be non-zero"),
+        }
+    }
+}
+
+impl std::error::Error for GenTicksError {}
+
+/// Why [`compute_tick_ranges`] could not produce a range set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TickRangesError {
+    /// The tick walk refused its inputs (zero tick spacing).
+    GenTicks(GenTicksError),
+    /// A boundary tick is outside the TickMath domain.
+    TickOutOfBounds,
+}
+
+impl std::fmt::Display for TickRangesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GenTicks(error) => write!(f, "tick walk failed: {error}"),
+            Self::TickOutOfBounds => write!(f, "boundary tick is outside the TickMath domain"),
+        }
+    }
+}
+
+impl std::error::Error for TickRangesError {}
+
 /// Yield ticks at word boundaries and initialized ticks in the liquidity mapping.
 ///
 /// Ticks are yielded in descending order when `less_than_or_equal` is `true`
@@ -290,44 +320,6 @@ pub fn gen_ticks_iter<S: std::hash::BuildHasher>(
     })
 }
 
-/// Compute V3 tick ranges for the solver.
-///
-/// Given the current pool state and swap direction, produces a sequence of
-/// [`V3TickRangeForSolver`] objects representing adjacent tick ranges, plus the
-/// index of the range containing the current price.
-///
-/// Unlike the Python `_compute_tick_ranges()` which walks the bitmap in the
-/// *opposite* direction from the swap (producing "inverted" ranges where
-/// `tick_lower > tick_upper`), this implementation walks in the **same**
-/// direction as the swap, ensuring `tick_lower < tick_upper` and
-/// `sqrt_price_lower < sqrt_price_upper` for every range — the invariant
-/// required by the Möbius solver.
-///
-/// # Direction logic
-///
-/// * `zero_for_one = true` (price goes DOWN): walk ticks going DOWN from
-///   current. `gen_ticks` with `less_than_or_equal = true` yields descending
-///   ticks including the current tick. Since ticks are in descending order
-///   (e.g., `[0, -60, -120]`), `tick_lower = [i+1]` and `tick_upper = [i]`
-///   gives `tick_lower < tick_upper`.
-///
-/// * `zero_for_one = false` (price goes UP): walk ticks going UP from
-///   current. `gen_ticks` with `less_than_or_equal = false` yields ascending
-///   ticks *above* current (e.g., `[60, 120]`). The current tick must be
-///   prepended. Since ticks are in ascending order (e.g., `[0, 60, 120]`),
-///   `tick_lower = [i]` and `tick_upper = [i+1]` gives
-///   `tick_lower < tick_upper`.
-///
-/// # Arguments
-///
-/// * `tick_data` - Map of initialized tick index → `TickInfo`
-/// * `current_tick` - Current pool tick
-/// * `tick_spacing` - Tick spacing for this pool
-/// * `liquidity` - Current active liquidity
-/// * `zero_for_one` - Swap direction
-///
-/// The walk visits every initialized tick in the swap direction.
-///
 /// Collapse a swap-direction walk (`all_walk`, swap order) into the kept
 /// range-boundary ticks plus the interior word-boundary ticks collapsed OUT of
 /// each emitted range.
@@ -339,25 +331,17 @@ pub fn gen_ticks_iter<S: std::hash::BuildHasher>(
 /// # Collapse policy (sparse-tick budget + per-step rounding parity)
 ///
 /// Runs of consecutive zero-`liquidity_net` word-boundary ticks are collapsed
-/// so the `max_ranges` budget is not starved by tick-sparse pools
-/// (`tick_spacing=1` with initialized ticks separated by many word boundaries
-/// — see mainnet fixture `logs/fixtures/v2_v3_v3_solver_divergence_25641093.md`,
-/// a gitignored logs/ artifact since removed).
-/// The on-chain V3/V4 `PoolManager` floors `computeSwapStep` at EVERY word
-/// boundary; the per-step rounding parity is preserved TWO ways:
+/// so tick-sparse pools (`tick_spacing=1` with initialized ticks separated by
+/// many word boundaries) do not fill the range list with uninitialized
+/// boundaries. The on-chain V3/V4 `PoolManager` floors `computeSwapStep` at
+/// EVERY word boundary; the per-step rounding parity is preserved TWO ways:
 /// (1) the boundary tick IMMEDIATELY ADJACENT to each initialized tick in the
 /// swap direction is kept as a range endpoint (flanking flooring), and (2) the
 /// interior word-boundary ticks dropped here are RECORDED on the emitted range
 /// (`V3TickRangeForSolver::interior_boundaries`) so the solver's
 /// `compute_crossing` / `simulate_v3_range_swap` re-walks them per boundary —
 /// restoring the per-step flooring `v3_simulate_swap` / `v4_simulate_swap`
-/// performs at every word boundary. Dropping them from the range-endpoint list
-/// keeps `max_ranges` bounded (the sparse-tick starvation fix) while recording
-/// them for the solver's per-step walk closes the on-chain V3 `+13` IIA
-/// class divergence. The earlier claim that interior boundaries'
-/// per-step rounding was a "second-order effect the solver deliberately
-/// drops" is REFUTED by
-/// `v3_sparse_tick_topology_reproduces_onchain_plus_thirteen_class`.
+/// performs at every word boundary.
 ///
 /// `has_init_after[j]` = an initialized tick exists strictly farther in the
 /// swap direction than `all_walk[j]` (computed by the caller). Trailing
@@ -418,9 +402,54 @@ fn collapse_walk_to_range_boundaries(
     (range_boundary_ticks, range_interiors, kept_is_initialized)
 }
 
+/// Compute V3 tick ranges for the solver.
+///
+/// Given the current pool state and swap direction, produces a sequence of
+/// [`V3TickRangeForSolver`] objects representing adjacent tick ranges, plus the
+/// index of the range containing the current price.
+///
+/// Unlike the Python `_compute_tick_ranges()` which walks the bitmap in the
+/// *opposite* direction from the swap (producing "inverted" ranges where
+/// `tick_lower > tick_upper`), this implementation walks in the **same**
+/// direction as the swap, ensuring `tick_lower < tick_upper` and
+/// `sqrt_price_lower < sqrt_price_upper` for every range — the invariant
+/// required by the Möbius solver.
+///
+/// # Direction logic
+///
+/// * `zero_for_one = true` (price goes DOWN): walk ticks going DOWN from
+///   current. `gen_ticks` with `less_than_or_equal = true` yields descending
+///   ticks including the current tick. Since ticks are in descending order
+///   (e.g., `[0, -60, -120]`), `tick_lower = [i+1]` and `tick_upper = [i]`
+///   gives `tick_lower < tick_upper`.
+///
+/// * `zero_for_one = false` (price goes UP): walk ticks going UP from
+///   current. `gen_ticks` with `less_than_or_equal = false` yields ascending
+///   ticks *above* current (e.g., `[60, 120]`). The current tick must be
+///   prepended. Since ticks are in ascending order (e.g., `[0, 60, 120]`),
+///   `tick_lower = [i]` and `tick_upper = [i+1]` gives
+///   `tick_lower < tick_upper`.
+///
+/// # Arguments
+///
+/// * `tick_data` - Map of initialized tick index → `TickInfo`
+/// * `current_tick` - Current pool tick
+/// * `tick_spacing` - Tick spacing for this pool
+/// * `liquidity` - Current active liquidity
+/// * `zero_for_one` - Swap direction
+///
+/// The walk visits every initialized tick in the swap direction.
+///
 /// # Returns
 ///
-/// A tuple `(ranges, current_range_index)` or `None` if insufficient ranges.
+/// `Ok(Some((ranges, current_range_index)))`, `Ok(None)` if insufficient
+/// ranges, or `Err` when the walk or a boundary tick refuses its input.
+///
+/// # Errors
+///
+/// [`TickRangesError::GenTicks`] when `tick_spacing` is zero and
+/// [`TickRangesError::TickOutOfBounds`] when a boundary tick is outside the
+/// TickMath domain.
 #[must_use]
 pub fn compute_tick_ranges<S: std::hash::BuildHasher>(
     tick_data: &HashMap<i32, TickInfo, S>,
@@ -430,7 +459,7 @@ pub fn compute_tick_ranges<S: std::hash::BuildHasher>(
     // `liquidity_net = 0` (the real PM floors without changing liquidity).
     _liquidity: u128,
     zero_for_one: bool,
-) -> Option<(Vec<V3TickRangeForSolver>, usize)> {
+) -> Result<Option<(Vec<V3TickRangeForSolver>, usize)>, TickRangesError> {
     // Walk in the SAME direction as the swap — this is the key difference
     // from the Python code, which walks the opposite direction and then
     // assigns tick_lower/tick_upper "backwards", producing ranges where
@@ -460,7 +489,7 @@ pub fn compute_tick_ranges<S: std::hash::BuildHasher>(
         less_than_or_equal,
         usize::MAX,
     )
-    .ok()?;
+    .map_err(TickRangesError::GenTicks)?;
 
     // Collect all walk ticks (initialized AND word-boundary), clamping to
     // MIN/MAX tick. We over-collect here and filter to interior boundaries
@@ -514,7 +543,7 @@ pub fn compute_tick_ranges<S: std::hash::BuildHasher>(
         collapse_walk_to_range_boundaries(&all_walk, &has_init_after);
 
     if range_boundary_ticks.len() < 2 {
-        return None;
+        return Ok(None);
     }
 
     let mut ranges: Vec<V3TickRangeForSolver> = Vec::new();
@@ -549,12 +578,12 @@ pub fn compute_tick_ranges<S: std::hash::BuildHasher>(
             degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal(
                 tick_lower,
             )
-            .ok()?;
+            .map_err(|_| TickRangesError::TickOutOfBounds)?;
         let sqrt_price_upper =
             degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal(
                 tick_upper,
             )
-            .ok()?;
+            .map_err(|_| TickRangesError::TickOutOfBounds)?;
 
         debug_assert!(
             tick_lower < tick_upper,
@@ -591,7 +620,7 @@ pub fn compute_tick_ranges<S: std::hash::BuildHasher>(
     }
 
     if ranges.is_empty() {
-        return None;
+        return Ok(None);
     }
     // On-chain step-0 current-tick drain: when the current tick
     // sits EXACTLY on a word boundary, the PoolManager (and `v3_simulate_swap` /
@@ -616,7 +645,7 @@ pub fn compute_tick_ranges<S: std::hash::BuildHasher>(
 
     // Range 0 always contains the current price: we start the walk from
     // the current tick and it becomes one boundary of the first range.
-    Some((ranges, 0))
+    Ok(Some((ranges, 0)))
 }
 
 /// What the boundary a range exits at IS in the pool's tick map.
@@ -994,27 +1023,10 @@ mod tests {
         tick_data.insert(0, make_tick_info(300, 150));
         tick_data.insert(60, make_tick_info(400, 200));
 
-        // Descending from tick 100, tick_spacing = 60
-        // initialized ticks <= 100: [60, 0, -60, -120] (sorted desc)
         let ticks = gen_ticks(&tick_data, 100, 60, true, 10).unwrap();
 
-        // Should interleave initialized ticks and boundary ticks
-        // Starting tick = 100, less_than_or_equal = true
-        // compressed = 100.div_euclid(60) = 1
-        // word_pos = 1 >> 8 = 0
-        // first_boundary_tick = 60 * 256 * 0 = 0
-        // step = -60 * 256 = -15360
-        // Initialized ticks (desc): 60, 0, -60, -120
-        // Boundary ticks (desc): 0, -15360, ...
-        // Merge:
-        //   init=60 > boundary=0 → yield (60, true)
-        //   init=0 == boundary=0 → yield boundary tick=true, advance both
-        //     But wait: after yielding equal, boundary advances to 0 + (-15360) = -15360
-        //     and ii advances past 0
-        //   init=-60 > boundary=-15360 → yield (-60, true)
-        //   init=-120 > boundary=-15360 → yield (-120, true)
-        //   Then boundary ticks only: -15360, ...
-
+        // Descending from tick 100, the walk interleaves initialized and
+        // boundary ticks.
         assert!(ticks.len() >= 5);
 
         // First tick should be initialized tick 60
@@ -1128,7 +1140,8 @@ mod tests {
         tick_data.insert(60, make_tick_info(300, 150));
         tick_data.insert(120, make_tick_info(400, 200));
 
-        let result = compute_tick_ranges(&tick_data, 0, 60, 1_000_000, true);
+        let result =
+            compute_tick_ranges(&tick_data, 0, 60, 1_000_000, true).expect("valid tick spacing");
         let (ranges, current_idx) = result.expect("should produce ranges for zfo=true");
 
         assert_ranges_well_formed(&ranges);
@@ -1157,7 +1170,8 @@ mod tests {
         tick_data.insert(60, make_tick_info(300, 150));
         tick_data.insert(120, make_tick_info(400, 200));
 
-        let result = compute_tick_ranges(&tick_data, 0, 60, 1_000_000, false);
+        let result =
+            compute_tick_ranges(&tick_data, 0, 60, 1_000_000, false).expect("valid tick spacing");
         let (ranges, current_idx) = result.expect("should produce ranges for zfo=false");
 
         assert_ranges_well_formed(&ranges);
@@ -1182,13 +1196,15 @@ mod tests {
         tick_data.insert(60, make_tick_info(300, 150));
 
         // zfo=true: tick_lower = -60, we use tick_lower's liquidity_net = -100
-        let result = compute_tick_ranges(&tick_data, 0, 60, 1_000_000, true);
+        let result =
+            compute_tick_ranges(&tick_data, 0, 60, 1_000_000, true).expect("valid tick spacing");
         let (ranges, _) = result.expect("should produce ranges");
         assert_ranges_well_formed(&ranges);
         assert_eq!(ranges[0].liquidity_net, -100);
 
         // zfo=false: tick_upper = 60, we use tick_upper's liquidity_net = 150
-        let result = compute_tick_ranges(&tick_data, 0, 60, 1_000_000, false);
+        let result =
+            compute_tick_ranges(&tick_data, 0, 60, 1_000_000, false).expect("valid tick spacing");
         let (ranges, _) = result.expect("should produce ranges");
         assert_ranges_well_formed(&ranges);
         assert_eq!(ranges[0].liquidity_net, 150);
@@ -1203,8 +1219,18 @@ mod tests {
 
         // zfo=true needs initialized ticks <= 0. None exist except
         // the current tick itself — only 1 entry, not enough.
-        let result = compute_tick_ranges(&tick_data, 0, 60, 1_000_000, true);
+        let result =
+            compute_tick_ranges(&tick_data, 0, 60, 1_000_000, true).expect("valid tick spacing");
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn compute_tick_ranges_refuses_zero_tick_spacing_instead_of_none() {
+        let tick_data = HashMap::new();
+        assert!(matches!(
+            compute_tick_ranges(&tick_data, 0, 0, 0, true),
+            Err(TickRangesError::GenTicks(GenTicksError::ZeroTickSpacing))
+        ));
     }
 
     #[test]
@@ -1218,7 +1244,8 @@ mod tests {
 
         // zfo=false: ascending ticks above 0 → [0, 60, 120]
         // (tick 0 is initialized, so gen_ticks includes it)
-        let result = compute_tick_ranges(&tick_data, 0, 60, 1_000_000, false);
+        let result =
+            compute_tick_ranges(&tick_data, 0, 60, 1_000_000, false).expect("valid tick spacing");
         let (ranges, current_idx) = result.expect("should produce ranges");
         assert_ranges_well_formed(&ranges);
         assert_eq!(ranges[0].tick_lower, 0);
@@ -1235,7 +1262,8 @@ mod tests {
         tick_data.insert(-1, make_tick_info(150, 75));
 
         // zfo=false: ascending from 0 → [0(current), 1, 2]
-        let result = compute_tick_ranges(&tick_data, 0, 1, 1_000_000, false);
+        let result =
+            compute_tick_ranges(&tick_data, 0, 1, 1_000_000, false).expect("valid tick spacing");
         let (ranges, current_idx) = result.expect("should produce ranges");
         assert_ranges_well_formed(&ranges);
         assert_eq!(ranges[0].tick_lower, 0);
@@ -1245,22 +1273,12 @@ mod tests {
         assert_eq!(current_idx, 0);
     }
 
-    /// Regression: `tick_spacing=1` pools with initialized ticks separated by
-    /// many word boundaries (the mainnet fixture
-    /// `logs/fixtures/v2_v3_v3_solver_divergence_25641093.md` — a gitignored
-    /// logs/ artifact since removed — DAI/WETH pool
-    /// `0xD8dEC118e1215F02e10DB846DCbBfE27d477aC19`, fee=100, `tick_spacing=1`)
-    /// starved `compute_tick_ranges`'s `max_ranges` budget: ~40 word-boundary
-    /// ticks all passed the `has_init_after` filter before the first
-    /// initialized tick was reached, so the solver saw only `liquidity_net=0`
-    /// ranges and computed the no-slippage output (over-predicted ~2.7×).
-    ///
-    /// This geometry replicates it minimally: `tick_spacing=1`, current tick at
-    /// an initialized tick `0`, the next initialized tick below at `-10354`
-    /// (≈40 word boundaries away at word size 256). With `max_ranges=15`, the
-    /// initialized tick at `-10354` MUST be reachable as a range boundary so
-    /// the solver sees the real liquidity change. Before the collapse fix,
-    /// the ~40 intervening word-boundary ticks exhausted the budget first.
+    /// `tick_spacing=1` pools with initialized ticks separated by many word
+    /// boundaries: `compute_tick_ranges` walks with `gen_ticks(..., usize::MAX)`
+    /// and relies on `collapse_walk_to_range_boundaries` to collapse the ~40
+    /// intervening zero-liquidity word-boundary ticks. The initialized tick at
+    /// `-10354` MUST remain a range boundary so the solver sees the real
+    /// liquidity change instead of only `liquidity_net=0` ranges.
     #[test]
     fn test_compute_tick_ranges_tick_spacing_one_reaches_distant_initialized_tick() {
         let mut tick_data = HashMap::new();
@@ -1286,7 +1304,8 @@ mod tests {
             make_tick_info(64_914_675_035_050_604, -64_914_675_035_050_604),
         );
 
-        let result = compute_tick_ranges(&tick_data, 0, 1, 5_407_362_545_736_161_987, true);
+        let result = compute_tick_ranges(&tick_data, 0, 1, 5_407_362_545_736_161_987, true)
+            .expect("valid tick spacing");
         let (ranges, _current_idx) = result.expect("should produce ranges");
         assert_ranges_well_formed(&ranges);
 
@@ -1356,7 +1375,8 @@ mod tests {
         }
         // Pre-swap state: tick=-74028, liquidity=5_407_362_545_736_161_987,
         // swap is zero_for_one (DAI->WETH, price descending).
-        let result = compute_tick_ranges(&tick_data, -74028, 1, 5_407_362_545_736_161_987, true);
+        let result = compute_tick_ranges(&tick_data, -74028, 1, 5_407_362_545_736_161_987, true)
+            .expect("valid tick spacing");
         if let Some((ranges, _)) = result {
             eprintln!("mainnet DAI/WETH pool: {} ranges", ranges.len());
             for (i, r) in ranges.iter().enumerate() {
@@ -1410,7 +1430,8 @@ mod tests {
                         tick_spacing,
                         1_000_000,
                         zero_for_one,
-                    );
+                    )
+                    .expect("valid tick spacing");
 
                     if let Some((ranges, current_idx)) = result {
                         // Invariant 1: all ranges well-formed

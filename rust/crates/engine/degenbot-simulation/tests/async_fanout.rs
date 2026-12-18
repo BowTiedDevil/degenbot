@@ -186,7 +186,8 @@ fn read_slot_word(evm: &mut Evm<'_, BaseEvmTypes>, address: Address) -> U256 {
 fn same_slot_reuse_clears_the_previous_candidates_state() {
     let config = FanoutEngineConfig::production(block_env());
     let mut installed =
-        AsyncFanoutSlot::build(0, &config, candidate_a_db(), &candidate_a_overrides());
+        AsyncFanoutSlot::build(0, &config, candidate_a_db(), &candidate_a_overrides(), 0)
+            .expect("candidate A's slot builds");
     assert_eq!(installed.installs(), 1);
     assert_eq!(installed.worker(), 0);
     assert_eq!(
@@ -234,7 +235,8 @@ fn same_slot_reuse_clears_the_previous_candidates_state() {
     // it hands back the installed phase candidate B runs in.
     let mut slot = installed
         .carrying()
-        .install(candidate_b_db(), &candidate_b_overrides());
+        .install(candidate_b_db(), &candidate_b_overrides(), 1)
+        .expect("candidate B installs over the reused slot");
     assert_eq!(slot.installs(), 2);
 
     assert_eq!(

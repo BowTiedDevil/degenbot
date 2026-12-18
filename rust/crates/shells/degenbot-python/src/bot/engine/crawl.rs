@@ -34,8 +34,8 @@ use degenbot_bot::arb_engine::{CrawlBoot, CrawlRefusal, EngineDriver};
 use degenbot_bot::bot_core::ConstructionRoute;
 use degenbot_bot::crawl::{
     BatchPolicyOracle, CrawlAbort, CrawlConfig, CrawlConfigError, CrawlController, CrawlPathPolicy,
-    CrawlReceipt, CrawlRequestError, DiscoveredHop, DiscoveredPath, OracleError, PathPolicyVerdict,
-    PolicyCandidate, PolicyRefusal, RunOutcome, SnapshotArm, UnitStage,
+    CrawlReceipt, CrawlRequestError, DiscoveredHop, DiscoveredPath, DiscoveryTrigger, OracleError,
+    PathPolicyVerdict, PolicyCandidate, PolicyRefusal, RunOutcome, SnapshotArm, UnitStage,
 };
 use degenbot_core::retry::RetryPolicy;
 use degenbot_db::snapshot::TickMapDb;
@@ -169,8 +169,10 @@ impl PyCrawlSession {
 
     /// Trigger ONE bounded discovery sweep (the operator surface).
     ///
-    /// Returns the number of candidates the sweep processed (`0` when the
-    /// structural edition is unchanged since the last natural completion).
+    /// Returns `(kind, processed, latched)`: `kind` is `"already_covered"`
+    /// when the latched edition matches the probe and no sweep ran (with
+    /// `processed == 0`, `latched == true`), or `"swept"` with the sweep's
+    /// processed count and whether natural completion landed the edition latch.
     ///
     /// # Errors
     ///
@@ -186,6 +188,10 @@ impl PyCrawlSession {
             controller
                 .trigger_discovery(bound)
                 .await
+                .map(|trigger| match trigger {
+                    DiscoveryTrigger::AlreadyCovered => ("already_covered", 0usize, true),
+                    DiscoveryTrigger::Swept { submitted, latched } => ("swept", submitted, latched),
+                })
                 .map_err(map_crawl_request_error)
         })
     }
@@ -503,9 +509,9 @@ pub(crate) fn crawl_config_from_python(
 ///
 /// The Python object answers `verdicts(candidates)` with a list of `None`
 /// (admit) or a denial detail string, one per candidate, in order. The crossing
-/// is one call per consult; the crawl consults one candidate at a time in v1
-/// order (the composition view exists only after the build stage), and any
-/// answer whose length disagrees with the batch is a loud error, never a guess.
+/// is one call per consult; the crawl consults one candidate at a time (the
+/// composition view exists only after the build stage), and any answer whose
+/// length disagrees with the batch is a loud error, never a guess.
 pub struct PyBatchPolicyOracle {
     predicate: Py<PyAny>,
 }
@@ -593,7 +599,6 @@ fn candidate_to_py(py: Python<'_>, candidate: &PolicyCandidate) -> PyResult<Py<P
     Ok(dict.into_any().unbind())
 }
 
-/// Read a boundary/profit address list, each entry a `0x`-hex string.
 /// Parse a configured address list under a caller-named context — the one
 /// address parse every configuration surface shares, the policy dictionary's
 /// token sets included.

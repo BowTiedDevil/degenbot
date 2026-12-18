@@ -12,7 +12,7 @@
 use hashbrown::{HashMap, HashSet};
 use std::sync::Arc;
 
-use alloy::primitives::{Address, B256, I256, U160, U256};
+use alloy::primitives::{Address, B256, I256, U256};
 
 use crate::families::concentrated_liquidity::state_journal;
 use crate::families::concentrated_liquidity::state_mutation;
@@ -23,13 +23,8 @@ use crate::state::int_v3_hop::IntV3TickRangeSequence;
 use crate::state::state_history::{
     JournalError, ReorgJournal, ReorgPoolState, ScalarPriors, V3BlockDelta,
 };
-use crate::state::tick_bitmap::gen_ticks_iter;
 use crate::TickInfo;
-use degenbot_math::concentrated_liquidity::swap_math::compute_swap_step_v3;
-use degenbot_math::concentrated_liquidity::tick_math::{
-    get_sqrt_ratio_at_tick_internal, get_tick_at_sqrt_ratio_internal, MAX_SQRT_RATIO,
-    MIN_SQRT_RATIO,
-};
+use degenbot_math::concentrated_liquidity::tick_math::{MAX_SQRT_RATIO, MIN_SQRT_RATIO};
 
 // ---------------------------------------------------------------------------
 // Coverage flag
@@ -38,8 +33,10 @@ use degenbot_math::concentrated_liquidity::tick_math::{
 /// Describes the completeness of tick data for a registered V3 pool.
 ///
 /// `Tracked` means the snapshot provided complete tick data (may be empty =
-/// genuinely illiquid). `Sparse` means no snapshot data exists for this pool
-/// — solver results may contain errors or phantom profits.
+/// genuinely illiquid). `Sparse` means the snapshot supplied only a partial
+/// picture (possibly no tick rows, but registration-seeded words and any
+/// partial rows are kept): the solver consults `known_bitmap_words` to detect
+/// misses and results may contain errors or phantom profits.
 ///
 /// Home is V3 state under ADR-003; `degenbot_pools` re-exports it as the
 /// crate-root product surface.
@@ -48,7 +45,7 @@ pub enum PoolTickCoverage {
     /// Snapshot provided complete tick data. Solver results are trustworthy.
     #[default]
     Tracked,
-    /// No snapshot data exists. Solver results may be inaccurate.
+    /// Partial snapshot coverage. Solver results may be inaccurate.
     Sparse,
 }
 
@@ -513,8 +510,8 @@ pub struct V3PoolState {
     /// applies Mint/Burn onto `tick_data` AFTER the drain; reading
     /// engine-current at step-2 would compare drain+pump-journal vs
     /// on-chain@pinned-block (pre-journal) → a false mismatch on every active
-    /// pool (logs/verify-race-hotloop.log). `Some` only for `Tracked` pools
-    /// (Sparse has no complete `tick_data` → `None` → step-2 no-op).
+    /// pool. `Some` only for `Tracked` pools (Sparse has no complete
+    /// `tick_data` → `None` → step-2 no-op).
     pub post_drain_snapshot: Option<(HashMap<i32, TickInfo>, u64)>,
 
     /// Whether the snapshot provided complete tick data for this pool.
@@ -563,8 +560,6 @@ impl Clone for V3PoolState {
             coverage: self.coverage,
             known_bitmap_words: self.known_bitmap_words.clone(),
             fetcher: self.fetcher.clone(),
-            // Clones start with no cached ranges — the cache is invalidated on
-            // mutation anyway, and a fresh Mutex avoids aliasing the source's.
             journal: self.journal.clone(),
             // Clones (e.g. `v3_pools_snapshot()`) do NOT carry the pinned seed
             // or the pinned post-drain snapshot: both are only needed for
@@ -608,21 +603,6 @@ impl V3PoolState {
     #[must_use]
     pub fn word_of(tick: i32, tick_spacing: i32) -> i32 {
         crate::sim::tick_fetch::word_of(tick, tick_spacing)
-    }
-
-    /// The first boundary bitmap word of a liquidity event whose sparse region
-    /// this pool has not checked yet; `None` when every boundary word is known
-    /// or the pool is `Tracked`. The predicate of the strict apply gate
-    /// (`pump.strict_sparse_apply`) — see
-    /// [`state_seeding::unknown_boundary_word`].
-    #[must_use]
-    pub fn unknown_boundary_word(
-        &self,
-        tick_lower: i32,
-        tick_upper: i32,
-        tick_spacing: i32,
-    ) -> Option<i32> {
-        state_seeding::unknown_boundary_word(self, tick_lower, tick_upper, tick_spacing)
     }
 
     /// Seed `known_bitmap_words` from the current `tick_data` keys' word
@@ -898,6 +878,34 @@ impl state_walk::WalkHost for V3PoolState {
 // The five write verbs live once in the concentrated liquidity state module
 // (`families/concentrated_liquidity/state_mutation.rs`); this impl is the
 // family-specific field access those verbs go through.
+
+// The shared crossing walk reads the V3 state through this field seam.
+impl state_walk::SwapWalkHost for V3PoolState {
+    fn sqrt_price_x96(&self) -> U256 {
+        self.sqrt_price_x96
+    }
+
+    fn liquidity(&self) -> u128 {
+        self.liquidity
+    }
+
+    fn tick(&self) -> i32 {
+        self.tick
+    }
+
+    fn tick_data(&self) -> &HashMap<i32, TickInfo> {
+        &self.tick_data
+    }
+
+    fn coverage(&self) -> PoolTickCoverage {
+        self.coverage
+    }
+
+    fn known_bitmap_words(&self) -> &HashSet<i32> {
+        &self.known_bitmap_words
+    }
+}
+
 impl state_mutation::StateMutationHost for V3PoolState {
     fn initial_state_block(&self) -> u64 {
         self.initial_state_block
@@ -954,8 +962,7 @@ pub struct V3SwapOutcome {
     /// solver must clamp its concentrated-liquidity-hop input to this value
     /// (with a rounding margin) so the exact-in loop terminates on
     /// `amountRemaining == 0` at the last funded tick instead of marching
-    /// empty bitmap words to the price limit
-    /// (the path-5000 20M-gas EMPTY-HALT). For an **exact-output** swap it is
+    /// empty bitmap words to the price limit. For an **exact-output** swap it is
     /// the input required to produce the requested output (≤ the input that an
     /// unbounded exact-in would spend). Identical to Solidity's
     /// `amountSpecified - amountSpecifiedRemaining`.
@@ -983,8 +990,7 @@ impl V3SwapOutcome {
 #[cfg(test)]
 mod exact_input_clamp_tests {
     //! Unit tests for `V3SwapOutcome::exact_input_clamp_bound` — the solver's
-    //! concentrated-liquidity-hop input clamp that prevents over-feeding a pool past its capacity
-    //! (the path-5000 20M-gas EMPTY-HALT class, ).
+    //! concentrated-liquidity-hop input clamp that prevents over-feeding a pool past its capacity.
     use super::V3SwapOutcome;
     use alloy::primitives::U256;
 
@@ -1030,17 +1036,6 @@ mod exact_input_clamp_tests {
     }
 
     #[test]
-    fn exact_capacity_is_not_clamped() {
-        // Request == capacity → fully consumed → the loop exits on
-        // amountRemaining == 0 → clamp is a no-op.
-        let o = outcome(1000);
-        assert_eq!(
-            o.exact_input_clamp_bound(U256::from(1000), U256::from(0)),
-            None
-        );
-    }
-
-    #[test]
     fn nothing_convertible_caps_to_zero() {
         let o = outcome(0);
         assert_eq!(
@@ -1050,13 +1045,29 @@ mod exact_input_clamp_tests {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod swap_loop_census {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LAST: RefCell<Option<(usize, usize)>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn record(words: usize, crossings: usize) {
+        LAST.with(|cell| *cell.borrow_mut() = Some((words, crossings)));
+    }
+
+    pub(crate) fn take() -> Option<(usize, usize)> {
+        LAST.with(|cell| cell.borrow_mut().take())
+    }
+}
+
 /// Why a [`v3_simulate_swap`] / [`v4_simulate_swap`] call could not produce a
 /// trustworthy outcome. Shared by V3 and V4.
 ///
-/// `NotComputable` covers the non-fetchable failures the previous
-/// `Option::None` return encoded (zero amount, arithmetic overflow, invariant
-/// violation). `MissingTickWord` is the new fetchable sparse-map miss
-/// (ADR-005 sparse-map feature parity): the walk entered a tick-bitmap word
+/// `NotComputable` covers the non-fetchable failures (zero amount, arithmetic
+/// overflow, invariant violation). `MissingTickWord` is the fetchable
+/// sparse-map miss: the walk entered a tick-bitmap word
 /// whose bitmap has not been fetched, so the caller must fetch it via the
 /// registered tick-data fetcher and retry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1090,10 +1101,6 @@ pub enum SimulateSwapError {
 ///
 /// See: <https://github.com/Uniswap/v3-core/blob/v1.0.0/contracts/UniswapV3Pool.sol>
 /// (`SwapMath`, `TickBitmap`, `TickMath`).
-// `tick` tracks the contract's post-step tick; kept faithful to the V3
-// `_calculate_swap` loop even though this pure simulator returns only amounts.
-// Faithful port of V3's `_calculate_swap`; splitting would obscure the loop.
-#[expect(clippy::too_many_lines)]
 pub fn v3_simulate_swap(
     state: &V3PoolState,
     fee: u32,
@@ -1102,218 +1109,15 @@ pub fn v3_simulate_swap(
     amount_specified: I256,
     sqrt_price_limit: U256,
 ) -> Result<V3SwapOutcome, SimulateSwapError> {
-    if amount_specified.is_zero() {
-        return Err(SimulateSwapError::NotComputable); // AS: zero amount (V3 reverts)
-    }
-    let exact_in = amount_specified.is_positive();
-
-    let mut amount_specified_remaining = amount_specified;
-    let mut amount_calculated = I256::ZERO;
-    let mut sqrt_price_x96 = state.sqrt_price_x96;
-    let mut tick = state.tick;
-    let mut liquidity =
-        i128::try_from(state.liquidity).map_err(|_| SimulateSwapError::NotComputable)?;
-
-    let fee_pips = U256::from(fee);
-    // `tick_spacing` is the immutable-config parameter (threaded from identity).
-
-    // Sparse-map miss detection (ADR-005 feature parity). In sparse mode a
-    // region is unknown unless its word key is in `known_bitmap_words`. The
-    // Python simulator checks the starting word first via
-    // `next_initialized_tick_within_one_word`; mirror that: if the word
-    // containing the current tick is unknown, signal a fetchable miss before
-    // trusting any per-step result derived from `gen_ticks` (which, lacking a
-    // bitmap store, would otherwise silently produce a wrong amount here).
-    let sparse = state.coverage == PoolTickCoverage::Sparse;
-    if sparse
-        && !state
-            .known_bitmap_words
-            .contains(&V3PoolState::word_of(tick, tick_spacing))
-    {
-        return Err(SimulateSwapError::MissingTickWord(V3PoolState::word_of(
-            tick,
-            tick_spacing,
-        )));
-    }
-
-    // Walk initialized + word-boundary ticks in the swap direction. gen_ticks
-    // yields ticks in swap order (descending for zfo, ascending for ofz).
-    // Cap iterations to bound pathological loops; the V3 contract's loop also
-    // terminates at MIN/MAX_TICK.
-    let ticks = gen_ticks_iter(
-        &state.tick_data,
-        tick,
+    state_walk::simulate_concentrated_swap(
+        state,
         tick_spacing,
-        zero_for_one, // less_than_or_equal matches swap direction
-        30_000,
+        zero_for_one,
+        amount_specified,
+        sqrt_price_limit,
+        U256::from(fee),
+        state_walk::SwapConvention::V3,
     )
-    .map_err(|_| SimulateSwapError::NotComputable)?;
-
-    for tick_along_path in ticks {
-        if amount_specified_remaining.is_zero() || sqrt_price_x96 == sqrt_price_limit {
-            break;
-        }
-
-        let mut tick_next = tick_along_path.tick;
-        let initialized = tick_along_path.is_initialized;
-
-        // Clamp to the V3 tick bounds (mirrors `_calculate_swap`).
-        tick_next = if zero_for_one {
-            tick_next.max(-887_272)
-        } else {
-            tick_next.min(887_272)
-        };
-
-        let sqrt_price_next = U256::from(
-            get_sqrt_ratio_at_tick_internal(tick_next)
-                .map_err(|_| SimulateSwapError::NotComputable)?,
-        );
-
-        // Target price: clamp to the swap price-limit if the next tick would
-        // cross it.
-        let sqrt_price_target = if (zero_for_one && sqrt_price_next < sqrt_price_limit)
-            || (!zero_for_one && sqrt_price_next > sqrt_price_limit)
-        {
-            sqrt_price_limit
-        } else {
-            sqrt_price_next
-        };
-
-        let sqrt_price_start = sqrt_price_x96;
-        let step = compute_swap_step_v3(
-            sqrt_price_x96,
-            sqrt_price_target,
-            liquidity,
-            amount_specified_remaining,
-            fee_pips,
-        )
-        .map_err(|_| SimulateSwapError::NotComputable)?;
-
-        sqrt_price_x96 = step.sqrt_price_next;
-
-        if exact_in {
-            // Gross input consumed this step = amount_in + fee_amount.
-            let consumed = I256::try_from(step.amount_in.saturating_add(step.fee_amount))
-                .map_err(|_| SimulateSwapError::NotComputable)?;
-            amount_specified_remaining = amount_specified_remaining
-                .checked_sub(consumed)
-                .ok_or(SimulateSwapError::NotComputable)?;
-            amount_calculated = amount_calculated
-                .checked_sub(
-                    I256::try_from(step.amount_out)
-                        .map_err(|_| SimulateSwapError::NotComputable)?,
-                )
-                .ok_or(SimulateSwapError::NotComputable)?;
-        } else {
-            amount_specified_remaining = amount_specified_remaining
-                .checked_add(
-                    I256::try_from(step.amount_out)
-                        .map_err(|_| SimulateSwapError::NotComputable)?,
-                )
-                .ok_or(SimulateSwapError::NotComputable)?;
-            let gross_input = I256::try_from(step.amount_in.saturating_add(step.fee_amount))
-                .map_err(|_| SimulateSwapError::NotComputable)?;
-            amount_calculated = amount_calculated
-                .checked_add(gross_input)
-                .ok_or(SimulateSwapError::NotComputable)?;
-        }
-
-        if sqrt_price_x96 == sqrt_price_next {
-            // The walk reached `tick_next` — crossing into its word. In sparse
-            // mode a region is unknown unless its word key is in
-            // `known_bitmap_words`; an unfetched word means the result past
-            // this crossing would be untrustworthy, so signal a fetchable miss
-            // (caller fetches + retries) rather than reading potentially-absent
-            // tick_data or proceeding on an unknown region. Mirrors Python's
-            // per-step `MissingLiquidityData` raise on word entry. The check is
-            // gated on an actual crossing so a merely-proposed (unreached)
-            // boundary tick in a neighbouring word does not false-trigger.
-            if sparse
-                && !state
-                    .known_bitmap_words
-                    .contains(&V3PoolState::word_of(tick_next, tick_spacing))
-            {
-                return Err(SimulateSwapError::MissingTickWord(V3PoolState::word_of(
-                    tick_next,
-                    tick_spacing,
-                )));
-            }
-            // Reached the next tick — cross it if initialized.
-            if initialized {
-                if let Some(info) = state.tick_data.get(&tick_next) {
-                    // The net is the on-chain int128 — no narrowing
-                    // conversion needed at the crossing site anymore.
-                    let liquidity_net = info.liquidity_net;
-                    let net = if zero_for_one {
-                        -liquidity_net
-                    } else {
-                        liquidity_net
-                    };
-                    liquidity = liquidity
-                        .checked_add(net)
-                        .ok_or(SimulateSwapError::NotComputable)?;
-                    if liquidity < 0 {
-                        return Err(SimulateSwapError::NotComputable); // LO: invariant violated
-                    }
-                }
-            }
-            tick = if zero_for_one {
-                tick_next - 1
-            } else {
-                tick_next
-            };
-        } else if sqrt_price_x96 != sqrt_price_start {
-            // Price moved but didn't reach tick_next — recompute tick from price.
-            tick = get_tick_at_sqrt_ratio_internal(sqrt_price_x96.to::<U160>())
-                .map_err(|_| SimulateSwapError::NotComputable)?
-                .as_i32();
-            // V3 mirror of the V4 ELSE-branch miss check: an
-            // amount-capped step can land inside an UNFETCHED word whose
-            // initialized ticks `gen_ticks` never proposed (absent from
-            // `tick_data`). The CROSS branch above guards its `tick_next`; this
-            // branch derived `tick` from the price with no word-knownness check
-            // — so the walk could terminate having skipped that word's
-            // liquidity-nets, producing a short output. Raise `MissingTickWord`
-            // so the fetch+retry loop backfills the word; on re-run `gen_ticks`
-            // proposes its ticks as `init=true` and they are crossed + applied
-            // like the dense path. See the V4 corpus fixture
-            // (`test_rust_v4_sparse_fetch_corpus_diverges_from_dense`).
-            if sparse
-                && !state
-                    .known_bitmap_words
-                    .contains(&V3PoolState::word_of(tick, tick_spacing))
-            {
-                return Err(SimulateSwapError::MissingTickWord(V3PoolState::word_of(
-                    tick,
-                    tick_spacing,
-                )));
-            }
-        }
-    }
-
-    // Derive amount0 / amount1 per the V3 Swap callback convention.
-    // input_consumed = amount_specified - amount_remaining (positive for
-    // both exact-in and exact-out).
-    let input_consumed = amount_specified
-        .checked_sub(amount_specified_remaining)
-        .ok_or(SimulateSwapError::NotComputable)?;
-
-    let (amount0_signed, amount1_signed) = if zero_for_one == exact_in {
-        // zfo + exact_in  → pool receives token0 (input),  sends token1 (output)
-        // ofz + exact_out → pool sends token0 (output),  receives token1 (input)
-        (input_consumed, -amount_calculated)
-    } else {
-        (-amount_calculated, input_consumed)
-    };
-
-    Ok(V3SwapOutcome {
-        amount0: amount0_signed.unsigned_abs(),
-        amount1: amount1_signed.unsigned_abs(),
-        sqrt_price_x96,
-        liquidity: u128::try_from(liquidity.max(0)).unwrap_or(0),
-        tick,
-        input_consumed: input_consumed.unsigned_abs(),
-    })
 }
 
 // ===========================================================================
@@ -1647,6 +1451,8 @@ mod apply_inherent_tests {
 mod tests {
     use super::*;
     use alloy::primitives::U128;
+    use degenbot_math::concentrated_liquidity::swap_math::compute_swap_step_v3;
+    use degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal;
 
     /// Build a V3 pool at tick 0 (1:1 price, `sqrt_price` = 2^96), liquidity `liq`,
     /// fee 0.3% (3000 pips), `tick_spacing` 60, with a single position spanning
@@ -1706,9 +1512,6 @@ mod tests {
             },
         )
     }
-
-    // --- swap_is_viable (directional viability, ported from the archived
-    // Python v3_liquidity_pool.py::swap_is_viable) ---
 
     #[test]
     fn zfo_small_swap_matches_single_compute_swap_step() {

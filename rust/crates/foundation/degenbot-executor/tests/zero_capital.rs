@@ -435,7 +435,7 @@ fn losing_self_funded_permutations_declare_every_uncovered_payment() {
             &inputs(&LOSING_OUTS, &LOSING_CONSUMED, self_fund_opts()),
         )
         .unwrap();
-        let mut validator = LedgerValidator::default();
+        let validator = LedgerValidator::default();
         assert_eq!(
             validator.undeclared_seed(&plan_to_ledger_ops(&plan)),
             Ok(None),
@@ -550,7 +550,7 @@ fn solvent_self_funded_plans_declare_no_unnecessary_seed() {
             &inputs(&PROFITABLE_OUTS, &PROFITABLE_CONSUMED, self_fund_opts()),
         )
         .unwrap_or_else(|| panic!("[{name}] the self-funded family builds a Plan"));
-        let mut validator = LedgerValidator::default();
+        let validator = LedgerValidator::default();
         assert_eq!(
             validator.undeclared_seed(&plan_to_ledger_ops(&plan)),
             Ok(None),
@@ -612,7 +612,7 @@ fn shortened_v4_first_self_fund_declares_its_entry_and_no_longer_panics() {
         .filter(|step| !matches!(step, PlanStep::SelfFund { .. }))
         .cloned()
         .collect();
-    let mut validator = LedgerValidator::default();
+    let validator = LedgerValidator::default();
     assert_eq!(
         validator.validate_capital(&plan_to_ledger_ops(&stripped)),
         Err(CapitalError::Rejected(

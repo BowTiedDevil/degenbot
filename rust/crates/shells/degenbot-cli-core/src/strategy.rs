@@ -180,6 +180,9 @@ pub enum EndpointSummary {
     Default(Vec<String>),
     /// The operator's endpoint set, resolved.
     Explicit(Vec<String>),
+    /// The facet is active but its endpoint readiness refused, with the
+    /// readiness error carried verbatim so `show` can name why it will not boot.
+    Unresolved(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,7 +361,7 @@ fn endpoint_summary(
                 StrategyArm::Inactive => EndpointSummary::Unset,
             }
         }
-        Err(_) => EndpointSummary::Unset,
+        Err(error) => EndpointSummary::Unresolved(error.to_string()),
     }
 }
 
@@ -428,19 +431,16 @@ fn activate(
         )));
     };
 
-    // Only now touch the file, mirroring the validated plan.
-    let mut outcome = MutationOutcome::Applied;
-    if let Some(urls) = &chosen {
-        outcome = write_key_with_env(file, facet.endpoints_key(), urls, ctx.env())
-            .map_err(|error| strategy_write_error(&error))?
-            .into();
-    }
-    let activation_outcome = write_key_with_env(file, facet.activation_key(), "true", ctx.env())
-        .map_err(|error| strategy_write_error(&error))?
-        .into();
-    if matches!(outcome, MutationOutcome::Applied) {
-        outcome = activation_outcome;
-    }
+    // Only now touch the file, and only through the all-or-nothing pair
+    // writer: a failure on the second key restores the bytes the first write
+    // replaced, so a refused command leaves the file untouched.
+    let outcome = write_activation_pair(
+        file,
+        facet.endpoints_key(),
+        chosen.as_deref(),
+        facet.activation_key(),
+        ctx.env(),
+    )?;
 
     let summary = if endpoints_default {
         EndpointSummary::Default(urls.clone())
@@ -452,6 +452,58 @@ fn activate(
         summary,
         outcome,
     })
+}
+
+/// Write the optional endpoints key and the required activation key as one
+/// command-level transaction: snapshot the file, apply each write through the
+/// one config writer, and restore the snapshot if the second write fails.
+fn write_activation_pair(
+    file: &Path,
+    endpoints_key: &'static degenbot_config::KeyDecl,
+    endpoints: Option<&str>,
+    activation_key: &'static degenbot_config::KeyDecl,
+    env: &dyn degenbot_config::loader::EnvVars,
+) -> Result<MutationOutcome, CliError> {
+    let prior = match std::fs::read(file) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(CliError::Io(error)),
+    };
+    let mut outcome = MutationOutcome::Applied;
+    if let Some(urls) = endpoints {
+        outcome = write_key_with_env(file, endpoints_key, urls, env)
+            .map_err(|error| strategy_write_error(&error))?
+            .into();
+    }
+    match write_key_with_env(file, activation_key, "true", env) {
+        Ok(activation) => {
+            let activation_outcome: MutationOutcome = activation.into();
+            Ok(if matches!(outcome, MutationOutcome::Applied) {
+                activation_outcome
+            } else {
+                outcome
+            })
+        }
+        Err(error) => {
+            let restore = match prior {
+                Some(bytes) => std::fs::write(file, bytes).map_err(CliError::Io),
+                None => match std::fs::remove_file(file) {
+                    Ok(()) => Ok(()),
+                    Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(())
+                    }
+                    Err(remove_error) => Err(CliError::Io(remove_error)),
+                },
+            };
+            if let Err(restore_error) = restore {
+                return Err(CliError::InvalidArgument(format!(
+                    "strategy activation write failed: {error}; restoring the previous \
+                     config also failed: {restore_error}"
+                )));
+            }
+            Err(strategy_write_error(&error))
+        }
+    }
 }
 
 /// Whether the loaded config already settles this facet's endpoint choice.
@@ -518,11 +570,13 @@ mod tests {
         }
     }
 
-    fn test_file(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("strategy-cli-{name}-{}", std::process::id()));
-        let file = dir.join("config.toml");
-        let _ = std::fs::remove_file(&file);
-        file
+    fn test_file(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("strategy-cli-{name}-"))
+            .tempdir()
+            .expect("the test temp directory creates");
+        let file = dir.path().join("config.toml");
+        (dir, file)
     }
 
     fn empty_env() -> MapEnv {
@@ -590,7 +644,7 @@ mod tests {
 
     #[test]
     fn both_backrun_facets_activate_independently() {
-        let file = test_file("activate-both-backruns");
+        let (_dir, file) = test_file("activate-both-backruns");
         let env = empty_env();
         let ctx = ctx_at(&env, &file);
         execute(
@@ -645,7 +699,7 @@ mod tests {
 
     #[test]
     fn show_reports_activation_and_posture() {
-        let file = test_file("show");
+        let (_dir, file) = test_file("show");
         let env = empty_env();
         let ctx = ctx_at(&env, &file);
         // Activate with the default posture first: show then renders it.
@@ -684,7 +738,7 @@ mod tests {
 
     #[test]
     fn activate_with_endpoints_default_stamps_the_pinned_set_and_active() {
-        let file = test_file("activate-default");
+        let (_dir, file) = test_file("activate-default");
         let env = empty_env();
         let ctx = ctx_at(&env, &file);
         execute(
@@ -717,7 +771,7 @@ mod tests {
 
     #[test]
     fn activate_with_explicit_endpoints_writes_them() {
-        let file = test_file("activate-explicit");
+        let (_dir, file) = test_file("activate-explicit");
         let env = empty_env();
         let ctx = ctx_at(&env, &file);
         execute(
@@ -744,7 +798,7 @@ mod tests {
 
     #[test]
     fn a_refused_activation_leaves_no_file_residue() {
-        let file = test_file("activate-atomic");
+        let (_dir, file) = test_file("activate-atomic");
         let env = empty_env();
         let ctx = ctx_at(&env, &file);
         let error = execute(
@@ -770,7 +824,7 @@ mod tests {
 
     #[test]
     fn activate_without_a_choice_refuses_naming_both_flags() {
-        let file = test_file("activate-nochoice");
+        let (_dir, file) = test_file("activate-nochoice");
         let env = empty_env();
         let ctx = ctx_at(&env, &file);
         let error = execute(
@@ -792,7 +846,7 @@ mod tests {
 
     #[test]
     fn activate_with_both_choices_refuses() {
-        let file = test_file("activate-both");
+        let (_dir, file) = test_file("activate-both");
         let env = empty_env();
         let ctx = ctx_at(&env, &file);
         let error = execute(
@@ -814,7 +868,7 @@ mod tests {
 
     #[test]
     fn activate_refuses_off_allowlist_settlement_endpoints_at_write_time() {
-        let file = test_file("activate-offallowlist");
+        let (_dir, file) = test_file("activate-offallowlist");
         let env = empty_env();
         let ctx = ctx_at(&env, &file);
         let error = execute(
@@ -836,7 +890,7 @@ mod tests {
 
     #[test]
     fn reactivating_with_a_new_choice_overwrites_the_old() {
-        let file = test_file("activate-rewrite");
+        let (_dir, file) = test_file("activate-rewrite");
         let env = empty_env();
         let ctx = ctx_at(&env, &file);
         execute(
@@ -880,7 +934,7 @@ mod tests {
 
     #[test]
     fn activate_reports_an_env_shadow_loudly() {
-        let file = test_file("activate-shadowed");
+        let (_dir, file) = test_file("activate-shadowed");
         let env = MapEnv::new(BTreeMap::from([(
             "DEGENBOT_STRATEGY_MEVBLOCKER_BACKRUN_ACTIVE".to_string(),
             "false".to_string(),
@@ -906,9 +960,40 @@ mod tests {
         assert_eq!(env, "DEGENBOT_STRATEGY_MEVBLOCKER_BACKRUN_ACTIVE");
     }
 
+    /// A failure on the activation write restores the bytes the endpoints
+    /// write replaced, so a refused command leaves the file byte-identical.
+    #[test]
+    fn a_failed_second_write_restores_the_original_config_bytes() {
+        let (_dir, file) = test_file("activate-rollback");
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).expect("test config directory");
+        }
+        let original = b"[strategy.mevblocker_backrun]\nactive = false\n";
+        std::fs::write(&file, original).expect("seed config");
+        let env = empty_env();
+        let invalid_activation_key = SCHEMA
+            .iter()
+            .find(|key| key.toml_path == "session.chain_id")
+            .expect("session.chain_id is declared");
+        let error = write_activation_pair(
+            &file,
+            StrategyFacet::MevblockerBackrun.endpoints_key(),
+            Some("wss://searchers.example"),
+            invalid_activation_key,
+            &env,
+        )
+        .expect_err("the invalid activation write must refuse");
+        assert!(!error.message().is_empty());
+        assert_eq!(
+            std::fs::read(&file).expect("config readable"),
+            original,
+            "the rolled-back file keeps its pre-command bytes"
+        );
+    }
+
     #[test]
     fn deactivate_leaves_the_recorded_choice_alone() {
-        let file = test_file("deactivate");
+        let (_dir, file) = test_file("deactivate");
         let env = empty_env();
         let ctx = ctx_at(&env, &file);
         execute(
@@ -950,7 +1035,7 @@ mod tests {
 
     #[test]
     fn set_writes_a_typed_override_and_default_restores_it() {
-        let file = test_file("set-default");
+        let (_dir, file) = test_file("set-default");
         let env = empty_env();
         let ctx = ctx_at(&env, &file);
         execute(
@@ -999,7 +1084,7 @@ mod tests {
 
     #[test]
     fn set_refuses_unknown_and_activation_owned_keys() {
-        let file = test_file("set-refuse");
+        let (_dir, file) = test_file("set-refuse");
         let env = empty_env();
         let ctx = ctx_at(&env, &file);
         for (key, expectation) in [
@@ -1028,7 +1113,7 @@ mod tests {
 
     #[test]
     fn default_refuses_when_no_override_is_present() {
-        let file = test_file("default-noop");
+        let (_dir, file) = test_file("default-noop");
         let env = empty_env();
         let ctx = ctx_at(&env, &file);
         let error = execute(
@@ -1045,5 +1130,23 @@ mod tests {
             "{}",
             error.message()
         );
+    }
+
+    /// A readiness refusal on an active facet is carried as its own summary so
+    /// `show` names why the facet will not boot instead of reporting it UNSET.
+    #[test]
+    fn a_readiness_refusal_is_not_reported_as_unset() {
+        let mut cfg = degenbot_config::schema::BotConfig::default();
+        cfg.strategy.settlement.active = true;
+        let readiness = Err(degenbot_config::StrategyReadinessError::UnsetEndpoints {
+            facet: "settlement",
+        });
+        let summary = endpoint_summary(StrategyFacet::Settlement, &cfg, &readiness);
+        match summary {
+            EndpointSummary::Unresolved(reason) => {
+                assert!(reason.contains("endpoint set is empty"), "{reason}");
+            }
+            other => panic!("expected Unresolved, got {other:?}"),
+        }
     }
 }

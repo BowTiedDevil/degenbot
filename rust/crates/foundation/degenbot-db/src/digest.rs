@@ -5,10 +5,10 @@
 //!
 //! A completed-market record is machine-emitted through THIS pipeline — one
 //! writer, one serialization — never re-derived by ad-hoc shell. The digest
-//! fns read a live DB through a `&Connection` (the `_on_conn` seam: lock a
-//! read-only [`DegenbotDb::open`][crate::connection::DegenbotDb::open]
-//! handle); [`render_completed_market_manifest`] renders the record bytes
-//! the console's `aave digest` arm prints and a drive pins.
+//! fns read a live DB through a `&Connection` (a read-only
+//! [`DegenbotDb::open`][crate::connection::DegenbotDb::open] handle);
+//! [`render_completed_market_manifest`] renders the record bytes the console's
+//! `aave digest` arm prints and a drive pins.
 //!
 //! # The canonical serialization (`MARKET_DIGEST_SERIALIZATION`)
 //!
@@ -506,10 +506,11 @@ enum JsonValue {
     Object(Vec<(String, JsonValue)>),
 }
 
-/// A strict reader for the record's canonical JSON. It accepts only the value
-/// kinds the writer emits and rejects duplicate keys, trailing bytes,
-/// non-plain integers, and malformed escapes, so a non-canonical document
-/// cannot pass as a record.
+/// A reader for the record's JSON. It accepts only the value kinds the writer
+/// emits and rejects duplicate keys, trailing bytes, non-plain integers, and
+/// malformed escapes. It tolerates whitespace between tokens, arbitrary object
+/// key order, and JSON escapes the writer does not emit, so canonical bytes are
+/// the writer's guarantee, not this parser's.
 struct JsonParser<'a> {
     rest: &'a str,
 }

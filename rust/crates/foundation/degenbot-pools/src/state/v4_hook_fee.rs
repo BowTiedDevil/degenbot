@@ -1,5 +1,5 @@
-//! The recorded hook charge (F2) — the search-time fee of a pool whose charge
-//! its HOOK carries.
+//! The recorded hook charge — the search-time fee of a pool whose charge its
+//! HOOK carries.
 //!
 //! A V4 pool keyed at the `DYNAMIC_FEE_FLAG` sentinel, or keyed at zero with an
 //! amount-modifying hook, charges whatever its hook charges: the key's `fee`
@@ -7,26 +7,20 @@
 //! needs a fee number, so the search tier uses the last measured charge per
 //! (pool, direction) — `1 − out(as traded) / out(same walk, nothing charged)` at
 //! a solve anchor, taken by the black-box twin the finalist re-quote already
-//! runs (the derivation the dynamic-fee census validated against static-fee
-//! controls).
+//! runs.
 //!
 //! Three states, and the ABSENT one is load-bearing:
 //!
 //! - [`HookFeeRecord::Measured`] — the walk projects with the recorded pips (the
 //!   V4 pips scale, `1_000_000` = 100%), composed with the pool's protocol fee
 //!   exactly as a static key fee is;
-//! - [`HookFeeRecord::Refused`] — the chain refuses that direction outright (44%
-//!   of the census's pool-direction walks), so the pool can never be a hop in
-//!   it, whatever its fee;
+//! - [`HookFeeRecord::Refused`] — the chain refuses that direction outright, so
+//!   the pool can never be a hop in it, whatever its fee;
 //! - **absent** — never measured, so the pool is NOT SEARCHABLE in that
-//!   direction. Searching it at fee 0 is the systematic overestimate the census
-//!   measured at 1.0–1.5% for the four most-populous hooks (44.7% of the
-//!   population) and 0–42% across the long tail.
+//!   direction: searching it at fee 0 systematically overestimates the hop's
+//!   output.
 //!
-//! The charge is a pool CONFIGURATION, not a per-block oracle — the census's
-//! five anchors over an hour, one pool per top hook, both directions: 5 of 5
-//! series flat to the hundredth of a bip. A record therefore does not rot with
-//! time; it is superseded only when a later measurement disagrees
+//! A record is superseded only when a later measurement disagrees
 //! ([`HookFeeRecord::agrees`]) or once it is older than
 //! [`HOOK_FEE_REFRESH_BLOCKS`] ([`HookFeeRecord::is_due`]), so repeated
 //! measurements of the same pool at different notional widths do not churn the
@@ -45,12 +39,8 @@
 use crate::state::v4_state::{has_amount_modifying_hook, V4PoolKey, V4_DYNAMIC_FEE_FLAG};
 
 /// How many blocks a measured charge stands before a fresh measurement
-/// supersedes it.
-///
-/// The census priced five anchors across a 3,612-second hour on one pool per
-/// top hook: every reading repeated to the hundredth of a bip (0/5 series
-/// moved). A day is far past the point the data says anything moves, and still
-/// short enough that a hook reconfiguration reaches the search tier on its own.
+/// supersedes it: a day is long enough to avoid churn and short enough that a
+/// hook reconfiguration reaches the search tier on its own.
 pub const HOOK_FEE_REFRESH_BLOCKS: u64 = 7_200;
 
 /// The highest charge the integer walk can price: a 100% charge leaves the walk
@@ -58,6 +48,20 @@ pub const HOOK_FEE_REFRESH_BLOCKS: u64 = 7_200;
 /// Ranking such a pool one pip under 100% is the conservative end of the truth —
 /// no candidate clears a bar at that charge.
 pub const MAX_RANKABLE_HOOK_FEE_PIPS: u32 = 999_999;
+
+/// Why a measured hook direction cannot be searched at a fee: the chain
+/// refused it, or it rebates (negative charge) which cannot be searched at
+/// fee 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookFeeUnsearchable {
+    /// The chain refused the direction outright.
+    Refused,
+    /// The hook pays out a rebate (`pips < 0`).
+    Rebate {
+        /// The measured negative charge in pips.
+        pips: i32,
+    },
+}
 
 /// The direction slot a reading is keyed by: `0` is `zero_for_one` (currency0
 /// in), `1` is `one_for_zero`.
@@ -76,11 +80,11 @@ pub const fn direction_slot(zero_for_one: bool) -> usize {
 pub enum HookFeeReading {
     /// The hook's charge in pips of `1_000_000` — `pips` of the walk's input,
     /// as the quote's output against the same walk with the hook neutered.
-    /// A rebate reads as `0` (a negative charge is not a fee; searching at 0
-    /// understates such a pool, which is the conservative direction).
+    /// A rebate is NEGATIVE (the pool pays out), distinct from a zero charge;
+    /// it is unsearchable rather than silently searched at fee 0.
     Measured {
-        /// The charge in pips of 1e6 (1 bp = 100 pips).
-        pips: u32,
+        /// The charge in pips of 1e6 (1 bp = 100 pips); negative is a rebate.
+        pips: i32,
     },
     /// The chain REFUSES this direction: the quote frame reverted in the hook
     /// or the manager. No output exists, so the direction can never be a hop —
@@ -92,10 +96,10 @@ pub enum HookFeeReading {
 /// measured at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HookFeeRecord {
-    /// The measured charge, in pips of 1e6.
+    /// The measured charge, in pips of 1e6 (negative is a rebate).
     Measured {
-        /// The charge in pips of 1e6 (1 bp = 100 pips).
-        pips: u32,
+        /// The charge in pips of 1e6 (1 bp = 100 pips); negative is a rebate.
+        pips: i32,
         /// The block the twin measured it at.
         at_block: u64,
     },
@@ -125,9 +129,10 @@ impl HookFeeRecord {
         }
     }
 
-    /// The measured charge in pips, `None` for a refused direction.
+    /// The measured charge in pips (negative for a rebate), `None` for a
+    /// refused direction.
     #[must_use]
-    pub const fn pips(self) -> Option<u32> {
+    pub const fn pips(self) -> Option<i32> {
         match self {
             Self::Measured { pips, .. } => Some(pips),
             Self::Refused { .. } => None,
@@ -135,12 +140,19 @@ impl HookFeeRecord {
     }
 
     /// The charge the white-box walk applies: the measured pips bounded by
-    /// [`MAX_RANKABLE_HOOK_FEE_PIPS`], `None` for a refused direction.
-    #[must_use]
-    pub const fn rankable_pips(self) -> Option<u32> {
+    /// [`MAX_RANKABLE_HOOK_FEE_PIPS`]. Refused and rebate directions are
+    /// unsearchable for distinct reasons.
+    ///
+    /// # Errors
+    /// [`HookFeeUnsearchable`] naming the refusal kind.
+    pub const fn rankable_pips(self) -> Result<u32, HookFeeUnsearchable> {
         match self.pips() {
-            Some(pips) if pips > MAX_RANKABLE_HOOK_FEE_PIPS => Some(MAX_RANKABLE_HOOK_FEE_PIPS),
-            other => other,
+            None => Err(HookFeeUnsearchable::Refused),
+            Some(pips) if pips < 0 => Err(HookFeeUnsearchable::Rebate { pips }),
+            Some(pips) if pips > MAX_RANKABLE_HOOK_FEE_PIPS as i32 => {
+                Ok(MAX_RANKABLE_HOOK_FEE_PIPS)
+            }
+            Some(pips) => Ok(pips as u32),
         }
     }
 
@@ -174,18 +186,16 @@ impl HookFeeRecord {
 /// Whether a pool's charge is carried by its HOOK rather than its key's `fee`
 /// field — the population this record governs.
 ///
-/// Two disjuncts, both measured by the census:
+/// Two disjuncts:
 ///
 /// - the key holds the `DYNAMIC_FEE_FLAG` sentinel: the hook supplies the fee
 ///   (`slot0.lpFee`), and the sentinel is not a price the walk can use;
 /// - the key holds fee `0` AND the hook carries an amount-modifying permission
 ///   bit: there is no LP fee for the hook to override, so the hook IS the whole
-///   charge, carried as a swap delta (every pool in the census's 32,358-pool
-///   population has `hooks & 0xCC != 0`).
+///   charge, carried as a swap delta.
 ///
 /// A hookless zero-fee pool is NOT in this population: its key fee 0 is the
-/// truth, and the white-box walk prices it exactly (330 such pools in the
-/// census's database, they keep working unchanged).
+/// truth, and the white-box walk prices it exactly.
 #[must_use]
 pub fn charge_is_hook_carried(pool_key: &V4PoolKey) -> bool {
     pool_key.fee == V4_DYNAMIC_FEE_FLAG
@@ -248,6 +258,15 @@ mod tests {
             HookFeeReading::Measured { pips: 14_922 }
         );
         assert_eq!(measured.pips(), Some(14_922));
+        assert_eq!(measured.rankable_pips(), Ok(14_922));
+        let rebate = HookFeeRecord::from_reading(HookFeeReading::Measured { pips: -5_000 }, 7);
+        assert_eq!(
+            rebate.rankable_pips(),
+            Err(HookFeeUnsearchable::Rebate { pips: -5_000 }),
+            "a rebate is unsearchable, never priced at fee 0"
+        );
+        let refused = HookFeeRecord::from_reading(HookFeeReading::Refused, 7);
+        assert_eq!(refused.rankable_pips(), Err(HookFeeUnsearchable::Refused));
         assert_eq!(measured.at_block(), 42);
 
         let refused = HookFeeRecord::from_reading(HookFeeReading::Refused, 42);
@@ -290,5 +309,15 @@ mod tests {
     fn zero_for_one_is_the_first_slot() {
         assert_eq!(direction_slot(true), 0);
         assert_eq!(direction_slot(false), 1);
+    }
+
+    /// The rankable transform clamps a whole-input charge to the ceiling the
+    /// integer walk can price, and leaves a charge at the ceiling unchanged.
+    #[test]
+    fn rankable_pips_clamps_at_the_rankable_ceiling() {
+        let over = HookFeeRecord::from_reading(HookFeeReading::Measured { pips: 1_000_000 }, 1);
+        assert_eq!(over.rankable_pips(), Ok(MAX_RANKABLE_HOOK_FEE_PIPS));
+        let at = HookFeeRecord::from_reading(HookFeeReading::Measured { pips: 999_999 }, 1);
+        assert_eq!(at.rankable_pips(), Ok(MAX_RANKABLE_HOOK_FEE_PIPS));
     }
 }

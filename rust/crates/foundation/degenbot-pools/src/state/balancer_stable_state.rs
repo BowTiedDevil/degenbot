@@ -115,20 +115,18 @@ pub struct RegisterBalancerStablePoolParams {
     /// `to_hop_state` `swap_fn` consume.
     pub scaling_factors: Vec<U256>,
     /// Swap fee as a fraction of `FEE_DENOMINATOR = 1e18`
-    /// (`int(fee_fraction * 1e18)`). Applied by the future Rust `StableMath`
-    /// swap; opaque to this sub-slice.
+    /// (`int(fee_fraction * 1e18)`), consumed by the Rust `StableMath` swap.
     pub swap_fee: u128,
     /// BPT token index for `ComposableStablePools` (`Some(i)` where `i <
-    /// tokens.len()`); `None` for `MetaStablePools`. Carried so the
-    /// (future, 12e) Rust `StableMath` can drop the BPT before invariant
-    /// and swap calculations.
+    /// tokens.len()`); `None` for `MetaStablePools`. The Rust `StableMath`
+    /// drops the BPT before invariant and swap calculations.
     pub bpt_idx: Option<usize>,
     /// `invariant_version` discriminator (1 = `INVARIANT_V1` always-
     /// roundDown `D_P` accumulation, used by most `ComposableStablePools`;
     /// 2 = `INVARIANT_V2` roundUp-param `P_D` accumulation, used by
     /// `MetaStablePools`). The systematic-1-wei-error guard — using the
-    /// wrong version gives a ±1 wei output diff. Opaque `u8` for the
-    /// future Rust math port; this sub-slice doesn't dispatch on it.
+    /// wrong version gives a ±1 wei output diff. The Rust swap math
+    /// dispatches on it.
     pub invariant_version: u8,
 
     // --- Mutable state at registration ---
@@ -287,6 +285,14 @@ impl ReorgPoolState for BalancerStablePoolState {
 
     fn newest_block(&self) -> Option<u64> {
         self.journal.newest_block()
+    }
+
+    fn has_genesis_anchor(&self) -> bool {
+        true
+    }
+
+    fn earliest_block(&self) -> Option<u64> {
+        self.journal.earliest_block()
     }
 }
 

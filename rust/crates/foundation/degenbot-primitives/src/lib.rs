@@ -66,8 +66,6 @@ where
     /// # Panics
     /// Panics if more than [`u32::MAX`] distinct keys are interned; a registry
     /// that large is a caller bug, not a runtime condition.
-    // A registry exceeding u32::MAX distinct keys is a caller bug that must
-    // fail loud, not silently corrupt ids; hence the reasoned expect.
     #[expect(clippy::expect_used)]
     pub fn intern(&mut self, key: K) -> u32 {
         if let Some(&id) = self.ids.get(&key) {
@@ -183,13 +181,21 @@ where
     }
 
     /// Iterates `(id, key)` in id (first-touch) order.
+    ///
+    /// # Panics
+    /// Panics if the frozen key count exceeds `u32::MAX`: `intern` already
+    /// bounds the census there, so this is an invariant break, not a value.
+    #[expect(
+        clippy::expect_used,
+        reason = "intern bounds the census at u32::MAX; a larger frozen set is an invariant break and must not emit duplicate sentinel ids"
+    )]
     pub fn iter(&self) -> impl Iterator<Item = (u32, &K)> {
-        // `intern` bounds the census at u32::MAX, so every enumerate index
-        // converts; `unwrap_or` only names the unreachable arm.
-        self.keys
-            .iter()
-            .enumerate()
-            .map(|(id, key)| (u32::try_from(id).unwrap_or(u32::MAX), key))
+        self.keys.iter().enumerate().map(|(id, key)| {
+            (
+                u32::try_from(id).expect("frozen interner census bounded by u32::MAX"),
+                key,
+            )
+        })
     }
 }
 

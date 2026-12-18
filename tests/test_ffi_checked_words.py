@@ -185,7 +185,7 @@ def test_assemble_v3_tracked_snapshot_without_chain_transport_refused(tmp_path):
         conn.execute(
             "INSERT INTO uniswap_v3_pools "
             "(pool_id, tick_spacing, liquidity_update_block, liquidity_update_log_index, fee_token0, fee_token1, fee_denominator) "  # ruff: ignore[line-too-long] -- the expected-output row is one line by construction
-            "VALUES (1, 10, NULL, NULL, 0, 0, 1)",
+            "VALUES (1, 10, 100, 0, 0, 0, 1)",
         )
         # A live row at tick 20 (compressed position 2 at spacing 10). The
         # retired `initialization_maps` word-VALUE rows are gone with the

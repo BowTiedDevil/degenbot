@@ -247,14 +247,6 @@ pub(super) fn solve_epoch(
     drop(stage_ctx);
     stage_span.record("paths.staged", to_solve.len());
     drop(stage_span);
-    // Filter out empty/profitless results in the same pass that produces
-    // them — the contract is identical to the prior serial loop.
-    // per-path wall time is captured so the K slowest paths can be
-    // named on the completion event (a min-heap keeps this O(K) memory;
-    // the closure itself only does one Instant pair + map insert).
-    // (time_us, pieces_visited, path_sims, pid) for the K-slowest
-    // attribution — lets the completion event name the walk-combinatorial
-    // cost driver of the slowest routes, not just their wall time.
     // -----------------------------------------------------------------
     // per-cycle shared solve context. The pure solver phase
     // is a pure function of the resolved snapshots + this context:
@@ -322,6 +314,7 @@ pub(super) fn solve_epoch(
         posture: ctx.posture,
         inline_sim: ctx.inline_sim.clone(),
         hooked_leg_requote: ctx.hooked_leg_requote.clone(),
+        sim_boot_refusal_logged: std::sync::atomic::AtomicBool::new(false),
     });
     // The LPT bins are Arc-shared for every arm; the
     // arms index through the same deref (byte-identical semantics).

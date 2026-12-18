@@ -65,27 +65,6 @@
 //! a leaf that has no thin stage — the floor belongs to that caller's early
 //! projection ([`crate::project_early_admission`]).
 //!
-//! ```text
-//! let inputs = FanOutInputs {
-//!     deployments: &registry,
-//!     block: &block,
-//!     current_block: BLOCK,
-//!     lineage: &lineage,
-//!     target_selection: TargetSelection::AllTargets,
-//!     path_suppression: &suppression,
-//!     pool_divergence: &divergence,
-//!     fot_registry: &fot,
-//!     bot_state: Some(&bot_state),
-//!     warm_cache: Some(&warm_cache),
-//! };
-//!
-//! // RAW: whole policy in the leaf, thin floor included.
-//! let raw = dispatch_across_deployments(candidates, inputs.with_thin_margin(50))?;
-//!
-//! // PRE-ADMITTED: same configuration, no thin floor; the leaf re-reads.
-//! let admitted = dispatch_admitted_across_deployments(transported, inputs)?;
-//! ```
-//!
 //! Both calls audit NOTHING in the other entry's shape: the raw call's floor is
 //! a field of [`RawFanOutInputs`] alone, and the pre-admitted call's rows are
 //! [`AdmittedCandidate`]s only [`crate::project_early_admission`] can mint.
@@ -207,24 +186,7 @@ impl DeploymentFanOutOutcome {
 ///
 /// # Construction
 ///
-/// A literal, one field per input:
-///
-/// ```text
-/// let inputs = FanOutInputs {
-///     deployments: &registry,
-///     block: &block,
-///     current_block: BLOCK,
-///     lineage: &lineage,
-///     target_selection: TargetSelection::AllTargets,
-///     path_suppression: &suppression,
-///     pool_divergence: &divergence,
-///     fot_registry: &fot,
-///     bot_state: Some(&bot_state),
-///     warm_cache: Some(&warm_cache),
-/// };
-/// ```
-///
-/// The policy registries are borrowed as `&Arc<Mutex<_>>` and the engine
+/// A literal with one field per input. The policy registries are borrowed as `&Arc<Mutex<_>>` and the engine
 /// handles as `Option<&Arc<_>>`: the fan-out borrows them for its own duration
 /// and clones the `Arc`s into each lane's leaf, so one configuration serves
 /// every lane and the caller keeps ownership. [`Clone`] and [`Copy`] are
@@ -536,49 +498,6 @@ pub fn dispatch_across_deployments(
 /// `DispatchOutcome::thin_dropped` stays `0`. The raw entry's floor rides
 /// [`RawFanOutInputs`], a type this entry does not take — a pre-admitted caller
 /// cannot express the floor here by accident.
-///
-/// # Migrating a direct Rust caller (raw -> pre-admitted)
-///
-/// The raw call already builds the shared configuration — it passes
-/// [`RawFanOutInputs`], i.e. the same [`FanOutInputs`] plus its thin floor — and
-/// that configuration carries over unchanged (it is [`Copy`], so one literal
-/// serves either entry). What moves is the floor and the rows: the floor becomes
-/// the projection's input, the candidates pass through the projection, and the
-/// survivors are transported.
-///
-/// 0. **Drop the floor from the call.** `inputs.with_thin_margin(bps)` becomes
-///    plain `inputs`, and `bps` becomes the projection's
-///    `min_profit_margin_bps` in step 1. There is no floor to pass here — the
-///    type does not have one — and `DispatchOutcome::thin_dropped` is `0` from
-///    then on.
-/// 1. **Project early.** Call [`crate::project_early_admission`] with your
-///    resolved rows and a [`crate::EarlyAdmissionPolicy`] — the non-stamping
-///    suppression read, divergence, fee-on-transfer, your thin margin, your own
-///    per-lane cap, and the PRE-SELECTION staleness gate (pass your state owner;
-///    `None` skips the gate). It sits in front of target selection on purpose:
-///    an examined stale candidate is composed and accepted, which retires its
-///    fresh sibling at a later target ([`crate::selection`]). Every drop comes
-///    back beside the row it dropped, which is yours to record; the leaf never
-///    sees it.
-/// 2. **Transport the survivors.** [`crate::project_early_admission`] is the ONE
-///    construction: [`AdmittedCandidate`]'s unchecked constructor is
-///    crate-private, so a caller cannot wrap an arbitrary row in it and
-///    re-implement these stages. The transport owns the complete candidate, so
-///    no ID-keyed side table is needed — and one candidate id may appear only
-///    ONCE in the transported set: this entry refuses a repeated [`CandidateId`]
-///    ([`DispatchRefusal::DuplicateCandidateId`]) before the walk composes
-///    anything, because the ledger, the lane's result map, and the submit row
-///    are all identity-keyed (see [`crate::identity`]).
-/// 3. **Expect finalization to re-read.** The leaf stamps the suppression
-///    ledger, then re-reads divergence, fee-on-transfer, and the live state
-///    nonces at its own block. A candidate whose evidence moved since your
-///    projection is dropped there — `suppressed_count` / `divergent_dropped` /
-///    `fot_dropped` / `stale_dropped` on the lane's [`DispatchOutcome`] account
-///    for it — and a retry-due candidate is stamped even when a later final
-///    stage drops it. Admission is never a promise of later admission.
-///
-/// `DispatchOutcome::thin_dropped` is `0` on this entry because there is no thin
-/// stage; report your assembly's own thin drops beside it.
 ///
 /// # Cap and order
 ///

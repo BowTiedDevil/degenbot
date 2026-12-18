@@ -49,7 +49,8 @@ const MAX_UINT160: U256 = U256::from_limbs([
 /// # Errors
 ///
 /// Returns [`ConcentratedLiquidityMathError::InvalidPrice`] if `sqrt_price_a` is zero in the
-/// unsigned path.
+/// unsigned path, and [`ConcentratedLiquidityMathError::InvalidLiquidity`] if
+/// `liquidity` is negative when `round_up` is `Some`.
 pub fn get_amount0_delta(
     sqrt_price_a: U256,
     sqrt_price_b: U256,
@@ -67,9 +68,10 @@ pub fn get_amount0_delta(
             if sp_a.is_zero() {
                 return Err(ConcentratedLiquidityMathError::InvalidPrice);
             }
+            if liquidity < 0 {
+                return Err(ConcentratedLiquidityMathError::InvalidLiquidity);
+            }
 
-            // In the unsigned path, liquidity is guaranteed >= 0 by Solidity's uint128 type.
-            // We cast to u128 assuming the caller has validated this.
             let liquidity_u256 = U256::from(liquidity.unsigned_abs());
             let numerator1 = liquidity_u256 << RESOLUTION;
             let numerator2 = sp_b - sp_a;
@@ -129,6 +131,9 @@ pub fn get_amount1_delta(
             } else {
                 (sqrt_price_a, sqrt_price_b)
             };
+            if liquidity < 0 {
+                return Err(ConcentratedLiquidityMathError::InvalidLiquidity);
+            }
 
             let liquidity_u256 = U256::from(liquidity.unsigned_abs());
             let numerator = sp_b - sp_a;

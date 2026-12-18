@@ -17,6 +17,8 @@ from tests.helpers.v2_cycle_engine import build_two_hop_v2_engine
 def nxm2bf_v2_engine_and_path() -> tuple[ArbitrageEngine, int]:
     """A `PyArbitrageEngine` + a registered 2-hop V2 path (0.3% fee cycle).
 
+    The path closes a WETH→USDC→WETH cycle: `pool_a` is (WETH, USDC) swapped
+    token0→token1 and `pool_b` is also (WETH, USDC) swapped token1→token0.
     `path_info_for(path_id)` projects a 2-hop `PathInfo` (both V2, `fee=30`,
     `zfo=(True, False)`).
     """

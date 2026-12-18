@@ -105,8 +105,10 @@ struct HoldRecord {
     backtrace: Option<String>,
 }
 
-/// Lock-key -> active read holds. All access under one short-held mutex;
-/// never acquire this while holding a `StateLock` guard.
+/// Lock-key -> active read holds. The tracker mutex is acquired only while a
+/// state guard is held (registration in `read_at`/`snapshot_holds` and removal
+/// in `StateReadGuard::drop`); never acquire a `StateLock` guard while holding
+/// this mutex.
 static ACTIVE_READS: LazyLock<Mutex<HashMap<usize, Vec<HoldRecord>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -194,8 +196,8 @@ impl LockSite {
     }
 }
 
-/// Emit the wait observation if the metrics pipeline is up ;
-/// seconds - the instruments' unit). Cheap one-Option-branch per acquire.
+/// Emit the wait observation (`site`, `mode`, seconds) when the metrics
+/// pipeline is up; a no-op when absent. Cheap one-Option-branch per acquire.
 fn record_wait(site: &'static str, mode: &'static str, t0: Instant) {
     if let Some(p) = crate::telemetry_port::pipeline() {
         let secs = t0.elapsed().as_secs_f64();
@@ -679,10 +681,6 @@ where
 
 /// Read guard registered in the tracker; removes its record on Drop.
 pub struct StateReadGuard<'a, T> {
-    /// Declared first so it drops (releasing the `parking_lot` guard) before
-    /// the bookkeeping fields — though the registry removal below happens in
-    /// `Drop::drop`, i.e. while the underlying lock is still held, which keeps
-    /// the tracker consistent with real hold windows.
     inner: RwLockReadGuard<'a, T>,
     key: usize,
     seq: u64,
@@ -801,6 +799,36 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Owns the process-global diag/threshold/clock knobs for one test and
+    /// restores the prior values on drop — including on panic.
+    struct TestGlobalGuard {
+        _serial: std::sync::MutexGuard<'static, ()>,
+        diag: u64,
+        threshold: u64,
+        clock_offset: u64,
+    }
+
+    impl Drop for TestGlobalGuard {
+        fn drop(&mut self) {
+            DIAG.store(self.diag, Ordering::Relaxed);
+            WARN_THRESHOLD_MS.store(self.threshold, Ordering::Relaxed);
+            CLOCK_OFFSET_MS.store(self.clock_offset, Ordering::Relaxed);
+        }
+    }
+
+    fn test_global_guard() -> TestGlobalGuard {
+        let serial = test_serial();
+        let threshold = warn_threshold_ms();
+        let diag = u64::from(diag_enabled());
+        let clock_offset = CLOCK_OFFSET_MS.load(Ordering::Relaxed);
+        TestGlobalGuard {
+            _serial: serial,
+            diag,
+            threshold,
+            clock_offset,
+        }
+    }
+
     // ---- pure verdict logic -------------------------------------------------
 
     #[test]
@@ -917,7 +945,7 @@ mod tests {
     #[test]
     #[expect(clippy::expect_used)]
     fn read_guard_registers_and_deregisters() {
-        let _serial = test_serial();
+        let _global = test_global_guard();
         set_diag_enabled_for_tests(true);
         let lock: StateLock<u8> = StateLock::new(0);
         let key = lock.key_of();
@@ -943,7 +971,7 @@ mod tests {
     #[test]
     #[expect(clippy::expect_used)]
     fn write_guard_registers_and_deregisters() {
-        let _serial = test_serial();
+        let _global = test_global_guard();
         set_diag_enabled_for_tests(true);
         let lock: StateLock<u8> = StateLock::new(0);
         let key = lock.key_of();
@@ -966,19 +994,61 @@ mod tests {
         set_diag_enabled_for_tests(false);
     }
 
+    struct WarnCapture(std::sync::Mutex<Vec<String>>);
+
+    struct MessageVisitor<'a>(&'a mut String);
+
+    impl tracing::field::Visit for MessageVisitor<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                let _ = std::fmt::write(self.0, format_args!("{value:?}"));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for WarnCapture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = String::new();
+            event.record(&mut MessageVisitor(&mut line));
+            if let Ok(mut messages) = self.0.lock() {
+                messages.push(line);
+            }
+        }
+    }
+
     #[test]
     fn write_hold_drop_reports_slow_hold() {
-        let _serial = test_serial();
+        let _global = test_global_guard();
         set_diag_enabled_for_tests(true);
-        advance_clock_ms(0);
         let lock: StateLock<u8> = StateLock::new(0);
         let key = lock.key_of();
-        {
+        let capture = std::sync::Arc::new(WarnCapture(std::sync::Mutex::new(Vec::new())));
+        tracing::subscriber::with_default(std::sync::Arc::clone(&capture), || {
             let guard = lock.write_at(LockSite::Core);
             let _ = *guard;
             advance_clock_ms(600);
             // Drop happens here with 600ms held - over the 500ms default.
-        }
+        });
+        let messages = capture
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            messages
+                .iter()
+                .any(|line| line.contains("WRITE guard held") && line.contains("state_lock.rs")),
+            "the slow-WRITE drop report must be emitted, got {messages:?}"
+        );
         let map = ACTIVE_WRITES.lock();
         assert!(map.get(&key).is_none(), "write hold removed on drop");
         set_diag_enabled_for_tests(false);
@@ -989,7 +1059,7 @@ mod tests {
         // The diag/threshold statics are process-wide: this test may not
         // flip them while an ungated parallel test's guard registration is
         // in flight (the warn-once drop report would silently vanish).
-        let _serial = test_serial();
+        let _global = test_global_guard();
         set_warn_threshold_ms(500);
         set_diag_enabled_for_tests(false);
         assert!(!write_hold_slow(600_000));
@@ -1001,7 +1071,7 @@ mod tests {
 
     #[test]
     fn multiple_concurrent_reads_all_tracked_and_removed() {
-        let _serial = test_serial();
+        let _global = test_global_guard();
         set_diag_enabled_for_tests(true);
         let lock: StateLock<u8> = StateLock::new(0);
         let key = lock.key_of();
@@ -1024,6 +1094,7 @@ mod tests {
 
     #[test]
     fn write_access_works_through_wrapper() {
+        let _global = test_global_guard();
         let lock: StateLock<String> = StateLock::new("a".into());
         {
             let mut guard = lock.write_at(LockSite::Core);
@@ -1034,7 +1105,7 @@ mod tests {
 
     #[test]
     fn dump_lists_active_holds_and_clears() {
-        let _serial = test_serial();
+        let _global = test_global_guard();
         set_diag_enabled_for_tests(true);
         let lock: StateLock<u8> = StateLock::new(0);
         let key = lock.key_of();
@@ -1060,7 +1131,7 @@ mod tests {
     #[test]
     #[expect(clippy::expect_used)]
     fn slow_reader_is_flagged_on_next_acquisition() {
-        let _serial = test_serial();
+        let _global = test_global_guard();
         set_diag_enabled_for_tests(true);
         set_warn_threshold_ms(1);
         let lock: StateLock<u8> = StateLock::new(0);
@@ -1098,7 +1169,7 @@ mod tests {
     #[test]
     #[expect(clippy::expect_used)]
     fn slow_read_hold_reports_at_drop() {
-        let _serial = test_serial();
+        let _global = test_global_guard();
         set_diag_enabled_for_tests(true);
         set_warn_threshold_ms(1);
         // The synthetic aging needs now_ms() > 3_100: a fast process can
@@ -1149,7 +1220,7 @@ mod tests {
     #[test]
     #[expect(clippy::expect_used)]
     fn fast_read_drop_is_silent_and_warned_hold_not_double_reported() {
-        let _serial = test_serial();
+        let _global = test_global_guard();
         set_diag_enabled_for_tests(true);
         set_warn_threshold_ms(500);
         clear_recent_slow_read_drops();
@@ -1189,7 +1260,7 @@ mod tests {
 
     #[test]
     fn read_guard_with_diag_disabled_registers_nothing() {
-        let _serial = test_serial();
+        let _global = test_global_guard();
         set_diag_enabled_for_tests(false);
         let lock: StateLock<u8> = StateLock::new(0);
         let key = lock.key_of();
@@ -1208,8 +1279,7 @@ mod tests {
 
     #[test]
     fn fast_write_quiet_path_returns_working_guard() {
-        // An uncontended write waits < 1ms virtually always, so the quiet path
-        // runs (log-content assertions belong to an integration harness).
+        let _global = test_global_guard();
         let lock: StateLock<u16> = StateLock::new(3);
         assert_eq!(*lock.write_at(LockSite::Core), 3);
     }
@@ -1255,7 +1325,7 @@ mod tests {
 
     #[test]
     fn read_with_registers_and_releases_its_hold() {
-        let _serial = test_serial();
+        let _global = test_global_guard();
         set_diag_enabled_for_tests(true);
         let lock: StateLock<u8> = StateLock::new(0);
         let key = lock.key_of();
@@ -1304,11 +1374,9 @@ mod tests {
                 writer_lock.write_with(LockSite::Core, |state| *state = block);
             }
         });
-        // The watchdog is the assertion: a lookup that composed two
-        // acquisitions with a writer queued between them would park forever.
         let observed = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("a lease lookup must complete under a queued writer");
+            .recv()
+            .expect("a lease lookup completes under a queued writer");
         writer.join().expect("writer joins");
         reader.join().expect("reader joins");
         assert_eq!(observed.len(), 2_000);

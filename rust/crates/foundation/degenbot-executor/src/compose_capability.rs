@@ -29,7 +29,7 @@ use core::fmt;
 
 use std::collections::BTreeSet;
 
-use degenbot_execution::PathInfo;
+use degenbot_execution::{HopInfo, PathInfo};
 use degenbot_pools::solve::{composes_families, HopType};
 use degenbot_pools::{capabilities, Arm, Family, FamilyCapabilities};
 
@@ -220,22 +220,21 @@ fn assess_families_with(
     Ok(())
 }
 
-/// Whole-route assessment (ADR-107 D3's second fact level): the mixed solver's
-/// composition row for the route's family SET, then the encoder's producer for
-/// its hop SEQUENCE.
-///
-/// `hops` and `path` describe the same route: the taxonomy carries every hop
-/// family (including the solve-only ones `PathInfo` cannot express), while
-/// `path` carries the sequence the composer reads. Both authorities are
-/// consulted deliberately — a family roster cannot answer either question
-/// alone (ADR-107's C4 and C5 are independent defects).
-///
-/// # Errors
-///
-/// [`ComposeCapabilityRefusal::SolverComposition`] when the dispatch has no
-/// accepting row for the family set, [`ComposeCapabilityRefusal::RouteShape`]
-/// when the sequence is outside the encoder's shape key.
-pub fn assess_route(hops: &[HopType], path: &PathInfo) -> Result<(), ComposeCapabilityRefusal> {
+/// The hop taxonomy a `PathInfo` describes. `HopInfo` has only the three
+/// encoder-backed families; solve-only families have no `PathInfo` hop.
+fn path_hop_types(path: &PathInfo) -> Vec<HopType> {
+    path.hops
+        .iter()
+        .map(|hop| match hop {
+            HopInfo::V2(_) => HopType::V2,
+            HopInfo::V3(_) => HopType::V3,
+            HopInfo::V4(_) => HopType::V4,
+        })
+        .collect()
+}
+
+/// The solver's whole-route composition verdict over a family taxonomy.
+fn assess_route_families(hops: &[HopType]) -> Result<(), ComposeCapabilityRefusal> {
     let family_set: BTreeSet<HopType> = hops.iter().copied().collect();
     if !composes_families(&family_set) {
         let mut families: Vec<Family> = Vec::with_capacity(family_set.len());
@@ -247,6 +246,24 @@ pub fn assess_route(hops: &[HopType], path: &PathInfo) -> Result<(), ComposeCapa
         }
         return Err(ComposeCapabilityRefusal::SolverComposition { families });
     }
+    Ok(())
+}
+
+/// Whole-route assessment (ADR-107 D3's second fact level): the mixed solver's
+/// composition row for the route's family SET, then the encoder's producer for
+/// its hop SEQUENCE.
+///
+/// The taxonomy is derived from the one `PathInfo` route statement rather
+/// than accepted beside it, so a caller cannot pair one route's family list
+/// with another route's hop sequence.
+///
+/// # Errors
+///
+/// [`ComposeCapabilityRefusal::SolverComposition`] when the dispatch has no
+/// accepting row for the family set, [`ComposeCapabilityRefusal::RouteShape`]
+/// when the sequence is outside the encoder's shape key.
+pub fn assess_route(path: &PathInfo) -> Result<(), ComposeCapabilityRefusal> {
+    assess_route_families(&path_hop_types(path))?;
     if !route_shape_has_producer(path) {
         return Err(ComposeCapabilityRefusal::RouteShape {
             hop_count: path.hops.len(),
@@ -261,12 +278,10 @@ pub fn assess_route(hops: &[HopType], path: &PathInfo) -> Result<(), ComposeCapa
 /// # Errors
 ///
 /// The first [`ComposeCapabilityRefusal`] either fact level returns.
-pub fn assess_settlement(
-    hops: &[HopType],
-    path: &PathInfo,
-) -> Result<(), ComposeCapabilityRefusal> {
-    assess_families(Arm::Settlement, hops)?;
-    assess_route(hops, path)
+pub fn assess_settlement(path: &PathInfo) -> Result<(), ComposeCapabilityRefusal> {
+    let hops = path_hop_types(path);
+    assess_families(Arm::Settlement, &hops)?;
+    assess_route(path)
 }
 
 #[cfg(test)]
@@ -427,8 +442,7 @@ mod tests {
     /// individually solvable.
     #[test]
     fn route_assessment_refuses_a_family_set_the_solver_cannot_compose() {
-        let mixed = encode_path(&[HopType::V2, HopType::V3]);
-        let refusal = assess_route(&[HopType::SolidlyStable, HopType::V3], &mixed)
+        let refusal = assess_route_families(&[HopType::SolidlyStable, HopType::V3])
             .expect_err("the solver refuses a Solidly + concentrated-liquidity set");
         assert_eq!(refusal.kind(), ComposeCapabilityKind::SolverComposition);
         assert_eq!(
@@ -461,8 +475,8 @@ mod tests {
             vec![HopType::V3],
         ] {
             let path = encode_path(&prots);
-            let refusal = assess_route(&prots, &path)
-                .expect_err("a sequence outside the shape key is refused");
+            let refusal =
+                assess_route(&path).expect_err("a sequence outside the shape key is refused");
             assert_eq!(refusal.kind(), ComposeCapabilityKind::RouteShape);
             assert_eq!(
                 refusal.to_string(),
@@ -483,10 +497,7 @@ mod tests {
         for n in 2..=5usize {
             let prots = vec![HopType::V2; n];
             let path = encode_path(&prots);
-            assert!(
-                assess_settlement(&prots, &path).is_ok(),
-                "{n}-hop all-V2 must pass"
-            );
+            assert!(assess_settlement(&path).is_ok(), "{n}-hop all-V2 must pass");
         }
         let fams = [HopType::V2, HopType::V3, HopType::V4];
         for n in [2usize, 3] {
@@ -498,23 +509,49 @@ mod tests {
                     .collect();
                 let path = encode_path(&prots);
                 assert!(
-                    assess_settlement(&prots, &path).is_ok(),
+                    assess_settlement(&path).is_ok(),
                     "{prots:?} is a supported route"
                 );
             }
         }
     }
 
-    /// The one settlement entry runs both fact levels in order: a solve-only
-    /// family is refused at the family level, before any shape question.
+    /// Every kind is reachable and carries its own diagnostic label, so a
+    /// vocabulary test cannot skip one.
+    #[test]
+    fn every_kind_has_a_distinct_label() {
+        let mut labels: Vec<&str> = ComposeCapabilityKind::ALL
+            .iter()
+            .map(|kind| kind.label())
+            .collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(
+            labels.len(),
+            ComposeCapabilityKind::ALL.len(),
+            "every kind has its own label: {:?}",
+            ComposeCapabilityKind::ALL
+        );
+        assert!(
+            ComposeCapabilityKind::ALL
+                .iter()
+                .all(|kind| !kind.label().is_empty()),
+            "no kind has an empty label"
+        );
+    }
+
+    /// The one settlement entry derives one route's taxonomy and runs both
+    /// fact levels in order: a one-hop route passes the family level and is
+    /// refused by the shape key.
     #[test]
     fn settlement_assessment_runs_both_fact_levels() {
         let supported = encode_path(&[HopType::V2, HopType::V3, HopType::V4]);
-        assert!(assess_settlement(&[HopType::V2, HopType::V3, HopType::V4], &supported).is_ok());
+        assert!(assess_settlement(&supported).is_ok());
 
-        let refused = assess_settlement(&[HopType::V2, HopType::BalancerStable], &supported)
-            .expect_err("a solve-only family is refused");
-        assert_eq!(refused.kind(), ComposeCapabilityKind::Family);
-        assert_eq!(refused.hop(), Some(1));
+        let too_short = encode_path(&[HopType::V3]);
+        let refused =
+            assess_settlement(&too_short).expect_err("a one-hop route is outside the shape key");
+        assert_eq!(refused.kind(), ComposeCapabilityKind::RouteShape);
+        assert_eq!(refused.hop(), None);
     }
 }

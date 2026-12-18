@@ -39,17 +39,21 @@ pub fn state_write_park_cycle(
     read_hold_ms: u64,
 ) -> PyResult<std::thread::JoinHandle<()>> {
     let arc = bot.bot.state_arc();
+    let (reads_tx, reads_rx) = std::sync::mpsc::channel();
     let holder = thread::spawn(move || {
         // T1-scan-exempt: pure-Rust test seam — this thread holds no GIL by
         // design; the cycle repro constructs the inversion deliberately.
         let guard = arc.read_at(degenbot_substrate::state_lock::LockSite::Python);
+        let _ = reads_tx.send(());
         thread::sleep(Duration::from_millis(read_hold_ms));
         // The reader's next GIL touch (a Python-backed data source). Under
         // the GIL-held shape this is where the cycle closes forever.
         Python::attach(|_p| ());
         drop(guard);
     });
-    thread::sleep(Duration::from_millis(150));
+    // Ordering is observed, never slept through: the reader holds the read
+    // guard before the writer is called.
+    let _ = reads_rx.recv();
     let _ = bot.unregister_pool(py, address, None)?;
     Ok(holder)
 }
@@ -70,15 +74,17 @@ pub fn update_v3_park_cycle(
     read_hold_ms: u64,
 ) -> PyResult<std::thread::JoinHandle<()>> {
     let arc = bot.bot.state_arc();
+    let (reads_tx, reads_rx) = std::sync::mpsc::channel();
     let holder = thread::spawn(move || {
         // T1-scan-exempt: pure-Rust test seam — this thread holds no GIL by
         // design; the cycle repro constructs the inversion deliberately.
         let guard = arc.read_at(degenbot_substrate::state_lock::LockSite::Python);
+        let _ = reads_tx.send(());
         thread::sleep(Duration::from_millis(read_hold_ms));
         Python::attach(|_p| ());
         drop(guard);
     });
-    thread::sleep(Duration::from_millis(150));
+    let _ = reads_rx.recv();
     let builtins = py.import("builtins")?;
     let int = builtins.getattr("int")?;
     let spx: Bound<'_, PyAny> = int.call1((1u64,))?;

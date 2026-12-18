@@ -39,10 +39,10 @@ use alloy::providers::Provider;
 use alloy::transports::{RpcError, TransportErrorKind};
 use thiserror::Error;
 
-/// The operator's reorg horizon: a target stays at or below `latest - this`, so
-/// routine backfill is both behind the reorg horizon and eligible for continuous
-/// startup without a rebase. It is operator policy, not a protocol-finality claim
-/// (ADR-111 D2).
+/// The operator's reorg-horizon constant (64 blocks): operator policy, not a
+/// protocol-finality claim (ADR-111 D2). The target resolver does not bound a
+/// target by `latest - this`; the constant survives as a fixture/caller lag
+/// value.
 pub const DEFAULT_REORG_HORIZON: u64 = 64;
 
 /// An unrecognized label for a closed variant set: the rejected input plus the
@@ -315,10 +315,6 @@ pub async fn resolve_target(
         }
         BlockTargetRequest::Explicit(spec) => spec,
     };
-    // A request is resolved to its exact block and is NEVER refused for its
-    // height: the journal-free advance is capped at the observed finalized
-    // watermark and everything above it is follow-phase work, so every target is
-    // safe (ADR-111 D2).
     match spec {
         ToBlockSpec::Number(block) => Ok(ResolvedTarget::numeric(block)),
         ToBlockSpec::Tag(tag) => {
@@ -391,10 +387,9 @@ impl HeadObservation {
 pub async fn observe_head(
     provider: &Arc<dyn Provider<Ethereum>>,
 ) -> Result<HeadObservation, BlockTargetError> {
-    // Finality is read first, as the target machinery always has: a transport
-    // failure is then charged to the watermark a ceiling depends on.
-    let finalized = read_tag_number_option(provider, BlockTag::Finalized).await?;
-    let latest = read_tag_number_option(provider, BlockTag::Latest)
+    // Finality is read first, the shared pair order every head read uses.
+    let finalized = read_tag_number_option(provider, HEAD_PAIR_ORDER[0]).await?;
+    let latest = read_tag_number_option(provider, HEAD_PAIR_ORDER[1])
         .await?
         .ok_or_else(|| missing_block(BlockTag::Latest))?;
     Ok(HeadObservation { latest, finalized })
@@ -427,14 +422,18 @@ fn apply_offset(base: u64, tag: BlockTag, offset: i64) -> Result<u64, BlockTarge
     })
 }
 
-/// The tags one tag-based resolution reads, the requested tag FIRST: a transport
-/// failure is then charged to the tag the caller asked for, so a `finalized`
-/// request is never reported as a generic tag failure.
+/// The ONE order every head-pair read uses: finality first, then the tip. The
+/// default target and an explicit `latest` target therefore charge a broken
+/// endpoint to the same watermark class instead of depending on request shape.
+const HEAD_PAIR_ORDER: [BlockTag; 2] = [BlockTag::Finalized, BlockTag::Latest];
+
+/// The tags one tag-based resolution reads: the requested tag first (so a
+/// requested non-finalized tag's own failure stays a generic tag failure), then
+/// the shared head pair in `HEAD_PAIR_ORDER`.
 fn resolution_tags(tag: BlockTag) -> Vec<BlockTag> {
     match tag {
-        BlockTag::Latest => vec![BlockTag::Latest, BlockTag::Finalized],
-        BlockTag::Finalized => vec![BlockTag::Finalized, BlockTag::Latest],
-        other => vec![other, BlockTag::Latest, BlockTag::Finalized],
+        BlockTag::Latest | BlockTag::Finalized => HEAD_PAIR_ORDER.to_vec(),
+        other => vec![other, HEAD_PAIR_ORDER[0], HEAD_PAIR_ORDER[1]],
     }
 }
 
@@ -564,7 +563,8 @@ mod tests {
     use alloy::transports::mock::{Asserter, MockTransport};
 
     const LATEST: u64 = 20_000_000;
-    /// Finality nearer the tip than the horizon: the horizon-bounded tip wins.
+    /// Finality nearer the tip than the horizon: the finalized watermark is
+    /// still the default target.
     const DEEP_FINALIZED: u64 = LATEST - 10;
     /// Finality behind the horizon: the finalized watermark wins.
     const SHALLOW_FINALIZED: u64 = LATEST - 100;
@@ -1081,7 +1081,6 @@ mod tests {
     #[tokio::test]
     async fn an_explicit_latest_target_is_refused_when_finalized_is_unsupported() {
         let asserter = Asserter::new();
-        push_block(&asserter, LATEST);
         asserter.push_failure(ErrorPayload {
             code: -32602,
             message: "invalid params: unknown block tag: finalized".into(),
@@ -1097,8 +1096,47 @@ mod tests {
         );
         assert_eq!(
             requested_tags(&asserter),
-            vec!["latest".to_string(), "finalized".to_string()],
-            "the tip was observed, then finality refused it"
+            vec!["finalized".to_string()],
+            "finality is read first, the same head-pair order the default target uses"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_latest_and_the_default_target_classify_a_broken_watermark_the_same() {
+        let explicit = Asserter::new();
+        explicit.push_failure(ErrorPayload {
+            code: -32000,
+            message: "upstream unavailable".into(),
+            data: None,
+        });
+        let explicit_err = resolve_target(&mock_provider(&explicit), tag("latest:-64"))
+            .await
+            .expect_err("the explicit latest target needs the watermark too");
+        assert!(
+            matches!(
+                explicit_err,
+                BlockTargetError::FinalizedObservationFailed(_)
+            ),
+            "got {explicit_err:?}"
+        );
+
+        let default = Asserter::new();
+        default.push_failure(ErrorPayload {
+            code: -32000,
+            message: "upstream unavailable".into(),
+            data: None,
+        });
+        let default_err = resolve_target(&mock_provider(&default), BlockTargetRequest::Default)
+            .await
+            .expect_err("the default target needs the watermark");
+        assert!(
+            matches!(default_err, BlockTargetError::FinalizedObservationFailed(_)),
+            "got {default_err:?}"
+        );
+        assert_eq!(
+            requested_tags(&explicit),
+            requested_tags(&default),
+            "both request shapes read the same head pair in the same order"
         );
     }
 

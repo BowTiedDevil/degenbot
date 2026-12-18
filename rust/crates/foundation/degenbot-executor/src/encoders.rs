@@ -10,16 +10,15 @@
 //!
 //! # Scope
 //!
-//! The primitive encoders + `AddressTable` + `make_pool_key` ONLY (`pack_config`
-//! lives in `config`, re-exported here). The per-path-type composers (in `composers.rs`) and the PyO3
-//! wrappers are sibling / cutover tasks. `# Errors` doc sections appear on
+//! The primitive encoders + `AddressTable` + `make_pool_key` (`pack_config`
+//! lives in `config`, re-exported here). `# Errors` doc sections appear on
 //! every `pub fn` returning `Result`.
 //!
 //! # Parity gate (`docs/architecture/parity-gate.md`)
 //!
-//! Byte-for-byte parity vs the `cmd_executor` contract layout over a fixture
-//! corpus; the expected hex is embedded in the `tests` module below and is
-//! re-derived from these `enc_*` primitives, not from any external oracle.
+//! Byte-for-byte parity vs the `cmd_executor` contract layout over the corpus
+//! in `tests/encoders_parity.rs`; the expected hex is not derived from these
+//! `enc_*` primitives.
 //!
 //! # V4 sign convention (`docs/architecture/rust-owned-bot.md` §10.2)
 //!
@@ -53,7 +52,7 @@ pub const MAX_INDEXED_ADDRESSES: usize = 32;
 /// `address(0)` — the native-ETH / "no address" sentinel address.
 pub const NATIVE_ADDRESS: Address = Address::ZERO;
 
-/// The largest V4 static `fee` the cmd_executor can encode .
+/// The largest V4 static `fee` the cmd_executor can encode.
 ///
 /// Both `V4_SWAP_COMPACT` and `V4_SWAP_DYNAMIC` encode `fee` as a **2-byte**
 /// field (`push_u16`); the contract decodes `fee = (pkh >> 32) & 65535`,
@@ -256,15 +255,11 @@ pub struct AddressTable {
 impl AddressTable {
     /// Build a new table. `NATIVE_ADDRESS` (`address(0)`) always resolves to
     /// [`SENTINEL_NATIVE`] without an explicit [`Self::add`] — the table is
-    /// pre-seeded with `sentinel_map[NATIVE_ADDRESS] = 0xFF` (and the same for
-    /// `ZERO_ADDRESS`, the same address).
+    /// pre-seeded with `sentinel_map[NATIVE_ADDRESS] = 0xFF`.
     #[must_use]
     pub fn new() -> Self {
         let mut sentinel_map = HashMap::new();
         sentinel_map.insert(NATIVE_ADDRESS, SENTINEL_NATIVE);
-        // ZERO_ADDRESS == NATIVE_ADDRESS (both address(0)) — inserting both
-        // keys is a no-op overwrite of the same value.
-        sentinel_map.insert(Address::ZERO, SENTINEL_NATIVE);
         Self {
             addresses: Vec::new(),
             index_map: HashMap::new(),

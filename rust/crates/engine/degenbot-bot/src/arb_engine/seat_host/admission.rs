@@ -5,10 +5,9 @@
 
 use degenbot_workers::dispatcher::GrantKind;
 use std::time::Duration;
-/// The complete, constructible input tuple of the admission predicate
-/// (adversarial-review requirement 5): [`admission`] reads NOTHING else —
-/// no shared map, no channel depth, no host borrow. Property tests
-/// construct these tuples directly with no live host.
+/// The complete, constructible input tuple of the admission predicate:
+/// [`admission`] reads NOTHING else — no shared map, no channel depth, no host
+/// borrow. Property tests construct these tuples directly with no live host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AdmissionInputs {
     /// The bounded role queue's current occupancy (`FleetHost::queue_len`).
@@ -110,11 +109,11 @@ impl PassHold {
         }
     }
 }
-/// THE pure admission `predicate::` a
-/// total function of [`AdmissionInputs`] ALONE. It is the ONLY gate on the
-/// backlog → role-queue move; `try_enqueue`'s `PostureHeld` hand-back
-/// stays the TOCTOU backstop for a cordon onset between the consult and the
-/// enqueue (hold, never drop, never abort).
+/// The pure admission predicate: a total function of [`AdmissionInputs`]
+/// ALONE. It is the ONLY gate on the backlog → role-queue move;
+/// `try_enqueue`'s `PostureHeld` hand-back stays the TOCTOU backstop for a
+/// cordon onset between the consult and the enqueue (hold, never drop, never
+/// abort).
 pub(crate) fn admission(inputs: AdmissionInputs) -> Admission {
     let at_cap = inputs.queue_len >= inputs.queue_cap;
     match (at_cap, !inputs.posture_admits) {

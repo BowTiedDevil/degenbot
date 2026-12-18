@@ -28,7 +28,8 @@ use pyo3::types::{PyBytes, PyList};
 /// ```
 #[pyclass(name = "TxParams", module = "degenbot._ffi.submission")]
 pub struct PyTxParams {
-    pub(crate) inner: TxParams,
+    inner: TxParams,
+    finalized: bool,
 }
 
 #[pymethods]
@@ -71,7 +72,10 @@ impl PyTxParams {
             max_fee_per_gas: 0,
             max_priority_fee_per_gas: 0,
         };
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            finalized: false,
+        })
     }
 
     /// The ``maxFeePerGas`` (wei) set by [`finalize_fees_py`].
@@ -84,6 +88,24 @@ impl PyTxParams {
     #[getter]
     const fn max_priority_fee_per_gas(&self) -> u128 {
         self.inner.max_priority_fee_per_gas
+    }
+}
+
+impl PyTxParams {
+    /// The fee-finalized snapshot the signer is allowed to sign. An
+    /// unfinalized params value carries the zero fee defaults and would sign a
+    /// type-2 transaction that can never be mined, so it is refused here.
+    ///
+    /// # Errors
+    ///
+    /// `ValueError` when `finalize_fees` has not run for this value.
+    pub(crate) fn signable_inner(&self) -> PyResult<&TxParams> {
+        if !self.finalized {
+            return Err(PyValueError::new_err(
+                "TxParams fees are not finalized: call finalize_fees(params, base_fee_next, priority_fee) before signing",
+            ));
+        }
+        Ok(&self.inner)
     }
 }
 
@@ -114,7 +136,34 @@ pub fn finalize_fees_py(
     base_fee_next: u128,
     priority_fee: u128,
 ) -> PyResult<()> {
-    finalize_fees(&mut params.inner, base_fee_next, priority_fee).map_err(Into::<PyErr>::into)
+    finalize_fees(&mut params.inner, base_fee_next, priority_fee).map_err(Into::<PyErr>::into)?;
+    params.finalized = true;
+    Ok(())
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "test assertions fail loudly")]
+mod finalize_guard_tests {
+    use super::*;
+
+    /// The signer door refuses an unfinalized params snapshot instead of
+    /// signing a zero-fee transaction.
+    #[test]
+    fn an_unfinalized_params_snapshot_cannot_be_signed() {
+        let params = PyTxParams {
+            inner: TxParams::new(
+                alloy::primitives::Address::ZERO,
+                alloy::primitives::Bytes::new(),
+                21_000,
+                0,
+            ),
+            finalized: false,
+        };
+        let error = params
+            .signable_inner()
+            .expect_err("unfinalized fees must refuse");
+        assert!(error.to_string().contains("finalize_fees"), "{error}");
+    }
 }
 
 /// Decode one hex string carrying at most ONE `0x` prefix.
@@ -268,16 +317,7 @@ mod tests {
         })
     }
 
-    /// The three non-list spellings every list slot refuses: a dict, a string
-    /// and empty bytes all iterate to nothing, so a door that accepts any
-    /// iterable reads malformed input as a measured-empty sequence.
-    fn not_lists(py: Python<'_>) -> [Bound<'_, PyAny>; 3] {
-        [
-            PyDict::new(py).into_any(),
-            pyo3::types::PyString::new(py, "").into_any(),
-            pyo3::types::PyBytes::new(py, &[]).into_any(),
-        ]
-    }
+    use crate::prelude::not_lists;
 
     /// An entry's `storageKeys` is PRESENCE and a LIST: the web3 shape states it
     /// on every entry and an address-only item states `[]`, so an absent field, a

@@ -1,7 +1,7 @@
 # Named allowances for scripts/hex_strip_decode_gate.py.
 #
-# The gate reads code, not prose: a comment that explains the family (the
-# boundary-21 doc comments do) neither trips nor excuses anything. A row here
+# The gate reads code, not prose: a comment that explains the family neither
+# trips nor excuses anything. A row here
 # says "this file spells a strip-then-tolerant-decode shape ON PURPOSE, and here
 # is why it is not the defect". The gate loads this file as data, so an
 # allowance is reviewable, and a row that no longer matches a violation FAILS
@@ -21,11 +21,5 @@
 #      scans a recorded JSON body for `0x`-shaped data and never decodes it.
 #   2. A door whose hand-rolled strip is followed by a decode IT validates first
 #      (a bare even-length hex-digit test), where routing through
-#      `strip_hex_prefix` would change the door's own error text. None is live:
-#      every such door in `rust/crates` now reads the prefix through the family.
-#
-# Live rows: NONE. Boundary 21 fixed the census residue and this sweep fixed the
-# sites the gate found beyond it, so every flagged shape in `rust/crates` now
-# reads hex through `degenbot_core::hex_utils`. A new row is a decision, not a
-# formality: name the file, quote the line, and state why no prefix can be
-# trimmed into validity there.
+#      `strip_hex_prefix` would change the door's own error text.
+

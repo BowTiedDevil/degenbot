@@ -42,7 +42,10 @@ fn main() {
             let rendered = report.render();
             println!("{rendered}");
             if let Some(path) = &config.report {
-                let _ = std::fs::write(path, &rendered);
+                if let Err(error) = std::fs::write(path, &rendered) {
+                    eprintln!("failed to write report to {}: {error}", path.display());
+                    std::process::exit(2);
+                }
                 println!("report written to {}", path.display());
             }
             match failure {

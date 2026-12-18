@@ -110,11 +110,6 @@ use crate::pending_tx::{FrameContext, GateInput, PendingTxReaction};
 
 pub use crate::market_context::MarketContext;
 
-// ─────────────────────────────────────────────────────────────────────────
-// Offline-review capture (moved verbatim from the bin: capture failures
-// never disturb the hot loop).
-// ─────────────────────────────────────────────────────────────────────────
-
 /// Append one JSON line to the offline-review capture
 /// (`logging.trace_jsonl`, best-effort).
 pub fn trace_jsonl(kind: &str, mut v: serde_json::Value) {
@@ -175,6 +170,10 @@ pub enum StageEvent {
     },
     /// A discovery hop whose pool family the arm cannot type.
     UnsupportedHop { pool_id: u64, kind: String },
+    /// A discovery hop whose family has a lane but whose pool id is absent
+    /// from the connector index (a data gap, distinct from an unsupported
+    /// family).
+    MissingHop { pool_id: u64, kind: String },
     /// The discovery counters behind the frame's `discover` event.
     Discover(DiscoverTrace),
     /// The evaluate stage's solve evidence.
@@ -195,6 +194,9 @@ pub struct DiscoverTrace {
     pub dfs_cycles: usize,
     pub dfs_chains: usize,
     pub unsupported_hop: usize,
+    pub missing_hop: usize,
+    pub duplicate_cycles: usize,
+    pub non_chaining_cycles: usize,
     pub affected: usize,
     pub non_weth_cycles: usize,
     pub non_base_quote_dropped: bool,
@@ -298,6 +300,14 @@ impl StageTrace {
                         "kind": kind,
                     }),
                 ),
+                StageEvent::MissingHop { pool_id, kind } => trace_jsonl(
+                    "missing_hop",
+                    serde_json::json!({
+                        "tx": trace_tx,
+                        "pool_id": pool_id,
+                        "kind": kind,
+                    }),
+                ),
                 StageEvent::Discover(trace) => {
                     trace_jsonl("discover", discover_trace_payload(trace_tx, &trace));
                 }
@@ -342,6 +352,9 @@ pub fn discover_trace_payload(trace_tx: &str, t: &DiscoverTrace) -> serde_json::
         "dfs_cycles": t.dfs_cycles,
         "dfs_chains": t.dfs_chains,
         "unsupported_hop": t.unsupported_hop,
+        "missing_hop": t.missing_hop,
+        "duplicate_cycles": t.duplicate_cycles,
+        "non_chaining_cycles": t.non_chaining_cycles,
         "affected": t.affected,
         "non_weth_cycles": t.non_weth_cycles,
         "cycle_reject": NON_WETH_CYCLE,
@@ -472,8 +485,7 @@ pub use crate::pending_tx::FrameProduct;
 
 /// A bid's wallet economics, carried to the bin's submit path so
 /// `SubmitCandidate` reports gross/net/gas HONESTLY (the struct's own doc
-/// contract; the arm used to fill both profit fields with the bid and
-/// a hardcoded 300k gas).
+/// contract).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BidEconomics {
     /// The solved gross on-chain profit (wei).
@@ -588,15 +600,11 @@ pub async fn build_block_handle<'a>(
     let override_params = SimulationOverrideParams {
         owner: Address::ZERO,
         code: None,
-        settlement: Some(degenbot_simulation::SettlementWarmup {
-            weth_address: execution.weth(),
-            pool_manager_address: Some(execution.pool_manager()),
-            slots: degenbot_executor::WarmupSlots {
-                weth_balance: U256::ZERO,
-                erc6909_weth: U256::ZERO,
-                erc6909_native: U256::ZERO,
-            },
-        }),
+        settlement: Some(degenbot_simulation::SettlementWarmup::new(
+            execution.weth(),
+            Some(execution.pool_manager()),
+            execution.executor(),
+        )),
         ..Default::default()
     };
     Evm2BlockSimHandle::build(
@@ -679,179 +687,16 @@ pub fn load_fixture_frames(path: &std::path::Path) -> Vec<PendingTx> {
         .collect()
 }
 
-/// A capture quantity: an unsigned JSON integer, or a string in decimal or
-/// `0x`/`0X` hex form. The capture mixes encodings across eras, and every one
-/// of them must read to the same value — or a corpus line silently loses its
-/// gas price, value, or nonce at replay.
-fn quantity(value: &serde_json::Value) -> Option<U256> {
-    match value {
-        serde_json::Value::Number(n) => n.as_u64().map(U256::from),
-        serde_json::Value::String(s) => {
-            // One prefix rule: `0x`/`0X` spells hex, and a second prefix is a
-            // quantity in NO radix. Both arms read through the family's one
-            // home, and the capture field is read verbatim (no trim): a
-            // digit-free body — `""`, `"0x"`, `"_"` — refuses, because ruint
-            // answers zero for it and a replayed zero gas price, value or nonce
-            // is a different frame.
-            if s.starts_with("0x") || s.starts_with("0X") {
-                degenbot_core::hex_utils::parse_hex_body::<U256>(s).ok()
-            } else {
-                degenbot_core::hex_utils::parse_decimal_body::<U256>(s).ok()
-            }
-        }
-        _ => None,
-    }
-}
-
-/// One capture byte field under the workspace's one prefix rule
-/// ([`degenbot_core::hex_utils::strip_hex_prefix`]): at most one `0x`/`0X`, a
-/// second refused. The digit count must be even — the shared decoder's
-/// leading-zero padding would otherwise replay a DIFFERENT calldata than the
-/// line carries.
-fn capture_hex_bytes(text: &str) -> Option<Vec<u8>> {
-    let body = degenbot_core::hex_utils::strip_hex_prefix(text).ok()?;
-    if body.len() % 2 != 0 {
-        return None;
-    }
-    alloy::hex::decode(body).ok()
-}
-
-/// One capture `bytes32` identity field under that same rule. The field is
-/// required: a frame with no hash has no identity to replay under.
-fn capture_hash(text: &str) -> Option<B256> {
-    let body = degenbot_core::hex_utils::strip_hex_prefix(text).ok()?;
-    body.parse::<B256>().ok()
-}
-
 pub(crate) fn parse_frame_line(line: &str, now: u64) -> Option<PendingTx> {
-    let obj = serde_json::from_str::<serde_json::Value>(line)
-        .ok()?
-        .take_object()?;
-    let string_field = |k: &str| {
-        obj.get(k)
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
+    let serde_json::Value::Object(obj) = serde_json::from_str::<serde_json::Value>(line).ok()?
+    else {
+        return None;
     };
-    // An ABSENT (or null) quantity is the capture era's omission and keeps the
-    // loader's documented default; a PRESENT one must read. `and_then(quantity)
-    // .unwrap_or(default)` collapsed the two, so the `0x0x…` spelling the one
-    // prefix rule refuses came back as the default — value 0, gas 120_000,
-    // nonce 0 — and a mangled line replayed as a transaction it never described.
-    let quantity_field = |k: &str, default: U256| -> Option<U256> {
-        match obj.get(k) {
-            None | Some(serde_json::Value::Null) => Some(default),
-            Some(value) => quantity(value),
-        }
-    };
-    let u64_field = |k: &str, default: u64| -> Option<u64> {
-        u64::try_from(quantity_field(k, U256::from(default))?).ok()
-    };
-    // The fee fields' own width: a price above `u64::MAX` is a value the frame
-    // can HOLD (both are `u128`), so the loader reads it through `U256` and
-    // refuses only what exceeds the field, not what exceeds a wire `u64`.
-    let u128_field = |k: &str, default: u128| -> Option<u128> {
-        u128::try_from(quantity_field(k, U256::from(default))?).ok()
-    };
-    // One capture address field under the same absent/present split the
-    // quantity and `data` fields use: an ABSENT (or null) field is the
-    // capture's documented omission, and a PRESENT one must read. The EMPTY
-    // STRING is present and names no account, so it is unreadable, not absent —
-    // folding it into the omission would spell a contract creation the capture
-    // never stated. `string_field(k).and_then(|s| s.parse().ok())` collapsed
-    // the two, so a `0x0x…`- or garbage-spelled `to` came back as `None` —
-    // contract creation — and the line replayed as a transaction it never
-    // described (and simulated as a call to the zero address).
-    let address_field = |k: &str| -> Option<Option<Address>> {
-        match obj.get(k) {
-            None | Some(serde_json::Value::Null) => Some(None),
-            Some(serde_json::Value::String(s)) => Some(Some(s.parse().ok()?)),
-            Some(_) => None,
-        }
-    };
-    // One capture bytes field under the same absent/present split: an ABSENT
-    // (or null, or empty) `data` is a plain transfer — empty calldata is a fact
-    // about the line — while a PRESENT one must decode as hex. `string_field`
-    // answered `None` for a present NON-STRING (number, bool, array, object),
-    // and the absence arm turned that into empty calldata: a mangled line
-    // replayed as a plain transfer wearing the captured identity.
-    let data = match obj.get("data") {
-        None | Some(serde_json::Value::Null) => Bytes::new(),
-        Some(serde_json::Value::String(s)) if s.is_empty() => Bytes::new(),
-        Some(serde_json::Value::String(s)) => Bytes::from(capture_hex_bytes(s)?),
-        Some(_) => return None,
-    };
-    // The capture's access list and signed wire bytes are FACTS the frame
-    // vocabulary carries (`PendingTx::access_list`, `PendingTx::raw_signed_tx`).
-    // Both were hardcoded to the omission, so a capture that carried either
-    // replayed as a frame with no access list and no wire bytes — a present fact
-    // silently replaced by an absence, and the builder-relay arm left asking for
-    // target bytes the loader had already dropped. They keep the loader's one
-    // absent/present split: absent (or null) is the documented omission, a
-    // readable value is preserved as delivered, and any OTHER present spelling
-    // drops the line. An access list's readable shape is a JSON array — the shape
-    // the frame vocabulary's own consumer decodes — and the empty string is not
-    // one. Wire bytes defer to the feeds' ONE rule for the zero-byte spellings:
-    // `""` and `"0x"` ARE the unsigned omission, whose home is the feeds'
-    // shared `raw_wire_bytes` (`degenbot_rpc`'s `feed_pump`), and the feeds fold
-    // them to `None` before a frame is ever captured. This arm is therefore a
-    // hand-authored GUARD, not a second reading of that fact: the capture's
-    // write half spells the omission as absent, so no producer writes zero bytes
-    // here and such a spelling can only be hand-authored or foreign-written —
-    // reinterpreting it as "unsigned" would launder a line no feed produced, so
-    // it drops instead.
-    let access_list = match obj.get("access_list") {
-        None | Some(serde_json::Value::Null) => serde_json::Value::Null,
-        Some(value) if value.is_array() => value.clone(),
-        Some(_) => return None,
-    };
-    let raw_signed_tx = match obj.get("raw_signed_tx") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) => match capture_hex_bytes(s) {
-            Some(bytes) if !bytes.is_empty() => Some(Bytes::from(bytes)),
-            _ => return None,
-        },
-        Some(_) => return None,
-    };
-    Some(PendingTx {
-        chain_id: u64_field("chain_id", 1)?,
-        // A frame with no sender has no replay: an absent `from` is malformed.
-        from: address_field("from")??,
-        // `to` keeps its three states: absent (no key, or null) = contract
-        // creation (a documented fact), readable = the call target, anything
-        // else present — the empty string included — = dropped.
-        to: address_field("to")?,
-        value: quantity_field("value", U256::ZERO)?,
-        data,
-        gas: u64_field("gas", 120_000)?,
-        max_fee_per_gas: u128_field("max_fee_per_gas", 0)?,
-        max_priority_fee_per_gas: u128_field("max_priority_fee_per_gas", 0)?,
-        nonce: u64_field("nonce", 0)?,
-        // The workspace's one prefix rule, not `trim_start_matches`: a `0x0x…`
-        // spelling is not the hash it resembles, and a line that carries one —
-        // or no hash at all — is malformed, so the loader drops it rather than
-        // replaying it under a zero identity no node ever returned.
-        hash: capture_hash(string_field("hash")?)?,
-        access_list,
-        // A tx type wider than its byte is a malformed line, not tx type 2.
-        tx_type: u8::try_from(u64_field("tx_type", 2)?).ok()?,
-        received_unix_ms: u64_field("received_unix_ms", now)?,
-        raw_signed_tx,
-    })
-}
-
-/// Take the object out of a JSON value (a one-line serde helper the loader
-/// uses to accept both the trace-wrapper shape and the bare event shape).
-trait TakeObject {
-    fn take_object(self) -> Option<serde_json::Map<String, serde_json::Value>>;
-}
-
-impl TakeObject for serde_json::Value {
-    fn take_object(self) -> Option<serde_json::Map<String, serde_json::Value>> {
-        match self {
-            serde_json::Value::Object(m) => Some(m),
-            _ => None,
-        }
-    }
+    degenbot_rpc::pending_tx_wire::parse_pending_tx_fields(
+        &obj,
+        degenbot_rpc::pending_tx_wire::PendingTxParsePolicy::Capture { now },
+    )
+    .ok()
 }
 
 /// The write half of the capture pair — the line [`parse_frame_line`] reads
@@ -1282,10 +1127,8 @@ fn classify_error(error: &ProviderError, scope: AttemptScope) -> BundleSimAnswer
 
 /// What one endpoint has proven about its `eth_callMany` envelope.
 ///
-/// Refusal is EVIDENCE and it persists: `skip` used to carry it as a transient
-/// call parameter, so an endpoint that refused both envelopes was re-probed on
-/// every later candidate. `last_attempt` is the furthest refusal in probe
-/// order, which is all a probe cursor needs.
+/// Refusal is EVIDENCE and it persists: `last_attempt` is the furthest refusal
+/// in probe order, which is all a probe cursor needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Envelope {
     /// No attempt has settled the endpoint.
@@ -1411,9 +1254,6 @@ fn sim_transactions(
     });
     // The target leg asks the FRAME's question, so a targetless frame is a
     // contract creation — a call object spells that by omitting `to`.
-    // `unwrap_or_default()` sent the zero address instead: a call to an account
-    // no frame ever named, which the node answers under a different rule than
-    // the creation the frame actually is.
     if let Some(to) = ev.to {
         target_call["to"] = serde_json::json!(format!("0x{}", alloy::hex::encode(to)));
     }
@@ -1493,8 +1333,31 @@ pub async fn simulate_candidate(
     cd: &Bytes,
     base_fee_next: u128,
 ) -> bool {
+    simulate_candidate_with_caps(
+        sim_provider,
+        BundleSimCaps::shared(),
+        ev,
+        exec,
+        owner,
+        cd,
+        base_fee_next,
+    )
+    .await
+}
+
+/// `simulate_candidate` against an explicit capability memo, so a test
+/// fixture can own its endpoint state without touching the process-global one.
+async fn simulate_candidate_with_caps(
+    sim_provider: &AlloyProvider,
+    caps: &BundleSimCaps,
+    ev: &PendingTx,
+    exec: Address,
+    owner: Address,
+    cd: &Bytes,
+    base_fee_next: u128,
+) -> bool {
     let transactions = sim_transactions(ev, exec, owner, cd, base_fee_next);
-    let endpoint = BundleSimCaps::shared().endpoint(sim_provider.rpc_url());
+    let endpoint = caps.endpoint(sim_provider.rpc_url());
 
     // The proven path: ONE request per candidate, no permit.
     if let Envelope::Proven(shape) = endpoint.envelope() {
@@ -2261,21 +2124,30 @@ mod tests {
     fn the_capture_quantity_door_refuses_digit_free_bodies_in_every_spelling() {
         for text in ["", "0x", "0X", "_", "__", "0x_", "0x__"] {
             assert!(
-                super::quantity(&serde_json::Value::String(text.to_string())).is_none(),
+                degenbot_rpc::pending_tx_wire::capture_quantity(&serde_json::Value::String(
+                    text.to_string()
+                ))
+                .is_none(),
                 "capture quantity {text:?} must refuse a digit-free body"
             );
         }
         // The pinned readable cases: both radix spellings the door accepts.
         assert_eq!(
-            super::quantity(&serde_json::Value::String("0x10".to_string())),
+            degenbot_rpc::pending_tx_wire::capture_quantity(&serde_json::Value::String(
+                "0x10".to_string()
+            )),
             Some(U256::from(16u8))
         );
         assert_eq!(
-            super::quantity(&serde_json::Value::String("10".to_string())),
+            degenbot_rpc::pending_tx_wire::capture_quantity(&serde_json::Value::String(
+                "10".to_string()
+            )),
             Some(U256::from(10u8))
         );
         assert_eq!(
-            super::quantity(&serde_json::Value::String("0x0".to_string())),
+            degenbot_rpc::pending_tx_wire::capture_quantity(&serde_json::Value::String(
+                "0x0".to_string()
+            )),
             Some(U256::ZERO)
         );
     }
@@ -2973,8 +2845,6 @@ mod tests {
 
     /// The sim's target leg asks the frame's own question: a targetless frame is
     /// a CONTRACT CREATION, which a call object spells by omitting `to`.
-    /// `ev.to.unwrap_or_default()` sent the zero address instead, so the node was
-    /// asked to call an account no frame ever named.
     #[test]
     fn the_sim_target_leg_omits_to_for_a_contract_creation() {
         let leg_target = |ev: &super::PendingTx| {
@@ -3077,7 +2947,31 @@ mod tests {
             lines,
             "the strict rule drops no committed line ({lines} lines)"
         );
-        assert!(lines >= 2, "the corpus carries the archived frames");
+        let expected_hashes = [
+            "0x9e66dcbc05cf6731b6b43394f2e53769e3481e0b0d67d984b0cd969c181c155a",
+            "0x1736ce6403eb0af8ea4a2577c6d7db368d9cf25bc85021d88696f59fa8f65cc8",
+            "0x939f6f1d20ba6f418b3385d5201164fc7fa6a69e2b88bfb72e2c82bf91030f7e",
+            "0x2bbe2412b84cace20d89061ec2b21fd00c161bc2d2cdc1d67c284a7da148f777",
+            "0xf2ca47766dfa8d9aeb280f19b6f8abc41e4479113229ad89311ef94c43e41bcf",
+            "0xa2fe840bff879fee1393cfe553df2ba2bbd8ac5528cb2e00f53216f572c976ab",
+            "0x75c01d10e40e10abe7762e7d2ff12a3e1f53f6d38a228d7331a2cde22e757494",
+        ];
+        assert_eq!(
+            lines,
+            expected_hashes.len(),
+            "the corpus carries every archived frame"
+        );
+        let mut actual: Vec<String> = frames
+            .iter()
+            .map(|frame| format!("0x{}", alloy::hex::encode(frame.hash.as_slice())))
+            .collect();
+        actual.sort();
+        let mut expected: Vec<String> = expected_hashes.into_iter().map(String::from).collect();
+        expected.sort();
+        assert_eq!(
+            actual, expected,
+            "the corpus frames are the archived identities"
+        );
         for frame in &frames {
             assert_ne!(
                 frame.hash,
@@ -3095,11 +2989,11 @@ mod tests {
         }
     }
 
-    /// The park's nonce pair is one fact: the park decision and the gap probe
-    /// read it through the same accessor, so the two can never derive it
-    /// differently.
+    /// Only the parked arm carries a park payload: the frame product's nonce
+    /// pair is exposed solely through `park_payload()`, and the other arms
+    /// expose none.
     #[test]
-    fn gap_pending_parks_and_probes_from_one_fact() {
+    fn only_the_parked_arm_carries_a_park_payload() {
         let parked = FrameProduct::Parked {
             reason: ObserveReason::GapPending,
             claim: 12,
@@ -3186,9 +3080,8 @@ mod tests {
         }
     }
 
-    /// The live defect, pinned: the first two landed bids tendered a ~110
-    /// gwei gross while the receipts show the wallet burning ~527 gwei of
-    /// gas (tx 0xd41a1c35 / 0x8603039d). Gross below gas must never bid.
+    /// A gross below the wallet's gas burn must never bid: `net_bid` refuses
+    /// the bid instead of tendering less than the bundle costs.
     #[test]
     fn net_bid_rejects_gross_below_wallet_gas() {
         let receipt_gas_cost = 248_213u128 * 2_125_376_207u128;
@@ -3267,93 +3160,14 @@ mod tests {
     // the same transport approach as `backrun_driver::tests::ipc_node` --
     // and assert on the request shapes the provider actually sent.
 
-    use std::io::{Read, Write};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use alloy::primitives::{Address, Bytes, B256, U256};
     use degenbot_eventhub::PendingTx;
     use degenbot_rpc::provider::{AlloyProvider, DEFAULT_MAX_RETRIES};
 
-    use super::simulate_candidate;
-
-    /// The `params` of every request the scripted node received.
-    type RequestLog = Arc<Mutex<Vec<serde_json::Value>>>;
-
-    /// A JSON-RPC endpoint on a real unix socket. It records the `params` of
-    /// every request and answers `eth_callMany` through `reply`. `Ok` is the
-    /// JSON-RPC `result`, `Err` is `(code, message)`.
-    ///
-    /// Follows `backrun_driver::tests::ipc_node`: the IPC client frames bare
-    /// JSON values with no delimiter, so each buffer is parsed as soon as it
-    /// holds one complete value. A mock transport would prove nothing here
-    /// because the emitted request shape is the subject, so the requests are
-    /// read off a socket.
-    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
-    fn recording_ipc_node(
-        dir: &std::path::Path,
-        reply: impl Fn(&serde_json::Value) -> Result<serde_json::Value, (i64, String)>
-            + Send
-            + Sync
-            + 'static,
-    ) -> (std::path::PathBuf, RequestLog) {
-        let path = dir.join("node.ipc");
-        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind the IPC socket");
-        let log: RequestLog = Arc::new(Mutex::new(Vec::new()));
-        let reply = Arc::new(reply);
-        let thread_log = Arc::clone(&log);
-        std::thread::spawn(move || {
-            while let Ok((mut stream, _)) = listener.accept() {
-                let log = Arc::clone(&thread_log);
-                let reply = Arc::clone(&reply);
-                std::thread::spawn(move || {
-                    let mut pending = String::new();
-                    let mut chunk = [0_u8; 4096];
-                    loop {
-                        let Ok(read) = stream.read(&mut chunk) else {
-                            return;
-                        };
-                        if read == 0 {
-                            return;
-                        }
-                        pending.push_str(&String::from_utf8_lossy(&chunk[..read]));
-                        loop {
-                            let Ok(request) =
-                                serde_json::from_str::<serde_json::Value>(pending.trim())
-                            else {
-                                break;
-                            };
-                            pending.clear();
-                            let id = request
-                                .get("id")
-                                .cloned()
-                                .unwrap_or(serde_json::Value::Null);
-                            let params = request
-                                .get("params")
-                                .cloned()
-                                .unwrap_or(serde_json::Value::Null);
-                            log.lock()
-                                .expect("the recording lock is not poisoned")
-                                .push(params.clone());
-                            let response = match reply(&params) {
-                                Ok(result) => {
-                                    serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result})
-                                }
-                                Err((code, message)) => serde_json::json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "error": {"code": code, "message": message},
-                                }),
-                            };
-                            if write!(stream, "{response}").is_err() || stream.flush().is_err() {
-                                return;
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        (path, log)
-    }
+    use super::{simulate_candidate_with_caps, BundleSimCaps, Envelope};
+    use crate::test_support::{recording_ipc_node, RequestLog};
 
     /// The searcher-doc shape: `params[0]` is the bundle object.
     fn is_doc_shape(params: &serde_json::Value) -> bool {
@@ -3396,31 +3210,32 @@ mod tests {
     }
 
     /// One scripted endpoint plus its provider, reusable across candidates: the
-    /// envelope memo is per endpoint, so a second candidate must ride the same
-    /// provider to prove the memo is what spares it a probe.
+    /// fixture owns its envelope memo, so a second candidate must ride the same
+    /// provider and memo to prove the memo is what spares it a probe.
     #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
     async fn gate_fixture(
         dir: &std::path::Path,
-        reply: impl Fn(&serde_json::Value) -> Result<serde_json::Value, (i64, String)>
+        reply: impl Fn(&str, &serde_json::Value) -> Result<serde_json::Value, (i64, String)>
             + Send
             + Sync
             + 'static,
-    ) -> (AlloyProvider, RequestLog) {
+    ) -> (AlloyProvider, RequestLog, BundleSimCaps) {
         let (path, log) = recording_ipc_node(dir, reply);
         let provider =
             AlloyProvider::new(&format!("ipc://{}", path.display()), DEFAULT_MAX_RETRIES)
                 .await
                 .expect("a scripted socket builds a provider");
-        (provider, log)
+        (provider, log, BundleSimCaps::default())
     }
 
     /// The proven next base fee the gate tests price their sim leg at.
     const SIM_BASE_FEE_WEI: u128 = 12_000_000_000;
 
-    /// One gate call, one candidate.
-    async fn gate(provider: &AlloyProvider) -> bool {
-        simulate_candidate(
+    /// One gate call, one candidate, against the fixture's own capability memo.
+    async fn gate(provider: &AlloyProvider, caps: &BundleSimCaps) -> bool {
+        simulate_candidate_with_caps(
             provider,
+            caps,
             &sim_frame(),
             Address::repeat_byte(0x44),
             Address::repeat_byte(0x55),
@@ -3442,14 +3257,31 @@ mod tests {
     /// it admitted the bundle plus the exact request params it sent.
     async fn run_gate(
         dir: &std::path::Path,
-        reply: impl Fn(&serde_json::Value) -> Result<serde_json::Value, (i64, String)>
+        reply: impl Fn(&str, &serde_json::Value) -> Result<serde_json::Value, (i64, String)>
             + Send
             + Sync
             + 'static,
     ) -> (bool, Vec<serde_json::Value>) {
-        let (provider, log) = gate_fixture(dir, reply).await;
-        let admitted = gate(&provider).await;
+        let (provider, log, caps) = gate_fixture(dir, reply).await;
+        let admitted = gate(&provider, &caps).await;
         (admitted, sent(&log))
+    }
+
+    /// A fresh gate fixture owns its capability memo: the endpoint starts
+    /// `Unnegotiated` and cannot inherit another fixture's envelope.
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
+    async fn a_fresh_gate_fixture_starts_from_an_unnegotiated_memo() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (provider, _log, caps) = gate_fixture(dir.path(), |_method, _params| {
+            Ok(serde_json::json!([[{"value": "0x"}]]))
+        })
+        .await;
+        assert_eq!(
+            caps.endpoint(provider.rpc_url()).envelope(),
+            Envelope::Unnegotiated,
+            "a fixture-owned memo starts unnegotiated"
+        );
     }
 
     /// The fallback is what makes reth work: an endpoint that rejects the
@@ -3460,7 +3292,7 @@ mod tests {
     #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn the_mev_geth_fallback_admits_where_the_doc_shape_is_rejected() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (admitted, requests) = run_gate(dir.path(), |params| {
+        let (admitted, requests) = run_gate(dir.path(), |_method, params| {
             if is_doc_shape(params) {
                 Err((-32602, "invalid type: map, expected a sequence".to_string()))
             } else {
@@ -3498,7 +3330,7 @@ mod tests {
     #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn a_node_without_the_sim_method_fails_closed_after_both_shapes() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (admitted, requests) = run_gate(dir.path(), |_params| {
+        let (admitted, requests) = run_gate(dir.path(), |_method, _params| {
             Err((-32601, "Method not found".to_string()))
         })
         .await;
@@ -3525,16 +3357,18 @@ mod tests {
     /// envelopes is not re-probed on the next candidate, and the refusal is
     /// reported rather than only implied by a dropped candidate.
     #[tokio::test]
+    #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn both_shapes_refused_is_stored_and_not_reprobed() {
-        let dir = tempfile::tempdir();
-        assert!(dir.is_ok(), "temp dir");
-        let Ok(dir) = dir else { return };
-        let (provider, log) = gate_fixture(dir.path(), |_params| {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (provider, log, caps) = gate_fixture(dir.path(), |_method, _params| {
             Err((-32601, "Method not found".to_string()))
         })
         .await;
 
-        assert!(!gate(&provider).await, "the first candidate is dropped");
+        assert!(
+            !gate(&provider, &caps).await,
+            "the first candidate is dropped"
+        );
         assert_eq!(
             sent(&log).len(),
             2,
@@ -3543,7 +3377,7 @@ mod tests {
         );
 
         assert!(
-            !gate(&provider).await,
+            !gate(&provider, &caps).await,
             "a later candidate is dropped on the stored refusal"
         );
         assert_eq!(
@@ -3559,15 +3393,14 @@ mod tests {
     /// serving the memoized envelope, so one malformed candidate cannot switch the
     /// bundle-sim gate off for the life of the process.
     #[tokio::test]
+    #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn a_candidate_params_refusal_never_latches_the_envelope() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let dir = tempfile::tempdir();
-        assert!(dir.is_ok(), "temp dir");
-        let Ok(dir) = dir else { return };
+        let dir = tempfile::tempdir().expect("temp dir");
         let refused = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&refused);
-        let (provider, log) = gate_fixture(dir.path(), move |params| {
+        let (provider, log, caps) = gate_fixture(dir.path(), move |_method, params| {
             if !is_doc_shape(params) {
                 return Err((-32602, "invalid type: sequence, expected a map".to_string()));
             }
@@ -3579,17 +3412,17 @@ mod tests {
         .await;
 
         assert!(
-            gate(&provider).await,
+            gate(&provider, &caps).await,
             "the doc shape admits the first candidate"
         );
         refused.store(true, Ordering::Relaxed);
         assert!(
-            !gate(&provider).await,
+            !gate(&provider, &caps).await,
             "the refused candidate is its own verdict"
         );
         refused.store(false, Ordering::Relaxed);
         assert!(
-            gate(&provider).await,
+            gate(&provider, &caps).await,
             "a later candidate is not latched out by one request's invalid params"
         );
 
@@ -3608,23 +3441,22 @@ mod tests {
     /// An endpoint failure proves nothing about the envelope: it is never
     /// laundered into refusal evidence, so the next candidate still negotiates.
     #[tokio::test]
+    #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn unusable_is_not_stored_as_a_refusal() {
-        let dir = tempfile::tempdir();
-        assert!(dir.is_ok(), "temp dir");
-        let Ok(dir) = dir else { return };
-        let (provider, log) = gate_fixture(dir.path(), |_params| {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (provider, log, caps) = gate_fixture(dir.path(), |_method, _params| {
             Err((-32000, "node overloaded".to_string()))
         })
         .await;
 
-        assert!(!gate(&provider).await);
+        assert!(!gate(&provider, &caps).await);
         assert_eq!(
             sent(&log).len(),
             1,
             "an unusable answer spends one request and no fallback: {:?}",
             sent(&log)
         );
-        assert!(!gate(&provider).await);
+        assert!(!gate(&provider, &caps).await);
         assert_eq!(
             sent(&log).len(),
             2,
@@ -3640,7 +3472,7 @@ mod tests {
     #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn a_doc_shape_endpoint_is_asked_exactly_once() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (admitted, requests) = run_gate(dir.path(), |_params| {
+        let (admitted, requests) = run_gate(dir.path(), |_method, _params| {
             Ok(serde_json::json!([{"success": true, "returnData": "0x"}]))
         })
         .await;
@@ -3668,7 +3500,7 @@ mod tests {
     #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn a_shape_error_is_not_a_revert_and_a_revert_is_not_success() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (admitted, requests) = run_gate(dir.path(), |params| {
+        let (admitted, requests) = run_gate(dir.path(), |_method, params| {
             if is_doc_shape(params) {
                 Err((-32602, "invalid type: map, expected a sequence".to_string()))
             } else {
@@ -3985,13 +3817,13 @@ mod tests {
     #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn a_negotiated_doc_shape_costs_one_request_per_candidate() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (provider, log) = gate_fixture(dir.path(), |_params| {
+        let (provider, log, caps) = gate_fixture(dir.path(), |_method, _params| {
             Ok(serde_json::json!([[{"value": "0x"}]]))
         })
         .await;
 
-        assert!(gate(&provider).await, "the first candidate passes");
-        assert!(gate(&provider).await, "the second candidate passes");
+        assert!(gate(&provider, &caps).await, "the first candidate passes");
+        assert!(gate(&provider, &caps).await, "the second candidate passes");
 
         let requests = sent(&log);
         assert_eq!(requests.len(), 2, "one request per candidate: {requests:?}");
@@ -4007,7 +3839,7 @@ mod tests {
     #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn a_reth_endpoint_is_probed_once_then_served_the_list_shape() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (provider, log) = gate_fixture(dir.path(), |params| {
+        let (provider, log, caps) = gate_fixture(dir.path(), |_method, params| {
             if is_doc_shape(params) {
                 Err((-32602, "invalid type: map, expected a sequence".to_string()))
             } else {
@@ -4016,8 +3848,8 @@ mod tests {
         })
         .await;
 
-        assert!(gate(&provider).await, "the first candidate passes");
-        assert!(gate(&provider).await, "the second candidate passes");
+        assert!(gate(&provider, &caps).await, "the first candidate passes");
+        assert!(gate(&provider, &caps).await, "the second candidate passes");
 
         let requests = sent(&log);
         assert_eq!(
@@ -4039,13 +3871,19 @@ mod tests {
     #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn a_reverted_bundle_proves_the_shape_and_is_not_re_probed() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (provider, log) = gate_fixture(dir.path(), |_params| {
+        let (provider, log, caps) = gate_fixture(dir.path(), |_method, _params| {
             Ok(serde_json::json!([[{"error": "execution reverted"}]]))
         })
         .await;
 
-        assert!(!gate(&provider).await, "a reverted bundle never passes");
-        assert!(!gate(&provider).await, "the second candidate reverts too");
+        assert!(
+            !gate(&provider, &caps).await,
+            "a reverted bundle never passes"
+        );
+        assert!(
+            !gate(&provider, &caps).await,
+            "the second candidate reverts too"
+        );
 
         let requests = sent(&log);
         assert_eq!(
@@ -4065,12 +3903,12 @@ mod tests {
     #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn an_unrelated_rpc_error_is_not_shape_evidence() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (provider, log) = gate_fixture(dir.path(), |_params| {
+        let (provider, log, caps) = gate_fixture(dir.path(), |_method, _params| {
             Err((-32000, "nonce too low".to_string()))
         })
         .await;
 
-        assert!(!gate(&provider).await, "the failure fails closed");
+        assert!(!gate(&provider, &caps).await, "the failure fails closed");
 
         let requests = sent(&log);
         assert_eq!(
@@ -4091,7 +3929,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let stale = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stale);
-        let (provider, log) = gate_fixture(dir.path(), move |params| {
+        let (provider, log, caps) = gate_fixture(dir.path(), move |_method, params| {
             if is_doc_shape(params) && flag.load(Ordering::Relaxed) {
                 Err((-32601, "Method not found".to_string()))
             } else {
@@ -4101,12 +3939,12 @@ mod tests {
         .await;
 
         assert!(
-            gate(&provider).await,
+            gate(&provider, &caps).await,
             "the doc shape admits the first frame"
         );
         stale.store(true, Ordering::Relaxed);
         assert!(
-            gate(&provider).await,
+            gate(&provider, &caps).await,
             "the gate renegotiates rather than dropping every candidate forever"
         );
 
@@ -4133,7 +3971,7 @@ mod tests {
     #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn concurrent_first_frames_negotiate_once() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (provider, log) = gate_fixture(dir.path(), |params| {
+        let (provider, log, caps) = gate_fixture(dir.path(), |_method, params| {
             if is_doc_shape(params) {
                 Err((-32601, "Method not found".to_string()))
             } else {
@@ -4142,7 +3980,7 @@ mod tests {
         })
         .await;
 
-        let (first, second) = tokio::join!(gate(&provider), gate(&provider));
+        let (first, second) = tokio::join!(gate(&provider, &caps), gate(&provider, &caps));
         assert!(first && second, "both candidates ride the negotiated shape");
 
         let requests = sent(&log);

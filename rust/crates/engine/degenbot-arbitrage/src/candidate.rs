@@ -20,10 +20,10 @@ use crate::simulator::SimulatePath;
 /// nonce, contiguous per hop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SolveStep {
-    /// The solver's output after this hop (the former `hop_outputs[i]`).
+    /// The solver's output after this hop.
     pub output: u128,
     /// The executable input fed into this hop's pool (the solver's concentrated-liquidity-hop
-    /// clamp) — the former `consumed_inputs[i]`. For V3/V4 hops this may be
+    /// clamp). For V3/V4 hops this may be
     /// less than `output` of the prior hop when the range boundary is hit;
     /// the encoder must feed the clamped forward, not the full prior output.
     pub consumed_input: u128,
@@ -49,8 +49,7 @@ pub struct DispatchCandidate {
     /// and the thin-margin filter; NOT the on-chain gross — that's
     /// [`crate::SimResult::gross_profit`]).
     pub engine_profit: u128,
-    /// Per-hop rows (one allocation instead of the former three parallel
-    /// `Vec`s).
+    /// Per-hop rows, contiguous per hop.
     pub steps: Box<[SolveStep]>,
     /// `solve_block` — the block the solver produced the result on.
     pub solve_block: u64,

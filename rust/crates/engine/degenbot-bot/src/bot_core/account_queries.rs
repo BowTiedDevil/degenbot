@@ -14,7 +14,8 @@
 //! The block selector is resolved FIRST and the resolved number is both the
 //! cache key and the read's block: a pinned number pins everything, and the
 //! canonical tags resolve with correct semantics (`earliest` → 0, `latest` →
-//! the head, `pending` → head + 1) against the construction I/O's RPC clock.
+//! the head) against the construction I/O's RPC clock; a tag with no concrete
+//! number (including `pending`) is refused instead of minted.
 
 use alloy::primitives::{Address, U256};
 
@@ -167,9 +168,9 @@ impl Bot {
 
     /// Resolve one typed block selector to the concrete block an account
     /// query is keyed by: a pinned number is that number, `earliest` is 0,
-    /// and `latest` (also the absent selector) / `pending` resolve against
-    /// the RPC clock. The resolved number is the cache key and the read's
-    /// block — one answer, one key.
+    /// and `latest` (also the absent selector) resolves against the RPC clock.
+    /// A tag with no concrete number (`pending`) is refused. The resolved
+    /// number is the cache key and the read's block — one answer, one key.
     fn resolve_account_block(
         &self,
         selector: Option<BlockSelector>,

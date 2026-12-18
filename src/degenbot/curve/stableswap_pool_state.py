@@ -4,8 +4,8 @@ Holds immutable data attributes and read-only properties that access them.
 No calculation logic — calculations stay in CurveStableswapPool.
 
 The state mixin follows the same pattern as V2PoolState and V3PoolState:
-underscore-prefixed private attributes set by the concrete pool's __init__,
-with public @property accessors defined here.
+underscore-prefixed private attributes assigned by the concrete pool's
+`from_handle` classmethod, with public @property accessors defined here.
 
 Curve StableSwap state is significantly different from V2/V3/V4:
 - Multiple tokens (not just 2)
@@ -63,8 +63,9 @@ class StableswapPoolState:
     - Configuration attributes (a_coefficient, fee, admin_fee, etc.)
     - Strategy enums and variant computation selectors
 
-    All attributes are set by the concrete pool's __init__.
-    Properties provide read access; mutation happens through external_update().
+    All attributes are set by the concrete pool's `from_handle` classmethod
+    (the constructor refuses direct construction). Properties provide read
+    access; mutation happens through external_update().
     """
 
     # ── Immutable: set once at construction ──
@@ -201,8 +202,3 @@ class StableswapPoolState:
         self._name = value
 
     # ── Mutable properties (state accessed through the mixin) ──
-
-    # Note: base_cache_updated and base_virtual_price are set on the pool
-    # class __init__ (they interact with caches/locks). The mutable slot
-    # ``_state`` / ``balances`` is Rust-owned; the
-    # properties below provide read access through the mixin for locality.

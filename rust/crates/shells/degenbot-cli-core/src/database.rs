@@ -701,11 +701,7 @@ fn status(path: &Path, json: bool) -> Result<DatabaseReport, CliError> {
 /// own (schema gate, participation, transaction) and coordination's (a record,
 /// a row, or a fence probe).
 fn status_failure(error: ReadError) -> CliError {
-    match error {
-        ReadError::Db(error) => CliError::from(error),
-        ReadError::Sync(error) => CliError::Sync(error),
-        other => CliError::from(degenbot_db::DbError::Decode(other.to_string())),
-    }
+    CliError::from(error)
 }
 
 /// `clear-updater`: acknowledge an `InterventionRequired` run record under the
@@ -796,9 +792,20 @@ const DEFAULT_CLEAR_REASON: &str = "operator cleared the updater record";
 /// The wall clock every registry write is stated against, in Unix
 /// milliseconds — the crate's one fallible epoch read.
 pub(crate) fn now_ms() -> Result<i64, CliError> {
-    degenbot_core::time::try_unix_ms()
-        .map(|unix_ms| i64::try_from(unix_ms).unwrap_or(i64::MAX))
-        .map_err(|err| CliError::Io(std::io::Error::other(err)))
+    let unix_ms = degenbot_core::time::try_unix_ms()
+        .map_err(|err| CliError::Io(std::io::Error::other(err)))?;
+    unix_ms_to_i64(unix_ms).map_err(|unix_ms| {
+        CliError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the wall clock {unix_ms} ms does not fit a signed 64-bit millisecond"),
+        ))
+    })
+}
+
+/// Convert the wall clock's epoch milliseconds into the signed column domain,
+/// refusing a value past `i64::MAX` instead of pinning a fabricated instant.
+fn unix_ms_to_i64(unix_ms: u64) -> Result<i64, u64> {
+    i64::try_from(unix_ms).map_err(|_| unix_ms)
 }
 
 /// How often a long copy reports progress to the operator.
@@ -855,11 +862,29 @@ fn heal_prompt(path: &Path) -> String {
     )
 }
 
-/// Remove `path` when present (Python's `unlink(missing_ok=True)`).
+/// Remove `path` when present: `Ok` on any `NotFound`, `DbError::Io` for
+/// other filesystem errors.
 fn remove_file_if_exists(path: &Path) -> Result<(), CliError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(degenbot_db::DbError::Io(err).into()),
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::unix_ms_to_i64;
+
+    /// An epoch past i64 refuses instead of pinning a fabricated far-future
+    /// instant into run records, acknowledgements, and fence rows.
+    #[test]
+    fn an_epoch_past_i64_refuses_instead_of_saturating() {
+        assert_eq!(
+            unix_ms_to_i64(1_700_000_000_000).unwrap(),
+            1_700_000_000_000
+        );
+        assert!(unix_ms_to_i64(u64::MAX).is_err());
     }
 }

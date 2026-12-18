@@ -14,8 +14,8 @@ failure into these types so downstream code is backend-agnostic.
 Layering note: these are **provider-layer** exceptions — the RPC node reported a
 revert or a missing transaction. They are distinct from the pool-math-layer
 :exc:`~degenbot.exceptions.EVMRevertError` (a local pool-state simulation that
-would revert). :meth:`CurveDataProvider._wrap_revert` bridges the two:
-provider-layer :exc:`ContractLogicError` → pool-layer :exc:`EVMRevertError`.
+would revert). The Rust curve data provider bridges the two: a provider-layer
+:exc:`ContractLogicError` becomes the pool-layer :exc:`EVMRevertError`.
 """
 
 from degenbot.exceptions.base import DegenbotError

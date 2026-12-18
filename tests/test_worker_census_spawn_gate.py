@@ -179,6 +179,32 @@ def _run(tree: Path | None, inventory: Path | str) -> subprocess.CompletedProces
     )
 
 
+def test_a_long_signature_does_not_misattribute_its_spawn_to_the_outer_function(
+    tmp_path: Path,
+) -> None:
+    """A body past the old 2000-char scan window is still found and named.
+
+    The inner spawner sits inside a sanctioned outer function; only a parser
+    that finds the inner body past its long generic signature reports the
+    spawner itself instead of sanctioning it through the outer register call.
+    """
+    bounds = " + ".join(f"Bound{index}" for index in range(400))
+    source = (
+        "pub fn outer() {\n"
+        "    degenbot_core::worker_census::register(row());\n"
+        f"    pub fn spawn_helper<T: {bounds}>() {{\n"
+        "        let _ = std::thread::spawn(|| {});\n"
+        "    }\n"
+        "}\n"
+        "fn row() -> WorkerCensusEntry { todo!() }\n"
+    )
+    tree = _tree(tmp_path, source)
+    result = _run(tree, _inventory(tmp_path, "# no exceptions yet\n"))
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "spawn_helper" in result.stderr, result.stderr
+    assert f"inventory row: {_SITE_FILE}:spawn_helper" in result.stderr, result.stderr
+
+
 # --- the recorded two-run probe ---------------------------------------------
 def test_a_planted_spawn_site_fails_and_names_it(tmp_path: Path) -> None:
     """Run one: a bare spawn site with no inventory row fails, naming the row."""

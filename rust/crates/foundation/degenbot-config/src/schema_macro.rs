@@ -172,6 +172,21 @@ macro_rules! config_schema_flat {
     };
 }
 
+/// Set a `strlist`-typed field directly from its array shape; no-op for
+/// other key kinds (returns whether the arm matched a `strlist` key).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! cfg_try_set_strlist {
+    ([opt strlist], $slf:ident, $as:ident, $af:ident, $entries:ident) => {{
+        $slf.$as.$af = Some($entries.clone());
+        true
+    }};
+    ([$($other:tt)+], $slf:ident, $as:ident, $af:ident, $entries:ident) => {{
+        let _ = $entries;
+        false
+    }};
+}
+
 #[doc(hidden)]
 #[macro_export]
 macro_rules! config_schema_impl {
@@ -245,6 +260,34 @@ macro_rules! config_schema_impl {
                     )*
                     _ => Ok(()),
                 }
+            }
+        }
+
+        impl BotConfig {
+            /// Set a `strlist` key directly from its parsed array map,
+            /// preserving each entry element (including commas) without a
+            /// lossy comma-joined text round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error when the key is not a declared `strlist` key.
+            pub fn assign_string_list_map(
+                &mut self,
+                section: &str,
+                field: &str,
+                entries: &::std::collections::BTreeMap<String, Vec<String>>,
+            ) -> Result<(), String> {
+                match (section, field) {
+                    $(
+                        (stringify!($as), stringify!($af)) => {
+                            if $crate::cfg_try_set_strlist!([$($akt)+], self, $as, $af, entries) {
+                                return Ok(());
+                            }
+                        }
+                    )*
+                    _ => {}
+                }
+                Err(format!("{section}.{field} is not a declared strlist key"))
             }
         }
 

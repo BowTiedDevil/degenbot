@@ -1114,3 +1114,12 @@ supervised step.
 - **A second, backup-specific global lock instead of shared participation.** Rejected: it would
   coordinate backup with maintenance only, leaving readers and writers outside the exclusion the
   copy actually needs.
+
+## Amendment — liquidity-updater full-drain semantics
+
+The status line above is untouched. A fully-drained pool (every position burned to
+gross=0, every tick pruned from `tick_data`) produces empty live-key sets in
+`persist_v3`/`persist_v4`, and `delete_stale_rows` must issue the unconditional
+`DELETE` for the pool (matching the Python `db_ticks - helper_ticks`
+complement-delete-all semantics). An early `Ok(())` on the empty path leaves ghost
+rows that corrupt the next apply's reconstituted base.

@@ -139,9 +139,31 @@ fn answer(
     let payload = if method == "eth_chainId" {
         chain_id_reads.fetch_add(1, Ordering::AcqRel);
         serde_json::json!(format!("0x{chain_id:x}"))
+    } else if method == "eth_call" {
+        // The empty local map still claims the full bitmap domain, so the
+        // verifier reads chain bitmap/tick words and finds them zero. A
+        // Multicall3 aggregate call fails decode and falls back to per-word
+        // calls; a V4 extsload (selector + offset + length + slots) answers a
+        // zero bytes32[] of the requested length.
+        let tx = &request["params"][0];
+        let data_hex = tx["data"]
+            .as_str()
+            .or_else(|| tx["input"].as_str())
+            .unwrap_or("0x");
+        let calldata_bytes = data_hex.strip_prefix("0x").map_or(0, |hex| hex.len() / 2);
+        let result = if calldata_bytes > 68 && (calldata_bytes - 68) % 32 == 0 {
+            let slots = (calldata_bytes - 68) / 32;
+            let mut out = vec![0u8; 64 + 32 * slots];
+            out[31] = 32;
+            let len = slots.to_be_bytes();
+            out[64 - len.len()..64].copy_from_slice(&len);
+            format!("0x{}", alloy::hex::encode(out))
+        } else {
+            format!("0x{}", "00".repeat(32))
+        };
+        serde_json::json!(result)
     } else {
-        // The empty-map verify performs no further reads; anything that does
-        // arrive is a refusal the run reports.
+        // Anything else that arrives is a refusal the run reports.
         let error = serde_json::json!({"code": -32601, "message": "method not found"});
         let response = serde_json::json!({
             "jsonrpc": "2.0",

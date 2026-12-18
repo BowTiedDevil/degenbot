@@ -139,18 +139,21 @@ mod tests {
             tick_data: HashMap::new(),
             update_block: clock + 1,
             tick_data_block: Some(clock),
-            ..Default::default()
+            state_view: alloy::primitives::Address::ZERO,
+            protocol_fee: 0,
+            coverage: degenbot_pools::PoolTickCoverage::Sparse,
+            fetcher: None,
+            known_bitmap_words: Vec::new(),
         })
         .expect("test setup: V4 registration with a liquidity clock")
     }
 
     /// A leased lookup takes the `Registration` read EXACTLY ONCE.
     ///
-    /// Chosen test design (the task allowed either this or reproducing the
-    /// hang): the lock's test-only acquisition counter is the assertion,
-    /// because an in-process hang cannot be asserted cleanly. The pre-fusion
-    /// one-expression composition is measured alongside as calibration,
-    /// proving the counter can actually see a second (nested) acquisition.
+    /// The lock's test-only acquisition counter is the assertion because an
+    /// in-process hang cannot be asserted cleanly. The pre-fusion one-expression
+    /// composition is measured alongside as calibration, proving the counter can
+    /// see a second (nested) acquisition.
     #[test]
     fn fused_lookups_acquire_the_registration_lock_exactly_once() {
         let core = new_core();
@@ -249,9 +252,11 @@ mod tests {
     }
 
     /// The fused accessors stay live and coherent under a concurrent writer
-    /// stampede: a lookup that took two reads with a queued writer between
-    /// them would park (the cycle above). `recv_timeout` is the hang
-    /// watchdog — a regression fails the test instead of hanging the suite.
+    /// stampede: a lookup that took two reads with a queued writer between them
+    /// would park (the cycle above). The acquisition counter pins the lock-order
+    /// contract timing-free — exactly one read per fused lookup, so two per
+    /// iteration; `recv_timeout` is only the hang watchdog so a regression
+    /// fails the test instead of hanging the suite.
     #[test]
     fn fused_lookup_stays_live_under_concurrent_writer() {
         let core = new_core();
@@ -264,6 +269,7 @@ mod tests {
         let (observed_tx, observed_rx) = std::sync::mpsc::channel();
         let reader_core = Arc::clone(&core);
         let reader = std::thread::spawn(move || {
+            let before = reader_core.read_acquires_for_tests();
             let observed: Vec<(u64, Option<i32>)> = (0..2_000)
                 .map(|_| {
                     (
@@ -272,7 +278,10 @@ mod tests {
                     )
                 })
                 .collect();
-            observed_tx.send(observed).expect("send observations");
+            let acquires = reader_core.read_acquires_for_tests() - before;
+            observed_tx
+                .send((observed, acquires))
+                .expect("send observations");
         });
         let writer_core = Arc::clone(&core);
         let writer = std::thread::spawn(move || {
@@ -284,12 +293,16 @@ mod tests {
             }
         });
 
-        let observed = observed_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("fused lookup must complete under a concurrent writer (no nested-read cycle)");
+        let (observed, acquires) = observed_rx
+            .recv()
+            .expect("the reader completes under a concurrent writer (no nested-read cycle)");
         writer.join().expect("writer joins");
         reader.join().expect("reader joins");
         assert_eq!(observed.len(), 2_000);
+        assert_eq!(
+            acquires, 4_000,
+            "two fused lookups per iteration, one Registration read each"
+        );
         assert!(
             observed
                 .iter()

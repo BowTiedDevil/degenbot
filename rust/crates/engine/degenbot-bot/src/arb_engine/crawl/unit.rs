@@ -5,15 +5,8 @@
 //! with the direct-registration adapter). What this module adds is the shape the
 //! crawl's loop submits: a [`CrawlUnit`] (the discovery edge's candidate, in
 //! submission order) and the [`CrawlUnitHost`] a seat borrows for one unit.
-//!
-//! # What the type system already removed
-//!
-//! The Python unit carries "wire drift" arms that exist only because `PoolKind`,
-//! the gate verdict and the unit kind cross a language boundary: an
-//! unrecognized hop family, an unrecognized eligibility verdict, and a
-//! caught-`Exception` net. Here the hop family is [`DiscoveredHop`]'s variant
-//! set (closed, exhaustive), the gate verdict is an enum match, and every
-//! fallible step is typed — so there is no arm left to guess a branch for.
+//! The hop family is [`DiscoveredHop`]'s closed variant set, the gate verdict
+//! is an enum match, and every fallible step is typed.
 
 use degenbot_db::snapshot::TickMapDb;
 

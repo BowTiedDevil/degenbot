@@ -73,12 +73,9 @@ pub mod capture;
 pub mod investigation;
 
 /// Product-owned development support for the simulation probes and their
-/// behavior pins: the scripted and modeled chain fixtures, the recorded corpus
-/// readers, the read oracle, the session driver, the delta-parity comparison,
-/// the head legs, the real-coverage accounting, the wall ledger and its report,
-/// the relevance pairing, and the candidate-scaling model. `#[doc(hidden)]`:
-/// fixture surface with no stability promise, consumed by this crate's
-/// integration tests and the engine-lab probes.
+/// behavior pins. `#[doc(hidden)]`: fixture surface with no stability promise,
+/// consumed by this crate's integration tests and the engine-lab probes. The
+/// module doc owns the layout.
 ///
 /// Behind the non-default `probe-support` feature: no shipped caller exists, so
 /// a default build compiles none of it and a dependent that needs the fixtures
@@ -96,7 +93,7 @@ pub use oracle::{
 // Re-export the engine surface at the crate root for ergonomic access + for
 // the strategy crate (`degenbot-arbitrage`) + the PyO3 wrapper. The
 // strategy value types (`SimResult`, `SimulateContext`, `FailBuckets`, …)
-// now live in `degenbot-arbitrage`.
+// live in `degenbot-arbitrage`.
 pub use sim::capture::{
     CallFrame, CallTrace, CapturedSwap, FrameOutcome, PostSwapScalars, PostSwapState, SwapFamily,
 };

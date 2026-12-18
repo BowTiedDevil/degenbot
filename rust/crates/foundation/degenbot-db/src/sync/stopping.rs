@@ -47,7 +47,9 @@ impl FinalizedWatermark {
         self.0
     }
 
-    /// The highest block a journal-free advance may reach: the watermark itself.
+    /// The highest block a journal-free advance may reach: equivalent to
+    /// [`Self::number`]; the separate name states the cap role at journal-free
+    /// call sites.
     #[must_use]
     pub const fn ceiling(self) -> u64 {
         self.0
@@ -55,7 +57,7 @@ impl FinalizedWatermark {
 }
 
 /// The stop an `update` names, before the run's own observation resolves it
-/// (ADR-111 D4, Q24).
+/// (ADR-111 D4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetSpec {
     /// The head observed at run start: the `update` default, and no lag and no

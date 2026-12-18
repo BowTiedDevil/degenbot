@@ -1,6 +1,4 @@
 //! V2 constant-product pool identity/state + registration DTOs.
-//! **Relocated** from `degenbot-bot/src/bot_core/mod.rs`; re-exported there
-//! at the historical `bot_core::V2*`/`RegisterV2*` path.
 
 use crate::state::state_history::{
     JournalError, ReorgJournal, ReorgPoolState, ReservePairPoolState, V2BlockDelta,
@@ -137,23 +135,11 @@ pub struct RegisterV2PoolParams {
     pub stable_swap: bool,
 }
 
-/// Typed rejection from [`BotState::register_v2_pool`] (duplicate-address
-/// admission plus this family's retained compatibility error category — see
-/// [`spec_bounds`]).
+/// Typed rejection from [`BotState::register_v2_pool`].
 ///
 /// Mirrors [`RegisterV4PoolError`]: `#[derive(Clone, Debug, PartialEq, Eq)]`,
 /// no `Display`/`Error` impl (the `PyO3` mapper pattern-matches the variants
 /// directly and constructs Python exceptions via `format!`).
-///
-/// Variants:
-/// - [`AlreadyRegistered`](Self::AlreadyRegistered) — replaces the prior
-///   `assert!` duplicate-check panic (`assert!(!pool_addresses.contains_key(..))`).
-/// - [`SpecViolation`](Self::SpecViolation) — wraps a
-///   [`spec_bounds::SpecViolation`] carrying the offending field, the value and
-///   the bound (the admission category this family shares with V3/V4). V2
-///   reserves are typed `U112` — the on-chain `uint112` storage width — so the
-///   width is a *type-level* guarantee and registration runs no reserve check
-///   that could violate it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegisterV2PoolError {
     /// A pool at this contract address is already registered.
@@ -224,15 +210,6 @@ impl V2PoolState {
         };
         (identity, state)
     }
-
-    // Apply `Sync` is on `ReservePairPoolState` —
-    // byte-identical to the Aerodrome impl modulo the struct name).
-    //
-    // Pushes a full-state `V2BlockDelta` (`before` = pre-sync reserves,
-    // `after` = the new reserves, at `block_number`), then overwrites
-    // `reserve0`/`reserve1` and advances `update_block`. The genesis-anchor
-    // discipline (registration's `before == after`) is what makes
-    // `restore_before_block` land at registration.
 }
 
 impl ReservePairPoolState for V2PoolState {
@@ -277,6 +254,14 @@ impl ReorgPoolState for V2PoolState {
     fn newest_block(&self) -> Option<u64> {
         self.journal.newest_block()
     }
+
+    fn has_genesis_anchor(&self) -> bool {
+        true
+    }
+
+    fn earliest_block(&self) -> Option<u64> {
+        self.journal.earliest_block()
+    }
 }
 
 // ===========================================================================
@@ -284,9 +269,7 @@ impl ReorgPoolState for V2PoolState {
 // ===========================================================================
 #[cfg(test)]
 mod apply_inherent_tests {
-    #![expect(unused_imports)]
     use super::*;
-    use alloy::primitives::U256;
     use degenbot_core::fee::fee_ratio;
 
     fn state_with_reserves(r0: u64, r1: u64) -> V2PoolState {

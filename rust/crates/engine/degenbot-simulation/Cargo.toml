@@ -24,7 +24,7 @@ alloy = { version = "^2.8", features = ["full"] }
 # `debug_getRawBlockAccessList` representation; `serde` the official
 # `eth_getBlockAccessList` JSON one — one type, two codecs.
 alloy-eip7928 = { version = "0.4.13", features = ["rlp", "serde"] }
-# evm2 — THE engine (ADR-089 cutover; ADR-091 retired revm), from upstream
+# evm2 — THE engine (ADR-089), from upstream
 # 1.0.0 (ADR-096). Features are the pure-Rust precompile backends (no
 # GMP/MCL/aws-lc native builds).
 # `async` enables the AsyncDatabase coroutine seam — the coroutine

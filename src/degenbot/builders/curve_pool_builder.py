@@ -13,6 +13,8 @@ from degenbot.exceptions.pool import BrokenPool
 from degenbot.types.pool_type import PoolFamily
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from degenbot.builders.context import BuilderContext
     from degenbot.types import Pool
     from degenbot.types.aliases import ChainId
@@ -108,21 +110,21 @@ class CurvePoolBuilder:
         min_tokens = 2
         if len(token_addresses) < min_tokens:
             raise BrokenPool
-        for addr in token_addresses:
-            if is_curve_native_coin(addr):
-                self._erc20_builder.build_native(chain_id=chain_id, silent=silent)
-            else:
-                self._erc20_builder.build(addr, chain_id=chain_id, silent=silent)
+
+        def build_companions(addresses: Iterable[str]) -> None:
+            for addr in addresses:
+                if is_curve_native_coin(addr):
+                    self._erc20_builder.build_native(chain_id=chain_id, silent=silent)
+                else:
+                    self._erc20_builder.build(addr, chain_id=chain_id, silent=silent)
+
+        build_companions(token_addresses)
 
         # Metapool underlying + dedicated LP token companions — built purely
         # for registration (Rust already knows their addresses), so
         # `curve().get_tokens_underlying()` / `curve().get_lp_token()` resolve
         # in `from_handle`. The all-Es native coin translates here too.
-        for addr in arm.token_addresses_underlying() or ():
-            if is_curve_native_coin(addr):
-                self._erc20_builder.build_native(chain_id=chain_id, silent=silent)
-            else:
-                self._erc20_builder.build(addr, chain_id=chain_id, silent=silent)
+        build_companions(arm.token_addresses_underlying() or ())
         lp_address = arm.lp_token_address()
         if lp_address is not None:
             self._erc20_builder.build(

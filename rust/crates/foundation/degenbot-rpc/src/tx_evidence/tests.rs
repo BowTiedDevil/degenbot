@@ -119,7 +119,7 @@ fn a_decimal_receipt_carries_the_same_positions_as_a_hex_one() {
         "blockHash": format!("{}", tx.anchor().hash()),
         "logs": [],
     });
-    let mut log = receipt_log_json(22, 0x01, 0x0a, 0x01);
+    let mut log = receipt_log_json(tx, 22, 0x01, 0x0a, 0x01);
     log["transactionIndex"] = json!("12");
     log["logIndex"] = json!("22");
     document["logs"] = json!([log]);
@@ -165,7 +165,7 @@ fn a_receipt_that_carries_a_removed_log_is_refused() {
         "blockHash": format!("{}", tx.anchor().hash()),
         "logs": [],
     });
-    let mut entry = receipt_log_json(7, 0x01, 0x02, 0x03);
+    let mut entry = receipt_log_json(tx, 7, 0x01, 0x02, 0x03);
     entry["removed"] = json!(true);
     document["logs"] = json!([entry]);
     assert_eq!(
@@ -577,15 +577,15 @@ fn receipt_answer(tx: TxRef, logs: Vec<Value>) -> Value {
     answer
 }
 
-fn receipt_log_json(index: u64, address: u8, topic: u8, data: u8) -> Value {
+fn receipt_log_json(tx: TxRef, index: u64, address: u8, topic: u8, data: u8) -> Value {
     json!({
         "address": format!("{}", Address::repeat_byte(address)),
         "topics": [format!("{}", B256::new([topic; 32]))],
         "data": format!("0x{}", alloy::hex::encode(vec![data; 4])),
-        "blockNumber": format!("0x{:x}", BLOCK),
-        "blockHash": format!("{}", anchor().hash()),
-        "transactionHash": format!("{}", tx().hash()),
-        "transactionIndex": "0x3",
+        "blockNumber": format!("0x{:x}", tx.anchor().number()),
+        "blockHash": format!("{}", tx.anchor().hash()),
+        "transactionHash": format!("{}", tx.hash()),
+        "transactionIndex": format!("0x{:x}", tx.index()),
         "logIndex": format!("0x{index:x}"),
         "removed": false,
     })
@@ -599,7 +599,7 @@ fn the_receipt_acquisition_serves_the_recorded_answer() {
     let transport = recorded(
         "eth_getTransactionReceipt",
         json!([format!("{}", tx.hash())]),
-        receipt_answer(tx, vec![receipt_log_json(5, 0x01, 0x0a, 0x01)]),
+        receipt_answer(tx, vec![receipt_log_json(tx, 5, 0x01, 0x0a, 0x01)]),
     );
     let provider = transport.as_alloy_provider();
 

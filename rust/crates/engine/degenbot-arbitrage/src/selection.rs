@@ -333,7 +333,7 @@ pub(crate) fn select_first_compatible<T: FanOutEntry>(
         });
 
         let mut walk = group.into_iter();
-        let offered = walk.len();
+        let mut examined = 0usize;
         let mut declines: Vec<TargetDecline> = Vec::new();
         let mut decided = false;
         for mut candidate in walk.by_ref() {
@@ -342,6 +342,7 @@ pub(crate) fn select_first_compatible<T: FanOutEntry>(
                 selected.retired.push(candidate.candidate().candidate_id);
                 continue;
             };
+            examined += 1;
             let prepared = PreparedEncoding::from_compose_result(compose_transaction(
                 deployment,
                 &candidate.candidate().to_simulate_path(),
@@ -354,9 +355,11 @@ pub(crate) fn select_first_compatible<T: FanOutEntry>(
                 break;
             }
         }
-        // The walk examined every target it was offered and each refused
-        // routinely: the path's own fact, never a per-target one.
-        if !decided && declines.len() == offered {
+        // The walk examined every target it was offered that the registry
+        // could describe, and each refused routinely: the path's own fact,
+        // never a per-target one. A retired unregistered row was never
+        // examined, so it cannot withhold the fact.
+        if !decided && examined > 0 && declines.len() == examined {
             selected
                 .all_declined
                 .push(AllTargetsDeclined { path_id, declines });
@@ -371,4 +374,104 @@ pub(crate) fn select_first_compatible<T: FanOutEntry>(
     }
 
     selected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::Address;
+    use degenbot_execution::{
+        ComposerInputs, ExecutionAdapter, PathInfo, ProbeSpecs, TransactionRequest,
+    };
+
+    use crate::candidate::{DispatchCandidate, SolveStep};
+    use crate::deployment::SimulationDeployment;
+
+    struct DecliningAdapter;
+
+    impl ExecutionAdapter for DecliningAdapter {
+        fn encode(
+            &self,
+            _path: &PathInfo,
+            _inputs: &ComposerInputs<'_>,
+        ) -> Result<TransactionRequest, ComposeError> {
+            Err(ComposeError::unsupported(
+                "this target cannot compose the path",
+            ))
+        }
+
+        fn probe_spec(&self) -> &ProbeSpecs {
+            static NO_PROBES: ProbeSpecs = Vec::new();
+            &NO_PROBES
+        }
+    }
+
+    fn declining_deployment(id: DeploymentId) -> std::sync::Arc<SimulationDeployment> {
+        std::sync::Arc::new(SimulationDeployment::new(
+            id,
+            std::sync::Arc::new(DecliningAdapter),
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            1_000_000,
+            None,
+            None,
+        ))
+    }
+
+    fn candidate(path_id: u64, deployment_id: DeploymentId) -> DispatchCandidate {
+        DispatchCandidate {
+            candidate_id: CandidateId::new(path_id, deployment_id),
+            optimal_input: 1_000,
+            engine_profit: 1,
+            steps: Box::new([SolveStep {
+                output: 1_000,
+                consumed_input: 1_000,
+                state_nonce: 0,
+            }]),
+            solve_block: 100,
+            path_info: PathInfo::new(Vec::new()),
+            prepared: None,
+        }
+    }
+
+    /// A target the registry cannot describe is retired unexamined and cannot
+    /// keep the examined target's routine decline from producing the
+    /// path-level AllTargetsDeclined fact.
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "the test registry holds one valid deployment"
+    )]
+    fn an_unregistered_target_does_not_withhold_all_targets_declined() {
+        let registered = DeploymentId::new(1);
+        let unregistered = DeploymentId::new(2);
+        let registry =
+            DeploymentRegistry::new(vec![declining_deployment(registered)]).expect("registry");
+        let selected = select_first_compatible(
+            vec![candidate(7, unregistered), candidate(7, registered)],
+            &registry,
+        );
+
+        assert_eq!(
+            selected.retired,
+            vec![CandidateId::new(7, unregistered)],
+            "the unregistered target is retired without composing"
+        );
+        assert_eq!(
+            selected.examined.len(),
+            1,
+            "only the registered target was examined"
+        );
+        assert_eq!(
+            selected.all_declined.len(),
+            1,
+            "the examined target declined, so the path records its exhausted-walk fact"
+        );
+        assert_eq!(selected.all_declined[0].path_id, 7);
+        assert_eq!(selected.all_declined[0].declined_targets(), 1);
+        assert_eq!(
+            selected.all_declined[0].declines[0].deployment_id,
+            registered
+        );
+    }
 }

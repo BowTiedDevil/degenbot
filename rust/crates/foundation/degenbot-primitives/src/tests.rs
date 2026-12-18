@@ -180,6 +180,17 @@ fn freezing_32_byte_keys_preserves_exact_lookup() {
 }
 
 #[test]
+fn frozen_iter_ids_are_dense_and_never_collapse_to_max() {
+    let mut interner = Interner::new();
+    for seed in [3u8, 1, 2] {
+        interner.intern(AddressKey::new(seed));
+    }
+    let frozen = interner.freeze();
+    let ids: Vec<u32> = frozen.iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, vec![0, 1, 2]);
+}
+
+#[test]
 fn freezing_an_empty_interner_stays_empty() {
     let frozen: FrozenInterner<AddressKey> = Interner::new().freeze();
     assert!(frozen.is_empty());

@@ -179,9 +179,8 @@ pub enum ConcentratedLiquidityTransientSource<'a> {
 /// vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureRefusal {
-    /// The pool cannot host a swap in this direction at its current state
-    /// (directional viability gate — the archived-Python `swap_is_viable`
-    /// port; O(1), checked BEFORE any tick-range walk).
+    /// The pool cannot host a swap in this direction at its current state:
+    /// an O(1) directional viability gate checked BEFORE any tick-range walk.
     NotViable,
     /// The integer tick-range sequence could not be built for the direction.
     SequenceUnavailable,
@@ -306,8 +305,13 @@ pub fn read_swap(
         sqrt_price_limit,
     } = request
     else {
-        return ReadOutcome::NotComputable;
+        return ReadOutcome::Refused(super::door::SwapReadRefusal::UnsupportedRequest(
+            request.kind_name(),
+        ));
     };
+    if amount_specified.is_zero() {
+        return ReadOutcome::ZeroInput;
+    }
     // The effective walk limit: the caller's bound or the shared concentrated liquidity default.
     let limit =
         sqrt_price_limit.unwrap_or_else(|| V3PoolState::default_sqrt_price_limit(zero_for_one));
@@ -398,9 +402,14 @@ pub fn read_swap(
                     &mode,
                 )
             }
-            ConcentratedLiquidityTransientSource::V4 { identity, state: _ } => {
-                let mut transient =
-                    v4::override_state(identity, &over, update_block, journal_depth);
+            ConcentratedLiquidityTransientSource::V4 { identity, state } => {
+                let mut transient = v4::override_state(
+                    identity,
+                    &over,
+                    state.protocol_fee,
+                    update_block,
+                    journal_depth,
+                );
                 drive(
                     &mut *transient,
                     |st| {
@@ -501,9 +510,12 @@ fn drive<S: ConcentratedLiquidityPoolMut>(
                     FetchMode::Stateless => {
                         ReadOutcome::Stateless(Err(SimulateSwapError::NotComputable))
                     }
-                    FetchMode::Discovery => ReadOutcome::MissingWords(fetched_words),
+                    // Discovery only completes on a walk that established every
+                    // word; a NotComputable walk is a refusal, never a partial
+                    // word list reported as a finished discovery verdict.
+                    FetchMode::Discovery => ReadOutcome::NotComputable,
                     _ => ReadOutcome::NotComputable,
-                }
+                };
             }
             Err(SimulateSwapError::MissingTickWord(word)) => match mode {
                 // Pattern B: the miss IS the answer (data, for the caller's
@@ -519,7 +531,9 @@ fn drive<S: ConcentratedLiquidityPoolMut>(
                         return ReadOutcome::MissingWords(fetched_words);
                     }
                     fetched_words.push(word);
-                    let _ = state.merge_tick_word(&FetchedTickWord::new(word, HashMap::new()));
+                    if !state.merge_tick_word(&FetchedTickWord::new(word, HashMap::new())) {
+                        return ReadOutcome::NotComputable;
+                    }
                 }
                 FetchMode::Armed { .. } | FetchMode::Disarmed => {
                     if !attempted.insert(word) {
@@ -641,6 +655,16 @@ mod tests {
         ) {
         }
         fn apply_liquidity_update(
+            &mut self,
+            _tick_lower: i32,
+            _tick_upper: i32,
+            _liquidity_delta: i128,
+            _block_number: u64,
+            _tick_spacing: i32,
+        ) -> Result<(), crate::UnknownBoundaryWord> {
+            Ok(())
+        }
+        fn apply_liquidity_update_unchecked(
             &mut self,
             _tick_lower: i32,
             _tick_upper: i32,
@@ -836,6 +860,26 @@ mod tests {
         assert_eq!(outcome, ReadOutcome::MissingWords(vec![8, 12]));
         // The forged-empty fills DID land (the walk stepped past each word).
         assert_eq!(*target.fetched.borrow(), vec![8, 12]);
+    }
+
+    #[test]
+    fn drive_discovery_never_reports_a_partial_list_as_completed() {
+        let mut target = ScriptedMergeTarget {
+            fetched: std::cell::RefCell::new(Vec::new()),
+        };
+        let outcome = drive(
+            &mut target,
+            scripted_compute(vec![
+                Err(SimulateSwapError::MissingTickWord(8)),
+                Err(SimulateSwapError::NotComputable),
+            ]),
+            &FetchMode::Discovery,
+        );
+        assert_eq!(
+            outcome,
+            ReadOutcome::NotComputable,
+            "a failed discovery walk must refuse, not report its partial word list"
+        );
     }
 
     #[test]

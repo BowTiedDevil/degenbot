@@ -174,7 +174,7 @@ impl PySimulateContext {
         if let (true, Some(injected_address)) = (inject_code, injected) {
             if injected_address != exec {
                 return Err(PyValueError::new_err(format!(
-                    "injected_address {injected_address} is not executor_address {exec} — the                      executor's code is overridden at the executor address, so the injection                      must name it"
+                    "injected_address {injected_address} is not executor_address {exec} — the executor's code is overridden at the executor address, so the injection must name it"
                 )));
             }
         }
@@ -257,8 +257,8 @@ impl crate::bot::engine::PyArbEngine {
             e.set_hooked_leg_requote(hooked_leg_requote);
         });
         degenbot_workers::lane::install_default_escalation_port(escalation_port);
-        // The soak's hook-wiring tell — one line at install, matching the
-        // `[solve-phase] cycle complete` inline.* fields it pairs with.
+        // One line at install, pairing with the `[solve-phase] cycle complete`
+        // inline.* fields.
         op_info!(domain = sim, "hook installed");
     }
 }

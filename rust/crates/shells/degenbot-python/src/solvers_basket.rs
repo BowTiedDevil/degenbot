@@ -71,7 +71,8 @@ pub fn solve_balancer_weighted_basket(
         fee_denom,
         decimals,
     };
-    let result = degenbot_pools::solve_balancer_weighted(&pool, &market_prices, max_input);
+    let result = degenbot_pools::solve_balancer_weighted(&pool, &market_prices, max_input)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
     Ok((
         result.trades,
         result.profit,

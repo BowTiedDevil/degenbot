@@ -47,8 +47,8 @@ fn boot_gap_config(declared: &[(&str, &str)]) -> degenbot_config::BotConfig {
         .config
 }
 
-/// The default declaration: the schema's small-gap bound, read through the
-/// loader at assembly.
+/// The default driver: a fresh `Bot::new(1)` and its `EngineStages`, carrying
+/// the schema-default boot-gap policy (no config-loader override).
 fn driver() -> Arc<EngineDriver> {
     let bot = Arc::new(Bot::new(1));
     let stages = Arc::new(EngineStages::with_core(bot.state_arc(), bot.active_delta()));
@@ -62,6 +62,27 @@ fn recovery_driver() -> Arc<EngineDriver> {
     let stages = Arc::new(EngineStages::with_core(bot.state_arc(), bot.active_delta()));
     let declared = boot_gap_config(&[("boot.gap_override", "flag")]);
     Arc::new(EngineDriver::from_stages(bot, stages).with_boot_gap(boot_gap_policy(&declared)))
+}
+
+/// Wait until the driver publishes `expected` as its lifecycle phase, with a
+/// deadline so a missed transition fails with the observed pose instead of
+/// hanging the test binary.
+fn await_phase(driver: &EngineDriver, expected: PumpPhase) {
+    runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while driver.current_phase() != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "expected phase {}, observed {}",
+                expected.as_str(),
+                driver.current_phase().as_str()
+            )
+        });
+    });
 }
 
 /// Seed the session in `Subscribed` over a local pump and a scripted stream —
@@ -149,17 +170,102 @@ fn the_pump_session_table_is_total_over_nine_poses_by_eleven_events() {
         PumpEvent::Stop,
         PumpEvent::StopCompleted,
     ];
-    assert_eq!(poses.len(), 9, "the pose vocabulary");
-    assert_eq!(events.len(), 11, "the event vocabulary");
-    let mut allowed = 0;
+    let allowed: [((PumpPhase, PumpEvent), PumpPhase); 23] = [
+        (
+            (PumpPhase::Detached, PumpEvent::SubscribeRequested),
+            PumpPhase::Connecting,
+        ),
+        (
+            (PumpPhase::Connecting, PumpEvent::Subscribed),
+            PumpPhase::Subscribed,
+        ),
+        (
+            (PumpPhase::Connecting, PumpEvent::SubscribeFailed),
+            PumpPhase::Detached,
+        ),
+        (
+            (PumpPhase::Connecting, PumpEvent::SubscribeAbandoned),
+            PumpPhase::Detached,
+        ),
+        (
+            (PumpPhase::Subscribed, PumpEvent::ResumeRequested),
+            PumpPhase::Resuming,
+        ),
+        (
+            (PumpPhase::Resuming, PumpEvent::ResumeSpawned),
+            PumpPhase::Running,
+        ),
+        (
+            (PumpPhase::Resuming, PumpEvent::ResumeAbandoned),
+            PumpPhase::Abandoned,
+        ),
+        (
+            (PumpPhase::Running, PumpEvent::PumpExited),
+            PumpPhase::Ended,
+        ),
+        (
+            (PumpPhase::Stopping, PumpEvent::StopCompleted),
+            PumpPhase::Stopped,
+        ),
+        (
+            (PumpPhase::Detached, PumpEvent::CrawlAttached),
+            PumpPhase::Detached,
+        ),
+        (
+            (PumpPhase::Connecting, PumpEvent::CrawlAttached),
+            PumpPhase::Connecting,
+        ),
+        (
+            (PumpPhase::Subscribed, PumpEvent::CrawlAttached),
+            PumpPhase::Subscribed,
+        ),
+        (
+            (PumpPhase::Resuming, PumpEvent::CrawlAttached),
+            PumpPhase::Resuming,
+        ),
+        (
+            (PumpPhase::Running, PumpEvent::CrawlAttached),
+            PumpPhase::Running,
+        ),
+        ((PumpPhase::Detached, PumpEvent::Stop), PumpPhase::Stopped),
+        (
+            (PumpPhase::Connecting, PumpEvent::Stop),
+            PumpPhase::Stopping,
+        ),
+        (
+            (PumpPhase::Subscribed, PumpEvent::Stop),
+            PumpPhase::Stopping,
+        ),
+        ((PumpPhase::Resuming, PumpEvent::Stop), PumpPhase::Stopping),
+        ((PumpPhase::Running, PumpEvent::Stop), PumpPhase::Stopping),
+        ((PumpPhase::Ended, PumpEvent::Stop), PumpPhase::Stopped),
+        ((PumpPhase::Abandoned, PumpEvent::Stop), PumpPhase::Stopped),
+        ((PumpPhase::Stopping, PumpEvent::Stop), PumpPhase::Stopping),
+        ((PumpPhase::Stopped, PumpEvent::Stop), PumpPhase::Stopped),
+    ];
+    let mut matched = 0;
     for pose in poses {
         for event in events {
-            if crate::arb_engine::transition(pose, event).is_ok() {
-                allowed += 1;
+            let expected = allowed
+                .iter()
+                .find(|((p, e), _)| *p == pose && *e == event)
+                .map(|(_, to)| *to);
+            match (crate::arb_engine::transition(pose, event), expected) {
+                (Ok(next), Some(want)) => {
+                    assert_eq!(next, want, "({pose:?}, {event:?}) lands on its table edge");
+                    matched += 1;
+                }
+                (Err(_), None) => {}
+                (Ok(next), None) => {
+                    panic!("({pose:?}, {event:?}) -> {next:?} is an unacknowledged edge")
+                }
+                (Err(decline), Some(want)) => {
+                    panic!("({pose:?}, {event:?}) -> {want:?} declined: {decline}")
+                }
             }
         }
     }
-    assert_eq!(allowed, 23, "the graph's allowed edge count changed");
+    assert_eq!(matched, allowed.len(), "every declared edge was exercised");
 }
 
 // ── invariant: pose and pose-owned data cannot disagree ─────────────────────
@@ -220,11 +326,7 @@ fn a_concurrent_lifecycle_move_is_refused_as_in_flight() {
     };
 
     // The in-flight pose is published before the run's first await.
-    runtime().block_on(async {
-        while driver.current_phase() != PumpPhase::Resuming {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
+    await_phase(&driver, PumpPhase::Resuming);
 
     // A second move while the first is in flight is the table's typed in-flight
     // refusal, not a prose complaint about session state.
@@ -265,11 +367,7 @@ fn a_resume_landing_after_close_cannot_install_a_live_loop() {
         let driver = Arc::clone(&driver);
         runtime().spawn(async move { driver.run(claim).await })
     };
-    runtime().block_on(async {
-        while driver.current_phase() != PumpPhase::Resuming {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
+    await_phase(&driver, PumpPhase::Resuming);
 
     // The close requests termination and WAITS for the in-flight move: it lands
     // the teardown pose first, then the held move unwinds into its refusal.
@@ -277,11 +375,7 @@ fn a_resume_landing_after_close_cannot_install_a_live_loop() {
         let driver = Arc::clone(&driver);
         runtime().spawn(async move { driver.close().await })
     };
-    runtime().block_on(async {
-        while driver.current_phase() != PumpPhase::Stopping {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
+    await_phase(&driver, PumpPhase::Stopping);
     drop(gate);
     let report = runtime().block_on(closing).expect("the close resolves");
 
@@ -337,22 +431,14 @@ fn close_during_connect_requests_termination_and_waits_for_the_move_to_unwind() 
         let driver = Arc::clone(&driver);
         runtime().spawn(async move { driver.connect("ws://127.0.0.1:1").await })
     };
-    runtime().block_on(async {
-        while driver.current_phase() != PumpPhase::Connecting {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
+    await_phase(&driver, PumpPhase::Connecting);
 
     // The close requests termination and waits for the held move to unwind.
     let closing = {
         let driver = Arc::clone(&driver);
         runtime().spawn(async move { driver.close().await })
     };
-    runtime().block_on(async {
-        while driver.current_phase() != PumpPhase::Stopping {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
+    await_phase(&driver, PumpPhase::Stopping);
     drop(gate);
     let report = runtime().block_on(closing).expect("the close resolves");
     assert_eq!(report.from, PumpPhase::Connecting);
@@ -407,11 +493,7 @@ fn a_stream_end_lands_ended_and_publishes_one_session_end_fact() {
         .expect("run over an already-ended stream");
 
     // The loop returns on its own; its exit guard publishes `PumpExited`.
-    runtime().block_on(async {
-        while driver.current_phase() != PumpPhase::Ended {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
+    await_phase(&driver, PumpPhase::Ended);
     assert_eq!(
         runtime().block_on(driver.wait_session_end()),
         SessionEnd::Ended(SessionEndCause::PumpFinished)
@@ -547,8 +629,43 @@ fn a_failed_backfill_lands_abandoned_and_reports_the_unapplied_gap_as_data() {
         DriverError::Backfill(gap) => {
             assert_eq!((gap.from, gap.to), (86, 100), "the unapplied range is data");
         }
-        other @ (DriverError::Phase(_) | DriverError::BootGap(_)) => {
+        other @ (DriverError::Phase(_)
+        | DriverError::BootGap(_)
+        | DriverError::BackfillFailed(_)) => {
             panic!("a failed backfill must be the typed gap, got {other:?}")
+        }
+    }
+    assert_eq!(driver.current_phase(), PumpPhase::Abandoned);
+    assert!(!driver.current_phase().live_loop_armed());
+    runtime().block_on(driver.close());
+}
+
+#[test]
+fn a_failed_backfill_without_a_gap_never_invents_a_range() {
+    let driver = driver();
+    let (_stream, claim) = driver.claim_consumer().expect("the hand-off").split();
+    // No snapshot seed means there is no `S+1..W` gap whose range the failure
+    // could name: the error must carry the failure itself, not a fake range.
+    driver.inject_backfill_fault_for_test();
+    seed_connected(&driver, parked_stream());
+
+    let err = runtime().block_on(driver.run(claim)).unwrap_err();
+    match err {
+        DriverError::BackfillFailed(failure) => {
+            assert!(
+                failure
+                    .detail
+                    .contains("injected: the resume backfill failed"),
+                "the failure detail names the pump failure: {failure}"
+            );
+            let rendered = failure.to_string();
+            assert!(
+                !rendered.contains("blocks "),
+                "no unapplied range is invented: {rendered}"
+            );
+        }
+        other @ (DriverError::Phase(_) | DriverError::BootGap(_) | DriverError::Backfill(_)) => {
+            panic!("a no-gap failed backfill must be the typed failure, got {other:?}")
         }
     }
     assert_eq!(driver.current_phase(), PumpPhase::Abandoned);
@@ -568,11 +685,7 @@ fn a_cancelled_run_lands_abandoned_and_only_close_is_legal_after() {
         let driver = Arc::clone(&driver);
         runtime().spawn(async move { driver.run(claim).await })
     };
-    runtime().block_on(async {
-        while driver.current_phase() != PumpPhase::Resuming {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
+    await_phase(&driver, PumpPhase::Resuming);
 
     running.abort();
     assert!(

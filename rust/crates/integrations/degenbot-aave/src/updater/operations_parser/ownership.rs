@@ -23,7 +23,7 @@
 //! leftover list nobody reads.
 
 use super::util::{CompanionSide, EventDisposition, EventOwnership};
-use super::{log_idx_value, Address, Log, Operation, ScaledTokenEvent, ScaledTokenEventType};
+use super::{Address, Log, Operation, ScaledTokenEvent, ScaledTokenEventType};
 use crate::updater::config_dispatch::tracks_proxy_id;
 use crate::updater::protocol_events::{ProtocolContext, ReportAnswer};
 use degenbot_decoders::aave_event_decoder::DecodedAaveEvent;
@@ -157,9 +157,8 @@ pub enum OutOfScope {
     /// transaction.
     ForeignEmitter,
     /// A `ProxyCreated` whose `id` names no component this market tracks (the
-    /// committed `035ce3da2` case: the incentives controller is neither a Pool nor
-    /// a Pool Configurator role, so its deployment is deliberately ignored rather
-    /// than refused).
+    /// incentives controller is neither a Pool nor a Pool Configurator role, so
+    /// its deployment is deliberately ignored rather than refused).
     UntrackedProxyComponent,
 }
 
@@ -286,6 +285,12 @@ pub enum OwnershipRefusal {
         /// The claimed log.
         log_index: u64,
     },
+    /// A receipt log carries no `logIndex`, so it has no slot identity.
+    #[error("log emitted by {emitter:?} carries no logIndex")]
+    MissingLogIndex {
+        /// The contract that emitted the log.
+        emitter: Address,
+    },
 }
 
 /// One receipt log paired with the decoder's answer for it.
@@ -351,7 +356,9 @@ impl ReceiptOwnership {
         let mut slots = BTreeMap::new();
         for receipt_log in receipt {
             let log = receipt_log.log();
-            let log_index = log_idx_value(log);
+            let log_index = log.log_index.ok_or(OwnershipRefusal::MissingLogIndex {
+                emitter: log.address(),
+            })?;
             let slot = match receipt_log.decoded() {
                 Some(event) => aave_slot(event, log, log_index, scaled, movements, context)?,
                 None => match context.classify_report(log) {
@@ -400,7 +407,19 @@ impl ReceiptOwnership {
         &mut self,
         operation: &Operation<'_>,
     ) -> Result<(), OwnershipRefusal> {
-        for log_index in operation.claimed_log_indices() {
+        for log_index in operation
+            .claimed_log_indices()
+            .map_err(|error| match error {
+                super::ParseError::MissingLogIndex { emitter } => {
+                    OwnershipRefusal::MissingLogIndex { emitter }
+                }
+                other => OwnershipRefusal::UnrecognizedLog {
+                    log_index: 0,
+                    emitter: Address::ZERO,
+                    topic: other.to_string(),
+                },
+            })?
+        {
             self.claim(operation.operation_id, log_index)?;
         }
         Ok(())

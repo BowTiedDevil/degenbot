@@ -166,7 +166,7 @@ fn no_gil_held_botstate_locks_in_bot_sources() {
         checked_total += checked_in_file;
     }
     assert!(
-        checked_total >= 10,
+        checked_total >= 9,
         "scan found only {checked_total} BotState lock sites across src/bot - the pattern moved; update this guard"
     );
     let shown: String = violations

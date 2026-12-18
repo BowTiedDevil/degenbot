@@ -5,18 +5,14 @@
 //! **Layering.** This is degenbot's OWN pool-level scaffold (its capture format,
 //! its V2/V3/V4 pool reconstruction, its per-hop pool oracle). It contains NO
 //! executor logic and is NOT the deep reusable primitive. The genuinely reusable,
-//! contract-agnostic EVM spine is [`crate::oracle`] — deploy a
-//! pinned contract into evm2, seed storage slots, drive a call, classify
-//! Revert-vs-Halt — which any individual/a user's OWN contract harness builds on
-//! as a standalone per-contract project at the user layer. This module's per-hop oracle checks currently use
-//! the fast Rust twins; a deep bytecode-level probe would replace them with
-//! `crate::oracle` verds.
+//! contract-agnostic EVM spine is [`crate::oracle`] — deploy a pinned contract
+//! into evm2, seed storage slots, drive a call, classify Revert-vs-Halt — which
+//! any individual/a user's OWN contract harness builds on as a standalone
+//! per-contract project at the user layer. This module's per-hop oracle checks
+//! use the fast Rust twins.
 //!
-//! The historical `path*_solver_fixture.rs` examples each copy-pasted the same
-//! ~200-line preamble (fixture structs, `tick_map`, `register_v2/v3`,
-//! `build_v3/v4_state`, `v4_pool_id_bytes`) with only the family-specific fee
-//! and report logic left to the example. That preamble now lives here as three
-//! deep modules:
+//! The shared preamble (fixture structs, `tick_map`, `register_v2/v3`,
+//! `build_v3/v4_state`, `v4_pool_id_bytes`) lives here as three deep modules:
 //!
 //! - [`fixture`] — the superset capture schema + `PathFixture::load` (accepts
 //!   every historical file, amounts as number or string).
@@ -29,10 +25,9 @@
 //! A new investigation then needs only: load the fixture, register the pools,
 //! run the Möbius solver, and call the per-hop oracle check — no re-derivation.
 
-//! Investigation tooling: allowed to sidestep the pedantic doc/must_use
-//! discipline applied to production core crates (analogous to the tier-3 test
-//! files' own lint gates) — these are run-once diagnostic helpers, not library
-//! surface that future API consumers depend on.
+// Investigation tooling is run-once diagnostic scaffolding, not library
+// surface: it is allowed to sidestep the pedantic doc/must_use discipline
+// applied to production core crates.
 
 pub mod capture;
 pub mod chain_capture;
@@ -46,8 +41,6 @@ pub mod hop_oracle;
 )]
 pub mod reconstruct;
 
-// `real_oracle` carries its own module-level `#![allow]` (it's self-contained
-// run-once diagnostic tooling), so it needs no wrapper here.
 pub mod real_oracle;
 
 pub use fixture::{PathFixture, PathHop, PoolData, RecordedSolve, TickJson};

@@ -6,8 +6,6 @@
 //! - [`Structure::ReservePair`] — two-token reserve pools (Uniswap V2, Aerodrome V2)
 //! - [`Structure::ConcentratedLiquidity`] — tick-based concentrated liquidity pools (Uniswap V3, Uniswap V4)
 //! - [`Structure::BalanceVector`] — N-token balance pools (Curve, Balancer weighted/stable)
-//! - [`Structure::BinnedLiquidity`] — discrete-bin liquidity (LFJ `LBPairs`); the
-//!   roadmap-only structure no tier admits yet
 //!
 //! The handle distinguishes the protocol family (V3 vs. V4, Curve vs. Balancer)
 //! because those families have materially different state shapes. It ALSO
@@ -26,11 +24,12 @@ use crate::state::balancer_weighted_state::{
 };
 use crate::state::curve_state::{CurvePoolIdentity, CurvePoolState};
 use crate::state::v2_state::{V2PoolIdentity, V2PoolState};
-use crate::state::v3_state::{V3PoolIdentity, V3PoolState};
+use crate::state::v3_state::{SimulateSwapError, V3PoolIdentity, V3PoolState};
 use crate::state::v4_state::{V4PoolIdentity, V4PoolState};
 use alloy::primitives::{Address, U256};
 use degenbot_uniswap::deployments::resolve_dex_name;
-use degenbot_uniswap::dex_identity::DexName;
+use degenbot_uniswap::dex_identity::{DexName, DexVariant};
+use degenbot_uniswap::manager_deployments::resolve_manager_dex_name;
 
 /// Structural family of a pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,10 +37,6 @@ pub enum Structure {
     ReservePair,
     ConcentratedLiquidity,
     BalanceVector,
-    /// Discrete-bin liquidity (LFJ Trader Joe `LBPairs`): price granularity is
-    /// a fixed `binStep` over indexed bins, not continuous ticks. Declared here
-    /// as the taxonomy of record; no tier admits it yet (ADR-059 D8).
-    BinnedLiquidity,
 }
 
 /// Identity value object — structural projection over a registered pool.
@@ -64,13 +59,20 @@ pub enum Identity {
         variant: BalanceVectorVariant,
         dex: Option<DexName>,
     },
-    BinnedLiquidity {
-        variant: BinnedLiquidityVariant,
-        dex: Option<DexName>,
-    },
 }
 
 impl Identity {
+    /// The resolved DEX deployment name carried on this identity, if the
+    /// deployment lookup knew it (`None` = unknown deployment, never an error).
+    #[must_use]
+    pub const fn dex(self) -> Option<DexName> {
+        match self {
+            Self::ReservePair { dex, .. }
+            | Self::ConcentratedLiquidity { dex, .. }
+            | Self::BalanceVector { dex, .. } => dex,
+        }
+    }
+
     /// The identity-layer family key — which variant of which identity kind
     /// this identity names, with the per-pool payload (`dex`) dropped so the
     /// [`Family::from_identity`](crate::Family::from_identity) table can be
@@ -85,7 +87,6 @@ impl Identity {
                 FamilyKey::ConcentratedLiquidity(variant)
             }
             Self::BalanceVector { variant, .. } => FamilyKey::BalanceVector(variant),
-            Self::BinnedLiquidity { variant, .. } => FamilyKey::BinnedLiquidity(variant),
         }
     }
 
@@ -101,7 +102,6 @@ impl Identity {
             Self::ReservePair { .. } => Structure::ReservePair,
             Self::ConcentratedLiquidity { .. } => Structure::ConcentratedLiquidity,
             Self::BalanceVector { .. } => Structure::BalanceVector,
-            Self::BinnedLiquidity { .. } => Structure::BinnedLiquidity,
         }
     }
 }
@@ -137,16 +137,6 @@ pub enum BalanceVectorVariant {
     BalancerStable,
 }
 
-/// Concrete DEX variant behind a [`Structure::BinnedLiquidity`] pool.
-///
-/// LFJ (Trader Joe Liquidity Book) is the first binned-liquidity family; the
-/// variant exists so a later binned fork lands as a sibling arm rather than a
-/// new structure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BinnedLiquidityVariant {
-    Lfj,
-}
-
 /// Shared pool handle presenting a structural interface over `BotState`.
 ///
 /// Carries the chain id so [`Pool::identity`] can resolve the DEX name for a
@@ -171,20 +161,21 @@ impl<'a> Pool<'a> {
 
     #[must_use]
     pub fn structure(&self) -> Structure {
-        match self.entry {
-            PoolEntry::V2(..) | PoolEntry::AerodromeV2(..) => Structure::ReservePair,
-            PoolEntry::V3(..) | PoolEntry::V4(..) => Structure::ConcentratedLiquidity,
-            PoolEntry::Curve(..)
-            | PoolEntry::BalancerWeighted(..)
-            | PoolEntry::BalancerStable(..) => Structure::BalanceVector,
-        }
+        self.identity().structure()
     }
 
     #[must_use]
     pub fn identity(&self) -> Identity {
         match self.entry {
             PoolEntry::V2(p) => Identity::ReservePair {
-                variant: ReservePairVariant::UniswapV2,
+                variant: match p.0.variant {
+                    DexVariant::AerodromeV2Volatile | DexVariant::AerodromeV2Stable => {
+                        ReservePairVariant::AerodromeV2 {
+                            stable: p.0.stable_swap,
+                        }
+                    }
+                    _ => ReservePairVariant::UniswapV2,
+                },
                 dex: resolve_dex_name(self.chain_id, p.0.factory),
             },
             PoolEntry::AerodromeV2(p) => Identity::ReservePair {
@@ -195,11 +186,12 @@ impl<'a> Pool<'a> {
                 variant: ConcentratedLiquidityVariant::UniswapV3,
                 dex: resolve_dex_name(self.chain_id, p.0.factory),
             },
-            PoolEntry::V4(..) => Identity::ConcentratedLiquidity {
+            PoolEntry::V4(p) => Identity::ConcentratedLiquidity {
                 variant: ConcentratedLiquidityVariant::UniswapV4,
-                // V4 is the Uniswap singleton; no `(chain, factory)` deployment
-                // row exists, so it degrades to the generic variant for now.
-                dex: None,
+                // V4 is keyed by `(chain, PoolManager)`, not a factory row: the
+                // species manifest resolves its DEX name (unknown manager
+                // still degrades to None).
+                dex: resolve_manager_dex_name(self.chain_id, p.0.pool_manager),
             },
             PoolEntry::Curve(..) => Identity::BalanceVector {
                 variant: BalanceVectorVariant::Curve,
@@ -246,9 +238,18 @@ impl<'a> Pool<'a> {
         }
     }
 
-    #[must_use]
-    pub fn calculate_tokens_out(&self, zero_for_one: bool, amount_in: U256) -> Option<U256> {
-        simulate_swap(self.entry, zero_for_one, amount_in).ok()
+    /// Read the output of an exact-input swap through this structural handle.
+    ///
+    /// # Errors
+    /// Propagates the typed [`SimulateSwapError`] from the family read door
+    /// (a sparse tick-word miss, a refusal, or an arithmetic failure) rather
+    /// than erasing it into `None`.
+    pub fn calculate_tokens_out(
+        &self,
+        zero_for_one: bool,
+        amount_in: U256,
+    ) -> Result<U256, SimulateSwapError> {
+        simulate_swap(self.entry, zero_for_one, amount_in)
     }
 }
 
@@ -456,13 +457,6 @@ mod structure_tests {
                     dex: None,
                 },
                 Structure::BalanceVector,
-            ),
-            (
-                Identity::BinnedLiquidity {
-                    variant: BinnedLiquidityVariant::Lfj,
-                    dex: None,
-                },
-                Structure::BinnedLiquidity,
             ),
         ];
         for (identity, structure) in cases {

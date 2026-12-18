@@ -1,0 +1,28 @@
+# Comment-hygiene review-class ratchet baseline — the checked-in allowlist for
+# scripts/hooks/comment-hygiene.sh.
+# Index: docs/gates.md section 1 "Comment hygiene".
+#
+# Scope: the three ratcheted review-owned residue classes added in SP-6:
+#   - dangling citation artifacts (punctuation stranded by a stripped citation),
+#   - deleted-seam / deleted-API references (retired engine/module/API names and
+#     affirmative fallback-to-eth_abi claims),
+#   - bare six-character tracker tokens (the mixed letter+digit shape).
+# The anchored citation and work-item shapes are zero tolerance and have no
+# rows here.
+#
+# Format: one row per existing hit, <path><TAB><trimmed comment line>. Blank
+# lines and lines beginning with '#' are ignored. A row is matched by exact
+# path and comment text (line numbers are deliberately absent so unrelated
+# edits do not churn the baseline), and duplicate rows represent duplicate
+# occurrences in one file.
+#
+# Ratchet: a hit absent from this file, or any count above the number of rows
+# for a path+line, fails the gate. The baseline never admits a new hit; rows
+# are deleted in the change that repairs the comment, and the file burns down
+# to zero. A stale row (no live hit) is reported on a normal tree run for
+# deletion. Generate the current rows for paste-and-review with
+# `scripts/hooks/comment-hygiene.sh --ratchet-rows`; do not add a fresh hit
+# without fixing the comment instead.
+#
+# Burn-down: the SP-6 detector-extension hits are all repaired, so this baseline
+# holds no rows. A fresh review-class hit fails the gate; no new row is added.

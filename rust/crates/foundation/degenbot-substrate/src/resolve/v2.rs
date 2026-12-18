@@ -199,7 +199,8 @@ mod tests {
         let refs = [v2_ref(aero, true), v2_ref(v2, true)];
         let cache = HopProjectionCache::new();
         let mut resolved = ResolvedMixedPath::default();
-        let deficits = resolve_hops(&core, &refs, &mut resolved, &cache, None, true);
+        let deficits = resolve_hops(&core, &refs, &mut resolved, &cache, None, true)
+            .expect("mixed path has two hops");
         assert!(deficits.is_empty(), "mixed path must resolve: {deficits:?}");
         assert!(resolved.valid);
         assert_eq!(resolved.hops.len(), 2);

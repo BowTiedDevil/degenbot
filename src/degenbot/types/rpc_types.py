@@ -1,8 +1,9 @@
 """TypedDict definitions for Ethereum RPC response data returned by the Rust extension provider.
 
-Field types correspond to the Rust converters in ``rust/src/py_converters.rs``. All hash/data fields
-use ``bytes``, all addresses are EIP-55 checksummed strings, and all numeric values are Python
-ints.
+Field types correspond to the Rust converters in
+``rust/crates/shells/degenbot-python/src/conversion/rpc_types.rs``. All hash/data
+fields use ``bytes``, all addresses are EIP-55 checksummed strings, and all numeric
+values are Python ints.
 
 Key naming: Block/transaction dicts use snake_case (produced by the typed Rust converters). Log
 dicts use camelCase (matching the web3.py convention, as produced by ``log_to_py_dict``).
@@ -139,11 +140,10 @@ class _WithdrawalData(TypedDict, total=True):
 
 
 # TransactionData includes 'from' (a Python keyword), so the functional
-# TypedDict form is used. All fields are optional at the type level
-# because the set of present fields varies by transaction type
-# (legacy, EIP-2930, EIP-1559, EIP-4844, EIP-7702). In practice,
-# 'hash', 'type', 'from', 'nonce', 'gas', 'value', 'input', 'r',
-# 's', and 'v' are always present.
+# TypedDict form is used. All fields are optional at the type level because
+# the set of present fields varies by transaction type (legacy, EIP-2930,
+# EIP-1559, EIP-4844, EIP-7702); the Rust converter in
+# conversion/rpc_types.rs is the producer.
 TransactionData = TypedDict(
     "TransactionData",
     {
@@ -240,6 +240,8 @@ TransactionReceiptData = TypedDict(
         "root": bytes,
         "status": int,
         "transaction_type": int,
+        "blob_gas_used": int | None,
+        "blob_gas_price": int | None,
     },
     total=False,
 )

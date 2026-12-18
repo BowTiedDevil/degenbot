@@ -254,3 +254,33 @@ fn write_entry_refuses_an_unservable_endpoint_and_leaves_the_file_untouched() {
 fn empty_env() -> MapEnv {
     MapEnv::new(BTreeMap::new())
 }
+
+#[test]
+fn write_entry_preserves_comma_inside_existing_array_element() {
+    let dir = std::env::temp_dir().join(format!("writer-comma-{}", std::process::id()));
+    let file = dir.join("config.toml");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(
+        &file,
+        "[nodes.endpoints]\n1 = [\"https://a.example/rpc?hint=hash,raw\"]\n",
+    )
+    .expect("seed");
+
+    write_entry_with_env(
+        &file,
+        key("nodes.endpoints"),
+        "8453",
+        "https://b.example/rpc",
+        &empty_env(),
+    )
+    .expect("write sibling");
+
+    let loaded = load(&file, None);
+    let lists = loaded.config.nodes.endpoints.clone().unwrap_or_default();
+    assert_eq!(
+        lists.get("1").map(Vec::as_slice),
+        Some(["https://a.example/rpc?hint=hash,raw".to_string()].as_slice()),
+        "a comma inside an existing endpoint element stays part of that element"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

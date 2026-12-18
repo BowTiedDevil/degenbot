@@ -51,6 +51,9 @@ fn v2_math_err(e: degenbot_math::v2::HopSwapError) -> PyErr {
             "requested output >= pool reserves (or degenerate fee parameters)"
         }
         degenbot_math::v2::HopSwapError::InvalidFee => "fee numerator must be < fee denominator",
+        degenbot_math::v2::HopSwapError::DegeneratePool => {
+            "pool reserves are degenerate for this swap (on-chain would revert)"
+        }
     };
     PyValueError::new_err(msg)
 }
@@ -61,7 +64,9 @@ fn v2_math_err(e: degenbot_math::v2::HopSwapError) -> PyErr {
 ///
 /// # Errors
 ///
-/// Returns `ValueError` on invalid fee parameters or uint256 overflow.
+/// Returns `OverflowError` when an argument cannot be extracted as a uint256
+/// (a negative or out-of-range Python int), and `ValueError` on invalid fee
+/// parameters or uint256 overflow in the swap math.
 #[pyfunction(signature = (reserves_in, reserves_out, amount_in, fee_numer, fee_denom))]
 pub fn calc_exact_in_v2(
     reserves_in: &Bound<'_, PyAny>,
@@ -90,8 +95,10 @@ pub fn calc_exact_in_v2(
 ///
 /// # Errors
 ///
-/// Returns `ValueError` on overdraw (`amount_out` >= `reserves_out`), invalid
-/// fee parameters, or uint256 overflow.
+/// Returns `OverflowError` when an argument cannot be extracted as a uint256
+/// (a negative or out-of-range Python int), and `ValueError` on overdraw
+/// (`amount_out` >= `reserves_out`), invalid fee parameters, or uint256
+/// overflow in the swap math.
 #[pyfunction(signature = (reserves_in, reserves_out, amount_out, fee_numer, fee_denom))]
 pub fn calc_exact_out_v2(
     reserves_in: &Bound<'_, PyAny>,

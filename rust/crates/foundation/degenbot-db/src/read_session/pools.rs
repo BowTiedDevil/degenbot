@@ -270,6 +270,12 @@ pub(crate) fn pool_snapshot_for_chain_on_conn(
             *pool_hash,
         )?,
     };
+    if !liquidity.tick_data.is_empty() && update_block.is_none() {
+        return Err(DbError::Decode(format!(
+            "pool {pool:?} has initialized liquidity ticks but no liquidity_update_block stamp"
+        ))
+        .into());
+    }
     Ok(Some(PoolSnapshot {
         pool: pool.clone(),
         update_block,

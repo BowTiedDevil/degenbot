@@ -155,8 +155,10 @@ def _arm_procmem(interval: float, csv_path: str, proc_root: Path) -> None:
                         min_flt,
                         maj_flt,
                     ])
-            except OSError:
-                return
+            except OSError as exc:
+                bot_logger.warning(
+                    f"[diag] proc-mem sampler read/write failed ({exc!r}); retrying in {interval}s"
+                )
 
     threading.Thread(target=proc_mem_sampler, daemon=True, name="proc-mem-sampler").start()
     bot_logger.info(f"[diag] proc-mem sampler armed: interval={interval}s path={csv_path}")
@@ -175,8 +177,9 @@ def arm_diagnostics(cfg: DiagConfig, *, proc_root: Path = _DEFAULT_PROC_ROOT) ->
     """Arm every configured probe; return the armed probe names (stable order).
 
     Zero-config arms nothing — production default. Called once per session
-    from the cockpit's ``start()``; idempotent across runners (threads are
-    daemon and probe-scoped).
+    from the cockpit's ``start()``; the session owns the latch
+    (``Session.diagnostics_armed``), so a second call arms another probe set
+    rather than returning early.
 
     Args:
         cfg: The probe toggles read off the declared diagnostics keys.

@@ -28,9 +28,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use degenbot_arbitrage::{
-    DeploymentRegistry, FeeOnTransferRegistry, PoolDivergence, SimulationBlock,
+    DeploymentRegistry, FeeOnTransferRegistry, PathInfoIndex, PoolDivergence, SimulationBlock,
 };
-use degenbot_execution::{CandidateId, DeploymentId, PathInfo};
+use degenbot_execution::{CandidateId, DeploymentId};
 use degenbot_executor::composers::EncodeOptions;
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_submission::{PathSuppression, SimFuture, SimLeaf, SubmitCandidate};
@@ -256,9 +256,8 @@ impl SimStage {
     /// Stages 1 + 2: assemble (which projects the early policy, the
     /// pre-selection staleness gate included), fan out, attribute, join.
     ///
-    /// Unchanged from the day the production lane owned it: this body IS the
-    /// production stage pass, moved — never rewritten — so a probe and a session
-    /// batch cannot drift apart.
+    /// This body is the production stage pass, so a probe and a session batch
+    /// cannot drift apart.
     #[expect(
         clippy::too_many_lines,
         reason = "the stage reads best as one ordered pass"
@@ -586,7 +585,7 @@ fn attribute_results(
     entered: &[(CandidateId, alloy::primitives::Address)],
     retired: &HashSet<CandidateId>,
     results: &FanoutResults,
-    path_info_by_id: &HashMap<u64, PathInfo>,
+    path_info_by_id: &PathInfoIndex,
     current_block: u64,
 ) -> Result<(Vec<BatchOutcome>, Vec<SubmitCandidate>), SimStageRefusal> {
     let mut outcomes = Vec::with_capacity(entered.len());
@@ -600,7 +599,7 @@ fn attribute_results(
         // batch and the fan-out's results diverged. Refuse the whole batch —
         // the row's pool keys derive from these hops, and a submit row joined
         // without them would bypass the pool mutual exclusion.
-        let Some(path_info) = path_info_by_id.get(&candidate_id.path_id()) else {
+        let Some(path_info) = path_info_by_id.get(candidate_id.path_id()) else {
             return Err(SimStageRefusal::MissingPathIdentity {
                 candidate_id: *candidate_id,
             });
@@ -707,7 +706,7 @@ mod tests {
 
     use alloy::primitives::{address, Address, Bytes, U256};
     use degenbot_arbitrage::SimResult;
-    use degenbot_execution::{HopInfo, V2HopInfo};
+    use degenbot_execution::{HopInfo, PathInfo, V2HopInfo};
 
     const BLOCK: u64 = 100;
     const PATH_ID: u64 = 7;
@@ -831,7 +830,7 @@ mod tests {
             &[(id, TARGET)],
             &HashSet::new(),
             &profitable_results(id),
-            &HashMap::new(),
+            &PathInfoIndex::new(),
             BLOCK,
         )
         .expect_err("a profitable row cannot be joined without its path identity");
@@ -851,7 +850,7 @@ mod tests {
     #[test]
     fn a_profitable_result_whose_path_has_no_hops_is_refused() {
         let id = candidate_id();
-        let path_info_by_id: HashMap<u64, PathInfo> =
+        let path_info_by_id: PathInfoIndex =
             std::iter::once((PATH_ID, PathInfo::new(Vec::new()))).collect();
         let refusal = attribute_results(
             &[(id, TARGET)],
@@ -876,8 +875,7 @@ mod tests {
     #[test]
     fn a_profitable_result_with_its_path_identity_joins_the_exclusion_set() {
         let id = candidate_id();
-        let path_info_by_id: HashMap<u64, PathInfo> =
-            std::iter::once((PATH_ID, v2_path())).collect();
+        let path_info_by_id: PathInfoIndex = std::iter::once((PATH_ID, v2_path())).collect();
         let (outcomes, submits) = attribute_results(
             &[(id, TARGET)],
             &HashSet::new(),

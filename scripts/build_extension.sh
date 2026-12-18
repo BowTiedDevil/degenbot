@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Canonical degenbot Rust-extension build. One home for the workspace manifest,
 # the binding crate, and the feature sets, so `just dev`, `just
-# build-rust-extension`, and scripts/coverage.sh cannot drift apart (they
-# historically did: the coverage arm claimed the dev feature set but built the
-# defaults). Honors CARGO_TARGET_DIR — the justfile `target_dir`.
+# build-rust-extension`, and scripts/coverage.sh cannot drift apart. Honors
+# CARGO_TARGET_DIR — the justfile `target_dir`.
 #
 # Modes:
 #   develop    editable install of the dev-feature extension  (`just dev`)

@@ -40,13 +40,12 @@ if TYPE_CHECKING:
     from degenbot.runner._render import DisplayPolicy
 
 
-#: Incident 2026-08-20 (silent pump death): the pump's delivery stream is owned
-#: by the engine, which OUTLIVES the pump task. When the pump's WS subscription
-#: dies the Rust side closes the stream, so a supervised session sees a natural
-#: end. A settlement bot whose block clock is dead must abort loudly — a quiet
-#: return let the process sit as if the run were normal, which operators read as
-#: a "GIL deadlock". Cancellation (explicit stop) cancels the consumer task and
-#: never reaches this raise, so this only fires on a natural stream end.
+#: The pump's delivery stream is owned by the engine, which OUTLIVES the pump
+#: task. When the pump's WS subscription dies the Rust side closes the stream,
+#: so a supervised session sees a natural end. A settlement bot whose block
+#: clock is dead must abort loudly — a quiet return would leave the process
+#: running on a dead clock. Cancellation (explicit stop) cancels the consumer
+#: task and never reaches this raise, so this fires only on a natural end.
 _PUMP_STOPPED_MESSAGE = (
     "block/result stream ended: the Rust pump stopped (WS subscription "
     "dropped or pump task exited - see the Rust 'pump is STOPPED' ERROR "

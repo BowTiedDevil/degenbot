@@ -1,18 +1,13 @@
-//! The accepted ADR-073 D4 residual (this note travels with the code):
-//! [`simulate_v3_range_swap`] does NOT thin-forward to the
-//! [`crate::families::concentrated_liquidity`] `read_swap` door. The walk
-//! consumes PREPARED ranges ([`IntV3TickRangeHop`] — boundary prices,
-//! liquidity, fee scalars), no pool slice; a synthetic-state bridge
-//! (fabricating a slice whose tick map reproduces the prepared word
-//! boundaries) would move the byte-exact oracle surface rather than pin it —
-//! the tier-3 legs run through `v3_simulate_swap` (the pools-side walk
-//! behind the read door), and no drift net pins this kernel's
-//! per-word-boundary outcomes against a pre-refactor snapshot. The kernel's
-//! step math delegates to the same canonical `compute_swap_step_v3` leaf the
-//! door's walk uses — one source of per-step parity — so the divergence is
-//! the walk FRAMING, not the math. `read_swap` serves the registry-backed
-//! parity invocations; `hop_sim` serves the solver kernel's prepared-range
-//! invocations; both name the same step function.
+//! V3 range swap simulation over PREPARED ranges.
+//!
+//! [`simulate_v3_range_swap`] consumes prepared ranges ([`IntV3TickRangeHop`] —
+//! boundary prices, liquidity, fee scalars), no pool slice. Each step's math
+//! delegates to the canonical `compute_swap_step_v3` leaf the
+//! [`crate::families::concentrated_liquidity`] `read_swap` door's walk uses —
+//! one source of per-step parity — so the divergence is the walk FRAMING, not
+//! the math. `read_swap` serves the registry-backed parity invocations;
+//! `hop_sim` serves the solver kernel's prepared-range invocations; both name
+//! the same step function. The tier-3 legs run through `v3_simulate_swap`.
 
 use alloy::primitives::U256;
 
@@ -24,17 +19,6 @@ use super::tally::WalkTally;
 // Integer V3 Swap Simulation
 // ---------------------------------------------------------------------------
 
-/// Simulate a V3 swap within a single tick range using integer arithmetic.
-///
-/// For `zero_for_one`:
-///   output = γ · L · (√P_current - √P_final) / 2^96
-///   where √P_final = L · √P_current / (L + γ·x·√P_current/2^96)
-///
-/// This matches Solidity's `SwapMath.computeSwapStep()` exactly.
-///
-/// Returns the output amount (U256). Returns 0 if the swap pushes the
-/// price out of range or if inputs are invalid.
-#[must_use]
 /// Result of simulating a V3 swap within a single tick range.
 ///
 /// V3's swap function partial-fills: if the input exceeds the range capacity,
@@ -42,6 +26,7 @@ use super::tally::WalkTally;
 /// the caller (cf. `amountSpecified - amountSpecifiedRemaining` in
 /// UniswapV3Pool.sol). `consumed_input` tracks this consumed amount so that
 /// the profit calculation uses the actual cost, not the full specified input.
+#[must_use]
 #[derive(Clone, Debug, Default)]
 pub struct V3RangeSwapResult {
     /// Gross input actually consumed (including fees).

@@ -553,6 +553,33 @@ fn a_pool_no_active_market_serves_reads_as_no_market_and_no_account() {
 }
 
 #[test]
+fn an_unserved_pool_oracle_read_is_a_no_market_refusal() {
+    let dir = TempDir::new().unwrap();
+    let (_database, db) = seeded(dir.path());
+    let reader = AavePositionReader::new(Arc::new(db));
+
+    let error = reader
+        .read(CHAIN, UNSERVED_POOL, |position| {
+            assert!(position.market().is_none());
+            position.oracle_address().map(|_| ())
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, ReadError::NoMarket),
+        "an unserved pool's oracle read is not the same as an oracle-less market: {error:?}"
+    );
+
+    let oracle = reader
+        .read(CHAIN, POOL_ONE, |position| position.oracle_address())
+        .unwrap();
+    assert_eq!(
+        oracle.as_deref(),
+        Some("0x0000000000000000000000000000000000000A01"),
+        "a served market still answers its oracle"
+    );
+}
+
+#[test]
 fn exclusive_maintenance_refuses_a_file_backed_exploratory_position_read() {
     let dir = TempDir::new().unwrap();
     let (database, db) = seeded(dir.path());

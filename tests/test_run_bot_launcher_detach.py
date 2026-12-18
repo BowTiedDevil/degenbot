@@ -60,11 +60,13 @@ while :; do
 done
 """
 
-#: The fake ``uv``: the launcher only reaches for it to resolve chain endpoints,
-#: and a probe that answers nothing keeps the copy off the extension build and
-#: off every network endpoint.
+#: The fake ``uv``: the launcher reaches for it to resolve chain endpoints, so
+#: this answers with a valid resolved line (both endpoints are unreachable
+#: local placeholders) and exits 0, keeping the copy off the extension build and
+#: off every real network endpoint.
 _FAKE_UV = """#!/usr/bin/env bash
-exit 1
+echo '[runner] resolved rpc http=http://127.0.0.1:1 ws=ws://127.0.0.1:1'
+exit 0
 """
 
 
@@ -100,8 +102,8 @@ def _require_launcher_tools() -> None:
         assert shutil.which(tool) is not None, f"missing launcher dependency {tool!r}"
 
 
-def _copied_launcher(tmp_path: Path) -> LauncherCopy:
-    """Write the temp-controlled launcher copy and its fake driver.
+def _copied_launcher(tmp_path: Path, *, uv_body: str = _FAKE_UV) -> LauncherCopy:
+    """Write the temp-controlled launcher copy and its fake driver and uv probe.
 
     Only constants and patterns are rewritten: the log directory (so the copy
     owns its log and pidfile), the producing driver names (so the copy's
@@ -117,7 +119,7 @@ def _copied_launcher(tmp_path: Path) -> LauncherCopy:
     python_driver = f"fake-bot-driver-py-{token}"
     rust_driver = f"fake-bot-driver-rs-{token}"
     driver = _write_executable(root / python_driver, _FAKE_DRIVER)
-    _write_executable(bin_dir / "uv", _FAKE_UV)
+    _write_executable(bin_dir / "uv", uv_body)
 
     text = LAUNCHER.read_text(encoding="utf-8")
     # The rewrites below must be real substitutions of real occurrences: a copy
@@ -268,5 +270,27 @@ def test_captured_start_returns_while_the_detached_driver_stays_alive(
             EXIT_STATUS_BUDGET_S,
         )
         assert "[fake-driver] up" in log
+    finally:
+        _kill_fakes(copy)
+
+
+def test_failing_resolver_refuses_launch(tmp_path: Path) -> None:
+    """A resolver failure refuses the launch and leaves no driver running."""
+    _require_launcher_tools()
+    failing_uv = """#!/usr/bin/env bash
+echo 'resolver exploded' >&2
+exit 1
+"""
+    copy = _copied_launcher(tmp_path, uv_body=failing_uv)
+    try:
+        started = _launcher(copy, "start", timeout=START_RETURN_BUDGET_S)
+        assert started.returncode != 0
+        assert "RPC resolution failed — launch refused" in (f"{started.stdout}{started.stderr}")
+        if copy.pidfile.exists():
+            assert not copy.pidfile.read_text(encoding="utf-8").strip()
+
+        status = _launcher(copy, "status", timeout=STOP_RETURN_BUDGET_S)
+        assert status.returncode == 0, status.stderr
+        assert "[runner] not running" in status.stdout
     finally:
         _kill_fakes(copy)

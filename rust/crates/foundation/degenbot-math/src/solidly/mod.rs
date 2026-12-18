@@ -36,10 +36,13 @@
 //!
 //! # Errors
 //!
-//! Math overflow (a value outside the `uint256` range), zero-decimals, and
-//! Newton's-method non-convergence surface as [`SolidlyMathError`] variants.
-//! The PyO3 binding layer translates them to the matching Python exceptions
-//! (`EVMRevertError` for non-convergence + overflow reverts,
+//! Entry points returning `Result<_, SolidlyMathError>` surface typed
+//! refusals: non-convergence, zero-decimals, invalid `token_in`, and the
+//! checked overflow paths (for example `calc_k`). The bare `U256` entry
+//! points (`calc_d`, `calc_f`, `f_camelot`) use wrapping `uint256`
+//! arithmetic and mirror the deployed contract without a typed overflow error.
+//! The PyO3 binding layer translates the typed errors to the matching Python
+//! exceptions (`EVMRevertError` for non-convergence + overflow reverts,
 //! `DegenbotValueError` for invalid `token_in`).
 
 /// 10**18 — the Solidly 18-decimal fixed-point unit.
@@ -97,11 +100,5 @@ pub enum SolidlyMathError {
     /// `amount_out` was zero, so no input can produce a strictly-positive
     /// output. Mirrors the on-chain Solidly `getAmountIn` revert
     /// `INSUFFICIENT_OUTPUT_AMOUNT` (Solidity's `require(amountOut > 0)`).
-    ///
-    /// Previously the `M - 1` underflow at the end of
-    /// `calc_exact_out_stable_solidly` was masked by `.unwrap_or(U256::ZERO)`
-    /// into a phantom `amount_in == 1`; this variant surfaces it as a typed
-    /// error so the FFI layer raises a Python exception instead of returning
-    /// a wrong number.
     InsufficientOutputAmount,
 }

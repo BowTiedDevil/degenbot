@@ -18,6 +18,11 @@ cd "$(dirname "$0")/.."
 channel="$(awk -F'"' '/^channel = /{print $2}' rust-toolchain.toml)"
 msrv="$(awk -F'"' '/^rust-version = /{print $2}' rust/Cargo.toml | head -n1)"
 
+if [ -z "$msrv" ]; then
+    echo "toolchain-tier: rust/Cargo.toml declares no rust-version; refusing to certify a portable toolchain." >&2
+    exit 1
+fi
+
 if ! command -v rustc >/dev/null 2>&1; then
     echo "toolchain-tier: no rustc on PATH; the workspace needs >= $msrv." >&2
     exit 1
@@ -33,7 +38,7 @@ if [ "$(printf '%s\n%s\n' "$msrv" "$actual" | sort -V | head -n1)" != "$msrv" ];
 fi
 
 if [[ "$channel" =~ ^[0-9] ]]; then
-    if [[ "$actual" == "$channel"* ]]; then
+    if [[ "$actual" == "$channel" ]]; then
         echo "strict"
         exit 0
     fi

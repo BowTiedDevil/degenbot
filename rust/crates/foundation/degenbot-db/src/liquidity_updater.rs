@@ -261,16 +261,14 @@ impl DegenbotDb {
                 rusqlite::Error::QueryReturnedNoRows => Ok(None),
                 other => Err(other),
             })?;
-        Ok(row.map(|(tick_spacing, block, log_idx)| PoolUpdateState {
+        let Some((tick_spacing, block, log_idx)) = row else {
+            return Ok(None);
+        };
+        let last_update = decode_block_log(block, log_idx, &format!("pool {pool_id}"))?;
+        Ok(Some(PoolUpdateState {
             pool_id,
             tick_spacing,
-            last_update: match (block, log_idx) {
-                (Some(b), Some(l)) => Some(BlockLog {
-                    block: u64::try_from(b).unwrap_or(0),
-                    log_index: u64::try_from(l).unwrap_or(0),
-                }),
-                _ => None,
-            },
+            last_update,
         }))
     }
 
@@ -337,19 +335,15 @@ impl DegenbotDb {
                 " COLLATE NOCASE",
             )?,
         };
-        Ok(
-            row.map(|(pool_id, tick_spacing, block, log_idx)| PoolUpdateState {
-                pool_id,
-                tick_spacing,
-                last_update: match (block, log_idx) {
-                    (Some(b), Some(l)) => Some(BlockLog {
-                        block: u64::try_from(b).unwrap_or(0),
-                        log_index: u64::try_from(l).unwrap_or(0),
-                    }),
-                    _ => None,
-                },
-            }),
-        )
+        let Some((pool_id, tick_spacing, block, log_idx)) = row else {
+            return Ok(None);
+        };
+        let last_update = decode_block_log(block, log_idx, &format!("managed pool {pool_id}"))?;
+        Ok(Some(PoolUpdateState {
+            pool_id,
+            tick_spacing,
+            last_update,
+        }))
     }
 
     /// One `uniswap_v4_pools` row read under `collation` (the empty string is the
@@ -560,10 +554,8 @@ impl DegenbotDb {
         }))
     }
 
-    /// The **persist** half: `delete_stale` + upsert + stamp the marker. Exposed
-    /// so a verifier-gated caller (compute → verify → persist) can commit only
-    /// after the on-chain-truth gate is GREEN. Delegates to the private
-    /// `persist_v3` (byte-identical behavior).
+    /// The **persist** half: `delete_stale` + upsert + stamp the marker.
+    /// Delegates to the private `persist_v3` (byte-identical behavior).
     ///
     /// # The optional marker, and why it is not the delta door's hole
     ///
@@ -1031,7 +1023,9 @@ impl DegenbotDb {
     ///
     /// # Errors
     ///
-    /// Returns [`DbError::Sqlite`] on an UPDATE failure.
+    /// Returns [`DbError::Sqlite`] on an UPDATE failure, or
+    /// [`DbError::MissingRow`] when no `uniswap_v4_pools` row carries
+    /// `managed_pool_id`.
     pub fn set_v4_liquidity_update_marker(
         &self,
         managed_pool_id: i64,
@@ -1053,7 +1047,7 @@ impl DegenbotDb {
         block: u64,
         log_index: u64,
     ) -> Result<(), DbError> {
-        conn.execute(
+        let updated = conn.execute(
             &format!(
                 "UPDATE {UNISWAP_V4_POOLS} SET liquidity_update_block = ?1, \
                  liquidity_update_log_index = ?2 WHERE managed_pool_id = ?3"
@@ -1064,6 +1058,11 @@ impl DegenbotDb {
                 managed_pool_id
             ],
         )?;
+        if updated == 0 {
+            return Err(DbError::MissingRow(format!(
+                "{UNISWAP_V4_POOLS} row for managed pool {managed_pool_id} (the V4 marker's home)"
+            )));
+        }
         Ok(())
     }
 
@@ -1451,8 +1450,8 @@ fn persist_v4(
 
 /// Shared stale-row deleter for the V3/V4 liquidity positions.
 /// Deletes every row for `id_value` whose `key_col` is NOT in `live_keys`
-/// (the ticks still present in the freshly-applied `tick_data`/
-/// `tick_data`). Binds `id_value` then the live keys. Accepts a
+/// (the ticks still present in the freshly-applied `tick_data`). Binds
+/// `id_value` then the live keys. Accepts a
 /// borrowed [`rusqlite::Connection`] (the chunk-loop `Transaction` derefs to
 /// one) so the delete runs on the chunk's single owned connection — no re-lock.
 ///
@@ -1798,10 +1797,44 @@ fn u128_to_u256(v: U128) -> U256 {
     U256::from_be_bytes(arr)
 }
 
+/// Decode a stored marker pair, refusing a negative column instead of
+/// coercing it to the legal block/log-index zero.
+fn decode_block_log(
+    block: Option<i64>,
+    log_index: Option<i64>,
+    subject: &str,
+) -> Result<Option<BlockLog>, DbError> {
+    match (block, log_index) {
+        (Some(block), Some(log_index)) => {
+            let block = u64::try_from(block).map_err(|_| {
+                DbError::Decode(format!(
+                    "{subject}'s liquidity_update_block {block} is negative"
+                ))
+            })?;
+            let log_index = u64::try_from(log_index).map_err(|_| {
+                DbError::Decode(format!(
+                    "{subject}'s liquidity_update_log_index {log_index} is negative"
+                ))
+            })?;
+            Ok(Some(BlockLog { block, log_index }))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_negative_marker_is_refused_not_coerced_to_block_zero() {
+        let err = decode_block_log(Some(-1), Some(0), "pool 7").unwrap_err();
+        assert!(
+            matches!(err, DbError::Decode(_)),
+            "a corrupt negative marker must refuse, got {err:?}"
+        );
+    }
 
     #[test]
     fn i256_signed_decimal_roundtrip() {
@@ -1838,13 +1871,12 @@ mod tests {
     // ── full-drain deletes ALL rows on empty `live_keys` ────────
     //
     // A fully-drained pool (every position burned to gross=0 → every tick
-    // pruned from `tick_data`) produces `live_ticks = []` / `live_words = []`
-    // in `persist_v3`/`persist_v4`. The shared `delete_stale_rows` helper MUST
-    // then issue `DELETE FROM {table} WHERE {id_col} = ?1` (drop everything),
-    // matching the Python `db_ticks - helper_ticks` complement-delete-all
-    // semantics (helper empty → drop all). An early return `Ok(())` on the empty
-    // path deletes nothing: ghost rows linger and corrupt the next apply's
-    // reconstituted base.
+    // pruned from `tick_data`) produces empty live-key sets in
+    // `persist_v3`/`persist_v4`. `delete_stale_rows` MUST issue
+    // `DELETE FROM {table} WHERE {id_col} = ?1` (drop everything), matching the
+    // Python `db_ticks - helper_ticks` complement-delete-all semantics (empty
+    // helper → drop all); an early `Ok(())` would leave every prior row in
+    // place.
 
     use crate::discovery::{V3PoolRowInput, V4PoolRowInput};
     use crate::fixture::FixtureDb;

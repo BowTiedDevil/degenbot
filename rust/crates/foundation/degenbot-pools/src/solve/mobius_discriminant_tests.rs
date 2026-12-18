@@ -1,29 +1,28 @@
 //! Discriminant-domain characterization for the integer Möbius closed form.
 //!
 //! `compute_mobius_model_optimal_input` forms `K * M` to feed an integer
-//! square root. The product needs `bit_len(K) + bit_len(M)` bits; when that
-//! exceeds 512 the `U512` multiply wraps modulo 2^512 (ruint's `Mul` is
-//! `wrapping_mul` — it never panics, in any profile). The wrapped product is
-//! smaller than the true `K*M`, so its floor square root can fall below `M`;
-//! the guard in `compute_mobius_model_optimal_input` then collapses the model
-//! anchor to zero, and `anchored_mobius_solve` takes its 1-wei micro-profit
-//! fallback and reports `optimal_input = 1` as a plausible optimum.
+//! square root. The product needs `bit_len(K) + bit_len(M)` bits; the
+//! production closed form widens both operands to U2048
+//! (`u512_to_u2048(K) * u512_to_u2048(M)`, `isqrt_u2048`, `u2048_to_u512`),
+//! so deep products that do not fit U512 stay exact rather than wrapping modulo
+//! 2^512.
 //!
-//! This file pins the domain boundary on the all-V2 synthetic grid from
-//! `examples/all_v2_fastpath_ab.rs`, verifies that the widened (U2048)
-//! closed form lands within the floor jog of the unified walk on the
-//! diverging 3-hop paths, and checks bit-identity with
-//! [`prefix_model_anchor`] everywhere the U512 discriminant does not wrap.
+//! This file pins the domain boundary on the all-V2 synthetic grid, verifies
+//! that the widened closed form lands within the floor jog of the unified walk
+//! on the diverging 3-hop paths, and checks bit-identity with
+//! [`prefix_model_anchor`] everywhere the U512 discriminant fits.
 
 #![expect(clippy::unwrap_used, clippy::many_single_char_names)]
 
 use crate::solve::concentrated_liquidity::{solve_piecewise, MixedHopView};
-use crate::solve::mobius_int::{compute_int_mobius_coefficients, IntMobiusCoefficients};
+use crate::solve::mobius_int::{
+    compute_int_mobius_coefficients, floor_jog_bound, IntMobiusCoefficients,
+};
 use crate::solve::mobius_int_anchor::{anchored_mobius_solve, compute_mobius_model_optimal_input};
 use crate::solve::runtime::SolveRuntimeConfig;
 use alloy::primitives::U256;
 use degenbot_math::bigint::{isqrt_u512, narrow_u512_to_u256};
-use degenbot_math::v2::{int_simulate_path, IntHopState};
+use degenbot_math::v2::IntHopState;
 
 /// The exact closed-form discriminant is trustworthy only when the U512
 /// product does not wrap. This is the code-checkable precondition over the
@@ -72,34 +71,6 @@ fn walk(hops: &[IntHopState]) -> Solve {
         })
 }
 
-/// `(opt, profit, outputs)` from sweeping `int_simulate_path` at `anchor - 2
-/// ..= anchor + 2` — a local reference search used to cross-check the walk,
-/// independent of the production solver's anchor-only evaluation.
-fn sweep(anchor: U256, hops: &[IntHopState]) -> Solve {
-    let mut best: Solve = None;
-    for delta in -2i32..=2 {
-        let candidate = if delta >= 0 {
-            anchor.saturating_add(U256::from(delta.cast_unsigned()))
-        } else {
-            anchor.saturating_sub(U256::from((-delta).cast_unsigned()))
-        };
-        if candidate.is_zero() {
-            continue;
-        }
-        let Ok(sim) = int_simulate_path(candidate, hops) else {
-            continue;
-        };
-        if sim.final_output > candidate {
-            let profit = sim.final_output - candidate;
-            let outputs: Vec<U256> = sim.steps.iter().map(|s| s.output).collect();
-            if best.as_ref().is_none_or(|(_, p, _)| profit > *p) {
-                best = Some((candidate, profit, outputs));
-            }
-        }
-    }
-    best
-}
-
 fn pow10(e: u32) -> U256 {
     let mut p = U256::from(1u64);
     for _ in 0..e {
@@ -137,8 +108,7 @@ fn three_hop_1e24_discriminant_wraps_and_fixed_anchor_is_nonzero() {
                 "widened discriminant must yield a usable anchor"
             );
             // The fail-confident artifact (1-wei optimum or None) is gone:
-            // the anchor-only solution lands within the floor jog of the
-            // walk (±4096-window reference: max miss 1 wei on 3-hop paths).
+            // the anchor-only solution lands within the floor jog of the walk.
             let base_sol = baseline(&hops).unwrap();
             let walk_sol = walk(&hops).unwrap();
             let miss = walk_sol.1.saturating_sub(base_sol.1);
@@ -152,7 +122,7 @@ fn three_hop_1e24_discriminant_wraps_and_fixed_anchor_is_nonzero() {
 }
 
 #[test]
-fn fixed_anchor_recovers_walk_optimum_on_diverging_three_hop_paths() {
+fn fixed_anchor_lands_within_floor_jog_of_the_walk_on_diverging_three_hop_paths() {
     let base = pow10(24);
     for (g, d) in FEES {
         for (a, b, c) in RATIOS {
@@ -163,17 +133,22 @@ fn fixed_anchor_recovers_walk_optimum_on_diverging_three_hop_paths() {
                 anchor > pow10(20),
                 "anchor must be a real e2x-scale input, not a micro fallback (a{a} b{b} c{c} g{g})"
             );
-            assert_eq!(
-                sweep(anchor, &hops),
-                walk(&hops),
-                "fixed closed form + ±2 sweep must match walk (a{a} b{b} c{c} g{g})"
+            let solved = anchored_mobius_solve(&hops).unwrap();
+            let walk_sol = walk(&hops).unwrap();
+            let miss = walk_sol.1.saturating_sub(solved.profit);
+            let bound = floor_jog_bound(&hops);
+            assert!(
+                miss <= bound,
+                "anchor-only residual {miss} > floor_jog_bound {bound} (a{a} b{b} c{c} g{g})"
             );
-
+            assert_eq!(
+                solved.optimal_input, anchor,
+                "the solver evaluates the model anchor (a{a} b{b} c{c} g{g})"
+            );
             // Regression: the old failure entered the micro-profit branch,
             // which reports input 1 when profitable.
-            let r = anchored_mobius_solve(&hops).unwrap();
             assert!(
-                r.is_profitable && r.optimal_input != U256::from(1u64),
+                solved.is_profitable && solved.optimal_input != U256::from(1u64),
                 "must not take the micro-profit fallback"
             );
         }

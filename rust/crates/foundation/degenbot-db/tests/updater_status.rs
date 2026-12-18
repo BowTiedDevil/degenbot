@@ -524,7 +524,11 @@ fn a_held_fresh_fence_is_live_and_a_released_one_is_stale() {
 
     let held = self::entry(&db, family, RUN_MS + 250);
     assert!(matches!(held.fence(), FenceProbe::Held(_)));
-    assert_eq!(held.health(), Health::Live);
+    assert_eq!(
+        held.health(),
+        Health::Unknown,
+        "the status read supplies no chain observation, so liveness is not certifiable"
+    );
     assert_eq!(held.heartbeat_age_ms(), Some(250));
 
     let stale = self::entry(&db, family, RUN_MS + HEARTBEAT_STALE_MS + 1);
@@ -573,7 +577,7 @@ fn the_health_read_judges_no_lag_because_it_takes_no_chain_observation() {
 
     assert_eq!(
         entry.health(),
-        Health::Live,
+        Health::Unknown,
         "the lag axis needs a chain observation this read never takes"
     );
     drop(guard);
@@ -691,8 +695,8 @@ fn evidence_usage_and_last_error_read_back() {
     );
 }
 
-/// A registry row the deleted backfill mode wrote, exactly as the RVGIA4 restore
-/// carried it: the cross-family snapshot must render it, never refuse whole on
+/// A registry row the legacy backfill mode wrote, of the shape a pre-cutover
+/// restore carries: the cross-family snapshot must render it, never refuse whole on
 /// one historical row.
 fn seed_pre_cutover_record(db: &Path, projection_key: &str, cursor: i64) {
     Connection::open(db)

@@ -268,8 +268,8 @@ impl ContinuousBlockReport {
 }
 
 /// One market's continuous block engine: the run's continuous writer, its fetch
-/// plan, the endpoint-dirty state, the verification policy, the checkpoint
-/// cadence, and the progress sink.
+/// plan, the verification policy, the checkpoint cadence, and the progress
+/// sink.
 ///
 /// The engine borrows the caller's handle for the writer's whole life and takes
 /// its lock only inside each synchronous window, so no caller holds a connection,
@@ -282,9 +282,6 @@ pub struct ContinuousBlockEngine<'a, 'db: 'a> {
     /// The loop-carried fetch plan: refreshed in place from the committed rows
     /// this block must fetch from.
     fetch: crate::aave_fetch::AaveFetchSpec,
-    /// Whether the PREVIOUS block committed an endpoint replacement, whose apply
-    /// repointed the rows this block fetches from.
-    endpoints_dirty: bool,
     verify: VerifyPolicy,
     cadence: CheckpointCadence,
     progress: Arc<dyn ProgressSink>,
@@ -369,7 +366,6 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
             fetcher,
             writer,
             fetch,
-            endpoints_dirty: false,
             verify: spec.verify,
             cadence: spec.cadence,
             progress: spec.progress,
@@ -510,7 +506,6 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
             provider: &self.provider,
             fetcher: &self.fetcher,
             spec: &mut self.fetch,
-            endpoints_dirty: self.endpoints_dirty,
             chain_id: self.chain_id,
             market_id: self.market_id,
             start: number,
@@ -526,7 +521,6 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
             fetch_time,
             mut resolution,
             truths,
-            endpoints_dirty,
         } = prepared;
 
         let deltas: Vec<CanonicalDeltaEncoding> = resolution
@@ -617,7 +611,6 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
             rpc_round_trips_at_open,
             sink.as_ref(),
         );
-        self.endpoints_dirty = endpoints_dirty;
         Ok(ContinuousBlockOutcome::Committed(ContinuousBlockReport {
             chain_id,
             market_id,

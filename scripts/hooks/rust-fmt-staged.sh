@@ -2,8 +2,8 @@
 #
 # Staged-scope rust format gate for the pre-commit tier. prek passes the
 # staged *.rs list; this script checks exactly those files with the per-file
-# invocation cargo fmt itself uses (edition from rust/Cargo.toml
-# workspace.package — currently 2021; keep the two in sync).
+# invocation cargo fmt itself uses. The edition is read from rust/Cargo.toml
+# workspace.package, so a workspace edition bump moves both sweeps together.
 #
 # skip_children=true is load-bearing, not cosmetic: given a file, rustfmt by
 # default also recurses into the child modules that file declares (verified:
@@ -27,4 +27,10 @@ if [ "$#" -eq 0 ]; then
   echo "rust-fmt-staged: empty file list; refusing a vacuous pass" >&2
   exit 1
 fi
-exec rustfmt --check --edition 2021 --config skip_children=true -- "$@"
+repo_root="$(git rev-parse --show-toplevel)"
+edition="$(awk -F'"' '/^edition = / {print $2; exit}' "$repo_root/rust/Cargo.toml")"
+if [ -z "$edition" ]; then
+  echo "rust-fmt-staged: could not read the workspace edition from rust/Cargo.toml" >&2
+  exit 1
+fi
+exec rustfmt --check --edition "$edition" --config skip_children=true -- "$@"

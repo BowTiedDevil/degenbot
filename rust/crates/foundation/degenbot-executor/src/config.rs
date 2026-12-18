@@ -7,8 +7,8 @@
 //! - bits `24–31`: `bribe_recipient_idx` (0=block.coinbase, 1–31=table idx)
 //! - bits `32–255`: `min_profit` (minimum gross increase in the selected mode)
 //!
-//! Bribes moved out of the command stream (opcodes 0x02/0x03 reserved) into
-//! this parameter; pass the result as the 2nd arg to `execute(commands, config)`.
+//! Bribes ride this parameter, not the command stream: opcodes 0x02/0x03 are
+//! reserved; pass the result as the 2nd arg to `execute(commands, config)`.
 
 use alloy::primitives::U256;
 
@@ -62,7 +62,6 @@ pub fn pack_config(
         return Err(ConfigError::BribeRecipientOutOfRange(bribe_recipient_idx));
     }
 
-    // (min_profit << 32) | (bribe_recipient_idx << 24) | (bribe_bips << 8) | profit_mode
     Ok((min_profit << U256::from(32u64))
         | (U256::from(bribe_recipient_idx) << U256::from(24u64))
         | (U256::from(bribe_bips) << U256::from(8u64))

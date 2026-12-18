@@ -229,13 +229,12 @@ class RunRitual:
     async def _await_session_end(self) -> SessionEndVerdict:
         """Watch the session's task set until it ends; re-raise a fatal registration.
 
-        No startup batch verify precedes this loop — redundant with the
-        per-pool two-step verify AND racy at the moving head: a block's
-        header can advance ``last_processed_block()`` past a block before its
-        Mint log is dispatched (V2-V2-V3 crash at mainnet 25397049). The
-        per-pool gates are race-free (frozen-block pin); in-loop drift
-        detection stays solver-side. The analyzer keys ``verify_basis`` on
-        the per-pool ``[verify-seed]``/``[verify-drain]`` lines.
+        No startup batch verify precedes this loop: verification is per-pool
+        and frozen-block pinned, so it is race-free at a moving head, whereas a
+        head-anchored batch verify can advance ``last_processed_block()`` past a
+        block before its mint log is dispatched. In-loop drift detection stays
+        solver-side. The analyzer keys ``verify_basis`` on the per-pool
+        ``[verify-seed]``/``[verify-drain]`` lines.
 
         Returns:
             The session-end verdict. A fatal registration error comes back as

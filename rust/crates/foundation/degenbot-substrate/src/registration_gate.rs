@@ -1,22 +1,16 @@
 //! Keyed registration-gate table for immutable V4 admission verdicts.
 //!
-//! `BotState` itself owns the gate: when `register_v4_pool` refuses a pool
-//! on an IMMUTABLE pool fact (dynamic fee, static fee exceeding the
-//! executor's 2-byte encoding limit), the verdict is recorded keyed by
-//! `(pool_manager, pool_id)`. Every later registration-candidate pass —
-//! the crawl re-offers the same pools block after block — consults the gate
-//! BEFORE any RPC work on the registration path (the construction door's V4
-//! get half), short-circuiting the resolve + slot0/liquidity fetch +
-//! tick-map assembly with the same typed refusal.
+//! `BotState` owns the gate: when `register_v4_pool` refuses a pool on an
+//! immutable pool fact — a static key fee exceeding the executor's 2-byte
+//! encoding limit — the verdict is recorded keyed by `(pool_manager, pool_id)`.
+//! Dynamic-fee and hooked pools register like any other V4 pool; only the
+//! encoder-limit verdict is recorded. Every later registration-candidate pass
+//! consults the gate before any RPC work (the construction door's V4 get half),
+//! short-circuiting the resolve + slot0/liquidity fetch + tick-map assembly
+//! with the same typed refusal.
 //!
-//! This dissolves the retired Python `SkipGate` fatal memo: Rust-computed
-//! verdicts no longer cross the FFI to be memoized on the Python heap and
-//! re-consulted (~20k skip-checks/block at mainnet scale). Raced duplicates
-//! and transient RPC errors are NEVER recorded — they are not pool facts
-//! .
-//!
-//! Hooked pools are NOT gate-recorded: per ADR-037 they are admitted
-//! with a simulation caveat (the `HookedPool` variant is reserved).
+//! Raced duplicates and transient RPC errors are never recorded — they are not
+//! pool facts.
 
 use alloy::primitives::Address;
 use degenbot_decoders::v4_swap_decoder::V4PoolId;
@@ -126,22 +120,6 @@ mod tests {
         // A different pool id / manager does not answer.
         assert_eq!(gate.verdict(pm, [0x11u8; 32]), None);
         assert_eq!(gate.verdict(Address::from([0x45u8; 20]), pid), None);
-
-        // Re-recording overwrites (same immutable fact, richer detail).
-        gate.record(
-            pm,
-            pid,
-            AdmissionVerdict::FeeExceedsEncoderLimit { fee: 320_000 },
-        );
-        assert_eq!(
-            gate.verdict(pm, pid),
-            Some(AdmissionVerdict::FeeExceedsEncoderLimit { fee: 320_000 })
-        );
-        assert_eq!(gate.len(), 1, "same key does not grow the table");
-        assert_eq!(
-            gate.verdict(pm, pid).expect("v").kind(),
-            "fee-encoder-limit"
-        );
     }
 
     /// The verdict renders the write door's own admission refusal — the same

@@ -44,14 +44,11 @@
 //! view surface (`getAmountOut` and the `getAmountIn` closed form) IS the
 //! read door.
 //!
-//! # The sentinel contract is NOT re-litigated here
+//! # The sentinel contract
 //!
-//! The legacy `Ok(U256::ZERO)` sentinel semantics stay AS-IS: a zero
-//! exact-input read answers `Ok(ZERO)` (on-chain `getAmountOut(0) = 0`), and
-//! the exact-output refusals (zero request, overdraw, vanishing denominator)
-//! answer [`SimulateSwapError::NotComputable`] — the mapping the substrate
-//! row applied to the retired helper's `None`. The sentinel's retirement is
-//! C6's.
+//! A zero exact-input read answers `Ok(ZERO)` (on-chain `getAmountOut(0) =
+//! 0`), and the exact-output refusals (zero request, overdraw, vanishing
+//! denominator) answer [`SimulateSwapError::NotComputable`].
 //!
 //! # Design-private math (structural, load-bearing)
 //!
@@ -74,10 +71,10 @@ use degenbot_math::v2::IntHopState;
 use crate::families::solidly as solidly_read;
 
 use crate::state::state_history::{ReorgJournal, ReservePairPoolState, V2BlockDelta};
-use crate::state::v3_state::SimulateSwapError;
 
 use super::door::{
-    FamilyApply, Observe, Observed, ReadOutcome, SwapReadRefusal, SwapReadRequest, SyncEvent,
+    FamilyApply, Observe, Observed, ReadOutcome, SimpleReadError, SwapReadRefusal, SwapReadRequest,
+    SyncEvent,
 };
 #[cfg(test)]
 use degenbot_core::fee::{fee_fraction, fee_ratio};
@@ -207,6 +204,11 @@ pub fn capture_aerodrome_hop(
 /// reserve-pair slice has no tick words to miss.)
 #[must_use]
 pub fn read_swap(design: ReservePairState<'_>, request: SwapReadRequest) -> ReadOutcome {
+    if let SwapReadRequest::ExactIn { amount_in, .. } = request {
+        if amount_in.is_zero() {
+            return ReadOutcome::ZeroInput;
+        }
+    }
     match design {
         ReservePairState::V2 { identity, state } => {
             // Behavioral-axis routing (ADR-073): a `stable_swap = true`
@@ -214,10 +216,9 @@ pub fn read_swap(design: ReservePairState<'_>, request: SwapReadRequest) -> Read
             // constant product would mis-price it. The shared request passes
             // through UNCHANGED (one door vocabulary, no per-family adapter);
             // the `10**decimals` scales ride the identity (captured at
-            // construction from the token registry, ADR-003 — the C5
-            // variant-carried-scales precedent), and a stable identity
-            // WITHOUT them answers the typed refusal here — never a guessed
-            // scale, never CP math.
+            // construction from the token registry, the single source), and a
+            // stable identity WITHOUT them answers the typed refusal here —
+            // never a guessed scale, never CP math.
             if identity.stable_swap {
                 let Some((d0, d1)) = identity.token0_decimals.zip(identity.token1_decimals) else {
                     return ReadOutcome::Refused(SwapReadRefusal::MissingTokenDecimals {
@@ -238,7 +239,7 @@ pub fn read_swap(design: ReservePairState<'_>, request: SwapReadRequest) -> Read
                     request,
                 );
             }
-            ReadOutcome::simple(read_v2_swap(state, identity, request))
+            ReadOutcome::from_simple(read_v2_swap(state, identity, request))
         }
         ReservePairState::Aerodrome { identity, state } => {
             if identity.stable {
@@ -255,7 +256,7 @@ pub fn read_swap(design: ReservePairState<'_>, request: SwapReadRequest) -> Read
                     request,
                 );
             }
-            ReadOutcome::simple(read_aerodrome_volatile_swap(state, identity, request))
+            ReadOutcome::from_simple(read_aerodrome_volatile_swap(state, identity, request))
         }
     }
 }
@@ -336,9 +337,11 @@ pub fn read_swap_override(
             zero_for_one,
             amount_out,
         } => (zero_for_one, true, amount_out),
-        // A variant this family doesn't answer is the typed refusal (the
-        // registered arm's own rule).
-        _ => return OverrideReadOutcome::NotComputable,
+        _ => {
+            return OverrideReadOutcome::Refused(SwapReadRefusal::UnsupportedRequest(
+                request.kind_name(),
+            ))
+        }
     };
     let read = match design {
         ReservePairState::V2 { identity, state } => {
@@ -364,10 +367,18 @@ pub fn read_swap_override(
     };
     let computed = match read {
         ReadOutcome::Amount(amount) => amount,
+        ReadOutcome::ZeroInput => U256::ZERO,
         // A refusal that names its missing input keeps the name; a plain
         // not-computable is the arithmetic refusal.
         ReadOutcome::Refused(reason) => return OverrideReadOutcome::Refused(reason),
-        _ => return OverrideReadOutcome::NotComputable,
+        ReadOutcome::NotComputable => return OverrideReadOutcome::NotComputable,
+        ReadOutcome::FetchFailed { .. }
+        | ReadOutcome::FetchExhausted { .. }
+        | ReadOutcome::MissingWords(_)
+        | ReadOutcome::Computed { .. }
+        | ReadOutcome::Stateless(_) => {
+            unreachable!("a reserve-pair slice answers a simple door")
+        }
     };
     let (amount_in, amount_out) = if specified_is_output {
         (computed, specified_amount)
@@ -522,7 +533,7 @@ fn read_v2_swap(
     state: &V2PoolState,
     identity: &V2PoolIdentity,
     request: SwapReadRequest,
-) -> Result<U256, SimulateSwapError> {
+) -> Result<U256, SimpleReadError> {
     // (The `stable_swap` behavioral-axis routing lives at the door: a stable
     // identity is delegated to the Solidly door's Camelot arm there, the
     // shared request passing through unchanged.)
@@ -537,7 +548,7 @@ fn read_v2_swap(
             }
             capture_hop(state, identity, zero_for_one)
                 .swap(amount_in)
-                .map_err(|_| SimulateSwapError::NotComputable)
+                .map_err(|_| SimpleReadError::NotComputable)
         }
         SwapReadRequest::ExactOut {
             zero_for_one,
@@ -548,15 +559,17 @@ fn read_v2_swap(
             // denominator all refuse — `swap_exact_out` carries the same
             // refusal set, mapped onto the one error variant.
             if amount_out.is_zero() {
-                return Err(SimulateSwapError::NotComputable);
+                return Err(SimpleReadError::NotComputable);
             }
             capture_hop(state, identity, zero_for_one)
                 .swap_exact_out(amount_out)
-                .map_err(|_| SimulateSwapError::NotComputable)
+                .map_err(|_| SimpleReadError::NotComputable)
         }
         // A variant this family doesn't answer (the N-token pair reads, the
-        // concentrated liquidity canonical request) is a typed refusal.
-        _ => Err(SimulateSwapError::NotComputable),
+        // concentrated liquidity canonical request) names the request.
+        _ => Err(SimpleReadError::Refused(
+            SwapReadRefusal::UnsupportedRequest(request.kind_name()),
+        )),
     }
 }
 
@@ -580,7 +593,7 @@ fn read_aerodrome_volatile_swap(
     state: &AerodromeV2PoolState,
     identity: &AerodromeV2PoolIdentity,
     request: SwapReadRequest,
-) -> Result<U256, SimulateSwapError> {
+) -> Result<U256, SimpleReadError> {
     match request {
         SwapReadRequest::ExactIn {
             zero_for_one,
@@ -599,7 +612,7 @@ fn read_aerodrome_volatile_swap(
                 U256::from(identity.fee.fee_numer()),
                 U256::from(identity.fee.denominator()),
             )
-            .map_err(|_| SimulateSwapError::NotComputable)
+            .map_err(|_| SimpleReadError::NotComputable)
         }
         SwapReadRequest::ExactOut {
             zero_for_one,
@@ -608,18 +621,20 @@ fn read_aerodrome_volatile_swap(
             // The V2 arm's exact-output verdict set applies unchanged: a zero
             // request refuses here, an overdraw refuses inside the leaf.
             if amount_out.is_zero() {
-                return Err(SimulateSwapError::NotComputable);
+                return Err(SimpleReadError::NotComputable);
             }
             // Project, then invert:
             //   x = 1 + reserve_in·amount_out·fee_denom
             //         / ((reserve_out − amount_out)·(fee_denom − fee_numer))
             capture_aerodrome_hop(state, identity, zero_for_one)
                 .swap_exact_out(amount_out)
-                .map_err(|_| SimulateSwapError::NotComputable)
+                .map_err(|_| SimpleReadError::NotComputable)
         }
         // A variant this family doesn't answer (the N-token pair reads, the
-        // concentrated liquidity canonical request) is a typed refusal.
-        _ => Err(SimulateSwapError::NotComputable),
+        // concentrated liquidity canonical request) names the request.
+        _ => Err(SimpleReadError::Refused(
+            SwapReadRefusal::UnsupportedRequest(request.kind_name()),
+        )),
     }
 }
 
@@ -744,10 +759,51 @@ mod tests {
                 amount_in: U256::ZERO,
             },
         ) {
-            ReadOutcome::Amount(out) => out,
-            other => panic!("zero input is the sentinel, not an error: {other:?}"),
+            ReadOutcome::ZeroInput => U256::ZERO,
+            other => panic!("zero input is the ZeroInput verdict, not an error: {other:?}"),
         };
         assert_eq!(out, U256::ZERO);
+    }
+
+    #[test]
+    fn unsupported_request_is_a_named_refusal_not_not_computable() {
+        let (identity, state) = v2_fixture();
+        let design = ReservePairState::V2 {
+            identity: &identity,
+            state: &state,
+        };
+        assert_eq!(
+            read_swap(
+                design,
+                SwapReadRequest::PairExactIn {
+                    idx_in: 0,
+                    idx_out: 1,
+                    amount_in: U256::from(10u64),
+                    override_balances: None,
+                    override_scaling_factors: None,
+                },
+            ),
+            ReadOutcome::Refused(SwapReadRefusal::UnsupportedRequest("pair-exact-in")),
+            "unsupported request must name itself, not look like arithmetic"
+        );
+        assert_eq!(
+            read_swap_override(
+                design,
+                OverrideReserves {
+                    reserve0: U112::from(1_000u64),
+                    reserve1: U112::from(2_000u64),
+                },
+                8,
+                SwapReadRequest::PairExactOut {
+                    idx_in: 0,
+                    idx_out: 1,
+                    amount_out: U256::from(10u64),
+                    override_balances: None,
+                    override_scaling_factors: None,
+                },
+            ),
+            OverrideReadOutcome::Refused(SwapReadRefusal::UnsupportedRequest("pair-exact-out"))
+        );
     }
 
     #[test]
@@ -974,7 +1030,7 @@ mod tests {
                     amount_in: U256::ZERO,
                 }
             ),
-            ReadOutcome::Amount(U256::ZERO)
+            ReadOutcome::ZeroInput
         );
     }
 

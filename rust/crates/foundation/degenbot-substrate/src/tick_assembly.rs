@@ -30,7 +30,7 @@
 //! the current word — the caller registers with `tick_data=None,
 //! coverage="sparse"` (mirrors Python Branch 3 when `bitmap_at_word == 0`).
 //!
-//! //! # Lock protocol (must-read before editing)
+//! # Lock protocol (must-read before editing)
 //!
 //! The Db arm reads through `Option<&dyn TickMapDb>` (a handle to a
 //! *separate* read seam — the host's `HeldTickMaps` over a held read's frozen
@@ -45,29 +45,24 @@
 //! invariant: RPC I/O runs with NO `BotState` guard (the lock protocol holds
 //! end-to-end).
 //!
-//! # Db error handling (Decision 8 (A) — behavior change)
+//! # Db error handling
 //!
-//! Today the Python builder wraps the Db snapshot read in
-//! `contextlib.suppress(Exception)`: a transient `database is locked` under
-//! the concurrent updater process is swallowed and the builder silently falls
-//! through to sparse RPC. This helper **propagates** `DbError` instead — the
-//! `PyO3` wrapper raises `RuntimeError`. The trade-off is
-//! deliberate: loud failure on Db problems beats silent degradation to a
-//! solver-unsafe sparse state. Do NOT "restore" the swallow — if a transient Db
-//! error now aborts registration where it previously degraded, that is the
-//! intended behavior and must be fixed at the Db layer (e.g. longer
-//! `busy_timeout`), not papered over here.
+//! A `DbError` from the Db arm is **propagated** and the `PyO3` wrapper maps
+//! it to `ValueError`. Loud failure on Db problems beats silent degradation to
+//! a solver-unsafe sparse state: do not swallow a transient Db error and fall
+//! through to sparse RPC. If a transient Db error aborts registration where
+//! degradation was intended, fix it at the Db layer (e.g. longer
+//! `busy_timeout`), not here.
 //!
-//! # Chain error handling (Decision 8 (A) — extended to the Chain arm)
+//! # Chain error handling
 //!
 //! A [`TickWordFetchError`] from the Chain arm is **propagated** as
 //! [`TickMapAssemblyError::Chain`] — same loud-failure posture as the Db arm.
 //! A transient RPC failure (timeout, transport, revert) surfaces as
 //! [`TickWordFetchError::FetchFailed`]; a malformed return as
 //! [`TickWordFetchError::InvalidReturn`]. Neither is swallowed: the caller
-//! raises a typed exception rather than silently degrading to a solver-unsafe
-//! empty state. If a retry-only-on-RPC-errors policy is later needed, match on
-//! the variant at the `PyO3` boundary.
+//! raises a typed exception (`RuntimeError` at the `PyO3` boundary) rather than
+//! silently degrading to a solver-unsafe empty state.
 
 use hashbrown::HashMap;
 
@@ -86,14 +81,12 @@ use crate::planning::{TickMapPoolIdentity, TickMapSeed};
 use crate::{PoolTickCoverage, TickInfo};
 
 /// The helper's error envelope: a `DbError` from the Db arm OR a
-/// [`TickWordFetchError`] from the Chain arm. Both are propagated loudly
-/// (Decision 8 (A)) — never swallowed. The `PyO3` wrapper maps each variant to
-/// the appropriate Python exception (`RuntimeError` for Db, a typed RPC error
-/// for Chain).
+/// [`TickWordFetchError`] from the Chain arm. Both are propagated loudly —
+/// never swallowed. The `PyO3` wrapper maps Db and `InconsistentTickMap` to
+/// `ValueError`, and Chain/`ChainUnavailable` to `RuntimeError`.
 #[derive(Debug, thiserror::Error)]
 pub enum TickMapAssemblyError {
-    /// A Db read failure from the Db arm (Decision 8 (A) — propagated, not
-    /// swallowed).
+    /// A Db read failure from the Db arm (propagated, not swallowed).
     #[error(transparent)]
     Db(#[from] DbError),
     /// A Chain-arm RPC failure (transport/timeout/revert or malformed return).
@@ -281,8 +274,7 @@ pub fn chain_arm(ticks: Option<HashMap<i32, TickInfo>>) -> TickMapArm {
 /// # Errors
 ///
 /// Propagates [`TickMapAssemblyError::Db`] from the Db arm and
-/// [`TickMapAssemblyError::Chain`] from the Chain arm — neither is swallowed
-/// (Decision 8 (A)).
+/// [`TickMapAssemblyError::Chain`] from the Chain arm — neither is swallowed.
 pub fn assemble_v3_tick_map(
     db: Option<&dyn degenbot_db::snapshot::TickMapDb>,
     address: Address,
@@ -304,7 +296,16 @@ pub fn assemble_v3_tick_map(
         },
     )?;
     if let Some(seed) = db_arm {
-        reconcile_db_seed_v3(&seed, address, tick_spacing, block, chain)?;
+        reconcile_db_seed(
+            &seed,
+            &TickWordKey::V3 {
+                address,
+                tick_spacing,
+            },
+            tick_spacing,
+            block,
+            chain,
+        )?;
         return Ok(Some((seed.ticks, seed.coverage)));
     }
     // 2. Chain arm — RPC trait object, no BotState guard. `chain=None`
@@ -375,7 +376,17 @@ pub fn assemble_v4_tick_map(
         },
     )?;
     if let Some(seed) = db_arm {
-        reconcile_db_seed_v4(&seed, state_view, pool_id, tick_spacing, block, chain)?;
+        reconcile_db_seed(
+            &seed,
+            &TickWordKey::V4 {
+                state_view,
+                pool_id,
+                tick_spacing,
+            },
+            tick_spacing,
+            block,
+            chain,
+        )?;
         return Ok(Some((seed.ticks, seed.coverage)));
     }
     // 2. Chain arm.
@@ -398,77 +409,45 @@ pub fn assemble_v4_tick_map(
     })
 }
 
-/// Reconcile a V3 Db seed against the chain word bitmaps read at `block`.
-///
-/// A `Tracked`, non-empty seed without a chain transport is refused
+/// The one Db-seed reconciliation adapter over a [`TickWordKey`]: a
+/// `Tracked`, non-empty seed without a chain transport is refused
 /// ([`TickMapAssemblyError::ChainUnavailable`]) rather than registered
 /// unverified; `Sparse`/empty seeds carry no complete-map claim to reconcile.
-fn reconcile_db_seed_v3(
+/// The guard and row-word discovery live in [`reconcile_tracked_seed_with_chain`];
+/// the transport-specific closure is called only when that guard admits the
+/// seed, so an absent chain refuses exactly when a word fetch would be needed.
+fn reconcile_db_seed(
     seed: &TickMapSeed,
-    address: Address,
+    key: &TickWordKey,
     tick_spacing: i32,
     block: u64,
     chain: Option<&dyn TickWordSource>,
 ) -> Result<(), TickMapAssemblyError> {
-    if seed.coverage != PoolTickCoverage::Tracked || seed.ticks.is_empty() {
-        return Ok(());
-    }
-    let Some(chain) = chain else {
-        return Err(TickMapAssemblyError::ChainUnavailable);
-    };
-    let key = TickWordKey::V3 {
-        address,
-        tick_spacing,
-    };
     reconcile_tracked_seed_with_chain(seed, tick_spacing, |word| {
+        let Some(chain) = chain else {
+            return Err(TickMapAssemblyError::ChainUnavailable);
+        };
         let word = i32::try_from(word)
             .map_err(|_| TickMapAssemblyError::Chain(TickWordFetchError::OutOfRange))?;
         chain
-            .fetch_tick_word(&key, word, block)
+            .fetch_tick_word(key, word, block)
             .map_err(TickMapAssemblyError::Chain)
-            .map(|hit| hit.map_or(U256::ZERO, |hit| hit.bitmap.unwrap_or(U256::ZERO)))
-    })
-}
-
-/// V4 twin of [`reconcile_db_seed_v3`], keyed by the `StateView` contract.
-fn reconcile_db_seed_v4(
-    seed: &TickMapSeed,
-    state_view: Address,
-    pool_id: V4PoolId,
-    tick_spacing: i32,
-    block: u64,
-    chain: Option<&dyn TickWordSource>,
-) -> Result<(), TickMapAssemblyError> {
-    if seed.coverage != PoolTickCoverage::Tracked || seed.ticks.is_empty() {
-        return Ok(());
-    }
-    let Some(chain) = chain else {
-        return Err(TickMapAssemblyError::ChainUnavailable);
-    };
-    let key = TickWordKey::V4 {
-        state_view,
-        pool_id,
-        tick_spacing,
-    };
-    reconcile_tracked_seed_with_chain(seed, tick_spacing, |word| {
-        let word = i32::try_from(word)
-            .map_err(|_| TickMapAssemblyError::Chain(TickWordFetchError::OutOfRange))?;
-        chain
-            .fetch_tick_word(&key, word, block)
-            .map_err(TickMapAssemblyError::Chain)
-            .map(|hit| hit.map_or(U256::ZERO, |hit| hit.bitmap.unwrap_or(U256::ZERO)))
+            .and_then(|hit| match hit {
+                None => Ok(U256::ZERO),
+                Some(hit) => hit.bitmap_provenance().ok_or(TickMapAssemblyError::Chain(
+                    TickWordFetchError::InvalidReturn,
+                )),
+            })
     })
 }
 
 /// Convert a Db `LiquidityMap` into the helper's hit/miss shape.
 ///
-/// Mirrors Python's `if not liq_positions: return ..., False` heuristic: a map
-/// with empty `tick_data` is treated as a miss (`None`) — the historical
-/// `init_maps` half of that guard is retired with the dropped word-value table.
-/// A non-empty map converts to `Tracked` coverage; the per-tick `block`
-/// is the Db arm's sync block `S` — the bulk-sync block. The Db stores no
-/// per-tick block, so the bulk-sync block is the real value in scope; `0` is a
-/// legal stamp and is never used as a sentinel.
+/// A map with empty `tick_data` is treated as a miss (`None`). A non-empty map
+/// converts to `Tracked` coverage; the per-tick `block` is the Db arm's sync
+/// block `S` — the bulk-sync block. The Db stores no per-tick block, so the
+/// bulk-sync block is the real value in scope; `0` is a legal stamp and is
+/// never used as a sentinel.
 pub(crate) fn liquidity_map_to_tick_info(
     map: LiquidityMap,
     block: u64,
@@ -561,19 +540,15 @@ fn row_words(rows: &HashMap<i32, TickInfo>, tick_spacing: i32) -> Vec<i64> {
     words
 }
 
-/// Fetch the CHAIN word bitmap for every word the snapshot's rows occupy,
-/// through `fetch`. The transport drives `fetch`; its errors propagate.
-fn fetch_chain_words_for_rows(
-    rows: &HashMap<i32, TickInfo>,
-    tick_spacing: i32,
-    mut fetch: impl FnMut(i64) -> Result<U256, TickMapAssemblyError>,
-) -> Result<HashMap<i64, U256>, TickMapAssemblyError> {
-    let words = row_words(rows, tick_spacing);
-    let mut chain_words = HashMap::with_capacity(words.len());
-    for word in words {
-        chain_words.insert(word, fetch(word)?);
+/// The words a `Tracked`, non-empty seed must reconcile, or `None` when the
+/// seed carries no complete-map claim (`Sparse` or empty). The one guard and
+/// row-word owner shared by the synchronous and asynchronous reconciliation
+/// transports.
+fn reconciliation_words(seed: &TickMapSeed, tick_spacing: i32) -> Option<Vec<i64>> {
+    if seed.coverage != PoolTickCoverage::Tracked || seed.ticks.is_empty() {
+        return None;
     }
-    Ok(chain_words)
+    Some(row_words(&seed.ticks, tick_spacing))
 }
 
 /// Reconcile a `Tracked` seed's rows against the chain words obtained through
@@ -582,13 +557,61 @@ fn fetch_chain_words_for_rows(
 fn reconcile_tracked_seed_with_chain(
     seed: &TickMapSeed,
     tick_spacing: i32,
-    fetch: impl FnMut(i64) -> Result<U256, TickMapAssemblyError>,
+    mut fetch: impl FnMut(i64) -> Result<U256, TickMapAssemblyError>,
 ) -> Result<(), TickMapAssemblyError> {
-    if seed.coverage != PoolTickCoverage::Tracked || seed.ticks.is_empty() {
+    let Some(words) = reconciliation_words(seed, tick_spacing) else {
         return Ok(());
+    };
+    let mut chain_words = HashMap::with_capacity(words.len());
+    for word in words {
+        chain_words.insert(word, fetch(word)?);
     }
-    let chain_words = fetch_chain_words_for_rows(&seed.ticks, tick_spacing, fetch)?;
     verify_tracked_tick_map(&chain_words, &seed.ticks, tick_spacing)
+}
+
+/// One asynchronous source of chain tick-word bitmaps for seed reconciliation.
+///
+/// The builder's async construction transport reads the same contract words
+/// the synchronous `TickWordSource` path does; this trait lets
+/// [`reconcile_tracked_seed_from_source`] keep the one reconciliation contract
+/// (guard, row-word discovery, verification) while the caller owns the read.
+#[async_trait::async_trait]
+pub trait TickWordReconcileSource {
+    /// The transport's error; converts from the assembly error so a
+    /// row/word disagreement surfaces in the caller's own error vocabulary.
+    type Error: From<TickMapAssemblyError>;
+
+    /// Fetch the chain bitmap for `word` at the reconciliation block.
+    async fn fetch_word_bitmap(&self, word: i64) -> Result<U256, Self::Error>;
+}
+
+/// Reconcile a `Tracked` Db seed against an asynchronous tick-word source.
+///
+/// `Sparse`/empty seeds carry no complete-map claim and return `Ok(())`
+/// without touching the source. A `Tracked`, non-empty seed fetches every
+/// occupied word through `source` and verifies the rows against the chain
+/// bitmaps through the same [`verify_tracked_tick_map`] owner as the sync arm.
+///
+/// # Errors
+///
+/// Propagates the source's fetch error, or the caller's conversion of
+/// [`TickMapAssemblyError::InconsistentTickMap`] on a row/word disagreement.
+pub async fn reconcile_tracked_seed_from_source<S>(
+    seed: &TickMapSeed,
+    tick_spacing: i32,
+    source: &S,
+) -> Result<(), S::Error>
+where
+    S: TickWordReconcileSource + Sync + ?Sized,
+{
+    let Some(words) = reconciliation_words(seed, tick_spacing) else {
+        return Ok(());
+    };
+    let mut chain_words = HashMap::with_capacity(words.len());
+    for word in words {
+        chain_words.insert(word, source.fetch_word_bitmap(word).await?);
+    }
+    verify_tracked_tick_map(&chain_words, &seed.ticks, tick_spacing).map_err(Into::into)
 }
 
 /// The word-key set a `Tracked` seed's rows occupy (ascending, de-duplicated).

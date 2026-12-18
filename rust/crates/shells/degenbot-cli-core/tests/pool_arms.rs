@@ -2036,7 +2036,7 @@ fn pool_status_renders_no_run_diagnostic_stopped_owned_unknown_head_and_heartbea
         .iter()
         .find(|line| line.contains("run:        starting"))
         .unwrap();
-    assert!(owned_run.contains("health live"), "{owned_run}");
+    assert!(owned_run.contains("health unknown"), "{owned_run}");
     assert!(owned_run.contains("run "), "{owned_run}");
     assert!(owned_run.contains("epoch "), "{owned_run}");
     assert!(owned_run.contains("pid "), "{owned_run}");
@@ -2087,7 +2087,7 @@ fn pool_status_renders_no_run_diagnostic_stopped_owned_unknown_head_and_heartbea
     assert!(starting["fence_inode"].is_number());
     assert!(starting["record_version"].is_number());
     let owned = entries.iter().find(|e| e["exchange_id"] == 14).unwrap();
-    assert_eq!(owned["run_health"], "live");
+    assert_eq!(owned["run_health"], "unknown");
     assert_eq!(owned["run_observed_head"], 10_000);
     assert_eq!(owned["liquidity_coverage_floor"], 50);
     assert_eq!(owned["ready_pools"], 1);

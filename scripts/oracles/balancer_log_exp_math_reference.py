@@ -75,7 +75,7 @@ x11 = 6250000000000000000  # 2^-4
 a11 = 106449445891785942956  # e^(x11)
 
 
-def pow(x: int, y: int) -> int:  # noqa: A001
+def pow(x: int, y: int) -> int:  # ruff: ignore[builtin-variable-shadowing]
     """Raise x to the power y using fixed-point exponentiation.
 
     Returns:
@@ -86,8 +86,6 @@ def pow(x: int, y: int) -> int:  # noqa: A001
 
     """
     if y == 0:
-        """Return pow."""
-        """Return pow."""
         # We solve the 0^0 indetermination by making it equal one.
         return ONE_18
 

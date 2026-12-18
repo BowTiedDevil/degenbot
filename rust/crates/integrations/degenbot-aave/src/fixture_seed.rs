@@ -57,9 +57,7 @@ use std::path::{Path, PathBuf};
 
 use alloy::primitives::Address;
 use degenbot_db::aave_lifecycle::AaveActivationSeed;
-use degenbot_db::aave_seed::steps::{
-    claim_forward_cursor, seed_contracts, seed_reserve, unstatable_seed,
-};
+use degenbot_db::aave_seed::steps::{claim_forward_cursor, seed_contracts, seed_reserve};
 use degenbot_db::aave_seed::{AaveContractSeed, AaveForwardCursor, AaveReserveSeed};
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::maintenance::{MaintenanceGuard, ParticipantGuard};
@@ -144,13 +142,14 @@ impl AaveCassetteSeedWriter {
     /// # Errors
     ///
     /// [`DbError::MaintenanceHeld`] when exclusive maintenance holds the database's
-    /// fence, [`DbError::Io`] when the fence or the file cannot be opened
-    /// (including the in-memory refusal), [`DbError::Sqlite`] on a PRAGMA/DDL
-    /// failure, and [`DbError::UnrecognizedSchema`] / [`DbError::MigrationRequired`]
-    /// / [`DbError::SchemaAhead`] for a file this binary will not write.
+    /// fence, [`DbError::Io`] when the fence or the file cannot be opened,
+    /// [`DbError::Decode`] when the seed cannot be stated at all (including the
+    /// in-memory refusal), [`DbError::Sqlite`] on a PRAGMA/DDL failure, and
+    /// [`DbError::UnrecognizedSchema`] / [`DbError::MigrationRequired`] /
+    /// [`DbError::SchemaAhead`] for a file this binary will not write.
     pub fn open(path: &Path) -> Result<Self, DbError> {
         if path == Path::new(MaintenanceGuard::IN_MEMORY) {
-            return Err(unstatable_seed(
+            return Err(DbError::Decode(
                 "an Aave cassette seed needs a file-backed database: the recorded run reads \
                  the seeded harness database by path"
                     .to_string(),
@@ -183,13 +182,13 @@ impl AaveCassetteSeedWriter {
     ///
     /// # Errors
     ///
-    /// [`DbError::Io`] when the seed cannot be stated at all (the claim anchors
-    /// another chain, its height is not a storable block number, or a reserve
+    /// [`DbError::Decode`] when the seed cannot be stated at all (a reserve
     /// states a GHO link that contradicts the market's GHO token; nothing is
-    /// written), [`DbError::Sqlite`] when a row cannot be written (the whole seed
-    /// rolls back), [`DbError::MissingRow`] when the claim matched no market row,
-    /// and [`DbError::Decode`] when the stored cursor triple is not the one the
-    /// seed claimed.
+    /// written), [`DbError::Io`] when the cursor claim anchors another chain or
+    /// its height is not a storable block number, [`DbError::Sqlite`] when a row
+    /// cannot be written (the whole seed rolls back), [`DbError::MissingRow`]
+    /// when the claim matched no market row, and [`DbError::Decode`] when the
+    /// stored cursor triple is not the one the seed claimed.
     pub fn seed(&self, seed: &AaveCassetteSeed<'_>) -> Result<i64, DbError> {
         let claim = seed.cursor.claim_for_chain(seed.chain_id)?;
         for reserve in &seed.reserves {
@@ -250,8 +249,8 @@ fn validate_gho_link(gho: Address, reserve: &AaveReserveSeed<'_>) -> Result<(), 
     if reserve.gho_link == (reserve.underlying == gho) {
         return Ok(());
     }
-    Err(unstatable_seed(format!(
-        "reserve {} states gho_link={} but the market's GHO token is {}",
+    Err(DbError::Decode(format!(
+        "unstatable seed: reserve {} states gho_link={} but the market's GHO token is {}",
         reserve.underlying.to_checksum(None),
         reserve.gho_link,
         gho.to_checksum(None)
@@ -517,8 +516,8 @@ mod tests {
         let (_directory, writer) = open_writer();
         let error = writer.seed(&seed(false, Some(discount()))).unwrap_err();
         assert!(
-            matches!(error, DbError::Io(_)),
-            "the GHO reserve must state its link, got {error:?}"
+            matches!(error, DbError::Decode(_)),
+            "the GHO reserve must state its link as a semantic refusal, got {error:?}"
         );
         let markets: i64 = writer
             .handle
@@ -608,7 +607,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            matches!(error, DbError::Io(_)),
+            matches!(error, DbError::Decode(_)),
             "a cassette seed needs the file a recorded run is handed, got {error:?}"
         );
     }
@@ -814,7 +813,7 @@ mod tests {
             .seed(&cassette_seed_with(reserve()))
             .unwrap_err();
         assert!(
-            matches!(cassette_error, DbError::Io(_)),
+            matches!(cassette_error, DbError::Decode(_)),
             "the cassette schema states its market's discount asset, got {cassette_error:?}"
         );
         AaveSeedWriter::open(&synthetic_path)

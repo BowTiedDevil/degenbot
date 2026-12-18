@@ -71,7 +71,7 @@ rust/crates/shells/degenbot-python/src/bot/test_gil.rs:state_write_park_cycle
 rust/crates/shells/degenbot-python/src/bot/test_gil.rs:update_v3_park_cycle
 rust/crates/shells/degenbot-python/src/rpc/provider.rs:verify_gil_release
 
-# --- the on-demand concurrent acceptance soak's lane threads (M2.6c) ---
+# --- the on-demand concurrent acceptance soak's lane threads ---
 #
 # The soak driver's lanes (the gated and pool-only strategy frame lanes, the
 # lifecycle watcher, the resource sampler, the chain pump), the updater driver

@@ -137,11 +137,6 @@ class InjectedActors:
     #: ``settlement_broadcast_endpoints``). The refusal rides the same
     #: ``ActivationGateRefused`` routing as the readiness gate.
     settlement_endpoints: Callable[[], list[str]] | None = None
-    #: Offline seam for the engine-stop funnel (``shutdown()`` and the SIGINT
-    #: handler both route through :meth:`Session._stop_engine`): when set, the
-    #: funnel's stop is this injected callback; ``None`` (production) stops the
-    #: real engine through the registry.
-    stop_engine: Callable[[], None] | None = None
     #: The registration hand-off scheduler — the coroutine->task seam the run
     #: ritual consumes as DATA (the production default is
     #: ``asyncio.create_task``). There is no second registration mode to select:
@@ -204,10 +199,11 @@ class ResolvedSessionActors:
     downstream. Every field is total except two genuine optionals: ``bot``
     becomes ``None`` once the post-registration trim releases the
     Python-companion actor (the Rust engine keeps its own ``Bot`` ref), and
-    ``stop_engine`` is ``None`` when ``shutdown()`` closes the real engine.
+    ``close_snapshot_tx`` is the typed optional snapshot-tx handle.
     """
 
     bot: Bot | None
+    close_snapshot_tx: Callable[[], None] | None
     engine_registry: EngineRegistry
     async_w3: AsyncAlloyProvider
     path_builder: _PathBuilder
@@ -217,7 +213,6 @@ class ResolvedSessionActors:
     pipeline_factory: _PipelineFactory
     readiness: Callable[[], StrategyReadinessView]
     settlement_endpoints: Callable[[], list[str]]
-    stop_engine: Callable[[], None] | None
     probe_quote: _ProbeQuote
     probe_executor_factory: _ProbeExecutorFactory
 
@@ -278,6 +273,7 @@ class ResolvedSessionActors:
         )
         return cls(
             bot=bot,
+            close_snapshot_tx=bot.close_snapshot_tx,
             engine_registry=engine_registry,
             async_w3=async_w3,
             path_builder=_pick(injected.path_builder, build_paths),
@@ -287,7 +283,6 @@ class ResolvedSessionActors:
             pipeline_factory=_pick(injected.pipeline_factory, build_executor_for),
             readiness=gate.readiness,
             settlement_endpoints=gate.settlement_endpoints,
-            stop_engine=injected.stop_engine,
             probe_quote=_pick(injected.probe_quote, quote_execution_probe),
             probe_executor_factory=_pick(
                 injected.probe_executor_factory, build_session_probe_executor
@@ -321,11 +316,9 @@ class SessionBoot:
     what every booted verb reads through
     :attr:`~degenbot.runner.session.Session.booted`.
 
-    Two fields are genuine optionals: ``sim_ctx`` is ``None`` for a non-Alloy
-    provider, and ``relay_posture`` is ``None`` for a backrun-only or dry-run
-    boot. ``readiness`` is ``None`` only for a
-    :meth:`~degenbot.runner.session.Session.for_test` session, which is built
-    without one: the real boot resolves its readiness before it builds an engine.
+    ``sim_ctx`` is ``None`` for a non-Alloy provider, and ``relay_posture`` is
+    ``None`` for a backrun-only or dry-run boot. The real boot resolves its
+    readiness before it builds an engine.
     """
 
     actors: ResolvedSessionActors

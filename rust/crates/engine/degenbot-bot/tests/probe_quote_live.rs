@@ -383,7 +383,9 @@ fn register_pinned_pool(
             update_block: LIVE_PIN,
             tick_data_block: Some(LIVE_PIN),
             coverage: PoolTickCoverage::Tracked,
-            ..Default::default()
+            state_view: alloy::primitives::Address::ZERO,
+            fetcher: None,
+            known_bitmap_words: Vec::new(),
         })
         .expect("the pinned hooked pool registers")
 }

@@ -53,16 +53,14 @@
 //! unified shape and behavior-EXACT for solve (spike-proven; the proof
 //! restated on [`HostPump`]): `admits_lease` blocks ONLY the
 //! `(Cordoned, Deferrable)` pair and `Solver` is `CordonClass::Never`.
-//! The dissolved two-arm `CordonAdmission` descriptor
-//! field entirely: admission consults the ONE shared posture owner
-//! directly and derives the policy from the role's own cordon class —
+//! Admission consults the ONE shared posture owner directly and derives
+//! the policy from the role's own cordon class —
 //! `FleetHost::posture_admits_role` is the SAME `admits_lease`
 //! predicate the dispatcher's gates consult, so Deferrable (registration)
 //! intake holds while cordoned and `SimPool` (sim) leases are
 //! floored-never-held, with no per-role enum arm and no hand mirror to
-//! drift. (Solve's retired `HostMsg::Throttle` arm went with it — the
-//! process posture owner is fed by the block pump; every host consults
-//! the same owner.) Solve follows the same never-drop PRINCIPLE (unbounded
+//! drift. The process posture owner is fed by the block pump; every host
+//! consults the same owner. Solve follows the same never-drop PRINCIPLE (unbounded
 //! backlog, §10): its queue-len mirror + typed submit receipt stay at its
 //! submit seam — the mirror stamps ride the unified triple through
 //! [`HostPump`]'s `mirror` field.
@@ -89,8 +87,8 @@
 //!
 //! Lanes are LOGICAL: the LANEWARDEN lane vocabulary names WHO owns
 //! which receipts and ledger writes, never which thread runs them — the
-//! BINDING is the adapter that maps lanes to threads (two today: pinned,
-//! and the serial binding that lands). One lane interface,
+//! BINDING is the adapter that maps lanes to threads (two today: pinned
+//! and serial). One lane interface,
 //! binding-independent by construction:
 //!
 //! - **H (reserve)** — the pump-driven host lane: the block pump feeds

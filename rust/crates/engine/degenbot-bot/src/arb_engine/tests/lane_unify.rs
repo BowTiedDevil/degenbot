@@ -1,11 +1,5 @@
 use super::*;
 
-// =================================================================
-// Red-first breaker suite.
-// Status at HEAD (commit 1): each test below is RED against current
-// code — they pin the POST-merge contracts (one carrier, one ledger,
-// the detached arm's lane witness). They GREEN in commit 2.
-// =================================================================
 /// N2 (same-seq replay): a merged result and a later
 /// carrier naming the SAME (`cycle_seq`, pid) must collide on the ONE
 /// ledger — the fuse refuses the second arrival instead of merging
@@ -88,7 +82,6 @@ fn merged_ledger_rejects_same_seq_pid_replay() {
 // pins LEDGER_AGE=64 exactly and the anchor choice.
 #[test]
 fn merged_ledger_prunes_only_past_ledger_age() {
-    use std::sync::atomic::Ordering;
     let (mut engine, pool_ids, path_ids) = detached_fixture(0);
     let affected_keys_v2: Vec<degenbot_pools::AffectedKey> = pool_ids
         .iter()
@@ -100,7 +93,6 @@ fn merged_ledger_prunes_only_past_ledger_age() {
         &BlockMetadata::default(),
         &affected_keys_v2,
     );
-    let results_before = engine.cycle.results.len();
     // Seed directly into the sidecar ledger (pub(crate) state) with
     // pids not otherwise involved, at seq boundaries chosen to straddle
     // the LEDGER_AGE edge driven through the DETACHED key space.
@@ -122,16 +114,15 @@ fn merged_ledger_prunes_only_past_ledger_age() {
         merge_detached_for_test(&mut engine, item);
     };
     // Drive the anchor forward by ONE detached merge at a high seq; the
-    // seeds at (current-65) and (current-63) straddle the age edge.
+    // seeds at (current - 65, 1111) = (35, 1111) and
+    // (current - 63, 2222) = (37, 2222) straddle the LEDGER_AGE = 64 edge.
     let current = 100u64;
-    seed(current - 65, 1111); // beyond LEDGER_AGE: must be PRUNED
-    seed(current - 63, 2222); // within LEDGER_AGE: must be RETAINED
+    seed(current - 65, 1111); // (35, 1111): beyond LEDGER_AGE, must be PRUNED
+    seed(current - 63, 2222); // (37, 2222): within LEDGER_AGE, must be RETAINED
     seed(current, 3333); // the advancing merge itself
-                         // the seq-100 merge's PRUNE swept BOTH seeds' rows as a
-                         // side effect (the engine-side ledger now prunes on every claim,
-                         // not just the sidecar's). Restore the retained-row marker its
-                         // (36, 2222) key placed there — the prune must prove (36, 2222)
-                         // SURVIVES a later claim, not that it survived the sweep that
+                         // A repeated claim of the retained (37, 2222) row is refused by
+                         // the ledger and must leave the row intact, so the prune assertion
+                         // proves (37, 2222) survives a later claim, not just the claim that
                          // built the (100, 3333) row.
     engine
         .cycle
@@ -171,22 +162,17 @@ fn merged_ledger_prunes_only_past_ledger_age() {
         ledger_rows_still.contains((current - 63, 2222)),
         "in-cycle-only advances must not prune detached-keyed rows (anchor = detached_issued_seq)"
     );
-    let _ = results_before;
-    let _ = Ordering::Relaxed;
 }
-/// N4 (detached undercount): a detached bin that panics mid-walk must
-/// deliver a typed disposition for EVERY owed pid — no silent
-/// undercount. Red at HEAD: the detached arm has NO lane witness
-/// (sD:2350 submits a raw bin body), so a panicked bin simply never
-/// delivers its undelivered pids.
-// pins the detached arm's witness adoption.
-// GREEN requires Failed records on the detached pipe.
+/// N4 (detached undercount): a detached bin that panics mid-walk delivers a
+/// typed disposition for EVERY owed pid — no silent undercount. The detached
+/// arm adopts the lane witness so a panicked bin emits Failed records on the
+/// detached pipe for its undelivered pids.
 #[test]
 fn detached_undercount_trips_the_fan_in_assert() {
-    if std::thread::available_parallelism().is_ok_and(|n| n.get() < 2) {
-        eprintln!("skipping: detached panic test requires >=2 cores");
-        return;
-    }
+    assert!(
+        std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2),
+        "detached panic test requires >=2 logical cores"
+    );
     // Drive a detached cycle with a panicking pid; then REQUIRE that
     // every submitted pid got exactly one disposition (Solved,
     // Suppressed, or Failed) — observed through the applied+dropped
@@ -216,11 +202,18 @@ fn detached_undercount_trips_the_fan_in_assert() {
         100,
         &BlockMetadata::default(),
     );
-    // Wait for the dispositions to land (the sidecar merges async).
-    // Widened ~15s: the detached sidecar shares the fleet solve seats with
-    // other concurrently-running tests; the disposition lands in <50ms when
-    // uncontended, but a loaded suite can delay seat acquisition well past 2s.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    // Await the sidecar's own fan-in completion fact (the disposition watch)
+    // rather than polling on a wall-clock deadline.
+    let mut dispositions = engine.lock().cycle.detached_cycle.disposition_receiver();
+    degenbot_core::runtime::get_runtime().block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            dispositions.wait_for(|count| *count >= path_ids.len() as u64),
+        )
+        .await
+        .expect("the sidecar published every terminal disposition")
+        .expect("the disposition watch stays open");
+    });
     loop {
         let guard = engine.lock();
         let applied = guard
@@ -245,7 +238,7 @@ fn detached_undercount_trips_the_fan_in_assert() {
             .load(std::sync::atomic::Ordering::Relaxed);
         drop(guard);
         let disposed = applied + stale + dereg + dup;
-        if disposed >= path_ids.len() as u64 || std::time::Instant::now() > deadline {
+        if disposed >= path_ids.len() as u64 {
             // THE assert — every submitted path must be
             // dispositioned EXACTLY once. At HEAD the panicked bin's
             // undelivered pids NEVER arrive, so disposed < submitted.
@@ -255,7 +248,7 @@ fn detached_undercount_trips_the_fan_in_assert() {
                 );
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        panic!("fan-in completion watch reported all dispositions but the counters lag");
     }
 }
 /// N5 (gauge pairing through a panic): the in-flight gauge must return
@@ -267,10 +260,10 @@ fn detached_undercount_trips_the_fan_in_assert() {
 // the variant-gated bump/decrement pairing.
 #[test]
 fn detached_panic_does_not_leak_inflight_gauge() {
-    if std::thread::available_parallelism().is_ok_and(|n| n.get() < 2) {
-        eprintln!("skipping: detached panic test requires >=2 cores");
-        return;
-    }
+    assert!(
+        std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2),
+        "detached panic test requires >=2 logical cores"
+    );
     let (mut engine, pool_ids, path_ids) = detached_fixture(0);
     let kill = path_ids[2];
     engine.cycle.test_solve_panic = Some(std::sync::Arc::new(move |pid: u64| {
@@ -299,11 +292,18 @@ fn detached_panic_does_not_leak_inflight_gauge() {
         100,
         &BlockMetadata::default(),
     );
-    // After all dispositions land, the gauge must be back at g0 EXACTLY
-    // (a leaked count OR a sagged count both move it off g0 — only the
-    // exact value pins BOTH directions of a broken pairing).
-    // Widened ~15s for the same seat-contention reason as the undercount test.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    // Await the fan-in completion fact, then the gauge must be back at g0
+    // EXACTLY (a leaked count OR a sagged count both move it off g0).
+    let mut dispositions = engine.lock().cycle.detached_cycle.disposition_receiver();
+    degenbot_core::runtime::get_runtime().block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            dispositions.wait_for(|count| *count >= path_ids.len() as u64),
+        )
+        .await
+        .expect("the sidecar published every terminal disposition")
+        .expect("the disposition watch stays open");
+    });
     loop {
         let guard = engine.lock();
         let applied = guard
@@ -332,14 +332,14 @@ fn detached_panic_does_not_leak_inflight_gauge() {
             .outstanding
             .load(std::sync::atomic::Ordering::Relaxed);
         drop(guard);
-        if applied >= path_ids.len() as u64 || std::time::Instant::now() > deadline {
+        if applied >= path_ids.len() as u64 {
             assert_eq!(
                     gauge, g0,
                     "in-flight gauge must return to its EXACT pre-cycle \\\n                     value g0={g0} through a panicking cycle (variant-gated pairing) — got {gauge}"
                 );
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        panic!("fan-in completion watch reported all dispositions but the counters lag");
     }
 }
 /// Cutover: the in-flight cap gate is RETIRED — a cycle whose
@@ -349,12 +349,12 @@ fn detached_panic_does_not_leak_inflight_gauge() {
 #[test]
 fn retired_inflight_cap_no_longer_degrades() {
     let (mut engine, pool_ids, _path_ids) = detached_fixture(0);
-    // Seed the gauge AT the old cap: it must be ignored.
-    engine
-        .cycle
-        .detached_cycle
-        .outstanding
-        .store(8, std::sync::atomic::Ordering::Relaxed); // == DETACHED_INFLIGHT_CAP
+    // Seed the gauge AT the design cap: the retired cap gate must not divert
+    // the cycle off the one detached arm.
+    engine.cycle.detached_cycle.outstanding.store(
+        crate::arb_engine::detached_cycle::DETACHED_INFLIGHT_CAP,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let affected_keys_v2: Vec<degenbot_pools::AffectedKey> = pool_ids
         .iter()
         .map(|&p| degenbot_pools::AffectedKey::new(HopType::V2, p))
@@ -404,11 +404,10 @@ fn cycle_arm_label_latches_for_every_dispatch_arm() {
     );
     // At the (retired) in-flight cap: STILL detached — the
     // cap gate is gone; every dispatched cycle takes the one arm).
-    engine
-        .cycle
-        .detached_cycle
-        .outstanding
-        .store(8, std::sync::atomic::Ordering::Relaxed); // == DETACHED_INFLIGHT_CAP
+    engine.cycle.detached_cycle.outstanding.store(
+        crate::arb_engine::detached_cycle::DETACHED_INFLIGHT_CAP,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     run_test_cycle(
         &mut engine,
         101,

@@ -23,8 +23,8 @@ from tests.helpers.v2_pool_factory import make_v2_pool
 
 _WETH = "0xC02aaA39b223FE8D0A0e5C4f27eAD9083C756Cc2"
 _USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
-_POOL_A = "0x1100000000000000000000000000000000000000"  # WETH<->USDC
-_POOL_B = "0x1200000000000000000000000000000000000000"  # USDC<->WETH
+_POOL_A = "0x1100000000000000000000000000000000000000"  # token0=WETH, token1=USDC
+_POOL_B = "0x1200000000000000000000000000000000000000"  # token0=WETH, token1=USDC
 
 
 def build_two_hop_v2_engine() -> tuple[ArbitrageEngine, int]:
@@ -32,8 +32,11 @@ def build_two_hop_v2_engine() -> tuple[ArbitrageEngine, int]:
 
     Returns:
         The engine and the registered path's id. The path is
-        ``[(pool_a, True), (pool_b, False)]`` — ``path_info_for`` projects a
-        2-hop ``PathInfo`` (both V2, ``fee=30``).
+        ``[(pool_a, True), (pool_b, False)]`` — WETH→USDC in ``pool_a``
+        (2000 USDC/WETH) then USDC→WETH in ``pool_b`` (1875 USDC/WETH), so the
+        cycle closes on WETH with the price divergence that makes it
+        profitable. ``path_info_for`` projects a 2-hop ``PathInfo`` (both V2,
+        ``fee=30``).
 
     """
     py_bot = Bot()
@@ -53,13 +56,13 @@ def build_two_hop_v2_engine() -> tuple[ArbitrageEngine, int]:
     )
     pool_b = make_v2_pool(
         address=_POOL_B,
-        token0=usdc,
-        token1=weth,
+        token0=weth,
+        token1=usdc,
         factory=ZERO_ADDRESS,
         fee_token0=Fraction(3, 1000),
         fee_token1=Fraction(3, 1000),
-        reserves_token0=1_500_000 * 10**6,
-        reserves_token1=800 * 10**18,
+        reserves_token0=800 * 10**18,
+        reserves_token1=1_500_000 * 10**6,
         state_block=18_000_000,
         py_bot=py_bot,
     )

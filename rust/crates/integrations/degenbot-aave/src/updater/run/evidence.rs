@@ -113,6 +113,12 @@ pub enum EvidenceAcquisitionError {
 /// group whose coordinates contradict the header, a receipt or trace the node
 /// cannot serve, or a binding refusal. Every one of them is raised before the
 /// chunk's transaction opens.
+///
+/// # Panics
+///
+/// Panics if `candidate_block_anchors` did not return an anchor for every
+/// `tx_groups` height (its contract keys the map by each group's own
+/// `block_number`).
 #[hotpath::measure(label = "aave.evidence")]
 pub(super) async fn bind_chunk_evidence<'a>(
     provider: &AlloyProvider,
@@ -122,8 +128,7 @@ pub(super) async fn bind_chunk_evidence<'a>(
     let anchors = candidate_block_anchors(provider, terminal, &tx_groups).await?;
     let mut candidates = Vec::with_capacity(tx_groups.len());
     for group in tx_groups {
-        // The block map is keyed by every group's own height, so the lookup states
-        // an invariant of this function rather than a possibility.
+        // candidate_block_anchors keys the map by every group's own height.
         let anchor = anchors[&group.block_number];
         let tx = group
             .tx_ref(anchor)

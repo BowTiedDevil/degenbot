@@ -1,14 +1,14 @@
 //! Subscription-driven head watch.
 //!
 //! [`HeadWatch`] is the transport half of the process hub's head clock: it
-//! performs the `newHeads` subscribe + reconnect (reusing the FFI subscription
-//! pump's watchdog machinery), and publishes every observed header through the
-//! hub's claimed [`HeadSender`]. The hub owns the latest head and the staleness
+//! performs the `newHeads` subscribe + reconnect (using the shared
+//! subscription pump's watchdog machinery), and publishes every observed
+//! header through the hub's claimed [`HeadSender`]. The hub owns the latest head and the staleness
 //! clock ([`degenbot_eventhub::HeadSubscription`]); a consumer awaits
 //! [`degenbot_eventhub::HeadSubscription::changed`] instead of polling
 //! `eth_blockNumber` on a timer.
 //!
-//! It reuses the FFI subscription pump's watchdog + reconnect machinery
+//! It reuses the subscription pump's watchdog + reconnect machinery
 //! ([`crate::subscription::drive_new_heads`] /
 //! [`crate::subscription::reconnect_new_heads_stream`]) rather than carrying a
 //! second copy of the backoff curve: a silently half-open socket is torn down
@@ -30,7 +30,8 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy)]
 pub struct HeadWatchConfig {
     /// Tear down + reconnect a subscription that delivers no header for this
-    /// long. Defaults to [`HEADER_WATCHDOG_SECS`], matching the FFI pump.
+    /// long. Defaults to [`HEADER_WATCHDOG_SECS`], matching the subscription
+    /// pump.
     pub watchdog: Duration,
 }
 
@@ -96,10 +97,11 @@ impl HeadWatch {
     /// source of its own. `chain_id` is the session's chain: a `newHeads`
     /// header carries its own hash and parent hash but never the chain it
     /// belongs to, so the boot states it once and every observed header becomes
-    /// one exact [`degenbot_eventhub::ChainAnchor`] with no identity read. The initial subscribe is awaited here so a failure is
-    /// reported synchronously and the caller can fall back to polling. Once
-    /// complete, the driving task reconnects in the background on the shared
-    /// curve.
+    /// one exact [`degenbot_eventhub::ChainAnchor`] with no identity read.
+    ///
+    /// The initial subscribe is awaited here so a failure is reported
+    /// synchronously and the caller can fall back to polling. Once complete,
+    /// the driving task reconnects in the background on the shared curve.
     ///
     /// `spawn_on` is the runtime the driving task is spawned on. It MUST be the
     /// runtime the provider's pubsub service lives on, so a teardown that

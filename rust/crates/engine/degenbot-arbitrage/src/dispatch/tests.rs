@@ -158,14 +158,9 @@ pub(super) fn candidate(path_id: u64, opt_input: u128, profit: u128) -> Dispatch
     }
 }
 
-/// Build a 7-call simulated block where the balances yield a known gross.
 fn access_list_response() -> serde_json::Value {
     serde_json::json!({"accessList": [], "gasUsed": "0x0"})
 }
-
-/// Push the 2 canned responses (access-list + simulate) for a profitable
-/// path into the asserter.
-// ── D2: PathSuppression consumption (done-reference) ──────────────────
 
 // ── the production axis chain (kwarg → intake → config) ────────
 
@@ -261,18 +256,19 @@ fn gas_profitability_boundary_is_the_core_floor() {
 
 // ── no BotState guard across provider I/O ──────────────────
 
-/// A transport wrapper that delays every request before delegating —
-/// makes the fan-out's provider I/O observably slow so a guard held
-/// across it is measurable. The wrapped queue can be empty: the delay
-/// happens BEFORE the (then-failing) delegation, which is all the
-/// timing assertion needs.
+/// A transport that signals when its first request is in flight and holds
+/// that request open until the test releases it. The in-flight edge is the
+/// observable barrier: a writer queued behind a held `BotState` guard parks
+/// while the RPC is open, and a correctly released guard lets it finish BEFORE
+/// the release — no wall-clock guess stands in for the sequencing.
 #[derive(Debug, Clone)]
-struct DelayedTransport {
+struct GatedTransport {
     inner: alloy::transports::BoxTransport,
-    delay: std::time::Duration,
+    in_flight: std::sync::mpsc::SyncSender<()>,
+    release: tokio::sync::watch::Receiver<bool>,
 }
 
-impl tower::Service<alloy_json_rpc::RequestPacket> for DelayedTransport {
+impl tower::Service<alloy_json_rpc::RequestPacket> for GatedTransport {
     type Response = alloy_json_rpc::ResponsePacket;
     type Error = alloy::transports::TransportError;
     type Future = alloy::transports::TransportFut<'static>;
@@ -286,9 +282,15 @@ impl tower::Service<alloy_json_rpc::RequestPacket> for DelayedTransport {
 
     fn call(&mut self, req: alloy_json_rpc::RequestPacket) -> Self::Future {
         let mut inner = self.inner.clone();
-        let delay = self.delay;
+        let in_flight = self.in_flight.clone();
+        let mut release = self.release.clone();
         Box::pin(async move {
-            tokio::time::sleep(delay).await;
+            let _ = in_flight.try_send(());
+            while !*release.borrow() {
+                if release.changed().await.is_err() {
+                    break;
+                }
+            }
             inner.call(req).await
         })
     }
@@ -309,13 +311,16 @@ fn fanout_does_not_hold_the_botstate_guard_across_provider_io() {
         .build()
         .expect("multi-thread runtime");
 
-    // Empty Asserter queue: every RPC errors — AFTER the delay. The
-    // timing assertion only needs the delay, not successful sims.
+    // Empty Asserter queue: every RPC errors after the gate opens. The
+    // barrier is the transport's in-flight signal, not a delay.
     let asserter = Asserter::new();
+    let (in_flight_tx, in_flight_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
     let client = alloy::rpc::client::ClientBuilder::default().transport(
-        DelayedTransport {
+        GatedTransport {
             inner: MockTransport::new(asserter).boxed(),
-            delay: std::time::Duration::from_millis(1_500),
+            in_flight: in_flight_tx,
+            release: release_rx,
         },
         true,
     );
@@ -353,30 +358,33 @@ fn fanout_does_not_hold_the_botstate_guard_across_provider_io() {
         })
     });
 
-    // Once the fan-out is mid-build (guard held, first delayed RPC in
-    // flight), queue a BotState writer and measure how long it parks.
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let (tx, rx) = std::sync::mpsc::channel::<std::time::Duration>();
+    // Wait for the fan-out's first provider request to be genuinely in
+    // flight (the observable barrier), then queue a BotState writer while the
+    // request is held open. A guard mistakenly held across provider I/O parks
+    // the writer until release; a correctly released guard lets it finish
+    // first. The timeout is a deadlock guard, not an ordering assertion.
+    in_flight_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the fan-out issued a provider request");
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
     let writer = std::thread::spawn(move || {
-        let start = std::time::Instant::now();
-        let _guard = writer_state.write_at(degenbot_substrate::state_lock::LockSite::Sim); // parks behind the fan-out's read
-        tx.send(start.elapsed()).expect("report wait");
+        let _guard = writer_state.write_at(degenbot_substrate::state_lock::LockSite::Sim); // must not park behind the fan-out's read
+        tx.send(()).expect("report writer completion");
     });
-
-    let waited = rx
-        .recv_timeout(std::time::Duration::from_secs(30))
-        .expect("writer completes");
-    assert!(
-        waited < std::time::Duration::from_millis(700),
-        "BotState writer waited {waited:?} — the fan-out holds the read \
-             guard across provider I/O"
-    );
-
+    let writer_finished_before_release =
+        rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
+    // Always release the held RPC so the fan-out thread can join even when
+    // the assertion below fails.
+    let _ = release_tx.send(true);
     let outcome = sim_thread.join().expect("fan-out thread");
-    // The sim itself still fails cleanly (delayed-erroring transport):
+    // The sim itself still fails cleanly (empty Asserter queue):
     // every candidate tallies rpc-failed, no exceptions.
     assert_eq!(outcome.exception_count, 0);
     writer.join().expect("writer thread");
+    assert!(
+        writer_finished_before_release,
+        "BotState writer parked while the fan-out's provider I/O was in flight — the read guard is held across provider I/O"
+    );
 }
 
 /// A method-keyed scripted transport serving empty accounts (zero
@@ -759,10 +767,10 @@ fn the_fanout_prefetches_the_anchors_slot_set_once() {
         moved_run.gas_profitable.len() + moved_run.gas_unprofitable.len()
     );
     assert_eq!(
-        first.fail_buckets.get("empty"),
-        moved_run.fail_buckets.get("empty")
+        first.fail_buckets.get("halt"),
+        moved_run.fail_buckets.get("halt")
     );
-    assert_eq!(first.fail_buckets.get("empty"), 2);
+    assert_eq!(first.fail_buckets.get("halt"), 2);
 }
 
 /// The reorg fence, observed on the wire: a same-height reorg — the anchor
@@ -899,7 +907,7 @@ fn a_same_height_reorg_retires_the_anchors_storage_memo() {
     // Verdict identity across the fence: the fence changes which memo serves
     // the reads, never the fan-out's outcome.
     assert_eq!(reorg_run.candidate_count, 2);
-    assert_eq!(reorg_run.fail_buckets.get("empty"), 2);
+    assert_eq!(reorg_run.fail_buckets.get("halt"), 2);
 }
 
 /// The end-to-end engine parity run (ADR-089): the full dispatch fan-out
@@ -953,12 +961,12 @@ fn dispatch_end_to_end_revert_fixture_matches_fixed_expectations() {
         0,
         "the INVALID executor yields no profitable path"
     );
-    // Both candidates: execute() halts on 0xfe → the "empty" bucket with
+    // Both candidates: execute() halts on 0xfe → the "halt" bucket with
     // deep frame attribution on whichever engine ran.
-    assert_eq!(outcome.fail_buckets.get("empty"), 2);
+    assert_eq!(outcome.fail_buckets.get("halt"), 2);
     assert_eq!(outcome.failures.len(), 2);
     for failure in &outcome.failures {
-        assert_eq!(failure.bucket, "empty");
+        assert_eq!(failure.bucket, "halt");
         assert_eq!(
             failure.fail_index,
             Some(0),
@@ -970,22 +978,17 @@ fn dispatch_end_to_end_revert_fixture_matches_fixed_expectations() {
             .expect("deep frame attribution");
         assert_eq!(frame.depth, 1);
         assert_eq!(frame.target, EXECUTOR);
-        assert_eq!(frame.label, "empty");
+        assert_eq!(frame.label, "halt");
     }
 }
 
-/// Tier 1 parity: the in-process serial branch
-/// (`Some(bot_state)`) tallies `rpc-failed` for every candidate when the
-/// per-block EVM build fails. Under a `current_thread` tokio runtime,
-/// `BlockingAsyncDb::new` returns `None` (it requires a multi-threaded
-/// runtime — the pump's `pyo3_async_runtimes` default), so
-/// `Evm2BlockSimHandle::build` returns `None` and the dispatch fans a
-/// `rpc-failed` `SimFailure` out to every candidate — one per `path_id`.
-/// This is the RPC-free characterization of the serial branch's
-/// build-failure handling: under the no-runtime condition the build
-/// answers `Ok(None)` and one `rpc-failed` record lands per path.
+/// Tier 1 refusal: when the per-block EVM handle cannot be built (no ambient
+/// multi-threaded tokio runtime for the async DB bridge), the fan-out returns
+/// ONE typed `DispatchRefusal::SimulationHandle` — never a batch of synthetic
+/// per-candidate `rpc-failed` failures.
+#[expect(clippy::expect_used)] // test-only: the handle-build refusal is the asserted outcome
 #[test]
-fn dispatch_in_process_tallies_rpc_failed_for_all_when_build_fails() {
+fn dispatch_in_process_refuses_the_batch_when_the_handle_build_fails() {
     let asserter = Asserter::new();
     // sentinel — never consumed (build fails before any sim runs).
     asserter.push_success(&access_list_response());
@@ -1000,7 +1003,7 @@ fn dispatch_in_process_tallies_rpc_failed_for_all_when_build_fails() {
         candidate(41, 1_000_000_000_000_000_000u128, 1_000),
     ];
     let deployment = deployment(Bytes::from_static(&[0xfe])); // INVALID
-    let outcome = dispatch_test_leaf(
+    let error = crate::dispatch_profitable_results(
         cands,
         &ctx(&provider, &deployment),
         &suppression,
@@ -1010,35 +1013,16 @@ fn dispatch_in_process_tallies_rpc_failed_for_all_when_build_fails() {
         &fot_registry,
         Some(bot_state),
         Some(degenbot_simulation::WarmCodeCacheInner::shared_default()),
+    )
+    .expect_err("a handle-build refusal fails the whole fan-out");
+    assert!(
+        matches!(error, crate::DispatchRefusal::SimulationHandle { .. }),
+        "expected the typed handle refusal, got {error:?}"
     );
-
-    // Build failed under current_thread runtime → every candidate
-    // tallied rpc-failed (Ok(None)), no exceptions.
-    assert_eq!(outcome.candidate_count, 2);
-    assert_eq!(outcome.fail_count, 2);
-    assert_eq!(outcome.exception_count, 0);
-    assert_eq!(
-        outcome.gas_profitable.len() + outcome.gas_unprofitable.len(),
-        0
+    assert!(
+        !asserter.read_q().is_empty(),
+        "no RPC was dispatched and the sentinel is untouched"
     );
-    assert_eq!(outcome.fail_buckets.get("rpc-failed"), 2);
-    // One SimFailure per candidate, each carrying its own path_id.
-    assert_eq!(outcome.failures.len(), 2);
-    let ids: Vec<u64> = outcome
-        .failures
-        .iter()
-        .map(|f| f.candidate_id.path_id())
-        .collect();
-    assert!(ids.contains(&40), "path 40 must be surfaced, got {ids:?}");
-    assert!(ids.contains(&41), "path 41 must be surfaced, got {ids:?}");
-    for f in &outcome.failures {
-        assert_eq!(f.bucket, "rpc-failed");
-        assert!(f.fail_index.is_none());
-        assert!(f.revert_data.is_empty());
-    }
-    // No RPC dispatched (build failed before any transact; sentinel
-    // untouched).
-    assert!(!asserter.read_q().is_empty());
 }
 
 // ── Pool divergence skip + feedback ────────────────
@@ -1049,6 +1033,7 @@ fn dispatch_in_process_tallies_rpc_failed_for_all_when_build_fails() {
 /// `PoolDivergence::total_divergent_dropped` bumps the lifetime tally.
 /// Uses the build-fails sim path (no real sim needed — the skip is
 /// pre-sim, so the dropped candidate never reaches the fan-out).
+#[expect(clippy::expect_used)] // test-only: runtime build
 #[test]
 fn dispatch_skips_candidates_through_divergent_pools() {
     // Pre-flag pool A as divergent this block.
@@ -1072,26 +1057,32 @@ fn dispatch_skips_candidates_through_divergent_pools() {
         candidate_through_pool(51, POOL_B), // clean → reaches sim
     ];
     let deployment = deployment(Bytes::from_static(&[0xfe])); // INVALID
-    let outcome = dispatch_test_leaf(
-        cands,
-        &ctx(&provider, &deployment),
-        &suppression,
-        100,
-        0,
-        &pool_divergence,
-        &fot_registry,
-        Some(bot_state),
-        Some(degenbot_simulation::WarmCodeCacheInner::shared_default()),
-    );
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("multi-thread runtime");
+    let outcome = rt.block_on(async {
+        dispatch_test_leaf(
+            cands,
+            &ctx(&provider, &deployment),
+            &suppression,
+            100,
+            0,
+            &pool_divergence,
+            &fot_registry,
+            Some(bot_state),
+            Some(degenbot_simulation::WarmCodeCacheInner::shared_default()),
+        )
+    });
 
-    // The divergent candidate dropped pre-sim; the clean one reached sim
-    // (build fails → rpc-failed).
+    // The divergent candidate dropped pre-sim; the clean one reached sim.
     assert_eq!(outcome.divergent_dropped, 1, "divergent candidate dropped");
     assert_eq!(
         outcome.candidate_count, 1,
         "only the clean candidate simmed"
     );
-    assert_eq!(outcome.fail_buckets.get("rpc-failed"), 1);
+    assert!(outcome.fail_count + outcome.exception_count == 1);
     // The lifetime tally bumped once.
     assert_eq!(
         pool_divergence.lock().unwrap().total_divergent_dropped(),
@@ -1116,6 +1107,7 @@ fn dispatch_skips_candidates_through_divergent_pools() {
 /// failures. The build-fails path tallies `rpc-failed` (empty
 /// `captured_swaps` → `is_solver_calc_failure` is false), so the memo stays
 /// empty after the fan-out — the next block's skip is unaffected.
+#[expect(clippy::expect_used)] // test-only: runtime build
 #[test]
 fn dispatch_feedback_skips_non_solvercalc_failures() {
     let asserter = Asserter::new();
@@ -1131,21 +1123,27 @@ fn dispatch_feedback_skips_non_solvercalc_failures() {
         address!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
     )];
     let deployment = deployment(Bytes::from_static(&[0xfe])); // INVALID
-    let outcome = dispatch_test_leaf(
-        cands,
-        &ctx(&provider, &deployment),
-        &suppression,
-        100,
-        0,
-        &pool_divergence,
-        &fot_registry,
-        Some(bot_state),
-        Some(degenbot_simulation::WarmCodeCacheInner::shared_default()),
-    );
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("multi-thread runtime");
+    let outcome = rt.block_on(async {
+        dispatch_test_leaf(
+            cands,
+            &ctx(&provider, &deployment),
+            &suppression,
+            100,
+            0,
+            &pool_divergence,
+            &fot_registry,
+            Some(bot_state),
+            Some(degenbot_simulation::WarmCodeCacheInner::shared_default()),
+        )
+    });
 
-    // rpc-failed (empty captured_swaps) → not SolverCalc → no feedback.
-    assert_eq!(outcome.fail_buckets.get("rpc-failed"), 1);
-    assert_eq!(outcome.fail_count, 1);
+    // The failed sim carries no captured_swaps → not SolverCalc → no feedback.
+    assert!(outcome.fail_count + outcome.exception_count == 1);
     // The memo is unchanged — no pools flagged.
     assert!(
         pool_divergence

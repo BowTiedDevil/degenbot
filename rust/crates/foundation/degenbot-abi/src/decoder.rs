@@ -9,12 +9,10 @@ use degenbot_core::errors::AbiDecodeError;
 ///
 /// Returns `AbiDecodeError` if decoding fails.
 pub fn decode_rust(types: &[&str], data: &[u8]) -> Result<Vec<AbiValue>, AbiDecodeError> {
-    if types.is_empty() {
-        return Err(AbiDecodeError::EmptyTypesList);
-    }
+    crate::empty_types::guard_empty_types(true, types.len())?;
 
     // Fixed-point types have no `AbiValue` representation and no alloy `DynSolType`
-    // mapping; reject up front so the binding layer can fall back to `eth_abi`.
+    // mapping, so decode rejects them up front.
     for ty in types {
         if ty.contains("fixed") || ty.contains("ufixed") {
             return Err(AbiDecodeError::FixedPointNotImplemented);
@@ -29,10 +27,6 @@ pub fn decode_rust(types: &[&str], data: &[u8]) -> Result<Vec<AbiValue>, AbiDeco
     cached.decode(data)
 }
 
-/// # Panics
-///
-/// Panics if `cached.decode()` returns a different number of values than
-/// the length check allows. This is a logic error and should never occur.
 #[expect(clippy::missing_errors_doc)]
 pub fn decode_single_rust(abi_type: &str, data: &[u8]) -> Result<AbiValue, AbiDecodeError> {
     if abi_type.contains("fixed") || abi_type.contains("ufixed") {
@@ -45,15 +39,12 @@ pub fn decode_single_rust(abi_type: &str, data: &[u8]) -> Result<AbiValue, AbiDe
 
     let cached = get_cached_types(&[abi_type])?;
     let mut values = cached.decode(data)?;
-    if values.len() != 1 {
-        return Err(AbiDecodeError::InvalidLength(format!(
-            "Expected 1 value from single-type decode, got {}",
-            values.len()
-        )));
+    match (values.len(), values.pop()) {
+        (1, Some(value)) => Ok(value),
+        (len, _) => Err(AbiDecodeError::InvalidLength(format!(
+            "Expected 1 value from single-type decode, got {len}"
+        ))),
     }
-    // Length verified as 1 above; pop is infallible.
-    #[expect(clippy::expect_used)]
-    Ok(values.pop().expect("length verified above"))
 }
 
 /// For callers that already hold parsed types (`FunctionSignature::outputs`): more
@@ -87,9 +78,7 @@ pub fn decode_for_types(
     types: &[crate::abi_types::type_::AbiType],
     data: &[u8],
 ) -> Result<Vec<AbiValue>, AbiDecodeError> {
-    if types.is_empty() {
-        return Ok(Vec::new());
-    }
+    crate::empty_types::guard_empty_types(true, types.len())?;
 
     if data.is_empty() {
         return Err(AbiDecodeError::EmptyData);
@@ -438,8 +427,8 @@ mod tests {
         use crate::abi_types::type_::AbiType;
 
         let types: Vec<AbiType> = vec![];
-        let decoded = decode_for_types(&types, &[]).expect("empty types should succeed");
-        assert_eq!(decoded, []);
+        let err = decode_for_types(&types, &[]).expect_err("empty types must be rejected");
+        assert!(matches!(err, AbiDecodeError::EmptyTypesList));
     }
 
     #[test]

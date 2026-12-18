@@ -50,7 +50,8 @@ use degenbot_bot::arb_engine::{
     SessionEvent, SessionStream, SimulatedPathResult, TeardownReport,
 };
 use degenbot_bot::arb_engine::{
-    CapturedSwapRow, InlineRevertingFrame, InlineSimFailure, InlineSwapFamily,
+    CapturedSwapRow, CapturedSwapScalars, CapturedSwapState, InlineRevertingFrame,
+    InlineSimFailure, InlineSwapFamily,
 };
 use degenbot_core::eip_1559::{next_base_fee, BaseFeeParams};
 use degenbot_pools::solve::SolvePathResult;
@@ -85,7 +86,12 @@ impl BlockClock {
     /// header whose next base fee is uncomputable (a gas target of zero for a
     /// block that used gas) — the clock stays at the last block it could price.
     pub fn advance(&mut self, notification: &BlockNotification) -> bool {
-        if notification.number < self.current_block {
+        // Strict-monotone acceptance: an equal-number header is the same
+        // epoch delivered twice, and accepting it would double-count the
+        // epoch, rewrite the dispatcher's block time, and spawn a second
+        // advisory fee-history sample. An older header cannot rewind the
+        // clock either.
+        if notification.number <= self.current_block {
             return false;
         }
         let Ok(base_fee_next) = next_base_fee(
@@ -132,20 +138,15 @@ impl SessionProgress {
         Self::default()
     }
 
-    /// Record one consumed batch at the clock's current block.
+    /// Record one consumed batch.
     ///
     /// A batch is not a block: streaming delivery fans one block out into many
-    /// batches, so the batch count and the distinct block count stay separate.
-    pub fn note_batch(&self, block: u64) {
+    /// batches, so the batch count and the block clock stay separate. The
+    /// block clock is advanced only by [`Self::note_block`] from an accepted
+    /// header.
+    pub fn note_batch(&self) {
         self.batches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let previous = self
-            .current_block
-            .swap(block, std::sync::atomic::Ordering::Relaxed);
-        if block != previous {
-            self.blocks
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
     }
 
     /// Record one accepted header.
@@ -883,7 +884,7 @@ impl SessionConsumer {
         match self.executor.enqueue(work) {
             EnqueueOutcome::Accepted => {
                 report.batches += 1;
-                self.policy.progress.note_batch(self.clock.current_block);
+                self.policy.progress.note_batch();
                 Ok(())
             }
             EnqueueOutcome::Declined(decline) => Err(decline),
@@ -1049,17 +1050,15 @@ fn captured_swap(row: &CapturedSwapRow) -> CapturedSwap {
         },
         amount0: row.amount0,
         amount1: row.amount1,
-        // The row is the engine's flat mirror: only its family tag says whether
-        // the scalars are a measurement (V3/V4) or the mirror's own stand-in
-        // (V2, whose event states amounts only).
-        state: if row.family == InlineSwapFamily::V2 {
-            PostSwapState::AmountsOnly
-        } else {
-            PostSwapState::Concentrated(PostSwapScalars {
-                sqrt_price_x96: row.sqrt_price_x96,
-                liquidity: row.liquidity,
-                tick: row.tick,
-            })
+        state: match row.state {
+            CapturedSwapState::AmountsOnly => PostSwapState::AmountsOnly,
+            CapturedSwapState::Concentrated(scalars) => {
+                PostSwapState::Concentrated(PostSwapScalars {
+                    sqrt_price_x96: scalars.sqrt_price_x96,
+                    liquidity: scalars.liquidity,
+                    tick: scalars.tick,
+                })
+            }
         },
     }
 }
@@ -1123,17 +1122,16 @@ fn captured_swap_row(swap: &CapturedSwap) -> CapturedSwapRow {
         },
         amount0: swap.amount0,
         amount1: swap.amount1,
-        // The row is flat: a family that states no post-swap state carries the
-        // row's own stand-in (the mirror redesign is the parity task's).
-        sqrt_price_x96: swap
-            .post_swap_scalars()
-            .map_or(alloy::primitives::U256::ZERO, |scalars| {
-                scalars.sqrt_price_x96
-            }),
-        liquidity: swap
-            .post_swap_scalars()
-            .map_or(alloy::primitives::U256::ZERO, |scalars| scalars.liquidity),
-        tick: swap.post_swap_scalars().map_or(0, |scalars| scalars.tick),
+        state: match swap.state {
+            PostSwapState::AmountsOnly => CapturedSwapState::AmountsOnly,
+            PostSwapState::Concentrated(scalars) => {
+                CapturedSwapState::Concentrated(CapturedSwapScalars {
+                    sqrt_price_x96: scalars.sqrt_price_x96,
+                    liquidity: scalars.liquidity,
+                    tick: scalars.tick,
+                })
+            }
+        },
     }
 }
 
@@ -1375,6 +1373,35 @@ mod tests {
         assert_eq!(clock, BlockClock::default());
     }
 
+    /// Header acceptance is strict-monotone: an equal-number header (the same
+    /// epoch delivered twice) and an older header are both refused, while a
+    /// strictly newer header advances.
+    #[test]
+    fn clock_accepts_only_strictly_increasing_headers() {
+        let mut clock = BlockClock::default();
+        assert!(clock.advance(&block(100, 1_000)));
+        let accepted = clock;
+
+        assert!(
+            !clock.advance(&block(100, 2_000)),
+            "the same epoch delivered twice must not be accepted"
+        );
+        assert_eq!(
+            clock, accepted,
+            "a repeated header cannot rewrite the clock"
+        );
+
+        assert!(
+            !clock.advance(&block(99, 3_000)),
+            "an older header cannot rewind the clock"
+        );
+        assert_eq!(clock, accepted, "an older header cannot rewrite the clock");
+
+        assert!(clock.advance(&block(101, 4_000)));
+        assert_eq!(clock.current_block, 101);
+        assert_eq!(clock.block_timestamp, 4_000);
+    }
+
     /// The fake sim leaf: it fails on the marked block and signals every pass,
     /// so a test can sequence the next event after that pass.
     struct SignallingSim {
@@ -1501,9 +1528,7 @@ mod tests {
                 family: degenbot_bot::arb_engine::InlineSwapFamily::V2,
                 amount0: alloy::primitives::I256::try_from(-1_000_i128).unwrap(),
                 amount1: alloy::primitives::I256::try_from(3_000_i128).unwrap(),
-                sqrt_price_x96: alloy::primitives::U256::ZERO,
-                liquidity: alloy::primitives::U256::ZERO,
-                tick: 0,
+                state: degenbot_bot::arb_engine::CapturedSwapState::AmountsOnly,
             }],
             hop_count: 2,
             failure: Some(degenbot_bot::arb_engine::InlineSimFailure {
@@ -1633,6 +1658,48 @@ mod tests {
             }),
             ..inline_sim_result()
         }
+    }
+
+    /// The swap-row mirror preserves the family-tagged post-swap state in both
+    /// directions: V2's absence stays `AmountsOnly` (never a zero measurement)
+    /// and V3/V4's concentrated scalars survive verbatim.
+    #[test]
+    fn captured_swap_rows_preserve_absence_and_measured_state() {
+        use degenbot_bot::arb_engine::{CapturedSwapScalars, CapturedSwapState};
+        use degenbot_simulation::sim::capture::{PostSwapScalars, PostSwapState};
+
+        let v2 = CapturedSwap {
+            emitter: alloy::primitives::Address::repeat_byte(0x11),
+            family: SwapFamily::V2,
+            amount0: alloy::primitives::I256::try_from(-1_000_i128).unwrap(),
+            amount1: alloy::primitives::I256::try_from(3_000_i128).unwrap(),
+            state: PostSwapState::AmountsOnly,
+        };
+        let row = captured_swap_row(&v2);
+        assert_eq!(row.state, CapturedSwapState::AmountsOnly);
+        assert_eq!(captured_swap(&row), v2);
+
+        let v3 = CapturedSwap {
+            emitter: alloy::primitives::Address::repeat_byte(0x22),
+            family: SwapFamily::V3,
+            amount0: alloy::primitives::I256::ONE,
+            amount1: alloy::primitives::I256::MINUS_ONE,
+            state: PostSwapState::Concentrated(PostSwapScalars {
+                sqrt_price_x96: alloy::primitives::U256::from(12_345_u64),
+                liquidity: alloy::primitives::U256::from(7_u64),
+                tick: -7,
+            }),
+        };
+        let row = captured_swap_row(&v3);
+        assert_eq!(
+            row.state,
+            CapturedSwapState::Concentrated(CapturedSwapScalars {
+                sqrt_price_x96: alloy::primitives::U256::from(12_345_u64),
+                liquidity: alloy::primitives::U256::from(7_u64),
+                tick: -7,
+            })
+        );
+        assert_eq!(captured_swap(&row), v3);
     }
 
     /// The row and the engine value are ONE field list in two directions: the
@@ -1902,14 +1969,16 @@ mod tests {
         tx.send(SessionEvent::Block(block(100, 1))).unwrap();
         tx.send(SessionEvent::Batch(Box::new(empty_batch(100))))
             .unwrap();
-        // The next event waits for the failing batch's pass through the leaf, so
-        // the loop's check has a stored failure to find.
+        // The next event waits for the failing batch's pass through the leaf AND
+        // the lane's stored failure fact (observed through the executor's own
+        // `failure()`), so the loop's check has a stored failure to find without
+        // a scheduler sleep standing in for it.
+        let executor_for_signal = Arc::clone(&executor);
         tokio::spawn(async move {
             passed.notified().await;
-            // The leaf's signal fires as its future resolves; the lane stores the
-            // failure on the next poll of its own loop, so yield the scheduler
-            // past that store before the next event can be read.
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            while executor_for_signal.failure().is_none() {
+                tokio::task::yield_now().await;
+            }
             tx.send(SessionEvent::Batch(Box::new(empty_batch(100))))
                 .unwrap();
             drop(tx);
@@ -2252,24 +2321,29 @@ mod tests {
         )
     }
 
+    /// A consumed batch counts itself but never moves the progress block clock:
+    /// streaming delivery fans one accepted block out into many batches, and
+    /// the block count is the accepted-header count.
+    #[test]
+    fn a_batch_does_not_move_the_progress_block_clock() {
+        let progress = SessionProgress::new();
+        progress.note_block(10);
+        progress.note_batch();
+        progress.note_batch();
+        assert_eq!(progress.batches(), 2);
+        assert_eq!(progress.blocks(), 1);
+        assert_eq!(progress.current_block(), 10);
+    }
+
     /// INV-T5 invariant: one header advances the session's epoch exactly once.
     ///
-    /// The acceptance guard is `notification.number < self.current_block`, so an
-    /// EQUAL-number header passes `BlockClock::advance` and `accept_block`
-    /// treats the epoch as new: `ConsumerReport::blocks` counts it again, the
-    /// dispatcher's block time and current block are rewritten, and a second
-    /// advisory `eth_feeHistory` sample is spawned. Nothing in the clock is
-    /// strict-monotone, and the stream publishes one `SessionEvent::Block` arm
-    /// per accepted header, so de-duplication is a producer convention the clock
-    /// never checks.
-    ///
-    /// Probe only — this lane does not fix the defect (the root fix is SP-2
-    /// scope). The case is `#[ignore]`d so the boundary suite stays green while
-    /// the defect stands, and it is the invariant that fix must satisfy. Run it
-    /// with `just test-rust-nextest -p degenbot-batch-executor --run-ignored
-    /// ignored-only`.
+    /// Strict-monotone header acceptance is owned by `BlockClock`: an
+    /// equal-number (or older) header is refused before `accept_block` counts
+    /// it, rewrites the dispatcher's block time/current block, or spawns the
+    /// advisory `eth_feeHistory` sample. The stream publishes one
+    /// `SessionEvent::Block` arm per delivered header, so de-duplication cannot
+    /// be left to the producer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "INV-T5 probe: red until header acceptance is strict-monotone; run with --run-ignored ignored-only"]
     async fn probe_a_repeated_header_does_not_recount_the_epoch() {
         let fee_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let dispatcher = Arc::new(Mutex::new(Dispatcher::for_block(0)));

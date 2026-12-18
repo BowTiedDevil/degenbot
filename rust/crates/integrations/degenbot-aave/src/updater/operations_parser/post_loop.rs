@@ -6,11 +6,9 @@ use super::{
 };
 
 impl<'a> TransactionOperationsParser<'a, '_> {
-    /// The v8-vs-v9+ `ray_div`
-    /// subtlety: for `pool_revision` <= 8, `amountMinted` is in underlying
-    /// units → apply `ray_div(amountMinted, liquidity_index, HALF_UP)` to
-    /// derive the scaled amount; for `pool_revision` >= 9, `amountMinted`
-    /// equals the scaled amount directly.
+    /// Collect mint-to-treasury operations from the scaled events. Stores the
+    /// raw underlying amount; the single `ray_div` conversion into the scaled
+    /// amount lives in `transaction_processor::reducer::dispatch_mint_to_treasury`.
     pub(super) fn create_mint_to_treasury_operations(
         &mut self,
         scaled_events: &[ScaledTokenEvent<'a>],
@@ -31,17 +29,26 @@ impl<'a> TransactionOperationsParser<'a, '_> {
                 continue;
             }
             // Determine the underlying asset (the Mint event's aToken → asset row).
-            // A seed hole is a refusal, never an unknown asset: interpreting it
-            // as the zero address would silently attach the mint to no reserve
-            // (ADR-105 D4). A proven absence keeps its existing zero-address
-            // reading.
+            // A seed hole or a corrupt stored address is a refusal, never an
+            // unknown asset: interpreting it as the zero address would silently
+            // attach the mint to no reserve (ADR-105 D4).
+            let token_hex = addr_to_hex(ev.token_address);
             let asset_row = self
                 .substrate
-                .lookup_asset_row("a_token", &addr_to_hex(ev.token_address))?;
-            let underlying_addr = asset_row
-                .as_ref()
-                .and_then(|a| parse_address(&a.underlying_token_address))
-                .unwrap_or(Address::ZERO);
+                .lookup_asset_row("a_token", &token_hex)?
+                .ok_or_else(|| {
+                    ParseError::Substrate(format!(
+                        "MintToTreasury: no aToken asset for {token_hex} in market {}",
+                        self.market_id
+                    ))
+                })?;
+            let underlying_addr =
+                parse_address(&asset_row.underlying_token_address).ok_or_else(|| {
+                    ParseError::Substrate(format!(
+                    "MintToTreasury: asset id={} underlying_token_address {:?} is not an address",
+                    asset_row.id, asset_row.underlying_token_address
+                ))
+                })?;
 
             // Extract the amountMinted from the MintedToTreasury log matching
             // this underlying asset.
@@ -107,12 +114,16 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     /// Deficit-coverage `BalanceTransfer` + Burn pair, plus the
     /// `Erc20-Transfer` + `BalanceTransfer` + Burn triplet matching (the
     /// parity-sensitive triplet insertion).
+    /// # Errors
+    ///
+    /// [`ParseError::IllFormedEvent`] when a BalanceTransfer carries no target
+    /// address; a missing side would otherwise pair against the zero address.
     pub(super) fn create_deficit_coverage_operations(
         &self,
         scaled_events: &[ScaledTokenEvent<'a>],
         assigned_indices: &mut HashSet<u64>,
         next_op_id: &mut u32,
-    ) -> Vec<Operation<'a>> {
+    ) -> Result<Vec<Operation<'a>>, ParseError> {
         let mut operations: Vec<Operation<'a>> = Vec::new();
         let mut local_assigned: HashSet<u64> = HashSet::new();
 
@@ -129,7 +140,13 @@ impl<'a> TransactionOperationsParser<'a, '_> {
 
         for bt_ev in balance_transfers {
             // For each BalanceTransfer, look for a paired CollateralBurn.
-            let bt_target = bt_ev.target_address.unwrap_or(Address::ZERO);
+            let bt_target = bt_ev
+                .target_address
+                .ok_or_else(|| ParseError::IllFormedEvent {
+                    log_index: bt_ev.log_index,
+                    event: "BalanceTransfer",
+                    detail: "BalanceTransfer carries no target_address".to_string(),
+                })?;
             let paired_burn: Option<&ScaledTokenEvent<'a>> = scaled_events.iter().find(|burn_ev| {
                 if assigned_indices.contains(&burn_ev.log_index)
                     || local_assigned.contains(&burn_ev.log_index)
@@ -197,15 +214,8 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             };
             // Only mark the bt_ev assigned when it was actually paired into
             // a DeficitCoverage op. Unpaired transfers (no paired burn — the
-            // normal aToken-transfer case, NOT an Umbrella DeficitCoverage)
-            // must fall through to create_transfer_operations as standalone
-            // BalanceTransfer ops (previously the unconditional
-            // `local_assigned.insert` stole them → the recipient's credit
-            // never landed → their Withdraw's Burn went negative).
-            //
-            // NB: the paired bt_ev is already directly inserted into
-            // `assigned_indices` above (so the extend below flushing the
-            // inner-loop BalanceTransfer companions suffices).
+            // normal aToken-transfer case) fall through to
+            // create_transfer_operations as standalone BalanceTransfer ops.
             if paired {
                 local_assigned.insert(bt_ev.log_index);
             }
@@ -213,11 +223,10 @@ impl<'a> TransactionOperationsParser<'a, '_> {
 
         // Merge local_assigned back into assigned_indices.
         assigned_indices.extend(local_assigned.iter().copied());
-        operations
+        Ok(operations)
     }
 
-    /// Unassigned Mint events
-    /// (with `amount == balance_increase` or small balanceIncrease) → pure
+    /// Unassigned CollateralMint / DebtMint / GhoDebtMint events → pure
     /// interest accrual operations. Includes dust mints from discounts.
     pub(super) fn create_interest_accrual_operations(
         &self,
@@ -237,9 +246,15 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             {
                 continue;
             }
-            // Find matching Transfer event (from ZERO_ADDRESS to this user).
-            let mut transfer_events: Vec<&'a Log> = Vec::new();
+            // Pair with the closest PRECEDING unassigned Transfer event (from
+            // ZERO_ADDRESS to this user on the same token). Aave emits the
+            // Transfer immediately before its Mint, so log order is part of
+            // the identity: two accrual mints cannot swap or steal transfers.
+            let mut best_transfer: Option<&ScaledTokenEvent<'a>> = None;
             for transfer_ev in scaled_events {
+                if transfer_ev.log_index >= ev.log_index {
+                    continue;
+                }
                 let from_zero = transfer_ev.from_address == Some(Address::ZERO);
                 let Some(target) = transfer_ev.target_address else {
                     continue;
@@ -260,11 +275,17 @@ impl<'a> TransactionOperationsParser<'a, '_> {
                 {
                     continue;
                 }
-                if transfer_ev.amount <= ev.amount {
-                    transfer_events.push(transfer_ev.log);
-                    local_assigned.insert(transfer_ev.log_index);
-                    break;
+                if transfer_ev.amount > ev.amount {
+                    continue;
                 }
+                if best_transfer.is_none_or(|best| transfer_ev.log_index > best.log_index) {
+                    best_transfer = Some(transfer_ev);
+                }
+            }
+            let mut transfer_events: Vec<&'a Log> = Vec::new();
+            if let Some(transfer_ev) = best_transfer {
+                transfer_events.push(transfer_ev.log);
+                local_assigned.insert(transfer_ev.log_index);
             }
             let op_id = *next_op_id;
             *next_op_id += 1;

@@ -238,9 +238,17 @@ pub struct DyCalculationInputs {
 /// implements it; tests use a canned stub.
 pub trait CurveBasePoolPort {
     /// Number of base-pool coins.
-    fn token_count(&self) -> usize;
+    ///
+    /// # Errors
+    ///
+    /// [`CurveSwapError::BasePoolDelegate`] when the base pool cannot be read.
+    fn token_count(&self) -> Result<usize, CurveSwapError>;
     /// Base-pool swap fee (`FEE_DENOMINATOR` units).
-    fn fee(&self) -> U256;
+    ///
+    /// # Errors
+    ///
+    /// [`CurveSwapError::BasePoolDelegate`] when the base pool cannot be read.
+    fn fee(&self) -> Result<U256, CurveSwapError>;
     /// Deposit token amount for `amounts` (slippage-adjusted).
     fn calc_token_amount(&self, amounts: &[U256], block: u64) -> Result<U256, CurveSwapError>;
     /// Output `dy` swapping `dx` of base coin `i` → base coin `j`.
@@ -268,6 +276,9 @@ pub enum CurveSwapError {
     MissingValue(&'static str),
     /// The base pool delegated operation failed.
     BasePool(Box<CurveSwapError>),
+    /// A base-pool port could not answer a required value; the payload carries
+    /// the underlying failure (for example a Python exception message).
+    BasePoolDelegate(String),
     /// Coin index out of range / `i == j`.
     IndexOutOfBounds,
     /// `dx == 0` (the crypto contract reverts on zero-input swaps).
@@ -276,6 +287,9 @@ pub enum CurveSwapError {
     Overflow,
     /// A division by an unexpected zero denominator.
     DivisionByZero,
+    /// A swap style that has no standard-calculator axes (crypto and the
+    /// dynamic-fee styles dispatch before the standard calculator runs).
+    UnsupportedStyle(SwapStyle),
 }
 
 impl From<CurveMathError> for CurveSwapError {
@@ -291,10 +305,14 @@ impl std::fmt::Display for CurveSwapError {
             Self::NotMetapool => write!(f, "underlying calc requires a base pool"),
             Self::MissingValue(v) => write!(f, "missing required input: {v}"),
             Self::BasePool(e) => write!(f, "base-pool op failed: {e}"),
+            Self::BasePoolDelegate(reason) => write!(f, "base-pool port failed: {reason}"),
             Self::IndexOutOfBounds => write!(f, "coin index out of range or i == j"),
             Self::ZeroInput => write!(f, "do not exchange 0 coins"),
             Self::Overflow => write!(f, "uint256 overflow"),
             Self::DivisionByZero => write!(f, "division by zero"),
+            Self::UnsupportedStyle(style) => {
+                write!(f, "swap style {style:?} has no standard-calculator axes")
+            }
         }
     }
 }
@@ -437,9 +455,11 @@ impl Default for StandardAxes {
 /// Map a `SwapStyle` to its standard-calculator axes (mirrors
 /// `make_swap_style_calculator`). Live-admin styles use the effective/xp
 /// values the caller pre-computed into `inputs`.
-fn standard_axes(style: SwapStyle) -> StandardAxes {
+fn standard_axes(style: SwapStyle) -> Result<StandardAxes, CurveSwapError> {
     let mut a = StandardAxes::default();
     match style {
+        // STANDARD / CYTOKEN / LIVE_ADMIN_ORACLE use all-default axes.
+        SwapStyle::Standard | SwapStyle::CyToken | SwapStyle::LiveAdminOracle => {}
         SwapStyle::RateAdjusted | SwapStyle::RateAdjustedNoOne => {
             a.conversion_style = ConversionStyle::RateThenFee;
             if style == SwapStyle::RateAdjustedNoOne {
@@ -456,12 +476,14 @@ fn standard_axes(style: SwapStyle) -> StandardAxes {
         SwapStyle::LiveAdmin => {
             a.rate_source = RateSource::RateMultipliers;
         }
-        // ExpectedAbsent: STANDARD / CYTOKEN / LIVE_ADMIN_ORACLE use all-default
-        // axes; the dynamic/crypto styles are dispatched before this function
-        // is called.
-        _ => {}
+        // These styles have their own calculators and never reach the standard
+        // axes; refusing here keeps a direct call from pricing one with the
+        // wrong arithmetic if the dispatch table ever changes.
+        SwapStyle::Crypto | SwapStyle::LiveAdminDynamic | SwapStyle::LiveAdminDynamicPrecision => {
+            return Err(CurveSwapError::UnsupportedStyle(style));
+        }
     }
-    a
+    Ok(a)
 }
 
 /// The `StandardDyCalculator` core (mirrors `StandardDyCalculator.calculate`).
@@ -791,7 +813,7 @@ fn calculate_metapool_underlying_dy(
     let vp = inputs
         .virtual_price
         .ok_or(CurveSwapError::MissingValue("virtual_price"))?;
-    let base_n = base.token_count();
+    let base_n = base.token_count()?;
     let max_coin = inputs.n_coins.saturating_sub(1);
 
     let rates = match underlying_style {
@@ -851,7 +873,7 @@ fn calculate_metapool_underlying_dy(
                 x = csub(
                     x,
                     cdiv(
-                        cmul(x, base.fee())?,
+                        cmul(x, base.fee()?)?,
                         cmul(U256::from(2u8), inputs.fee_denominator)?,
                     )?,
                 )?;
@@ -953,7 +975,7 @@ pub fn calculate_dy(
         | SwapStyle::NoOneFeeRate
         | SwapStyle::CyToken
         | SwapStyle::RateAdjustedNoOne => {
-            calculate_standard_dy(i, j, dx, inputs, standard_axes(inputs.swap_style))
+            calculate_standard_dy(i, j, dx, inputs, standard_axes(inputs.swap_style)?)
         }
     }
 }

@@ -1,15 +1,10 @@
 //! Curve `rate_multipliers` / `precision_multipliers` derivation.
 //!
 //! The single Rust source of truth for the Curve scaling multipliers a pool's
-//! `xp` (rate-adjusted balances) and swap outputs are computed from
-//! . Both the Rust construction path
-//! (`degenbot-bot` `build_curve_pool`) and the `degenbot._ffi.curve_math`
-//! Python surface call this, so the derivation lives in exactly one place.
-//!
-//! This replaces the deleted Python
-//! `curve_stableswap_liquidity_pool._compute_rate_and_precision_multipliers`
-//! shim, which the pre-cutover factory used to derive the same values for the
-//! FFI registration surface.
+//! `xp` (rate-adjusted balances) and swap outputs are computed from. Both the
+//! Rust construction path (`degenbot-bot` `build_curve_pool`) and the
+//! `degenbot._ffi.curve_math` Python surface call this, so the derivation
+//! lives in exactly one place.
 
 use alloy::primitives::U256;
 

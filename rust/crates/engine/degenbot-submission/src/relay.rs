@@ -8,7 +8,8 @@
 //! - `txs`: `[<target raw signed>, <backrun raw signed>]` (raw txs, unlike the
 //!   `MEVBlocker` wire's hash anchor),
 //! - `blockNumber`: hex tag the bundle is valid for,
-//! - `minTimestamp`/`maxTimestamp`: bracket the expected block,
+//! - `minTimestamp`/`maxTimestamp`: literal `0`/`600` Unix-second bounds
+//!   (not derived from the block),
 //! - `revertingTxHashes`: empty — the backrun reverts safely on a failed
 //!   guarantee, mirroring the executor's revert shield.
 //!
@@ -18,7 +19,9 @@
 //! header is derived per request and never cached.
 //!
 //! Transport is one-shot HTTPS POSTs with the same round-trip budget as the
-//! `MEVBlocker` WS bid: a dropped relay is a no-cost miss, never a hang.
+//! `MEVBlocker` WS bid: a dropped relay is a `RelayOutcome::Rejected` and
+//! never a hang; the builder-relay arm treats a rejected outcome as
+//! not-admitted and releases the nonce.
 
 use std::time::Duration;
 

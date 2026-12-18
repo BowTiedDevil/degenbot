@@ -8,6 +8,7 @@
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
+    clippy::panic,
     clippy::must_use_candidate,
     clippy::return_self_not_must_use,
     clippy::missing_panics_doc,
@@ -21,7 +22,6 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use alloy::primitives::{Address, Bytes, B256};
 use alloy::providers::RootProvider;
@@ -36,15 +36,17 @@ use serde_json::{json, value::to_raw_value, Value};
 /// The code every address holds unless the fixture says otherwise.
 const DEFAULT_CODE: [u8; 2] = [0x60, 0x00];
 
+/// The JSON-RPC error code reserved for an unscripted fixture call. It is
+/// deliberately outside the node-failure classes the fixtures inject (`-32603`
+/// and `-32000`), so a fixture omission cannot masquerade as a transport fault.
+const UNSCRIPTED_ANSWER_CODE: i64 = -32_599;
+
 /// The chain id every fixture serves.
 pub const CHAIN_ID: u64 = 1;
 
 /// The offset a replacement branch's identities are stated from, so a reorged
 /// block never collides with the pre-reorg one at its height.
 const REPLACEMENT_BASE: u64 = 100_000;
-
-/// How often a request parked at a hold barrier re-checks its release.
-const HOLD_SLICE: Duration = Duration::from_millis(2);
 
 /// The identity the replacement branch states at `number`.
 pub fn replacement_hash(number: u64) -> B256 {
@@ -121,8 +123,9 @@ struct ChainState {
     /// identity, beyond the fixture's own head and parent. A height outside it
     /// answers no block, exactly as an unscripted height always has.
     header_window: Option<(u64, u64)>,
-    /// Every block hash this chain has served, plus the fixture's own two: the
-    /// hash-pinned read seam accepts a pin only for a block it has named.
+    /// Every block hash this chain has served — through a numeric read, a tag
+    /// read, or its own two fixture heights. The hash-pinned read seam accepts
+    /// a pin only for a block it has named, whatever arm named it.
     served_hashes: std::collections::HashSet<B256>,
     /// The height a replacement branch forks at: every height at or above it
     /// answers a replacement identity.
@@ -152,6 +155,8 @@ pub struct ScriptedChain {
     in_flight: Arc<AtomicUsize>,
     /// The requests currently parked at a method's hold barrier.
     held_in_flight: Arc<AtomicUsize>,
+    /// Wakes every request parked at a hold barrier when a hold is released.
+    released: Arc<tokio::sync::Notify>,
 }
 
 /// One request's claim on the hold barrier: the count returns to zero whether
@@ -196,6 +201,7 @@ impl ScriptedChain {
             issued: Arc::new(Mutex::new(Vec::new())),
             in_flight: Arc::new(AtomicUsize::new(0)),
             held_in_flight: Arc::new(AtomicUsize::new(0)),
+            released: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -300,6 +306,7 @@ impl ScriptedChain {
     /// Release the hold on `method`: every parked request is served.
     pub fn release(self, method: &str) -> Self {
         self.state.lock().unwrap().held.remove(method);
+        self.released.notify_waiters();
         self
     }
 
@@ -450,16 +457,21 @@ impl ScriptedChain {
 
     /// A provider bound to this chain with the binding's own traffic forgotten,
     /// so every request the test inspects belongs to the seam under test.
+    ///
+    /// Only the binding's own requests are forgotten: a previously bound
+    /// provider's ledger survives, so assertions never depend on binding once
+    /// per chain.
     pub async fn provider(&self) -> AlloyProvider {
         let client = ClientBuilder::default().transport(self.clone(), true);
         let root: RootProvider = RootProvider::new(client);
         let provider = AlloyProvider::from_provider(Arc::new(root));
         let chain_id = self.state.lock().unwrap().chain_id;
+        let binding_traffic = self.issued.lock().unwrap().len();
         provider
             .bind_to_chain(chain_id)
             .await
             .expect("the scripted chain serves its own chain id");
-        self.issued.lock().unwrap().clear();
+        self.issued.lock().unwrap().truncate(binding_traffic);
         provider
     }
 
@@ -487,8 +499,10 @@ impl ScriptedChain {
             .get(&(to, selector))
             .cloned()
             .unwrap_or_else(|| Answer::Refuse {
-                code: -32_603,
-                message: format!("scripted chain: no answer for {to} {data}"),
+                code: UNSCRIPTED_ANSWER_CODE,
+                message: format!(
+                    "scripted chain: UNSCRIPTED fixture call to {to} {data} (script an answer with .answer(...))"
+                ),
             })
     }
 }
@@ -549,23 +563,34 @@ fn full_block(number: u64, hash: B256, parent: B256) -> Value {
     })
 }
 
-/// A tag's answer, as the wire carries it: the body the chain states at the
-/// tagged height, so the tag and a numeric read at that height agree.
-fn tag_reply(state: &ChainState, answer: TagAnswer) -> ResponsePayload {
-    match answer {
-        TagAnswer::Block(number) => {
-            let (hash, parent) = header_at(state, number).unwrap_or((
-                B256::from(alloy::primitives::U256::from(number)),
-                B256::from(alloy::primitives::U256::from(number.saturating_sub(1))),
-            ));
-            success(&full_block(number, hash, parent))
+impl ChainState {
+    /// The identity this chain serves at `number` when it has a coherent header
+    /// there, recording the served hash so a later hash-pinned read may name it.
+    fn serve_header(&mut self, number: u64) -> Option<(B256, B256)> {
+        let (hash, parent) = header_at(self, number)?;
+        self.served_hashes.insert(hash);
+        Some((hash, parent))
+    }
+
+    /// A tag's answer, as the wire carries it: the body the chain states at the
+    /// tagged height, so the tag and a numeric read at that height agree. The
+    /// served hash is recorded here too — the tag arm is a served block like
+    /// any other, never a separate read order.
+    fn tag_reply(&mut self, answer: TagAnswer) -> ResponsePayload {
+        match answer {
+            TagAnswer::Block(number) => match self.serve_header(number) {
+                Some((hash, parent)) => success(&full_block(number, hash, parent)),
+                // A tag naming a height outside the scripted header window names
+                // no block, exactly as the numeric arm answers for that height.
+                None => success(&Value::Null),
+            },
+            TagAnswer::Null => success(&Value::Null),
+            TagAnswer::Unsupported => refusal(
+                -32_602,
+                String::from("invalid params: unknown block tag: finalized"),
+            ),
+            TagAnswer::Failed => refusal(-32_000, String::from("scripted chain: tag read failed")),
         }
-        TagAnswer::Null => success(&Value::Null),
-        TagAnswer::Unsupported => refusal(
-            -32_602,
-            String::from("invalid params: unknown block tag: finalized"),
-        ),
-        TagAnswer::Failed => refusal(-32_000, String::from("scripted chain: tag read failed")),
     }
 }
 
@@ -678,16 +703,21 @@ fn reply(chain: &ScriptedChain, req: &SerializedRequest) -> ResponsePayload {
             let asked = params.get(0).and_then(Value::as_str).unwrap_or_default();
             let mut state = chain.state.lock().unwrap();
             match asked {
-                "latest" => tag_reply(&state, state.latest),
-                "finalized" => tag_reply(&state, state.finalized),
+                "latest" => {
+                    let answer = state.latest;
+                    state.tag_reply(answer)
+                }
+                "finalized" => {
+                    let answer = state.finalized;
+                    state.tag_reply(answer)
+                }
                 raw => {
                     let header = degenbot_core::hex_utils::strip_hex_prefix(raw)
                         .ok()
                         .and_then(|body| u64::from_str_radix(body, 16).ok())
-                        .and_then(|number| header_at(&state, number).map(|pair| (number, pair)));
+                        .and_then(|number| state.serve_header(number).map(|pair| (number, pair)));
                     match header {
                         Some((number, (hash, parent))) => {
-                            state.served_hashes.insert(hash);
                             success(&full_block(number, hash, parent))
                         }
                         None => success(&Value::Null),
@@ -782,8 +812,14 @@ impl tower::Service<RequestPacket> for ScriptedChain {
             let held = HeldRequest::park(Arc::clone(&chain.held_in_flight));
             return Box::pin(async move {
                 let _held = held;
-                while chain.is_held(&req) {
-                    tokio::time::sleep(HOLD_SLICE).await;
+                loop {
+                    let notified = chain.released.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !chain.is_held(&req) {
+                        break;
+                    }
+                    notified.await;
                 }
                 Ok(chain.serve(&req))
             });
@@ -794,11 +830,114 @@ impl tower::Service<RequestPacket> for ScriptedChain {
 
 #[cfg(test)]
 mod tests {
-    use super::{ScriptedChain, HEAD_NUMBER};
+    use super::{
+        Answer, ScriptedChain, CHAIN_ID, DEFAULT_CODE, HEAD_NUMBER, UNSCRIPTED_ANSWER_CODE,
+    };
+    use alloy::eips::BlockNumberOrTag;
+    use alloy::primitives::Address;
+    use degenbot_core::canonical_head::ChainAnchor;
     use degenbot_core::runtime::get_runtime;
+    use degenbot_rpc::chain_evidence::BlockReads;
     use futures_util::poll;
 
     const HELD_METHOD: &str = "eth_getBlockByNumber";
+
+    /// A block hash served through a tag is as admissible to a hash-pinned
+    /// read as one served by height: the production contract does not impose a
+    /// numeric-first read order, so the fixture must not either.
+    /// A tag naming a height outside the header window still names that height:
+    /// it must answer the same null the numeric arm answers, never a synthesized
+    /// identity that only one read shape can see.
+    #[test]
+    fn a_tag_outside_the_header_window_answers_null_like_the_numeric_arm() {
+        let chain = ScriptedChain::new().headers_over(100, 105).head(200, 100);
+        get_runtime().block_on(async {
+            let provider = chain.provider().await;
+            let tagged = provider
+                .provider_arc()
+                .get_block_by_number(BlockNumberOrTag::Latest)
+                .await
+                .expect("the scripted latest tag answers");
+            assert!(
+                tagged.is_none(),
+                "a tag naming no scripted header must answer null"
+            );
+            let numeric = provider
+                .provider_arc()
+                .get_block_by_number(BlockNumberOrTag::Number(200))
+                .await
+                .expect("the scripted numeric read answers");
+            assert!(
+                numeric.is_none(),
+                "the numeric arm answers null for the same height"
+            );
+        });
+    }
+
+    #[test]
+    fn a_tag_served_hash_admits_a_pinned_read() {
+        let chain = ScriptedChain::new().headers_over(100, 105).head(102, 100);
+        get_runtime().block_on(async {
+            let provider = chain.provider().await;
+            let block = provider
+                .provider_arc()
+                .get_block_by_number(BlockNumberOrTag::Latest)
+                .await
+                .expect("the scripted latest tag answers")
+                .expect("latest names a block");
+            let anchor = ChainAnchor::new(
+                CHAIN_ID,
+                block.header.number,
+                block.header.hash,
+                block.header.parent_hash,
+            )
+            .expect("the served header is a chain anchor");
+            let reads = BlockReads::at(&provider, anchor);
+            let code = reads
+                .code_at(Address::repeat_byte(0x11))
+                .await
+                .expect("a hash the tag served admits a pinned read");
+            assert_eq!(code.as_ref(), &DEFAULT_CODE);
+        });
+    }
+
+    /// Binding a second provider forgets only the binding's own traffic: the
+    /// ledger a previous provider produced survives, so evidence never depends
+    /// on binding once per chain.
+    #[test]
+    fn binding_a_second_provider_keeps_earlier_ledger_evidence() {
+        let chain = ScriptedChain::new();
+        get_runtime().block_on(async {
+            let first = chain.provider().await;
+            let _ = first
+                .get_block(HEAD_NUMBER)
+                .await
+                .expect("the scripted head answers");
+            assert_eq!(chain.header_reads(), vec![HEAD_NUMBER]);
+            let _second = chain.provider().await;
+            assert_eq!(
+                chain.header_reads(),
+                vec![HEAD_NUMBER],
+                "a second binding must not wipe the first provider's ledger"
+            );
+        });
+    }
+
+    /// An unscripted call is a fixture omission with a distinct code and
+    /// message, never the injected-fault `-32603` shape.
+    #[test]
+    fn an_unscripted_call_is_distinct_from_a_transport_fault() {
+        let chain = ScriptedChain::new();
+        let answer = chain.answer_of(Address::repeat_byte(0x11), "0x");
+        match answer {
+            Answer::Refuse { code, message } => {
+                assert_eq!(code, UNSCRIPTED_ANSWER_CODE);
+                assert_ne!(code, -32_603);
+                assert!(message.contains("UNSCRIPTED"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
 
     #[test]
     fn a_dropped_parked_request_returns_the_barrier_to_zero() {

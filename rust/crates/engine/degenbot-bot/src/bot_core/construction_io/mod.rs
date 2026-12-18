@@ -1,4 +1,4 @@
-//! Construction-I/O core traits (architecture review 2025-07-18 / candidate 1).
+//! Construction-I/O core traits.
 //!
 //! Two async core traits + a composite [`ConstructionIo`] handle that `Bot`
 //! owns (ADR-003: `Bot` is the single state owner; construction-I/O is part of
@@ -81,6 +81,18 @@ pub mod read_memo;
 pub mod tick_pace;
 pub use self::adapters::{AlloyRpcConstruction, DegenbotDbConstruction, NoDb};
 pub use self::block_selector::{BlockSelector, BlockSelectorError};
+
+/// Whether a construction handle has a real database behind its DB half, or is
+/// the explicit no-DB adapter. Callers that must distinguish "the row is
+/// absent" from "there is no database" read this rather than inferring it from
+/// an empty result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbPresence {
+    /// A real database adapter backs the reads.
+    Present,
+    /// The no-database adapter backs the reads (`NoDb`).
+    Absent,
+}
 pub use self::contract_read::PacedRead;
 pub use self::handle::ConstructionIo;
 pub use self::read_memo::ReadMemo;
@@ -100,6 +112,11 @@ pub use self::tick_pace::TickFetchPace;
 /// Method names mirror `DegenbotDb::fetch_*` where possible.
 #[async_trait]
 pub trait DbConstruction: Send + Sync {
+    /// Whether this adapter has a real database behind it.
+    fn db_presence(&self) -> DbPresence {
+        DbPresence::Present
+    }
+
     async fn fetch_erc20_token(
         &self,
         chain_id: i64,
@@ -115,7 +132,7 @@ pub trait DbConstruction: Send + Sync {
     async fn fetch_pool_kind(
         &self,
         kind: &str,
-        pool_id: i64,
+        pool_id: degenbot_db::PoolRowId,
     ) -> Result<Option<PoolKindRow>, DbError>;
 
     async fn fetch_token_by_id(&self, token_id: i64) -> Result<Option<Erc20TokenRow>, DbError>;
@@ -204,19 +221,25 @@ pub trait RpcConstruction: Send + Sync {
     /// the RPC clock this trait owns.
     ///
     /// A number passes through; `earliest` is block 0; `latest` reads the
-    /// head through [`Self::get_block_number`]; `pending` is the head + 1.
-    /// Any other tag is refused. This is the ONE place a block tag becomes a
-    /// number, so the numeric atomic methods above never see a tag.
+    /// head through [`Self::get_block_number`]. `pending` is a node-defined
+    /// block (a superset of the head including pending transactions), not a
+    /// concrete height, so it cannot be flattened into `head + 1`: the seam
+    /// refuses it rather than issuing a numeric call at a height that may not
+    /// exist. Any other tag is refused too. This is the ONE place a block tag
+    /// becomes a number, so the numeric atomic methods above never see a tag.
     ///
     /// # Errors
-    /// Propagates [`ProviderError`] from the head read, or refuses a tag this
-    /// ladder does not name with [`ProviderError::InvalidResponse`].
+    /// Propagates [`ProviderError`] from the head read, or refuses a tag that
+    /// has no concrete block number (`pending`, `safe`, `finalized`, ...) with
+    /// [`ProviderError::InvalidResponse`].
     async fn resolve_block_selector(&self, selector: BlockSelector) -> Result<u64, ProviderError> {
         match selector.as_number_or_tag() {
             BlockNumberOrTag::Number(block) => Ok(block),
             BlockNumberOrTag::Earliest => Ok(0),
             BlockNumberOrTag::Latest => self.get_block_number().await,
-            BlockNumberOrTag::Pending => Ok(self.get_block_number().await?.saturating_add(1)),
+            BlockNumberOrTag::Pending => Err(ProviderError::InvalidResponse {
+                message: "pending is a node-defined block, not a concrete block number".to_owned(),
+            }),
             other => Err(ProviderError::InvalidResponse {
                 message: format!("unsupported block tag {other:?}"),
             }),
@@ -227,6 +250,6 @@ pub trait RpcConstruction: Send + Sync {
 mod handle;
 
 // The adapters (`NoDb`, `DegenbotDbConstruction`, the RPC native adapter) +
-// their tests live in `adapters.rs` (next task) + `tests.rs`.
+// their tests live in `adapters.rs` + `tests.rs`.
 #[cfg(test)]
 mod tests;

@@ -114,7 +114,7 @@ create_exception!(
     degenbot._ffi,
     HighFeePoolRejectedError,
     crate::bot::engine::PoolRegistrationError,
-    "A V4 pool whose static fee exceeds the cmd_executor's 2-byte encoding limit (fee > 65535) was rejected at registration: the executor encodes fee as u16 in both V4_SWAP_COMPACT and V4_SWAP_DYNAMIC, so such pools cannot be encoded. They are also unprofitable (32%+ per swap)."
+    "A V4 pool whose static fee exceeds the cmd_executor's 2-byte encoding limit (fee > 65535) was rejected at registration: the executor encodes fee as u16 in both V4_SWAP_COMPACT and V4_SWAP_DYNAMIC, so such pools cannot be encoded."
 );
 create_exception!(
     degenbot._ffi,
@@ -243,7 +243,7 @@ pub(crate) fn boot_refused(err: degenbot_workers::dispatcher::BootError) -> PyEr
     match err {
         BootError::Budget(BudgetError::QuotaTooSmallForPinnedRoles { quota, required }) => {
             BootRefused::new_err(format!(
-                "fleet boot refused: detected CPU budget {quota:.2} cores is below the pinned-role floor of {required} cores — give the host at least {required} usable cores (cgroup quota / CPU affinity); the serial binding for 2-5-core hosts is pending (FF-T4, FLEETFLOOR)"
+                "fleet boot refused: detected CPU budget {quota:.2} cores is below the pinned-role floor of {required} cores — give the host at least {required} usable cores (cgroup quota / CPU affinity); the serial binding for 2-5-core hosts is pending"
             ))
         }
         BootError::Budget(BudgetError::Oversubscribed {
@@ -390,8 +390,19 @@ pub(crate) fn refusal_err<T: PyTypeInfo>(
     detail: Option<&str>,
 ) -> PyErr {
     Python::attach(|py| {
-        let built = (|| -> pyo3::PyResult<PyErr> {
-            let instance = T::type_object(py).call1((message.clone(),))?;
+        let instance = match T::type_object(py).call1((message.clone(),)) {
+            Ok(instance) => instance,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    kind = ?kind,
+                    detail = ?detail,
+                    "refusal exception construction failed; classification attributes lost"
+                );
+                return PyErr::new::<T, _>(message);
+            }
+        };
+        let stamp = (|| -> pyo3::PyResult<()> {
             let kind_arg: Bound<'_, PyAny> = match kind {
                 Some(kind) => Bound::new(py, kind)?.into_any(),
                 None => py.None().into_bound(py),
@@ -406,9 +417,17 @@ pub(crate) fn refusal_err<T: PyTypeInfo>(
                 None => py.None().into_bound(py),
             };
             instance.setattr("detail", detail_arg)?;
-            Ok(PyErr::from_value(instance))
+            Ok(())
         })();
-        built.unwrap_or_else(|_error| PyErr::new::<T, _>(message))
+        if let Err(error) = stamp {
+            tracing::error!(
+                %error,
+                kind = ?kind,
+                detail = ?detail,
+                "refusal exception attributes could not be stamped; classification lost"
+            );
+        }
+        PyErr::from_value(instance)
     })
 }
 
@@ -496,4 +515,34 @@ pub(crate) fn unsupported_capability_err(
         })();
         built.unwrap_or_else(|_error| PyErr::new::<UnsupportedPathCapabilityError, _>(message))
     })
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test assertions fail loudly")]
+mod tests {
+    use super::*;
+
+    /// The refusal builder keeps its typed `kind`/`detail` attributes on the
+    /// normal path; a stamping failure is logged and keeps the instance rather
+    /// than silently dropping the classification.
+    #[test]
+    fn refusal_err_stamps_kind_and_detail_attributes() {
+        Python::attach(|py| {
+            let error = refusal_err::<pyo3::exceptions::PyValueError>(
+                "boom".to_string(),
+                Some(PyBuildFailureKind::HookedPool),
+                Some("detail"),
+            );
+            let value = error.value(py);
+            assert_eq!(
+                value
+                    .getattr("detail")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "detail"
+            );
+            assert!(value.getattr("kind").is_ok());
+        });
+    }
 }

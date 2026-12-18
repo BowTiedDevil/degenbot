@@ -160,8 +160,6 @@ fn admitted_init_hash(
     ))
 }
 
-/// Register the `init_hash_for` / `deployer_for` free functions on the
-/// `degenbot._ffi.deployments` submodule.
 /// The `degenbot._ffi.deployments` Python submodule (declarative
 /// `#[pymodule]`), carrying the deployment-identity lookup over the
 /// embedded deployments.json. The parent module registers

@@ -112,17 +112,17 @@ impl From<&RegisterV4PoolError> for RegisterRefusal {
     fn from(err: &RegisterV4PoolError) -> Self {
         match err {
             RegisterV4PoolError::HookedPool { hook_flags } => Self::Admission {
-                failure: BuildFailure::HookedPool,
+                failure: BuildFailure::from(err.clone()),
                 hook_flags: Some(*hook_flags),
                 fee: None,
             },
             RegisterV4PoolError::DynamicFee { fee } => Self::Admission {
-                failure: BuildFailure::DynamicFee,
+                failure: BuildFailure::from(err.clone()),
                 hook_flags: None,
                 fee: Some(*fee),
             },
             RegisterV4PoolError::FeeExceedsEncoderLimit { fee } => Self::Admission {
-                failure: BuildFailure::HighFee,
+                failure: BuildFailure::from(err.clone()),
                 hook_flags: None,
                 fee: Some(*fee),
             },
@@ -200,6 +200,9 @@ pub enum SpecRefusal {
     /// owned the pool (the Curve arm's "curve required read reverted" was the
     /// measured mislabel for 188 corpus pools).
     BalancerUnmodeledFamily,
+    /// A V4 pool whose slot0/fee/tick-spacing field is outside its protocol
+    /// bound (the register validator's `SpecViolation`).
+    ConcentratedLiquiditySpec,
     /// A pool in the known-broken Curve V1 set.
     CurveBrokenPool,
     /// A Curve pool whose required getter (`A()` / `fee()` / `admin_fee()`)
@@ -229,6 +232,7 @@ impl SpecRefusal {
             Self::BalancerComposableWeighted => "balancer composable weighted pool",
             Self::BalancerRateProviderUnreadable => "balancer rate provider unreadable",
             Self::BalancerUnmodeledFamily => "balancer unmodeled family",
+            Self::ConcentratedLiquiditySpec => "concentrated liquidity spec violation",
             Self::CurveBrokenPool => "curve broken pool",
             Self::CurveRequiredReadReverted => "curve required read reverted",
             Self::CurveTooFewCoins => "curve too few coins",
@@ -299,8 +303,10 @@ impl From<RegisterV4PoolError> for BuildFailure {
         match err {
             RegisterV4PoolError::DynamicFee { .. } => Self::DynamicFee,
             RegisterV4PoolError::HookedPool { .. } => Self::HookedPool,
-            RegisterV4PoolError::FeeExceedsEncoderLimit { .. }
-            | RegisterV4PoolError::SpecViolation(_) => Self::HighFee,
+            RegisterV4PoolError::FeeExceedsEncoderLimit { .. } => Self::HighFee,
+            RegisterV4PoolError::SpecViolation(_) => {
+                Self::Spec(SpecRefusal::ConcentratedLiquiditySpec)
+            }
             other @ RegisterV4PoolError::AlreadyRegistered { .. } => {
                 Self::Transient(format!("{other:?}"))
             }
@@ -310,7 +316,8 @@ impl From<RegisterV4PoolError> for BuildFailure {
 
 #[cfg(test)]
 mod tests {
-    use super::SpecRefusal;
+    use super::{BuildFailure, RegisterV4PoolError, SpecRefusal};
+    use crate::{SpecValue, SpecViolation};
 
     /// Every arm of the taxonomy with its bounded reason, in declaration
     /// order. The FFI renders these strings into `SpecViolationError` and the
@@ -331,6 +338,10 @@ mod tests {
         (
             SpecRefusal::BalancerUnmodeledFamily,
             "balancer unmodeled family",
+        ),
+        (
+            SpecRefusal::ConcentratedLiquiditySpec,
+            "concentrated liquidity spec violation",
         ),
         (SpecRefusal::CurveBrokenPool, "curve broken pool"),
         (
@@ -365,11 +376,16 @@ mod tests {
     }
 
     #[test]
-    fn the_unmodeled_balancer_arm_names_the_balancer_family() {
-        // The arm exists because the Curve arm's reason was a mislabel: a
-        // Balancer pool refused under another family's name is unactionable.
-        let reason = SpecRefusal::BalancerUnmodeledFamily.as_str();
-        assert_eq!(reason, "balancer unmodeled family");
-        assert!(!reason.contains("curve"), "{reason}");
+    fn v4_spec_violation_is_a_spec_refusal_not_a_high_fee() {
+        let violation = SpecViolation {
+            field: "sqrtPriceX96",
+            value: SpecValue::U256(alloy::primitives::U256::ZERO),
+            bound: "sqrtPriceX96",
+        };
+        let failure = BuildFailure::from(RegisterV4PoolError::SpecViolation(violation));
+        assert!(
+            matches!(failure, BuildFailure::Spec(_)),
+            "an out-of-spec V4 pool must not be memoized as HighFee: {failure:?}"
+        );
     }
 }

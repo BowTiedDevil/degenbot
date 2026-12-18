@@ -39,7 +39,13 @@ use crate::solve::runtime::{AnchorSweep, SolveRuntimeConfig};
 // ---------------------------------------------------------------- helpers --
 
 fn sp_at(tick: i32) -> U256 {
-    U256::from(get_sqrt_ratio_at_tick_internal(tick).unwrap_or_default())
+    U256::from(get_sqrt_ratio_at_tick_internal(tick).expect("tick within V3 bounds"))
+}
+
+#[test]
+#[should_panic(expected = "tick within V3 bounds")]
+fn sp_at_rejects_out_of_bounds_tick_instead_of_zero_price() {
+    let _ = sp_at(i32::MAX);
 }
 
 fn rng_next(state: &mut u64) -> u64 {
@@ -149,6 +155,12 @@ fn dense_scan_profit(seqs: &[&IntV3TickRangeSequence], cap: U256) -> U256 {
     best
 }
 
+/// The documented profit-ε allowance: at most 10 ppm of the dense scan's best
+/// profit, with no additive wei floor.
+fn profit_epsilon(scan_best: U256) -> U256 {
+    scan_best / U256::from(100_000u64)
+}
+
 fn seq_cap(seq: &IntV3TickRangeSequence) -> U256 {
     build_concentrated_liquidity_crossing_table(seq)
         .last()
@@ -175,25 +187,15 @@ fn cp_seq_tables(
     Vec<std::sync::Arc<Vec<crate::solve::concentrated_liquidity::IntTickRangeCrossing>>>,
     Vec<crate::solve::concentrated_liquidity::PreparedConcentratedLiquidityHop>,
 ) {
-    let tables: Vec<
-        std::sync::Arc<Vec<crate::solve::concentrated_liquidity::IntTickRangeCrossing>>,
-    > = seqs
+    let prep: Vec<crate::solve::concentrated_liquidity::PreparedConcentratedLiquidityHop> = seqs
         .iter()
-        .map(|s| std::sync::Arc::new(build_concentrated_liquidity_crossing_table(s)))
-        .collect();
-    let prep: Vec<crate::solve::concentrated_liquidity::PreparedConcentratedLiquidityHop> = tables
-        .iter()
-        .zip(seqs)
-        .map(|(t, seq)| {
-            crate::solve::concentrated_liquidity::PreparedConcentratedLiquidityHop::from_parts(
+        .map(|seq| {
+            crate::solve::concentrated_liquidity::PreparedConcentratedLiquidityHop::derive(
                 std::sync::Arc::new((*seq).clone()),
-                t.clone(),
-                std::sync::Arc::new(crate::solve::concentrated_liquidity::build_concentrated_liquidity_word_profiles_from_crossings(
-                    t.as_slice(),
-                )),
             )
         })
         .collect();
+    let tables = prep.iter().map(|hop| hop.crossings.clone()).collect();
     (tables, prep)
 }
 
@@ -275,12 +277,25 @@ fn mixed_bound_debug_readout() {
             println!("  hop{i} cap={}", seq_cap(r));
         }
         println!("bound = {bound:?}");
+        let mut sound_samples = 0usize;
         for i in 0..=12u64 {
             let x = cap * U256::from(i) / U256::from(12u64);
             let o = chain_oracle(&refs, x);
             let b_at = path_output_bound_at(&views, &x, &SolveRuntimeConfig::default());
+            if let Some(oracle_out) = o {
+                let bound_out = b_at.expect("the bound projects at the sampled input");
+                assert!(
+                    bound_out >= oracle_out,
+                    "case1 x={x}: envelope bound {bound_out} under-cuts oracle output {oracle_out}"
+                );
+                sound_samples += 1;
+            }
             println!("  x={x} oracle={o:?} bound_at={b_at:?}");
         }
+        assert!(
+            sound_samples > 0,
+            "the readout must check at least one oracle sample"
+        );
         // mixed debug: V2 -> concentrated liquidity -> V2
         let v2s = [v2_hop(1000, 2000), v2_hop(2000, 500)];
         let v2_mixed: Vec<Option<HopMath<'_>>> = vec![
@@ -352,10 +367,9 @@ fn walker_matches_dense_scan_and_envelope_never_undercuts() {
         let scan_best = dense_scan_profit(&refs, cap);
         // The walk's refine is a documented PROFIT-ε search (see
         // REFINE_BRACKET_WEI / "the profit-ε gate"): the dense scan may find
-        // an input whose realized profit is a hair above the walk's iterate
-        // (observed: 1749 wei on 696.65e9 ≈ 2.5ppm). Gate the dominance at
-        // 10ppm and keep the measurement visible for the ε ledger.
-        let shortfall_eps = scan_best / U256::from(100_000u64) + U256::from(4096u64);
+        // an input whose realized profit is a hair above the walk's iterate.
+        // Gate the dominance at 10ppm exactly, with no additive wei floor.
+        let shortfall_eps = profit_epsilon(scan_best);
         assert!(
             walk_profit + shortfall_eps >= scan_best,
             "{name}: walker shortfall exceeded the profit-ε allowance: walk={walk_profit} scan={scan_best}"
@@ -402,7 +416,7 @@ fn default_refinement_matches_dense_scan_with_model_anchor_comparison() {
             .as_ref()
             .map_or(U256::ZERO, |solution| solution.profit);
         let scan_best = dense_scan_profit(&refs, seq_cap(refs[0]));
-        let shortfall_eps = scan_best / U256::from(100_000u64) + U256::from(4096u64);
+        let shortfall_eps = profit_epsilon(scan_best);
         assert!(
             profit_off + shortfall_eps >= scan_best,
             "{name}: default refinement under-shoots the independent dense scan: walk={profit_off} scan={scan_best}"
@@ -425,15 +439,19 @@ fn default_refinement_matches_dense_scan_with_model_anchor_comparison() {
 
 #[test]
 fn mass_sampling_bounds_stay_sound_and_measure_tightness() {
-    let state = 0x5eed_1234u64;
+    let mut state = 0x5eed_1234u64;
     let mut even_worse = 0usize;
     let mut fat_cases = 0usize;
+    let mut oracle_bests: Vec<U256> = Vec::new();
     for case in 0..6 {
+        let case_seed = rng_next(&mut state);
         // case1's profitable 2-hop shape with fat tables: 30 tiny-liquidity
         // tail ranges (K>32 ⇒ the tangent-cap sampler engages; tails are
         // beyond the operating region so the profit profile is case1's). The
         // first ranges keep case1's strongly uneven mass for the mass-weighted
-        // sampler to rank.
+        // sampler to rank; the case seed varies their scale so every iteration
+        // exercises a distinct shape.
+        let bump = u128::from(case_seed % 64) * 1_000_000_000_000u128;
         let mut seqs = Vec::new();
         for i in 0..2 {
             let mut liquidities: Vec<u128> = match i {
@@ -445,6 +463,9 @@ fn mass_sampling_bounds_stay_sound_and_measure_tightness() {
                     260_000_000_000_000u128,
                 ],
             };
+            for liquidity in &mut liquidities {
+                *liquidity += bump;
+            }
             liquidities.extend(std::iter::repeat_n(1_000_000_000u128, 200));
             let step = if i == 0 { 60 } else { 10 };
             seqs.push(local_seq(
@@ -455,7 +476,6 @@ fn mass_sampling_bounds_stay_sound_and_measure_tightness() {
                 997_000,
             ));
         }
-        let _ = state;
         let refs: Vec<&IntV3TickRangeSequence> = seqs.iter().collect();
         let (tables, _prep) = cp_seq_tables(&refs);
         let views: Vec<Option<HopMath<'_>>> = refs
@@ -491,6 +511,7 @@ fn mass_sampling_bounds_stay_sound_and_measure_tightness() {
         }
         assert!(b_even >= oracle_best, "case{case}: even bound under-cuts");
         assert!(b_mass >= oracle_best, "case{case}: mass bound under-cuts");
+        oracle_bests.push(oracle_best);
         if b_mass < b_even {
             even_worse += 1;
         }
@@ -500,6 +521,15 @@ fn mass_sampling_bounds_stay_sound_and_measure_tightness() {
             b_even, b_mass, oracle_best
         );
     }
+    assert_eq!(fat_cases, 6);
+    assert!(
+        oracle_bests.iter().any(|best| *best != oracle_bests[0]),
+        "the case seeds must vary the sampled shape"
+    );
+    assert!(
+        even_worse > 0,
+        "mass-weighted sampling must tighten at least one fat case"
+    );
     println!("mass-sampling summary: tighter bounds in {even_worse}/{fat_cases} cases");
 }
 
@@ -556,9 +586,9 @@ fn event_solver_preserves_legacy_bisection_profit() {
         };
         let a = derive_and_solve_concentrated_liquidity_piecewise(&refs, &cfg_new);
         let b = derive_and_solve_concentrated_liquidity_piecewise(&refs, &cfg_legacy);
-        // The two stances may land on different POINTS of the same staircase
-        // plateau (±few wei, equal profit): compare profit exactly and inputs
-        // within the straddle tolerance.
+        // The two stances may land on different points of an equal-profit
+        // plateau: compare profit exactly and report the input delta; the
+        // plateau points can be far apart across stances.
         let profit_eq = a.result.as_ref().map(|solution| solution.profit)
             == b.result.as_ref().map(|solution| solution.profit);
         assert!(

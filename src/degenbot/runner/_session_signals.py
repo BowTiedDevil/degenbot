@@ -1,20 +1,18 @@
 """The session's process-signal guard: SIGINT bound to the one stop funnel.
 
-A cockpit session binds SIGINT so a Ctrl-C stops the Rust pump *immediately*,
+A cockpit session binds SIGINT so a Ctrl-C stops the Rust pump immediately,
 even while the main thread is blocked inside ``build_paths``'s synchronous
-graph prep / the Rust ``find_paths_rust`` DFS. Python's default SIGINT ->
+graph prep or the Rust ``find_paths_rust`` DFS. Python's default SIGINT ->
 ``KeyboardInterrupt`` mechanism is deferred until that section yields to the
-eval loop, so the first Ctrl-C appeared swallowed: the pump (on the shared tokio
-runtime, a separate thread) kept running, the operator pressed Ctrl-C again, and
-only when ``find_paths`` finally returned did the deferred exception unwind to
-``close()`` and stop the pump. The Rust DFS releases the GIL via ``py.detach()``,
-so a handler bound this way *can* run even mid-DFS.
+eval loop; the pump runs on the shared tokio runtime thread, and the Rust DFS
+releases the GIL via ``py.detach()``, so a handler bound this way can run even
+mid-DFS.
 
-:class:`SignalGuard` owns the whole process-global half of that: the disposition
-it replaced and the stop seam it fires. Its subject is one question — who owns
-the process SIGINT disposition while this session runs — answered from a stop
-callable alone, which is why it is a collaborator the session composes instead
-of a section of its class.
+:class:`SignalGuard` owns the process-global half: the disposition it replaced
+and the stop seam it fires. Its subject is one question — who owns the process
+SIGINT disposition while this session runs — answered from a stop callable
+alone, which is why it is a collaborator the session composes instead of a
+section of its class.
 
 The handler is a bound method rather than a closure so the funnel stays a named,
 testable seam.
@@ -23,12 +21,15 @@ testable seam.
 from __future__ import annotations
 
 import contextlib
+import logging
 import signal
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -75,10 +76,7 @@ class SignalGuard:
         """
         if self.bound is not None:
             return
-        try:
-            previous = signal.getsignal(signal.SIGINT)
-        except ValueError:
-            return
+        previous = signal.getsignal(signal.SIGINT)
         signal.signal(signal.SIGINT, self.handle)
         self.bound = _Bound(stop=stop, previous=previous)
 
@@ -96,7 +94,10 @@ class SignalGuard:
         """
         bound = self.bound
         if bound is not None:
-            bound.stop()
+            try:
+                bound.stop()
+            except Exception:
+                logger.exception("[shutdown] SIGINT stop funnel raised; continuing to re-raise")
         raise KeyboardInterrupt
 
     def restore(self) -> None:

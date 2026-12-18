@@ -177,6 +177,14 @@ impl<T> std::fmt::Display for ReadEvidence<T> {
     }
 }
 
+/// A witness that `address` was observed to hold code at the read anchor.
+/// Its field is private, so the only way to obtain one is
+/// [`BlockReads::require_code`], which performs the code probe.
+#[derive(Debug, Clone, Copy)]
+pub struct CodePresent {
+    address: Address,
+}
+
 impl BlockReads<'_> {
     /// Whether `address` holds code at the view's anchor.
     ///
@@ -186,6 +194,23 @@ impl BlockReads<'_> {
     /// request shape, [`ExactReadError::Failed`] when the read failed.
     pub async fn code_present(&self, address: Address) -> Result<bool, ExactReadError> {
         Ok(!self.code_at(address).await?.is_empty())
+    }
+
+    /// Probe `address` and mint a [`CodePresent`] witness only when the target
+    /// holds code, so an unguarded call-evidence read cannot be spelled without
+    /// first establishing code presence.
+    ///
+    /// # Errors
+    ///
+    /// [`ExactReadError`] when the code read fails at the anchor.
+    pub async fn require_code(
+        &self,
+        address: Address,
+    ) -> Result<Option<CodePresent>, ExactReadError> {
+        Ok(self
+            .code_present(address)
+            .await?
+            .then_some(CodePresent { address }))
     }
 
     /// One exact `eth_call` as [`ReadEvidence`], with the target's code presence
@@ -200,24 +225,24 @@ impl BlockReads<'_> {
         to: Address,
         data: Bytes,
     ) -> Result<ReadEvidence<T>, ExactReadError> {
-        if !self.code_present(to).await? {
+        let Some(code) = self.require_code(to).await? else {
             return Ok(ReadEvidence::NoCode { address: to });
-        }
-        self.call_evidence(to, data).await
+        };
+        self.call_evidence(code, data).await
     }
 
-    /// One exact `eth_call` as [`ReadEvidence`], for a caller that already holds
-    /// its target's code presence.
+    /// One exact `eth_call` as [`ReadEvidence`], for a caller that already proved
+    /// its target's code presence (`code`).
     ///
     /// # Errors
     ///
     /// [`ExactReadError`] when the node cannot serve the read at the anchor.
-    pub async fn call_evidence<T: ReadValue>(
+    pub(crate) async fn call_evidence<T: ReadValue>(
         &self,
-        to: Address,
+        code: CodePresent,
         data: Bytes,
     ) -> Result<ReadEvidence<T>, ExactReadError> {
-        match self.call(to, data).await {
+        match self.call(code.address, data).await {
             Ok(payload) => Ok(ReadEvidence::from_payload(payload)),
             Err(ExactReadError::Failed {
                 cause: ProviderError::ExecutionReverted { .. },

@@ -19,11 +19,12 @@ class DyCalculationInputs:
 
     The Python companion fills each field via setters (named after the
     `DyCalculationInputs` dataclass), then passes it to `calculate_dy` /
-    `calculate_dy_underlying`.
+    `calculate_dy_underlying`. The builder tracks which required fields were
+    set so an incomplete snapshot is refused instead of computing with zeros.
     """
     def __new__(cls, /) -> DyCalculationInputs:
         """
-        Create an empty snapshot; the companion sets every field it needs.
+        Create an empty snapshot; the companion sets every required field.
         """
     a_precision: Any
     address: str

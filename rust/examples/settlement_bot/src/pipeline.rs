@@ -42,8 +42,8 @@ use degenbot::bot::bot_core::{
     OutcomeLabel, PipelineReport, RegistrationOutcome, RegistrationUnitOutcome,
 };
 use degenbot::bot::crawl::{
-    CrawlPathPolicy, DiscoveredHop, HopComposition, PathCompositionView, PathPolicyVerdict,
-    PolicyRefusal, PoolIdentityTag,
+    CrawlPathPolicy, DiscoveredHop, HopComposition, LiquidityReading, PathCompositionView,
+    PathPolicyVerdict, PolicyRefusal, PoolIdentityTag,
 };
 use degenbot::pools::RegisteredPoolFamily;
 
@@ -191,7 +191,7 @@ pub fn composition_view(
             zero_for_one,
             token_in,
             token_out,
-            liquidity: None,
+            liquidity: LiquidityReading::Missing,
         });
     }
     Ok(PathCompositionView { hops })
@@ -238,6 +238,9 @@ pub fn refusal_detail(refusal: &PolicyRefusal) -> String {
             liquidity,
             min,
         } => format!("pool {pool_id} liquidity {liquidity} below the minimum of {min}"),
+        PolicyRefusal::LiquidityUnmeasured { pool_id } => {
+            format!("pool {pool_id} has no liquidity reading")
+        }
         PolicyRefusal::Oracle { detail } => detail.clone(),
     }
 }

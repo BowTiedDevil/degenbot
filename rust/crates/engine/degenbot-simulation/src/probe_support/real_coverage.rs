@@ -131,7 +131,12 @@ impl RealCoverage {
         let first = blocks[0].number;
         let last = blocks[blocks.len() - 1].number;
         let mut by_number: BTreeMap<u64, RealBlock> = BTreeMap::new();
-        for block in blocks {
+        for mut block in blocks {
+            // The type owns the sorted/dedup write identity invariant: a
+            // hand-edited or re-serialized fixture file may carry any order,
+            // and is_write's binary search requires this canonical order.
+            block.writes.sort_unstable();
+            block.writes.dedup();
             let number = block.number;
             if by_number.insert(number, block).is_some() {
                 return Err(format!("the fixture captures block {number} twice"));
@@ -362,10 +367,10 @@ pub fn fold_writes(seed: &BalSeed, tracked: &BTreeSet<Address>) -> (Vec<Key>, us
 
 /// One captured write slot, as the coverage file spells it.
 ///
-/// The strict reader (`degenbot_core::hex_utils`) keeps the historical radix
-/// choice (a `0x`/`0X` prefix selects hex, otherwise decimal) and refuses the
-/// empty body ruint reads as zero — a bare `"0x"` would otherwise enter the
-/// working set as slot zero.
+/// The strict reader (`degenbot_core::hex_utils`) accepts the `0x` hex,
+/// `0o` octal, and `0b` binary prefixes and treats anything else as decimal,
+/// with no surrounding trim, and refuses the empty body ruint reads as zero — a
+/// bare `"0x"` would otherwise enter the working set as slot zero.
 fn write_slot(text: &str) -> Result<U256, String> {
     degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text)
         .map_err(|error| format!("write slot {text}: {error}"))
@@ -418,8 +423,32 @@ pub async fn capture(
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use super::write_slot;
-    use alloy::primitives::U256;
+    use super::{write_slot, RealBlock, RealCoverage};
+    use alloy::primitives::{Address, B256, U256};
+
+    /// from_blocks owns the sorted/dedup writes invariant: an unsorted
+    /// hand-edited block is normalized so is_write's binary search is true.
+    #[test]
+    fn from_blocks_canonicalizes_unsorted_writes() {
+        let b = Address::repeat_byte(0xbb);
+        let a = Address::repeat_byte(0xaa);
+        let low_slot = U256::from(1u64);
+        let high_slot = U256::from(2u64);
+        let coverage = RealCoverage::from_blocks(
+            vec![a, b],
+            vec![RealBlock {
+                number: 10,
+                hash: B256::ZERO,
+                parent_hash: B256::ZERO,
+                writes: vec![(b, high_slot), (a, low_slot), (b, high_slot)],
+                other_writes: 0,
+            }],
+        )
+        .unwrap();
+        assert!(coverage.is_write(10, a, low_slot));
+        assert!(coverage.is_write(10, b, high_slot));
+        assert_eq!(coverage.writes_at(10).len(), 2, "duplicate writes dedup");
+    }
 
     /// The empty-body family at the coverage file's write-slot door: ruint's
     /// `FromStr` strips the prefix and reads `""` as zero, so a slot with no

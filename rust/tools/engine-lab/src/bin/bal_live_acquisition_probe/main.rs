@@ -82,11 +82,11 @@ const DEFAULT_COUNTS: [usize; 7] = [1, 4, 16, 50, 100, 500, 1000];
 fn main() {
     // The existing corpus's derived prefetch identities, at every matrix width,
     // from their own scripted chains — setup, before any live runtime exists.
+    let runtime = probe::runtime();
     let derived: Vec<(usize, Vec<(Address, U256)>)> = env_counts()
         .into_iter()
-        .map(|count| (count, prefetch_identity_set(count)))
+        .map(|count| (count, prefetch_identity_set(&runtime, count)))
         .collect();
-    let runtime = probe::runtime();
     if let Err(failure) = runtime.block_on(run(derived)) {
         println!("\nprobe FAILED: {failure}");
         std::process::exit(1);

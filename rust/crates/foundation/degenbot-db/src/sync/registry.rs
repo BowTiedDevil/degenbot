@@ -5,7 +5,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 #[cfg(any(test, feature = "writer", feature = "sql-ledger"))]
 use crate::maintenance::MaintenanceGuard;
 use crate::schema::table;
-use crate::sync::error::{CursorClaim, SyncError};
+use crate::sync::error::{CursorClaim, SyncError, SyncField};
 use crate::sync::fence::{
     FenceIdentity, FenceProbe, PreviewGuard, ProjectionScope, ProjectionWriterGuard,
 };
@@ -304,7 +304,8 @@ impl RunRecord {
             (Some(cursor), Some(known_head)) if known_head - cursor > LAG_THRESHOLD_BLOCKS => {
                 Health::Lagging
             }
-            _ => Health::Live,
+            (Some(_), Some(_)) => Health::Live,
+            _ => Health::Unknown,
         }
     }
 
@@ -1394,7 +1395,7 @@ fn machine_of(record: &RunRecord) -> Result<Machine, SyncError> {
     match record.mode.as_ref() {
         Some(RecordedMode::Runnable(_)) => Ok(Machine::Continuous),
         Some(RecordedMode::Historical(value)) => Err(SyncError::Unknown {
-            field: "mode",
+            field: SyncField::Mode,
             value: value.clone(),
         }),
         None => Ok(Machine::Manual),
@@ -1438,7 +1439,7 @@ fn admit(
 ) -> Result<(), SyncError> {
     if let Some(value) = previous.refused_run_mode() {
         return Err(SyncError::Unknown {
-            field: "mode",
+            field: SyncField::Mode,
             value: value.to_string(),
         });
     }
@@ -1679,7 +1680,7 @@ fn stored_id(value: u64) -> Option<i64> {
     crate::integer_column::integer_column_absent(value)
 }
 
-fn read_id(value: i64, field: &'static str) -> Result<u64, SyncError> {
+fn read_id(value: i64, field: SyncField) -> Result<u64, SyncError> {
     u64::try_from(value).map_err(|_| SyncError::Unknown {
         field,
         value: value.to_string(),
@@ -1773,27 +1774,27 @@ impl StoredRow {
     fn into_record(self) -> Result<RunRecord, SyncError> {
         let run_id = self
             .run_id
-            .map(|value| read_id(value, "run_id"))
+            .map(|value| read_id(value, SyncField::RunId))
             .transpose()?
             .map(RunId::from_raw);
         let writer_epoch = self
             .writer_epoch
-            .map(|value| read_id(value, "writer_epoch"))
+            .map(|value| read_id(value, SyncField::WriterEpoch))
             .transpose()?
             .map(WriterEpoch::from_raw);
         let process_id = self
             .process_id
             .map(|value| {
                 u32::try_from(value).map_err(|_| SyncError::Unknown {
-                    field: "process_id",
+                    field: SyncField::ProcessId,
                     value: value.to_string(),
                 })
             })
             .transpose()?;
         let fence = match (self.fence_device, self.fence_inode) {
             (Some(device), Some(inode)) => Some(FenceIdentity {
-                device: read_id(device, "fence_device")?,
-                inode: read_id(inode, "fence_inode")?,
+                device: read_id(device, SyncField::FenceDevice)?,
+                inode: read_id(inode, SyncField::FenceInode)?,
             }),
             _ => None,
         };
@@ -1816,7 +1817,7 @@ impl StoredRow {
         let origin = RecordOrigin::parse(&self.record_origin)?;
         let predecessor_run_id = self
             .predecessor_run_id
-            .map(|value| read_id(value, "predecessor_run_id"))
+            .map(|value| read_id(value, SyncField::PredecessorRunId))
             .transpose()?
             .map(RunId::from_raw);
         let superseded_origin = self
@@ -1837,7 +1838,7 @@ impl StoredRow {
                     record_version,
                     predecessor_run_id: self
                         .clear_ack_predecessor_run_id
-                        .map(|value| read_id(value, "clear_ack_predecessor_run_id"))
+                        .map(|value| read_id(value, SyncField::ClearAckPredecessorRunId))
                         .transpose()?,
                     record_origin: RecordOrigin::parse(record_origin)?,
                 })
@@ -2020,10 +2021,11 @@ mod tests {
         let mut record = registry.load(&conn, &projection).unwrap().unwrap();
         let fence = record.fence.expect("the run recorded its fence");
         assert!(record.is_active(), "a started run is active");
+        record.cursor = Some(1_000);
         assert_eq!(
             record.health(FenceProbe::Held(fence), Some(1_000), 1_500),
             Health::Live,
-            "the same record with its fence identity reconciles to LIVE"
+            "the same record with its fence identity and cursor reconciles to LIVE"
         );
         record.fence = None;
         assert_eq!(

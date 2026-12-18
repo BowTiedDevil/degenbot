@@ -8,13 +8,14 @@
 
 #![expect(clippy::unwrap_used, clippy::expect_used)]
 
-use alloy::primitives::{U128, U256};
+use alloy::primitives::{I256, U128, U256};
 use degenbot_math::concentrated_liquidity::tick_math::{
     get_sqrt_ratio_at_tick_internal, MAX_SQRT_RATIO, MIN_SQRT_RATIO,
 };
 
 use super::{
-    get_cached_tick_ranges, invalidate_tick_range_cache, swap_is_viable, CachedTickRanges,
+    get_cached_tick_ranges, int_range_entry_sqrt_price, invalidate_tick_range_cache,
+    sqrt_ratio_for_tick, swap_is_viable, CachedTickRanges,
 };
 use crate::families::concentrated_liquidity::state_fixture::ClStateFixture;
 use crate::families::concentrated_liquidity::state_journal::JournalHost;
@@ -23,10 +24,63 @@ use crate::state::v3_state::V3PoolState;
 use crate::state::v4_state::V4PoolState;
 use crate::TickInfo;
 
+/// The shared crossing walk's two surviving doors (V3 and V4) must produce the
+/// same outcome for the same pool state and amount, with only the documented
+/// sign-convention flip; sparse-word misses must surface identically from
+/// both doors.
+#[test]
+fn v3_and_v4_swap_doors_are_parity_over_the_shared_crossing_walk() {
+    let v3 = V3PoolState::with_position(10_000_000_000_000u128);
+    let v4 = V4PoolState::with_position(10_000_000_000_000u128);
+    let amount = I256::try_from(U256::from(250_000_000u64)).expect("in range");
+    for zero_for_one in [true, false] {
+        let limit = if zero_for_one {
+            U256::from(MIN_SQRT_RATIO) + U256::ONE
+        } else {
+            U256::from(MAX_SQRT_RATIO) - U256::ONE
+        };
+        let v3_out =
+            crate::state::v3_state::v3_simulate_swap(&v3, 3_000, 60, zero_for_one, amount, limit)
+                .expect("V3 walk computes");
+        let v4_out =
+            crate::state::v4_state::v4_simulate_swap(&v4, 3_000, 60, zero_for_one, -amount, limit)
+                .expect("V4 walk computes");
+        assert_eq!(
+            v3_out, v4_out,
+            "zero_for_one={zero_for_one}: both doors share one walk and one outcome"
+        );
+    }
+
+    let mut sparse_v3 = V3PoolState::with_position(10_000_000_000_000u128);
+    sparse_v3.coverage = crate::state::v3_state::PoolTickCoverage::Sparse;
+    sparse_v3.known_bitmap_words.clear();
+    let mut sparse_v4 = V4PoolState::with_position(10_000_000_000_000u128);
+    sparse_v4.coverage = crate::state::v3_state::PoolTickCoverage::Sparse;
+    sparse_v4.known_bitmap_words.clear();
+    let limit = U256::from(MIN_SQRT_RATIO) + U256::ONE;
+    let v3_err =
+        crate::state::v3_state::v3_simulate_swap(&sparse_v3, 3_000, 60, true, amount, limit)
+            .expect_err("sparse starting word must miss on V3");
+    let v4_err =
+        crate::state::v4_state::v4_simulate_swap(&sparse_v4, 3_000, 60, true, -amount, limit)
+            .expect_err("sparse starting word must miss on V4");
+    assert_eq!(v3_err, v4_err, "sparse miss parity across both doors");
+}
+
 // ------------------------------------------------------------------
 // swap_is_viable — directional viability, the twin of the archived
 // Python v3_liquidity_pool.py::swap_is_viable.
 // ------------------------------------------------------------------
+
+#[test]
+fn out_of_domain_tick_is_refused_not_zero_price() {
+    assert_eq!(sqrt_ratio_for_tick(i32::MAX), None);
+    assert_eq!(
+        int_range_entry_sqrt_price(0, true, true, U256::from(1u128) << 96, i32::MAX, &[],),
+        None,
+        "an out-of-range tick refuses the projection instead of yielding sqrt price 0"
+    );
+}
 
 #[test]
 fn empty_tick_data_is_not_viable_in_either_direction_on_both_adapters() {
@@ -222,7 +276,8 @@ fn none_tick_ranges_cached_to_avoid_rewalk_on_both_adapters() {
             "{tag}: ofz slot reset"
         );
 
-        // After adding liquidity + invalidation, should return Some.
+        // The cached Miss was invalidated above; after inserting liquidity the
+        // next call walks and returns Some (then caches Hit).
         let liq = U256::from(1_000_000u64).to::<U128>();
         let ticks = JournalHost::tick_data_mut(&mut state);
         ticks.insert(
@@ -261,96 +316,12 @@ fn none_tick_ranges_cached_to_avoid_rewalk_on_both_adapters() {
 // rides its adapter call as the fee-combine input).
 // ------------------------------------------------------------------
 
-/// The pool's OWN swap-loop census, independent of the solver's range
-/// construction: walk `gen_ticks_iter` exactly as `v3_simulate_swap` does and
-/// count what the loop reads — one `tickBitmap` word per distinct word probed
-/// (the word the price sits in, then one per word the walk enters) and one
-/// `Tick.cross` per initialized tick the price reaches.
-fn pool_swap_loop_census<F: ClStateFixture>(
-    state: &F,
-    tick_spacing: i32,
-    fee: u32,
-    zero_for_one: bool,
-    amount_in: U256,
-) -> (usize, usize) {
-    use alloy::primitives::I256;
-    use degenbot_math::concentrated_liquidity::swap_math::compute_swap_step_v3;
-    use degenbot_math::concentrated_liquidity::tick_math::get_tick_at_sqrt_ratio_internal;
-    use std::collections::BTreeSet;
-
-    use crate::sim::tick_fetch::word_of;
-    use crate::state::tick_bitmap::gen_ticks_iter;
-
-    let mut remaining = I256::try_from(amount_in).unwrap();
-    let mut sp = WalkHost::sqrt_price_x96(state);
-    let mut tick = WalkHost::tick(state);
-    let mut liquidity = i128::try_from(WalkHost::liquidity(state)).unwrap();
-    let fee_pips = U256::from(fee);
-    let limit = if zero_for_one {
-        U256::from(MIN_SQRT_RATIO) + U256::ONE
-    } else {
-        U256::from(MAX_SQRT_RATIO) - U256::ONE
-    };
-
-    let mut words: BTreeSet<i32> = BTreeSet::new();
-    let mut crossings = 0usize;
-    let ticks = gen_ticks_iter(
-        WalkHost::tick_data(state),
-        tick,
-        tick_spacing,
-        zero_for_one,
-        30_000,
-    )
-    .unwrap();
-    for along in ticks {
-        if remaining.is_zero() || sp == limit {
-            break;
-        }
-        // `nextInitializedTickWithinOneWord` probes the price's own word going
-        // down, and the word of the NEXT tick going up (`gt` is exclusive).
-        words.insert(word_of(
-            if zero_for_one { tick } else { tick + 1 },
-            tick_spacing,
-        ));
-        let tick_next = if zero_for_one {
-            along.tick.max(-887_272)
-        } else {
-            along.tick.min(887_272)
-        };
-        let sp_next = U256::from(get_sqrt_ratio_at_tick_internal(tick_next).unwrap());
-        let target = if (zero_for_one && sp_next < limit) || (!zero_for_one && sp_next > limit) {
-            limit
-        } else {
-            sp_next
-        };
-        let step = compute_swap_step_v3(sp, target, liquidity, remaining, fee_pips).unwrap();
-        remaining -= I256::try_from(step.amount_in.saturating_add(step.fee_amount)).unwrap();
-        sp = step.sqrt_price_next;
-        if sp == sp_next {
-            if along.is_initialized {
-                crossings += 1;
-                let net = WalkHost::tick_data(state)
-                    .get(&tick_next)
-                    .map_or(0, |info| info.liquidity_net);
-                liquidity += if zero_for_one { -net } else { net };
-            }
-            tick = if zero_for_one {
-                tick_next - 1
-            } else {
-                tick_next
-            };
-        } else {
-            tick = get_tick_at_sqrt_ratio_internal(sp.to::<alloy::primitives::U160>())
-                .unwrap()
-                .as_i32();
-        }
-    }
-    (words.len(), crossings)
-}
-
 #[test]
 fn walk_census_matches_the_pool_swap_loop_on_both_adapters() {
-    fn walk_census_matches_the_pool_swap_loop<F: ClStateFixture>(tag: &str) {
+    fn walk_census_matches_the_pool_swap_loop<F: ClStateFixture>(
+        tag: &str,
+        production_census: impl Fn(&F, i32, u32, bool, U256) -> (usize, usize),
+    ) {
         // What: the walk's projected census (`landed` + the landing fill's word
         // steps, read through the range exit kinds) must equal the census the
         // pool's own swap loop produces — the initialized ticks it ran
@@ -419,7 +390,7 @@ fn walk_census_matches_the_pool_swap_loop_on_both_adapters() {
                         .flatten()
                         .expect("a state-built sequence carries exit kinds");
                     let (words, crossings) =
-                        pool_swap_loop_census(&state, tick_spacing, fee, zero_for_one, amount);
+                        production_census(&state, tick_spacing, fee, zero_for_one, amount);
                     if census.bounded_tail {
                         // The sequence stops at the last initialized tick; past
                         // it the pool marches on and the walk cannot see it.
@@ -427,14 +398,14 @@ fn walk_census_matches_the_pool_swap_loop_on_both_adapters() {
                         assert!(
                             census.initialized_ticks_crossed <= crossings
                                 && census.bitmap_words_walked <= words,
-                            "{tag} {label} zfo={zero_for_one} at {amount}: a bounded tail still                              only under-counts (walk {census:?} vs loop {crossings} xing / {words} words)"
+                            "{tag} {label} zfo={zero_for_one} at {amount}: a bounded tail only under-counts (walk {census:?} vs loop {crossings} xing / {words} words)"
                         );
                         continue;
                     }
                     assert_eq!(
                         (census.bitmap_words_walked, census.initialized_ticks_crossed),
                         (words, crossings),
-                        "{tag} {label} zfo={zero_for_one} at {amount} (landed {}): the walk's                          census must be the swap loop's",
+                        "{tag} {label} zfo={zero_for_one} at {amount} (landed {}): the walk's census must be the swap loop's",
                         outcome.landed[0]
                     );
                 }
@@ -445,8 +416,51 @@ fn walk_census_matches_the_pool_swap_loop_on_both_adapters() {
             }
         }
     }
-    walk_census_matches_the_pool_swap_loop::<V3PoolState>("V3");
-    walk_census_matches_the_pool_swap_loop::<V4PoolState>("V4");
+    walk_census_matches_the_pool_swap_loop::<V3PoolState>(
+        "V3",
+        |state, tick_spacing, fee, zero_for_one, amount| {
+            use alloy::primitives::I256;
+            let limit = if zero_for_one {
+                U256::from(MIN_SQRT_RATIO) + U256::ONE
+            } else {
+                U256::from(MAX_SQRT_RATIO) - U256::ONE
+            };
+            crate::state::v3_state::v3_simulate_swap(
+                state,
+                fee,
+                tick_spacing,
+                zero_for_one,
+                I256::try_from(amount).unwrap(),
+                limit,
+            )
+            .expect("production V3 swap loop computes the swap");
+            crate::state::v3_state::swap_loop_census::take()
+                .expect("the production V3 loop recorded its census")
+        },
+    );
+    walk_census_matches_the_pool_swap_loop::<V4PoolState>(
+        "V4",
+        |state, tick_spacing, fee, zero_for_one, amount| {
+            use alloy::primitives::I256;
+            let limit = if zero_for_one {
+                U256::from(MIN_SQRT_RATIO) + U256::ONE
+            } else {
+                U256::from(MAX_SQRT_RATIO) - U256::ONE
+            };
+            let amount_in = I256::try_from(amount).unwrap();
+            crate::state::v4_state::v4_simulate_swap(
+                state,
+                fee,
+                tick_spacing,
+                zero_for_one,
+                -amount_in,
+                limit,
+            )
+            .expect("production V4 swap loop computes the swap");
+            crate::state::v3_state::swap_loop_census::take()
+                .expect("the production V4 loop recorded its census")
+        },
+    );
 }
 
 #[test]
@@ -465,10 +479,8 @@ fn single_straddling_position_builds_one_range_on_both_adapters() {
 #[test]
 fn int_sequence_is_not_truncated_at_twentyfour_ranges_on_both_adapters() {
     fn int_sequence_is_not_truncated_at_twentyfour_ranges<F: ClStateFixture>(tag: &str) {
-        // Pin 4b05cb17e (max_ranges / WALK_CEILING removal): a pool with 30
-        // initialized ticks in one swap direction must yield MORE than 24
-        // ranges. Pre-removal the feed was truncated at 24, which is exactly
-        // the shape the pre-removal golden captures (369 corpus) froze in.
+        // A pool with 30 initialized ticks in one swap direction must yield
+        // MORE than 24 ranges; the walk has no 24-range cap.
         let mut state = F::with_position(1_000_000_000_000u128);
         let ticks = JournalHost::tick_data_mut(&mut state);
         ticks.clear();
@@ -567,4 +579,70 @@ fn range_entry_price_is_the_previous_ranges_exit_boundary_on_both_adapters() {
     }
     range_entry_price_is_the_previous_ranges_exit_boundary::<V3PoolState>("V3");
     range_entry_price_is_the_previous_ranges_exit_boundary::<V4PoolState>("V4");
+}
+
+/// A compute that starts before an invalidation must not publish its stale
+/// ranges into the reset slot: the cache carries a generation, invalidation
+/// bumps it, and the publishing lock refuses a mismatched generation.
+#[test]
+fn invalidation_during_compute_keeps_the_cache_unpublished() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct InvalidateMidCompute {
+        state: V3PoolState,
+        invalidated: AtomicBool,
+    }
+
+    impl WalkHost for InvalidateMidCompute {
+        fn sqrt_price_x96(&self) -> U256 {
+            WalkHost::sqrt_price_x96(&self.state)
+        }
+        fn liquidity(&self) -> u128 {
+            if !self.invalidated.swap(true, Ordering::SeqCst) {
+                invalidate_tick_range_cache(&self.state);
+            }
+            WalkHost::liquidity(&self.state)
+        }
+        fn tick(&self) -> i32 {
+            WalkHost::tick(&self.state)
+        }
+        fn tick_data(&self) -> &hashbrown::HashMap<i32, TickInfo> {
+            WalkHost::tick_data(&self.state)
+        }
+        fn tick_range_cache(&self) -> &parking_lot::Mutex<super::TickRangeCache> {
+            WalkHost::tick_range_cache(&self.state)
+        }
+        fn update_block(&self) -> u64 {
+            WalkHost::update_block(&self.state)
+        }
+        fn tick_data_block(&self) -> u64 {
+            WalkHost::tick_data_block(&self.state)
+        }
+        fn set_update_block(&mut self, block: u64) {
+            WalkHost::set_update_block(&mut self.state, block);
+        }
+        fn set_tick_data_block(&mut self, block: u64) {
+            WalkHost::set_tick_data_block(&mut self.state, block);
+        }
+    }
+
+    let state = <V3PoolState as ClStateFixture>::with_position(10_000_000_000_000u128);
+    let host = InvalidateMidCompute {
+        state,
+        invalidated: AtomicBool::new(false),
+    };
+    let ranges = get_cached_tick_ranges(&host, 60, true);
+    assert!(
+        host.invalidated.load(Ordering::SeqCst),
+        "the compute path ran"
+    );
+    assert!(
+        ranges.is_none(),
+        "ranges computed across an invalidation must not be returned as current"
+    );
+    let cache = WalkHost::tick_range_cache(&host).lock();
+    assert!(
+        matches!(cache.zfo, CachedTickRanges::StillEmpty),
+        "a stale compute must not overwrite the invalidated slot"
+    );
 }

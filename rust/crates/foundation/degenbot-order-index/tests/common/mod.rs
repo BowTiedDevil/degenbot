@@ -2,6 +2,8 @@
 //! `ScanTopK` and `EnvelopeIndex` test binaries so both implementations must
 //! satisfy the same contract.
 
+#![expect(clippy::expect_used)]
+
 use alloy_primitives::{I256, U256};
 use proptest::prelude::*;
 
@@ -60,16 +62,17 @@ pub fn check_topk_and_best<I: OrderIndex<u64> + Default>(
     let unique = dedup(points);
     let mut idx = I::default();
     for c in &unique {
-        idx.insert(c.id, c.gas, c.gross);
+        idx.insert(c.id, c.gas, c.gross)
+            .expect("proptest point within seam guard");
     }
     let kk = k.min(unique.len());
-    let got = idx.top_k(x, kk);
+    let got = idx.top_k(x, kk).expect("proptest query within seam guard");
     let want = brute_top_k(&unique, x, kk);
     if got != want {
         return false;
     }
     // `best` must be a maximizer (net >= every point), and a stored id.
-    if let Some(b) = idx.best(x) {
+    if let Some(b) = idx.best(x).expect("proptest query within seam guard") {
         let Some(bc) = unique.iter().find(|c| c.id == b) else {
             return false;
         };

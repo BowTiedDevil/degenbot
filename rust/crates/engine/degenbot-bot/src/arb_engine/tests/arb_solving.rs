@@ -82,14 +82,15 @@ fn pure_v3_path_finds_profitable_arb() {
         fetcher: None,
         ..Default::default()
     });
-    // V3 pool B at tick -60 (slightly cheaper token1), high liquidity
+    // V3 pool B at tick -120 (1.2% cheaper token1 — enough to clear the 0.6%
+    // round-trip fee), high liquidity, positioned inside [-180, -60].
     let sqrt_price_lower_u160 =
-        degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal(-60)
+        degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal(-120)
             .unwrap_or(alloy::primitives::U160::ZERO);
     let sqrt_price_lower = U256::from(sqrt_price_lower_u160);
     let mut tick_data_b = HashMap::new();
     tick_data_b.insert(
-        0,
+        -180,
         degenbot_pools::TickInfo {
             liquidity_gross: alloy::primitives::U128::from(5_000_000_000_000_000u64),
             liquidity_net: 5_000_000_000_000_000i128,
@@ -97,7 +98,7 @@ fn pure_v3_path_finds_profitable_arb() {
         },
     );
     tick_data_b.insert(
-        -120,
+        -60,
         degenbot_pools::TickInfo {
             liquidity_gross: alloy::primitives::U128::from(5_000_000_000_000_000u64),
             liquidity_net: -5_000_000_000_000_000i128,
@@ -113,7 +114,7 @@ fn pure_v3_path_finds_profitable_arb() {
         factory: Address::ZERO,
         sqrt_price_x96: sqrt_price_lower,
         liquidity: 10_000_000_000_000_000,
-        tick: -60,
+        tick: -120,
         tick_data: tick_data_b,
         update_block: 0,
         tick_data_block: None,
@@ -122,7 +123,7 @@ fn pure_v3_path_finds_profitable_arb() {
         ..Default::default()
     });
     // V3→V3 path: pool A (zfo) → pool B (ofz)
-    register_path(
+    let path_id = register_path(
         &mut engine,
         vec![
             PoolHop {
@@ -137,11 +138,17 @@ fn pure_v3_path_finds_profitable_arb() {
     )
     .unwrap();
     let results = engine.cycle.solve_all_ok(&engine.registry);
-    // V3-V3 arb depends on the exact price divergence — the important thing
-    // is that the path resolves and the solver runs without panicking.
-    // With a single tick spacing of 60 and 0.6% total fees, the arb may
-    // not be profitable at these liquidity levels.
-    let _ = results;
+    let solve_result = results
+        .get(&path_id)
+        .expect("the V3→V3 path prices a profitable arb");
+    assert!(
+        !solve_result.optimal_input.is_zero(),
+        "profitable V3 arb must carry a non-zero optimal input"
+    );
+    assert!(
+        !solve_result.profit.is_zero(),
+        "profitable V3 arb must carry a non-zero profit"
+    );
 }
 #[test]
 fn mixed_v2_to_v3_path_finds_arb() {
@@ -186,7 +193,7 @@ fn mixed_v2_to_v3_path_finds_arb() {
         ..Default::default()
     });
     // Mixed V2→V3 path
-    register_path(
+    let path_id = register_path(
         &mut engine,
         vec![
             PoolHop {
@@ -200,11 +207,18 @@ fn mixed_v2_to_v3_path_finds_arb() {
         ],
     )
     .unwrap();
-    // Even if no profit found (depends on exact numbers),
-    // solve_all should run without panicking
     let results = engine.cycle.solve_all_ok(&engine.registry);
-    // Just verify it doesn't crash
-    let _ = results;
+    let solve_result = results
+        .get(&path_id)
+        .expect("the mispriced mixed V2→V3 path finds a profitable arb");
+    assert!(
+        !solve_result.optimal_input.is_zero(),
+        "profitable mixed arb must carry a non-zero optimal input"
+    );
+    assert!(
+        !solve_result.profit.is_zero(),
+        "profitable mixed arb must carry a non-zero profit"
+    );
 }
 #[test]
 #[expect(clippy::too_many_lines)]
@@ -632,10 +646,6 @@ fn no_update_block_age_defers_a_quiet_path() {
 /// exceeds `int128_max`, V4 reverts with `SafeCastOverflow` — the swap cannot
 /// execute on-chain. The solver must not report such paths as profitable.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "int128-overflow setup + assertions are one regression narrative"
-)]
 fn v4_int128_overflow_path_rejected() {
     let mut engine = ArbitrageEngine::new();
     // V3 pool: normal pool at 1:1 price
@@ -683,7 +693,12 @@ fn v4_int128_overflow_path_rejected() {
             tick: -886_983,
             tick_data: HashMap::new(),
             coverage: degenbot_pools::PoolTickCoverage::Tracked,
-            ..Default::default()
+            state_view: alloy::primitives::Address::ZERO,
+            protocol_fee: 0,
+            update_block: 0,
+            tick_data_block: None,
+            fetcher: None,
+            known_bitmap_words: Vec::new(),
         })
         .expect("V4 registration failed");
     // Register path: V3 (zfo) → V4 (ofz, which will produce huge token0 output)
@@ -715,7 +730,8 @@ fn v4_int128_overflow_path_rejected() {
                 &engine.cycle.hop_projection_cache,
                 None,
                 engine.cycle.concentrated_liquidity_projection_memo,
-            );
+            )
+            .expect("test setup: every hop resolves");
             engine
                 .cycle
                 .path_resolved
@@ -728,35 +744,17 @@ fn v4_int128_overflow_path_rejected() {
         engine.cycle.results.insert(pid, r);
     }
     let (results, _block) = latest_results(&engine);
-    // The V4 hop's output (token0 at extreme price) would overflow int128.
-    // The solver should reject this path — no result should be returned.
-    if let Some(solve_result) = results.get(&path_id) {
-        // If a result IS found, verify that V4 hop outputs fit int128
-        let v4_output = solve_result
-            .hop_outputs
-            .get(1)
-            .copied()
-            .unwrap_or(U256::ZERO);
-        let v4_consumed = solve_result
-            .consumed_inputs
-            .get(1)
-            .copied()
-            .unwrap_or(U256::ZERO);
-        assert!(
-            v4_output <= INT128_MAX && v4_consumed <= INT128_MAX,
-            "V4 hop amounts must fit int128: output={v4_output}, consumed={v4_consumed}"
-        );
-    }
-    // Ideally the path should not appear in results at all
+    // The V4 hop's output (token0 at extreme price) would overflow int128, so
+    // the solver rejects this path — no result may be reported for it.
+    assert!(
+        !results.contains_key(&path_id),
+        "the V4 int128-overflow path must be rejected, got {:?}",
+        results.get(&path_id)
+    );
 }
-/// Register a small V4 pool that can only convert a bounded amount per
-/// swap (single narrow position, low liquidity), plus a 2-hop V2→V4 path
-/// whose V4 hop is fed an absurdly large committed input. Then drive
-/// `clamp_concentrated_liquidity_hop_capacity` directly and assert it caps the V4 hop's
-/// `consumed_inputs[1]` to the pools twin's `input_consumed - 1` (the 1-wei
 /// Forward-clamp staleness (the path-182449/110302 1-wei over-prediction
-/// class): when the upstream concentrated liquidity hop's twin forward-clamps the DOWNSTREAM
-/// V2 hop's committed input, the V2 hop's REPORTED output must be
+/// class): when the upstream concentrated liquidity hop's twin forward-clamps
+/// the DOWNSTREAM V2 hop's committed input, the V2 hop's REPORTED output must be
 /// re-derived byte-exact at the clamped input. A bare `continue` in the V2
 /// branch of the clamp loop keeps the V2 `hop_outputs[i]` at the pre-clamp
 /// input's output — over-predicting by exactly the 1 wei of clamped input (the
@@ -900,8 +898,13 @@ fn clamp_concentrated_liquidity_hop_capacity_realigns_terminal_v2_after_forward_
         "post-clamp profit must be recomputed from the corrected outputs"
     );
 }
-/// margin) — the empty-march clamp, now enforced in
-/// production at the solve→result merge seam.
+/// Register a small V4 pool that can only convert a bounded amount per swap
+/// (single narrow position, low liquidity), plus a 2-hop V2→V4 path whose V4
+/// hop is fed an absurdly large committed input. Then drive
+/// `clamp_concentrated_liquidity_hop_capacity` directly and assert it caps the
+/// V4 hop's `consumed_inputs[1]` to the pools twin's `input_consumed - 1`
+/// (the 1-wei margin) — the empty-march clamp, enforced in production at the
+/// solve→result merge seam.
 #[expect(clippy::too_many_lines)]
 #[test]
 fn clamp_concentrated_liquidity_hop_capacity_caps_overfed_v4_input() {
@@ -1614,7 +1617,11 @@ fn register_census_hook_pool(core: &mut degenbot_substrate::BotState) -> u64 {
         ]),
         update_block: 42,
         coverage: PoolTickCoverage::Tracked,
-        ..Default::default()
+        state_view: alloy::primitives::Address::ZERO,
+        protocol_fee: 0,
+        tick_data_block: None,
+        fetcher: None,
+        known_bitmap_words: Vec::new(),
     })
     .expect("a hooked zero-fee pool registers")
 }
@@ -1635,7 +1642,8 @@ fn project_census_pool(
     let refs = [pool_ref.clone(), pool_ref];
     let mut resolved = degenbot_pools::solve::ResolvedMixedPath::default();
     let deficits =
-        degenbot_substrate::resolve::resolve_hops(core, &refs, &mut resolved, &cache, None, false);
+        degenbot_substrate::resolve::resolve_hops(core, &refs, &mut resolved, &cache, None, false)
+            .map_err(|_| degenbot_substrate::resolve::MissingHopReason::TooFewTokens)?;
     if let Some(deficit) = deficits.first() {
         return Err(deficit.reason);
     }
@@ -1675,7 +1683,7 @@ fn f2_a_census_hook_pool_is_measured_on_its_first_requote_and_ranks_at_the_recor
     assert_eq!(facts.len(), 1, "the census pool is a hooked leg");
     let tier = CensusTier {
         reading: degenbot_pools::HookFeeReading::Measured {
-            pips: CENSUS_HOOK_PIPS,
+            pips: i32::try_from(CENSUS_HOOK_PIPS).expect("test pips fit i32"),
         },
     };
     let plan = HookedLegPlan::requote(facts, anchor, Some(&tier));
@@ -1690,7 +1698,7 @@ fn f2_a_census_hook_pool_is_measured_on_its_first_requote_and_ranks_at_the_recor
     assert_eq!(
         core.recorded_hook_fee(pool_id, true),
         Some(degenbot_pools::HookFeeRecord::Measured {
-            pips: CENSUS_HOOK_PIPS,
+            pips: i32::try_from(CENSUS_HOOK_PIPS).expect("test pips fit i32"),
             at_block: anchor.block,
         })
     );

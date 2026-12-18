@@ -2,8 +2,8 @@
 //! replay correctness contract.
 //!
 //! This file is the one authority for the two-sided golden gate over the
-//! committed capture corpora: profit under-shoot bounded by [`PROFIT_EPS`],
-//! over-shoot beyond [`OVER_SHOOT_TOLERANCE_WEI`] a hard failure,
+//! committed capture corpora: profit under-shoot bounded by the relative
+//! tolerance, over-shoot beyond [`OVER_SHOOT_TOLERANCE_WEI`] a hard failure,
 //! determinism across repetitions, and null-golden captures reconciled out
 //! without failing the gate. The rules live in exactly one implementation,
 //! `degenbot_pools::solve::golden_gate`; the solver-lab replay reads the same
@@ -27,8 +27,8 @@ use common::concentrated_liquidity_capture::parse_capture_hops;
 use degenbot_pools::solve::concentrated_liquidity::derive_and_solve_concentrated_liquidity_piecewise;
 use degenbot_pools::solve::fixtures::{fixture_path, read_fixture, rows};
 use degenbot_pools::solve::golden_gate::{
-    classify, parse_golden, replay_profitable, results_consistent, GateVerdict, GoldenOutcome,
-    ReplaySolution, OVER_SHOOT_TOLERANCE_WEI, PROFIT_EPS,
+    classify, parse_golden, replay_profitable, results_consistent, under_shoot_tolerance,
+    GateVerdict, GoldenOutcome, ReplaySolution, OVER_SHOOT_TOLERANCE_WEI,
 };
 use degenbot_pools::solve::runtime::SolveRuntimeConfig;
 use degenbot_pools::state::int_v3_hop::IntV3TickRangeSequence;
@@ -48,7 +48,7 @@ const HEAVY_CORPUS: &str = "heavy_concentrated_liquidity_solve_captures.jsonl";
 
 /// Replay every row of a committed corpus through the production solver and
 /// hold each row to the two-sided golden gate: deterministic across reps,
-/// no under-shoot past [`PROFIT_EPS`], no over-shoot past
+/// no under-shoot past [`under_shoot_tolerance`], no over-shoot past
 /// [`OVER_SHOOT_TOLERANCE_WEI`], null goldens reconciled out non-failingly.
 fn replay_golden_gate(
     file_name: &str,
@@ -137,14 +137,15 @@ fn golden_gate_rejects_excessive_under_shoot() {
         optimal_input: U256::from(1_000u64),
         profit: U256::from(1_000_000u64),
     };
-    // Under-shooting by exactly the epsilon is the tolerance boundary: OK.
-    let boundary = solution_with_profit(1_000, 1_000_000 - PROFIT_EPS);
+    let tolerance = under_shoot_tolerance(golden.profit).to::<u128>();
+    // Under-shooting by exactly the tolerance is the boundary: OK.
+    let boundary = solution_with_profit(1_000, 1_000_000 - tolerance);
     assert!(matches!(
         classify(Some(&golden), Some(&boundary)),
         GateVerdict::Within { .. }
     ));
-    // One wei past the epsilon is a hard gate failure.
-    let beyond = solution_with_profit(1_000, 1_000_000 - PROFIT_EPS - 1);
+    // One wei past the tolerance is a hard gate failure.
+    let beyond = solution_with_profit(1_000, 1_000_000 - tolerance - 1);
     let verdict = classify(Some(&golden), Some(&beyond));
     assert!(
         matches!(verdict, GateVerdict::UnderShoot { .. }),

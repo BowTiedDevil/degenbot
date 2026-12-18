@@ -41,14 +41,21 @@ def swap_refusal_to_error(exc: SwapRefused) -> IncompleteSwap | MissingLiquidity
     Returns:
         The typed exception the caller raises (`from exc`).
 
+    Raises:
+        ValueError: If a not-computable refusal carries no request amount.
+
     """
     kind = exc.kind
     if kind in {SwapRefusalKind.FetchFailed, SwapRefusalKind.FetchExhausted}:
         word = exc.word
         return MissingLiquidityData(word=int(word) if word is not None else -1)
     amount = exc.amount
-    if amount is None:  # pragma: no cover — every not-computable refusal names its request
-        return IncompleteSwap(amount_in=0, amount_out=0)
+    if amount is None:
+        msg = (
+            f"SwapRefused kind {kind!r} carries no request amount; refusing to "
+            f"fabricate a zero-size IncompleteSwap"
+        )
+        raise ValueError(msg)
     # The sign is the requested side: a negative request is exact input, so the
     # input side is the one the read could not meet and the output side is
     # genuinely unconsumed (the mirror of an exact output).

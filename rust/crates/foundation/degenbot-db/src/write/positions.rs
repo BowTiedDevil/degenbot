@@ -35,8 +35,11 @@ fn finish_scaled_token_balance_state(
     new_index: alloy::primitives::U256,
 ) -> Result<(alloy::primitives::U256, Option<alloy::primitives::U256>), DbError> {
     // Compute new balance (I256 arithmetic — delta may be negative).
-    let current_balance_i =
-        alloy::primitives::I256::try_from(current_balance).unwrap_or(alloy::primitives::I256::MAX);
+    let current_balance_i = alloy::primitives::I256::try_from(current_balance).map_err(|_| {
+        DbError::Decode(format!(
+            "{table} id={position_id}: stored balance {current_balance} overflows I256"
+        ))
+    })?;
     let new_balance_i = current_balance_i + balance_delta;
     // Aave V3 `_burnScaled` cap-to-scaledBalance clamp.
     // The on-chain `_burnScaled` computes `amountScaled =
@@ -243,11 +246,8 @@ impl DegenbotDb {
 
     // ── position-row lookups (`&Connection`-bound) ─────────────
 
-    /// Read a position's current `balance` + `last_index`. Used by the GHO
-    /// apply dispatch (`UnifiedGhoProcessor::accrue_debt_on_action` +
-    /// `get_discounted_balance` need the position's prev balance/index to
-    /// compute the discount-scaled amount): the position's stored `balance` and
-    /// `last_index`, read in one round-trip.
+    /// Test-only read of a position's current `balance` + `last_index` in one
+    /// round-trip. The production read path is the `_with_current` variant.
     ///
     /// Returns `(balance, None)` for a position whose `last_index` is NULL
     /// (a fresh position). Returns [`DbError::MissingRow`] if the position id
@@ -284,7 +284,7 @@ impl DegenbotDb {
                 e => DbError::Sqlite(e),
             })?;
         let balance = parse_decimal_u256(&row.0)?;
-        let last_index = row.1.as_deref().and_then(|s| parse_decimal_u256(s).ok());
+        let last_index = row.1.as_deref().map(parse_decimal_u256).transpose()?;
         Ok((balance, last_index))
     }
 

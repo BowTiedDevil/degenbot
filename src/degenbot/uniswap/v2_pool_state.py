@@ -27,11 +27,11 @@ class V2PoolState:
     Matches the Uniswap V2 contract's data model:
     - token0, token1: the paired ERC-20 tokens (immutable)
     - fee_token0, fee_token1: directional swap fees (immutable)
-    - reserves_token0, reserves_token1: current reserves (mutable via external_update)
-    - block: last update block number (mutable via external_update)
+    - reserves_token0, reserves_token1: current reserves
+    - block: last update block number
 
-    All attributes are set by the concrete pool's __init__.
-    Properties provide read access; mutation happens through external_update().
+    Attributes are populated by ``from_handle`` from the Rust pool handle;
+    properties are read-only and there is no Python state-write method.
     """
 
     # Immutable — set once at construction

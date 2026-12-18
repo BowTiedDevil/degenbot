@@ -2,9 +2,8 @@
 
 Provides the fee surface and the concentrated-liquidity rate leaf that operate
 on state held by V4PoolState; the price/rate verbs themselves are inherited from
-`PriceLadder`. The swap calculation methods (calculate_tokens_in/out) stay in the
-pool class because they're tightly coupled to V4-specific internals (SwapDelta,
-Hooks, HookedPoolResult).
+`PriceLadder`. The swap calculation methods (calculate_tokens_in/out) live on
+the pool class as thin delegations to the swap quoter.
 
 See: https://github.com/Uniswap/v4-core/blob/v4.0.0/src/PoolManager.sol
 (PoolManager swap/modifyLiquidity, Pool, Hooks, SqrtPriceMath, SwapMath)
@@ -14,8 +13,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
-from degenbot.types.price_ladder import PriceLadder
-from degenbot.uniswap.v3_functions import exchange_rate_from_sqrt_price_x96
+from degenbot.types.price_ladder import PriceLadder, sqrt_price_absolute_rate
 
 if TYPE_CHECKING:
     from fractions import Fraction
@@ -59,8 +57,6 @@ class UniswapV4PoolCalc(PriceLadder):
 
         """
         sqrt_price_x96 = cast("UniswapV4PoolState", state).sqrt_price_x96
-        return (
-            exchange_rate_from_sqrt_price_x96(sqrt_price_x96)
-            if token == self._token1
-            else 1 / exchange_rate_from_sqrt_price_x96(sqrt_price_x96)
+        return sqrt_price_absolute_rate(
+            token_is_token1=token == self._token1, sqrt_price_x96=sqrt_price_x96
         )

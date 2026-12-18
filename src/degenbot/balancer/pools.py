@@ -163,10 +163,10 @@ class BalancerV2Pool(AbstractLiquidityPool):
         """State.
 
         Built from one atomic Rust snapshot
-        (``snapshot_balancer_weighted()`` — ``(balances, block)``) so
+        (``balance_vector()`` — ``(balances, update_block)``) so
         callers see a coherent tuple (no torn read mid-``external_update``).
-        Mirrors V3/V4's ``snapshot_v3()`` and Curve's ``snapshot_curve()``
-        contract.
+        Mirrors V3/V4's ``concentrated_liquidity()`` and Curve's
+        ``balance_vector()`` contract.
 
         Raises:
             DegenbotValueError: If the Rust snapshot is absent (the pool is

@@ -1,9 +1,9 @@
 //! The per-epoch `WalkMemoStats` tap (observation only).
 //!
-//! [`WalkMemo`](::degenbot_pools::WalkMemo) has been fully instrumented
-//! since the memo landed (probes, hits, distinct, cache plays, negatives,
-//! per-probe/per-hit sims), but nothing in the engine drained it: `take_stats`
-//! existed with no engine-side caller. This module is the drain. It owns:
+//! [`WalkMemo`](::degenbot_pools::WalkMemo) instruments probes, hits,
+//! distinct, cache plays, negatives, and per-probe/per-hit sims; this module
+//! drains that `WalkMemoStats` tap into the engine's observation channels. It
+//! owns:
 //!
 //! * the **boundary emission** — the stats the memo's `begin_block` returns
 //!   for the epoch it just closed (the engine has exactly one boundary call
@@ -251,7 +251,10 @@ fn emit_if_active(
 fn render_line(stats: &WalkMemoStats, reason: DrainReason, incoming_block: Option<u64>) -> String {
     // Final-drain lines have no incoming block: the drained epoch IS the
     // last solved block the memo knew.
-    let block = incoming_block.unwrap_or(stats.epoch);
+    let block = match incoming_block {
+        Some(block) => block,
+        None => stats.epoch,
+    };
     serde_json::json!({
         "ts": rfc3339_now(),
         "reason": reason.label(),
@@ -270,14 +273,16 @@ fn render_line(stats: &WalkMemoStats, reason: DrainReason, incoming_block: Optio
 }
 
 /// Wall-clock UTC timestamp (RFC 3339, second resolution — epochs are
-/// block-cadence, seconds apart; sub-second precision would be noise). Falls
-/// back to the Unix epoch when the clock is behind it: a non-monotonic clock
-/// must not fail the drain.
-fn rfc3339_now() -> String {
-    let unix_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    degenbot_rpc::cassette::rfc3339_utc(unix_secs)
+/// block-cadence, seconds apart; sub-second precision would be noise). A clock
+/// behind the Unix epoch answers `None` (JSON null) — an annotated absent
+/// timestamp, never the invented 1970-01-01 capture.
+fn rfc3339_now() -> Option<String> {
+    rfc3339_at(SystemTime::now())
+}
+
+fn rfc3339_at(now: SystemTime) -> Option<String> {
+    let unix_secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(degenbot_rpc::cassette::rfc3339_utc(unix_secs))
 }
 
 /// The ADR-043 channel: one epoch's counters add as deltas (they are
@@ -502,5 +507,19 @@ mod tests {
         ] {
             assert!(object.contains_key(key), "line missing {key}: {value}");
         }
+    }
+
+    /// A clock behind the Unix epoch is an annotated absent timestamp (None),
+    /// never the invented 1970-01-01 capture.
+    #[test]
+    fn a_clock_behind_the_epoch_answers_absent_not_epoch_zero() {
+        assert_eq!(
+            rfc3339_at(UNIX_EPOCH - std::time::Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            rfc3339_at(UNIX_EPOCH + std::time::Duration::from_secs(1)),
+            Some("1970-01-01T00:00:01Z".to_owned())
+        );
     }
 }

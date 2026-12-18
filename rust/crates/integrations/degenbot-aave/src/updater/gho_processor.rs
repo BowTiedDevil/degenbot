@@ -164,8 +164,8 @@ pub struct GhoScaledTokenMintResult {
     /// The discount-scaled amount (the `accrue_debt_on_action` result — 0 for
     /// revisions without discount support).
     pub discount_scaled: U256,
-    /// `true` when the discount needs refreshing after a balance-changing
-    /// operation (always `supports_discount`).
+    /// Whether this revision has an active discount mechanism (`supports_discount`,
+    /// not derived from the event: a discount revision refreshes on every GHO event).
     pub should_refresh_discount: bool,
 }
 
@@ -188,7 +188,7 @@ pub struct GhoScaledTokenBurnResult {
     pub new_index: U256,
     /// The discount-scaled amount (0 for revisions without discount support).
     pub discount_scaled: U256,
-    /// `true` when the discount needs refreshing (always `supports_discount`).
+    /// Whether this revision has an active discount mechanism (`supports_discount`).
     pub should_refresh_discount: bool,
 }
 
@@ -262,7 +262,11 @@ impl UnifiedGhoProcessor {
     /// - `discount_percent` — the discount percent in effect (basis points,
     ///   `10_000 == 100.00%`).
     /// - `current_index` — the event's index (the current debt index).
-    #[expect(clippy::missing_errors_doc)]
+    ///
+    /// # Errors
+    ///
+    /// [`GhoProcessorError::RayMath`] / [`GhoProcessorError::PercentMath`] on
+    /// math overflow or division by zero.
     pub fn accrue_debt_on_action(
         &self,
         prev_scaled_balance: U256,
@@ -293,7 +297,11 @@ impl UnifiedGhoProcessor {
     /// before a burn). Returns `0` for a zero scaled balance; returns the
     /// raw `ray_mul(scaled_balance, current_index)` for revisions without
     /// discount support.
-    #[expect(clippy::missing_errors_doc)]
+    ///
+    /// # Errors
+    ///
+    /// [`GhoProcessorError::RayMath`] / [`GhoProcessorError::PercentMath`] on
+    /// math overflow or division by zero.
     pub fn get_discounted_balance(
         &self,
         scaled_balance: U256,
@@ -339,7 +347,10 @@ impl UnifiedGhoProcessor {
     ///   from Mint event fields). The orchestrator threads this through when
     ///   available.
     ///
-    #[expect(clippy::missing_errors_doc)]
+    /// # Errors
+    ///
+    /// [`GhoProcessorError`] on math overflow and on a
+    /// [`GhoProcessorError::DeltaOverflow`] signed delta conversion.
     pub fn process_gho_debt_mint(
         &self,
         event_data: &ScaledTokenEventData,
@@ -368,10 +379,14 @@ impl UnifiedGhoProcessor {
                     // HALF_UP).
                     let raw_delta = if !self.discount.supports_discount
                         && self.rounding.mint == RayDivMode::Ceil
-                        && event_data.scaled_amount.is_some()
                     {
-                        // SAFETY: checked `is_some()` above.
-                        event_data.scaled_amount.unwrap_or_default()
+                        if let Some(scaled_amount) = event_data.scaled_amount {
+                            scaled_amount
+                        } else {
+                            let requested =
+                                event_data.value.saturating_sub(event_data.balance_increase);
+                            self.ray_div(requested, event_data.index, self.rounding.mint)?
+                        }
                     } else {
                         let requested =
                             event_data.value.saturating_sub(event_data.balance_increase);
@@ -468,7 +483,10 @@ impl UnifiedGhoProcessor {
     /// - `prev_discount` — the discount percent in effect at the event's log
     ///   index.
     ///
-    #[expect(clippy::missing_errors_doc)]
+    /// # Errors
+    ///
+    /// [`GhoProcessorError`] on math overflow and on a
+    /// [`GhoProcessorError::DeltaOverflow`] signed delta conversion.
     pub fn process_gho_debt_burn(
         &self,
         event_data: &ScaledTokenEventData,
@@ -485,16 +503,18 @@ impl UnifiedGhoProcessor {
         // enrichment layer (avoids the 1-wei rounding error). For V4 / V1-V3,
         // derive from event fields (the enrichment uses pool-level TokenMath
         // which differs from V4 GHO's HALF_UP).
-        let amount_scaled = if !self.discount.supports_discount
-            && self.rounding.burn == RayDivMode::Floor
-            && event_data.scaled_amount.is_some()
-        {
-            // SAFETY: checked `is_some()` above.
-            event_data.scaled_amount.unwrap_or_default()
-        } else {
-            // `amount_scaled = requested_amount.rayDiv(index)` with the burn strategy.
-            self.ray_div(requested_amount, event_data.index, self.rounding.burn)?
-        };
+        let amount_scaled =
+            if !self.discount.supports_discount && self.rounding.burn == RayDivMode::Floor {
+                if let Some(scaled_amount) = event_data.scaled_amount {
+                    scaled_amount
+                } else {
+                    // `amount_scaled = requested_amount.rayDiv(index)` with the burn strategy.
+                    self.ray_div(requested_amount, event_data.index, self.rounding.burn)?
+                }
+            } else {
+                // `amount_scaled = requested_amount.rayDiv(index)` with the burn strategy.
+                self.ray_div(requested_amount, event_data.index, self.rounding.burn)?
+            };
 
         // Accrue debt with discount (stateless).
         let discount_scaled =

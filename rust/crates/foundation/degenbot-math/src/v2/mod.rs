@@ -10,8 +10,9 @@
 //! y = gamma_numer * reserve_out * x / (fee_denom * reserve_in + gamma_numer * x)
 //! ```
 //!
-//! with floor division (EVM `DIV` semantics), computed in `U512` and narrowed
-//! to `U256`.
+//! with floor division (EVM `DIV` semantics). The exact-in hop computes in
+//! checked `uint256` (reverting on overflow, matching on-chain `SafeMath`);
+//! the router-side exact-out inverse uses `U512` intermediates.
 //!
 //! It is the V2-family sibling of the other pure-math leaf crates:
 //! `degenbot-concentrated-liquidity-math` (concentrated liquidity), `degenbot-curve-math`
@@ -54,7 +55,7 @@ pub use hop_state::{int_simulate_path, HopSwapError, IntHopState, SimulationResu
 ///
 /// # Errors
 ///
-/// [`HopSwapError::InvalidFee`] when `fee_numer >= fee_denom`.
+/// [`HopSwapError::InvalidFee`] when `fee_numer > fee_denom`.
 pub fn v2_swap_exact_in(
     reserve_in: U256,
     reserve_out: U256,
@@ -75,7 +76,7 @@ pub fn v2_swap_exact_in(
 ///
 /// # Errors
 ///
-/// [`HopSwapError::InvalidFee`] when `fee_numer >= fee_denom`.
+/// [`HopSwapError::InvalidFee`] when `fee_numer > fee_denom`.
 pub fn v2_swap_exact_out(
     reserve_in: U256,
     reserve_out: U256,

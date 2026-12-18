@@ -32,12 +32,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import threading
-import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import URLError
-from urllib.request import Request, urlopen
+
+from recording_proxy import RecordingProxy, resolve_block
 
 # The pinned "latest" head, and the README's two explicit blocks.
 PIN = 24407242
@@ -55,85 +52,6 @@ SPENDER = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
 
 OUT = Path("tests/fixtures/chain_data/1/readme_examples.json")
 CHAIN_DATA_FORMAT_V1 = "degenbot.chain-data/v1"
-_TAGS = {"latest", "pending", "safe", "finalized", "earliest"}
-_RETRIES = 8
-# `eth_call` / `eth_getCode` / `eth_getBalance` take `[target, block]`.
-_BLOCK_INDEX = {"eth_call": 1, "eth_getCode": 1, "eth_getBalance": 1, "eth_getBlockByNumber": 0}
-
-
-def _fetch(upstream: str, body: bytes) -> bytes:
-    last: Exception | None = None
-    for attempt in range(_RETRIES):
-        try:
-            req = Request(upstream, data=body, headers={"Content-Type": "application/json"})  # ruff: ignore[suspicious-url-open-usage] -- upstream release host over https
-            with urlopen(req, timeout=60) as response:  # ruff: ignore[suspicious-url-open-usage] - the configured archive node
-                return response.read()
-        except (URLError, TimeoutError, OSError) as exc:
-            last = exc
-            time.sleep(0.5 * (attempt + 1))
-    assert last is not None
-    raise last
-
-
-class _Recorder:
-    def __init__(self, upstream: str, pin: int) -> None:
-        self.upstream = upstream
-        self.pin = pin
-        self.entries: list[tuple[str, list, dict]] = []
-        self._lock = threading.Lock()
-        self._server: ThreadingHTTPServer | None = None
-
-    def _respond(self, request: dict) -> dict:
-        method = request.get("method")
-        if method == "eth_blockNumber":
-            return {"jsonrpc": "2.0", "id": request.get("id"), "result": hex(self.pin)}
-        params = request.get("params")
-        if isinstance(params, list) and method in _BLOCK_INDEX:
-            idx = _BLOCK_INDEX[method]
-            if len(params) > idx and (params[idx] is None or params[idx] in _TAGS):
-                params[idx] = hex(self.pin)
-        response = json.loads(_fetch(self.upstream, json.dumps(request).encode()))
-        with self._lock:
-            self.entries.append((method, params, response))
-        return response
-
-    def _make_handler(self) -> type[BaseHTTPRequestHandler]:
-        recorder = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_args: object) -> None:
-                pass
-
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", 0))
-                sent = json.loads(self.rfile.read(length))
-                batch = isinstance(sent, list)
-                responses = [recorder._respond(rq) for rq in (sent if batch else [sent])]
-                out = json.dumps(responses if batch else responses[0]).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
-
-        return Handler
-
-    def __enter__(self) -> str:
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
-        return f"http://127.0.0.1:{self._server.server_address[1]}"
-
-    def __exit__(self, *_exc: object) -> None:
-        assert self._server is not None
-        self._server.shutdown()
-
-
-def _resolve_block(tag: object) -> int:
-    if tag is None or tag in _TAGS:
-        return PIN
-    if isinstance(tag, str) and tag.startswith("0x"):
-        return int(tag, 16)
-    return int(tag)  # type: ignore[arg-type]
 
 
 def _drive(url: str) -> None:
@@ -172,28 +90,37 @@ def _project(entries: list[tuple[str, list, dict]]) -> dict:
     blocks: dict[int, dict] = {}
 
     def block(n: int) -> dict:
-        return blocks.setdefault(n, {"timestamp": 0, "calls": {}, "code": {}, "balances": {}})
+        return blocks.setdefault(n, {"calls": {}, "code": {}, "balances": {}})
 
     for method, params, response in entries:
         if method == "eth_call":
             tx = params[0]
             data = tx.get("input") or tx.get("data") or "0x"
             key = f"{tx['to'].lower()}:0x{data.lower().removeprefix('0x')}"
-            block(_resolve_block(params[1]))["calls"][key] = (
+            block(resolve_block(params[1], PIN))["calls"][key] = (
                 response["result"].removeprefix("0x")
                 if response.get("result") is not None
                 else None
             )
         elif method == "eth_getCode":
-            block(_resolve_block(params[1]))["code"][params[0].lower()] = response[
+            block(resolve_block(params[1], PIN))["code"][params[0].lower()] = response[
                 "result"
             ].removeprefix("0x")
         elif method == "eth_getBalance":
-            block(_resolve_block(params[1]))["balances"][params[0].lower()] = response[
+            block(resolve_block(params[1], PIN))["balances"][params[0].lower()] = response[
                 "result"
             ].removeprefix("0x")
         elif method == "eth_getBlockByNumber":
-            block(_resolve_block(params[0]))["timestamp"] = int(response["result"]["timestamp"], 16)
+            block(resolve_block(params[0], PIN))["timestamp"] = int(
+                response["result"]["timestamp"], 16
+            )
+    missing = [n for n, entry in sorted(blocks.items()) if "timestamp" not in entry]
+    if missing:
+        msg = (
+            "recorded chain surface has no block header timestamp for block(s) "
+            f"{missing}; refusing to fabricate block 0"
+        )
+        raise ValueError(msg)
     return {
         "format": CHAIN_DATA_FORMAT_V1,
         "chain_id": 1,
@@ -213,7 +140,7 @@ def main() -> int:
 
     from tests.conftest import ETHEREUM_CHAIN_ID, history_endpoint
 
-    recorder = _Recorder(history_endpoint(ETHEREUM_CHAIN_ID), PIN)
+    recorder = RecordingProxy(history_endpoint(ETHEREUM_CHAIN_ID), PIN)
     with recorder as url:
         _drive(url)
     rendered = _render(_project(recorder.entries))

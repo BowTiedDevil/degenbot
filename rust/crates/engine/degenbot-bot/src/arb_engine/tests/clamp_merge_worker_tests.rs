@@ -463,9 +463,13 @@ fn merge_stores_payload_and_drops_it_without_one() {
             family: InlineSwapFamily::V4,
             amount0: I256::MINUS_ONE,
             amount1: I256::ONE,
-            sqrt_price_x96: U256::ZERO,
-            liquidity: U256::ZERO,
-            tick: 0,
+            state: crate::arb_engine::CapturedSwapState::Concentrated(
+                crate::arb_engine::CapturedSwapScalars {
+                    sqrt_price_x96: U256::from(1u128) << 96,
+                    liquidity: U256::from(1_000_000u64),
+                    tick: 0,
+                },
+            ),
         }],
         hop_count: 1,
         failure: None,
@@ -723,10 +727,14 @@ fn a_pool_input_length_misalignment_refuses_the_candidate() {
 }
 
 /// The refusal at the WORKER seam: `clamp_result_in_worker` reports the refusal
-/// as `None`, so the walk records one Suppressed outcome and the merge never
-/// sees the candidate.
+/// as `None`, and the walk's `None` arm records exactly one Suppressed outcome
+/// so the merge never sees the candidate.
 #[test]
 fn the_worker_clamp_reports_a_refusal_as_absence() {
+    use crate::arb_engine::executor::{LaneOutcome, SolveLane};
+    use crate::arb_engine::lane_walk::{
+        drive_lane_walk, LaneArmPolicy, LaneWalkBinPlan, WalkSubmitCtx,
+    };
     let (engine, path_id, pool_refs) = overfed_v4_engine();
     let ctx = worker_probe_ctx(Arc::clone(engine.core()), pool_refs, None);
     let mut caveated = overfed_result();
@@ -735,18 +743,57 @@ fn the_worker_clamp_reports_a_refusal_as_absence() {
         clamp_result_in_worker(&ctx, 0, path_id, caveated).is_none(),
         "an unpriceable hooked leg is refused at the worker seam too"
     );
+
+    // A path whose solve yields no result takes the same `None` arm in the
+    // walk: one Suppressed record through the lane, never two and never zero.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut lane = SolveLane::new(5, 0, vec![path_id], tx, None, None);
+    let empty_path = Arc::new(degenbot_pools::solve::ResolvedMixedPath {
+        hops: Vec::new(),
+        valid: false,
+        ..Default::default()
+    });
+    let bin_plan = LaneWalkBinPlan {
+        items: Arc::new(vec![(path_id, empty_path)]),
+        indices: vec![0],
+    };
+    let policy = LaneArmPolicy {
+        ledger_seq: 0,
+        anchor: crate::bot_core::solve_anchor::SolveAnchor::at(0),
+        metadata: BlockMetadata::default(),
+    };
+    let ws_ctx = WalkSubmitCtx {
+        cycle_seq: 0,
+        update_stamps: None,
+        solve_span: None,
+    };
+    let _ = drive_lane_walk(
+        &ctx,
+        &tracing::Span::none(),
+        &bin_plan,
+        &policy,
+        &ws_ctx,
+        &mut lane,
+    );
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(LaneOutcome::Suppressed { pid }) if pid == path_id
+        ),
+        "the walk records one Suppressed outcome for the `None` arm"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "the Suppressed outcome is recorded exactly once"
+    );
 }
 // ----------------- bundle.simulate span hygiene -----------------
-/// RED-gate: the merge-site microsecond `degenbot.bundle.simulate`
-/// "verdict bookmark" spans collided with the REAL per-path EVM sim spans
-/// of the same name (traces 98f7cf52 / ab13f75fad50: 90-300 markers per
-/// block drowned the ms-scale sims). The merge must create NO span with
-/// that name - the verdict is an `info!` event on the enclosing merge
-/// span, and the span name now belongs solely to simulation work.
+/// The merge site must create no `degenbot.bundle.simulate` span: that name
+/// belongs solely to real simulation work, while the merge verdict is an
+/// `info!` event on the enclosing merge span.
 ///
-/// DEFAULT-GATE VISIBLE (no otel cfg), on the established pattern: the marker
-/// flood was what made Jaeger unreadable, so the regression gate must not
-/// hide behind --features otel.
+/// The capture runs in the default gate (no otel cfg): the regression gate
+/// must not hide behind `--features otel`.
 #[test]
 fn merge_payload_store_emits_no_bundle_simulate_span() {
     use std::sync::Mutex;
@@ -846,15 +893,22 @@ fn inline_sim_payload_emits_worker_sim_span_with_verdict() {
         path_id: u64,
     }
     impl crate::arb_engine::inline_sim::InlineSimulator for StubSim {
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "test stub asserts the merged path id instead of returning an error"
+        )]
         fn simulate_path(
             &self,
             request: crate::arb_engine::inline_sim::InlineSimRequest,
-        ) -> Option<crate::arb_engine::inline_sim::SimulatedPathResult> {
+        ) -> Result<
+            crate::arb_engine::inline_sim::SimulatedPathResult,
+            crate::arb_engine::inline_sim::InlineSimRefusal,
+        > {
             assert_eq!(
                 request.path_id, self.path_id,
                 "stub receives the merged path id"
             );
-            Some(crate::arb_engine::inline_sim::SimulatedPathResult {
+            Ok(crate::arb_engine::inline_sim::SimulatedPathResult {
                 path_id: request.path_id,
                 gross_profit: U256::from(1_000u64),
                 net_profit: U256::from(900u64),
@@ -955,30 +1009,67 @@ fn inline_sim_payload_emits_worker_sim_span_with_verdict() {
         "seam discriminator distinguishes worker sims from the FFI seam"
     );
 }
-// ─────────────────────────────────────────────────────────────────────────
-// ONR2VU (scope expansion; adversarial-review WGRVKK-FINAL-1-ACCEPT-1-S02):
-// the hooked-leg order has ONE owner
-// ─────────────────────────────────────────────────────────────────────────
 
-/// The body of the top-level `fn <name>(` in `src`, up to its closing brace —
-/// the structural seam these tests read instead of re-deriving it by hand.
-#[expect(clippy::panic)] // a missing function IS the assertion's failure text
-fn source_body<'a>(src: &'a str, name: &str) -> &'a str {
-    let marker = format!("fn {name}(");
-    let Some(start) = src.find(&marker) else {
-        panic!("{name} is missing — the hooked-leg order must have ONE owner");
-    };
-    let rest = &src[start..];
-    let end = rest.find("\n}\n").unwrap_or(rest.len());
-    &rest[..end]
+/// Source with comments and string literals blanked, so a name mentioned in
+/// prose never masquerades as a call.
+fn code_only(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '/' if chars.peek() == Some(&'/') => {
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            '"' => {
+                out.push('"');
+                while let Some(next) = chars.next() {
+                    if next == '\\' {
+                        let _ = chars.next();
+                    } else if next == '"' {
+                        out.push('"');
+                        break;
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
-/// ONR2VU's hooked-leg order — read the facts under ONE short core read, DROP
-/// that lease, re-quote, record the measured charges, then clamp — is ONE
+/// The body of the top-level `fn <name>(` in `src`, up to its closing brace —
+/// code only, so comments and strings cannot trip the call-shape checks.
+#[expect(clippy::panic)] // a missing function IS the assertion's failure text
+fn source_body(src: &str, name: &str) -> String {
+    let code = code_only(src);
+    let marker = format!("fn {name}(");
+    let Some(start) = code.find(&marker) else {
+        panic!("{name} is missing — the hooked-leg order must have ONE owner");
+    };
+    let rest = &code[start..];
+    let end = rest.find("\n}\n").unwrap_or(rest.len());
+    rest[..end].to_string()
+}
+
+/// The hooked-leg order — read the facts under ONE short core read, DROP that
+/// lease, re-quote, record the measured charges, then clamp — is ONE
 /// function's body, and both production entries call it rather than spelling
-/// the steps out. Moving two steps inside the door fails this by name, so the
-/// third-call-site divergence the card required eliminated cannot reappear one
-/// site at a time.
+/// the steps out. Moving two steps inside the door fails this by name, so a
+/// third call site cannot reappear one step at a time.
 #[test]
 fn the_hooked_leg_charge_and_clamp_order_has_one_owner() {
     const LANE_WALK: &str = include_str!("../lane_walk.rs");
@@ -1063,7 +1154,7 @@ fn a_measured_hook_charge_is_recorded_before_the_clamp_commits_the_amounts() {
     use degenbot_substrate::state_lock::LockSite;
 
     /// The census's biggest hook family's measured charge.
-    const MEASURED_PIPS: u32 = 14_922;
+    const MEASURED_PIPS: i32 = 14_922;
     const MEASURED_GAS: u64 = 213_000;
 
     /// The production tier's shape for a hook-carried pool: the leg priced
@@ -1101,7 +1192,13 @@ fn a_measured_hook_charge_is_recorded_before_the_clamp_commits_the_amounts() {
             liquidity: 1_000_000,
             tick: 0,
             coverage: PoolTickCoverage::Tracked,
-            ..Default::default()
+            state_view: alloy::primitives::Address::ZERO,
+            protocol_fee: 0,
+            tick_data: hashbrown::HashMap::new(),
+            update_block: 0,
+            tick_data_block: None,
+            fetcher: None,
+            known_bitmap_words: Vec::new(),
         })
         .expect("a census-shaped hooked pool registers");
     let anchor = HookedLegAnchor::at(100, &BlockMetadata::default());

@@ -60,8 +60,20 @@ fn build_runtime() -> Result<Runtime, std::io::Error> {
     // the cgroup-aware budget is the single sizing authority for the
     // ambient runtime (see `crate::cpu_budget::ambient_io_worker_count`).
     let workers = crate::cpu_budget::ambient_io_worker_count();
-    // self-register in the worker census; fail-destructive-free (the
-    // registry never rejects — see worker_census module docs).
+    build_runtime_with_workers(workers)
+}
+
+fn build_runtime_with_workers(workers: usize) -> Result<Runtime, std::io::Error> {
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_name_fn(io_runtime_thread_name)
+        .enable_all()
+        .build()?;
+    register_ambient_runtime(runtime.metrics().num_workers());
+    Ok(runtime)
+}
+
+fn register_ambient_runtime(workers: usize) {
     crate::worker_census::register(crate::worker_census::WorkerCensusEntry {
         resource: "io_runtime_workers",
         kind: "tokio multi-thread runtime (ambient I/O — pump, dispatch, delivery, pyo3-async)",
@@ -70,11 +82,6 @@ fn build_runtime() -> Result<Runtime, std::io::Error> {
         sizing: "cpu_budget::ambient_io_worker_count — cgroup budget minus the solve bins, floored at 1; override `runtime.io_workers` (env DEGENBOT_IO_WORKERS)",
         binding: "shared",
     });
-    Builder::new_multi_thread()
-        .worker_threads(workers)
-        .thread_name_fn(io_runtime_thread_name)
-        .enable_all()
-        .build()
 }
 
 /// Get the shared Tokio runtime instance.
@@ -180,7 +187,7 @@ mod tests {
     /// the built runtime (count == worker count, thread-name pattern).
     #[test]
     fn ambient_runtime_registers_a_census_row_matching_its_worker_count() {
-        let rt = build_runtime().unwrap();
+        let rt = get_runtime();
         let row = crate::worker_census::snapshot()
             .into_iter()
             .find(|e| e.resource == "io_runtime_workers")

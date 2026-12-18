@@ -275,8 +275,8 @@ mod tests {
         let pool = Address::ZERO;
         let sender = Address::ZERO;
         let recipient = Address::ZERO;
-        let sqrt_price = U256::from(1u64); // placeholder
-        let liquidity = U128::ZERO;
+        let sqrt_price = U256::from(1u128) << 96; // Q96, inside the valid range
+        let liquidity = U128::from(1_000_000u64);
 
         // min tick: -887272
         let log_min = make_v3_swap_log(

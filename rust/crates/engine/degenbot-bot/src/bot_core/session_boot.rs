@@ -219,6 +219,9 @@ pub enum SessionBootError {
     /// kind, which the boot may not produce.
     #[error(transparent)]
     Stream(#[from] StreamRefusal),
+    /// Driver assembly refused (the session already has a path-identity owner).
+    #[error(transparent)]
+    DriverAssembly(#[from] crate::arb_engine::DriverAssemblyError),
 }
 
 /// A booted engine session: the driver attached to the host's hub, the shared
@@ -335,12 +338,12 @@ impl EngineSession {
         // Attach the driver to the hub the host minted, then attach the factory
         // of every facet the pump drives: that loop IS this session's lifetime,
         // so its factory is built over the driver it must watch.
-        let driver = Arc::new(EngineDriver::from_stages_with_hub(
+        let driver = Arc::new(EngineDriver::try_from_stages_with_hub(
             bot,
             stages,
             attached,
             pump_publisher,
-        ));
+        )?);
         for id in pump_driven {
             let spawn = crate::arb_engine::settlement_driver::settlement_spawn(Arc::clone(&driver));
             host.lock().attach_spawn(&id, spawn)?;
@@ -421,7 +424,7 @@ impl EngineSession {
     ///
     /// [`HostError`] when an enabled driver has no loop, or the lifecycle
     /// refuses a driver's start.
-    pub fn start_drivers(&self) -> Result<usize, HostError> {
+    fn start_drivers(&self) -> Result<usize, HostError> {
         let tasks = self.host.lock().start_driving()?;
         let count = tasks.len();
         self.supervisor.supervise(tasks);
@@ -570,7 +573,7 @@ mod tests {
             registry: Arc::new(RouteRegistry::new(V2ConnectorIndex::default())),
             nonce: Arc::new(NonceAuthority::new(1)),
             reconciler: None,
-            state_root: None,
+            state_root: Some(PathBuf::from("/test-fixture/state")),
         }
     }
 
@@ -622,13 +625,12 @@ mod tests {
         }
     }
 
-    /// An attached head subscription is live when it neither yields a head nor
-    /// reports a closed clock inside a short window: the session's claimed source
-    /// still has its publisher.
+    /// An attached head subscription is live when its clock is still open:
+    /// polling `changed()` once returns Pending for a live publisher and Ready
+    /// (the closed error) once every publisher is gone — a deterministic fact,
+    /// not a timed wait.
     async fn fake_head_liveness(mut head: HeadSubscription) -> bool {
-        tokio::time::timeout(Duration::from_millis(50), head.changed())
-            .await
-            .is_err()
+        futures_util::FutureExt::now_or_never(head.changed()).is_none()
     }
 
     fn hosted_boot() -> HostedBoot {

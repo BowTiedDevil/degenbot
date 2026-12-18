@@ -61,7 +61,7 @@ use std::time::{Duration, Instant};
 
 pub mod args;
 
-use crate::soak_measurement::{stage_heads, FrameLedger, PassHead};
+use crate::soak_measurement::{parse_trace_events, stage_heads_from_events, FrameLedger, PassHead};
 use alloy::primitives::B256;
 use degenbot_aave::updater::test_chain::{replacement_hash, ScriptedChain, TagAnswer};
 use degenbot_aave::{
@@ -74,7 +74,7 @@ use degenbot_db::fixture::FixtureDb;
 use degenbot_db::read_session::{Observation, ObservationError};
 use degenbot_db::sync::{
     EvidenceLimits, Mode, ProjectionId, ProjectionWriterGuard, RunRegistry, RunStart,
-    StartingWriter, StopReason,
+    StartingWriter, StopReason, HEARTBEAT_STALE_MS,
 };
 use degenbot_db::{AaveUpdaterDb, DegenbotDb};
 use degenbot_rpc::observation::AlloyObservationProvider;
@@ -83,6 +83,10 @@ use degenbot_strategy::aave_state::{
     AaveStateDependency, AaveStateGate, HealthLossReason, PinnedAaveState,
 };
 use degenbot_strategy::backrun_driver::soak as seam;
+use degenbot_strategy::backrun_driver::{
+    resolve_backrun_boot, BackrunBootResources, BackrunEcosystem, BackrunNodeJoin, NodeCapability,
+    RequestProviderFuture,
+};
 
 /// The scripted block window above the capture's stored cursor: wide enough
 /// that the 400ms chain pump outlasts the whole scenario.
@@ -145,6 +149,10 @@ pub struct SoakConfig {
     pub wal_cap_bytes: u64,
     /// The declared whole-database growth bound the resource verdict judges.
     pub growth_cap_bytes: u64,
+    /// The declared retained-checkpoint bound the resource verdict judges.
+    pub checkpoint_cap: usize,
+    /// The declared retained-evidence-row bound the resource verdict judges.
+    pub evidence_row_cap: usize,
     /// The sustained concurrent-traffic window (Following + frames + backup)
     /// the resource bounds are measured across.
     pub soak_seconds: u64,
@@ -163,6 +171,8 @@ impl SoakConfig {
             report: None,
             wal_cap_bytes: 64 * 1024 * 1024,
             growth_cap_bytes: 256 * 1024 * 1024,
+            checkpoint_cap: 2,
+            evidence_row_cap: 1024,
             soak_seconds: 60,
         }
     }
@@ -706,6 +716,10 @@ struct Shared {
     probe: FixtureDb,
     market_id: i64,
     provider: AlloyProvider,
+    /// The production composition root's resolved backrun boot over the copy,
+    /// minted once and handed to both lanes so their context carries the real
+    /// chain id, catalog, DB arm, verify policy, and caps.
+    backrun_boot: Option<BackrunBootResources>,
     chain: ScriptedChain,
     gate: Arc<AaveStateGate>,
     observer: Arc<SoakObservation>,
@@ -719,6 +733,20 @@ struct Shared {
     pump_on: AtomicBool,
     ops: Mutex<Ops>,
     measured: Arc<Mutex<Measured>>,
+}
+
+/// The composition root's dialer over the soak's scripted chain: the boot
+/// resolver asks a capability for a provider, and the soak already owns the
+/// one provider the scripted chain serves.
+struct ScriptedNodeCapability {
+    provider: Arc<AlloyProvider>,
+}
+
+impl NodeCapability for ScriptedNodeCapability {
+    fn request_provider(&self, _endpoint: &str, _chain_id: u64) -> RequestProviderFuture<'_> {
+        let provider = Arc::clone(&self.provider);
+        Box::pin(async move { Ok(provider) })
+    }
 }
 
 impl Shared {
@@ -1079,7 +1107,20 @@ fn acquire_pass_head(provider: &AlloyProvider) -> PassHead {
 /// them, recording each pass's outcome and wall time.
 fn frame_lane(shared: &Arc<Shared>, gated: bool) {
     let provider = Arc::new(shared.provider.clone());
-    let mut rt = seam::context(gated.then(|| Arc::clone(&shared.gate)));
+    let Some(backrun_boot) = shared.backrun_boot.as_ref() else {
+        eprintln!("soak frame lane has no resolved backrun boot");
+        return;
+    };
+    let boot = backrun_boot.strategy_boot(BackrunEcosystem::Mevblocker);
+    let context_boot = match seam::ContextBoot::from_strategy_boot(boot) {
+        Ok(boot) => boot,
+        Err(error) => {
+            eprintln!("soak frame lane context refused at boot: {error}");
+            return;
+        }
+    };
+    let mut rt = seam::context(context_boot, gated.then(|| Arc::clone(&shared.gate)));
+    let mut lane: Option<seam::SoakLane> = None;
     let mut seq: u64 = if gated { 0 } else { 0x8000_0000 };
     while !shared.stop_frames.load(Ordering::SeqCst) {
         seq += 1;
@@ -1088,8 +1129,9 @@ fn frame_lane(shared: &Arc<Shared>, gated: bool) {
             PassHead::Skipped(reason) => shared.note_skipped_frame(&reason),
             PassHead::Observed(head) => {
                 let started = Instant::now();
-                let outcome =
-                    get_runtime().block_on(seam::drive_frame(&mut rt, &provider, head.get(), &ev));
+                let lane = lane
+                    .get_or_insert_with(|| seam::SoakLane::new(Arc::clone(&provider), head.get()));
+                let outcome = get_runtime().block_on(lane.drive_frame(&mut rt, head.get(), &ev));
                 let elapsed = started.elapsed();
                 if gated {
                     shared.note_op(|ops| {
@@ -1251,6 +1293,7 @@ pub fn run_engine_child(
         probe: probe.clone(),
         market_id: 1,
         provider: provider.clone(),
+        backrun_boot: None,
         chain: chain.clone(),
         gate: Arc::new(AaveStateGate::new(
             Arc::new(DegenbotDb::open(database).map(|(db, _)| db).expect("db")),
@@ -1348,13 +1391,14 @@ fn reanchor(shared: &Arc<Shared>, blocks: u64) -> u64 {
     height
 }
 
+/// The one trace reader: absent/unreadable trace parses as no events.
+fn trace_events(trace: &Path) -> Vec<serde_json::Value> {
+    parse_trace_events(&std::fs::read_to_string(trace).unwrap_or_default())
+}
+
 fn health_loss_labels(trace: &Path) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
-    for event in std::fs::read_to_string(trace)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-    {
+    for event in trace_events(trace) {
         if event["kind"] == "aave_health_loss" {
             let reason = event["reason"].as_str().unwrap_or("?").to_string();
             *counts.entry(reason).or_insert(0usize) += 1;
@@ -1367,11 +1411,7 @@ fn health_loss_labels(trace: &Path) -> BTreeMap<String, usize> {
 /// the trace carries its refusal event and NOT ONE frame or stages event under
 /// the same hash.
 fn refused_frames_clean(trace: &Path) -> (usize, usize) {
-    let events: Vec<serde_json::Value> = std::fs::read_to_string(trace)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .collect();
+    let events = trace_events(trace);
     refused_frames_verdict(&events)
 }
 
@@ -1379,12 +1419,9 @@ fn refused_frames_clean(trace: &Path) -> (usize, usize) {
 /// `aave_work_refused` records, and how many of those frames also carry a
 /// pipeline record.
 fn refused_frames_verdict(events: &[serde_json::Value]) -> (usize, usize) {
-    // The two record shapes name the frame's identity differently: a `stages`
-    // record spells it under `tx` (like the refusal event) and a `frame`
-    // record is the captured wire payload, which spells it under `hash`. Both
-    // spell the same lowercase `0x` hex, so one set spans them; reading only
-    // `tx` made every `frame` record invisible and a refused frame that had
-    // reached one still read clean.
+    // A `stages` record spells the frame identity under `tx` (like the
+    // refusal event) and a `frame` record spells it under `hash`; both spell
+    // the same lowercase `0x` hex, so one set spans them.
     let pipelined: BTreeSet<&str> = events
         .iter()
         .filter(|event| event["kind"] == "frame" || event["kind"] == "stages")
@@ -1470,10 +1507,7 @@ fn frame_pin_anchors(trace: &Path) -> (usize, usize, usize) {
     let mut pinned = 0;
     let mut mismatched = 0;
     let mut ungated = 0;
-    for line in std::fs::read_to_string(trace).unwrap_or_default().lines() {
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
+    for event in trace_events(trace) {
         if event["kind"] != "stages" {
             continue;
         }
@@ -1653,14 +1687,20 @@ fn phase_following_and_maintenance(s: &mut Scenario<'_>) -> Result<(), String> {
         lifecycle_of(probe).as_deref() == Some("following")
     })?;
     evidence_atomic(probe)?;
-    let pin = probe_admit(&shared)
+    let observation =
+        observe(&shared.provider).map_err(|error| format!("pre-admission observe: {error}"))?;
+    let expected_head = observation.chain_head();
+    let pin = admit_with(&shared, observation)
         .map_err(|refusal| format!("Following + live refused the startup admission: {refusal}"))?;
     let pinned_head = pin.anchor().chain_head();
     let pinned_snapshot = pin.scopes()[0].snapshot_block();
     s.push(
         "following_plus_live_admits_and_pins",
-        true,
-        format!("admitted pin at head {pinned_head}, snapshot {pinned_snapshot:?}"),
+        pinned_head == expected_head
+            && pinned_snapshot.is_some_and(|snapshot| snapshot <= pinned_head),
+        format!(
+            "admitted pin at head {pinned_head} (observed {expected_head}), snapshot {pinned_snapshot:?}"
+        ),
     );
 
     shared.note_op(|ops| ops.backups += 1);
@@ -2116,12 +2156,12 @@ fn phase_sigkill_restart(s: &mut Scenario<'_>) -> Result<(), String> {
     let dead_row = run_row(probe).expect("the dead run's record");
     let stale_refusal =
         probe_admit(&shared).expect_err("a SIGKILLed writer fails the fence probe at once");
-    let fresh_heartbeat = killed_at.saturating_sub(heartbeat) < 30_000;
+    let fresh_heartbeat = killed_at.saturating_sub(heartbeat) < HEARTBEAT_STALE_MS;
     s.push(
         "sigkill_free_fence_refuses_immediately_on_the_fence_probe",
         stale_refusal.reason == HealthLossReason::Stale && fresh_heartbeat,
         format!(
-            "refused with {:?} while the record's heartbeat was {}ms old (the 30s timeout never fired); a mid-run probe was refused as {:?}",
+            "refused with {:?} while the record's heartbeat was {}ms old (the {HEARTBEAT_STALE_MS}ms timeout never fired); a mid-run probe was refused as {:?}",
             stale_refusal.reason,
             killed_at.saturating_sub(heartbeat),
             held.err().map(|e| e.to_string())
@@ -2151,11 +2191,12 @@ fn phase_sigkill_restart(s: &mut Scenario<'_>) -> Result<(), String> {
         })?;
     }
     let mut successor = probe_admit(&shared);
-    let settle = Instant::now() + Duration::from_secs(8);
-    while successor.is_err() && Instant::now() < settle {
-        std::thread::sleep(Duration::from_millis(5));
-        successor = probe_admit(&shared);
-    }
+    let _ = wait_until("the successor run to admit work", deadline, || {
+        if successor.is_err() {
+            successor = probe_admit(&shared);
+        }
+        successor.is_ok()
+    });
     let successor_row = run_row(probe).expect("the successor record");
     s.push(
         "updater_restart_supersedes_and_admits_again",
@@ -2316,8 +2357,7 @@ fn concurrent_verdicts(s: &mut Scenario<'_>) -> Result<(), String> {
         pinned > 0 && mismatched == 0,
         format!("{pinned} pinned frames, {mismatched} mismatched anchors"),
     );
-    let (stage_records, zero_heads) =
-        stage_heads(&std::fs::read_to_string(&trace).unwrap_or_default());
+    let (stage_records, zero_heads) = stage_heads_from_events(&trace_events(&trace));
     s.push(
         "no_frame_or_stage_record_carries_a_zero_head",
         stage_records > 0 && zero_heads == 0,
@@ -2369,10 +2409,14 @@ fn concurrent_verdicts(s: &mut Scenario<'_>) -> Result<(), String> {
     );
     s.push(
         "checkpoints_and_evidence_stay_bounded",
-        measured.checkpoints_max <= 2,
+        measured.checkpoints_max <= config.checkpoint_cap
+            && measured.evidence_rows_max <= config.evidence_row_cap,
         format!(
-            "checkpoints retained peak {}, evidence rows peak {}",
-            measured.checkpoints_max, measured.evidence_rows_max
+            "checkpoints retained peak {}/{}, evidence rows peak {}/{}",
+            measured.checkpoints_max,
+            config.checkpoint_cap,
+            measured.evidence_rows_max,
+            config.evidence_row_cap
         ),
     );
     s.push(
@@ -2473,7 +2517,33 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
         let _ = std::fs::remove_file(&trace);
         let mut boot = degenbot_config::BotConfig::default();
         boot.logging.trace_jsonl = Some(trace.clone());
-        let _ = degenbot_config::holder::install(Arc::new(boot));
+        let boot_config = Arc::new(boot);
+        if !degenbot_config::holder::install(Arc::clone(&boot_config)) {
+            return Err(
+                "a configuration snapshot is already installed; soak::run requires a fresh holder"
+                    .to_string(),
+            );
+        }
+        // Compose the production backrun boot over the soak copy through the
+        // same resolver the driver uses; the lanes read the resolved product
+        // rather than hard-coding a chain id, empty kit, or literal caps.
+        let provider_arc = Arc::new(provider.clone());
+        let join = BackrunNodeJoin {
+            rpc_url: String::from("scripted:soak"),
+            provider: Arc::clone(&provider_arc),
+            chain_id: degenbot_aave::updater::test_chain::CHAIN_ID,
+            capability: Arc::new(ScriptedNodeCapability {
+                provider: provider_arc,
+            }),
+        };
+        let backrun_boot = get_runtime().block_on(resolve_backrun_boot(
+            Arc::clone(&boot_config),
+            copy.clone(),
+            join,
+        ));
+        if let Some(error) = backrun_boot.boot_error() {
+            return Err(format!("the soak's backrun boot refused: {error}"));
+        }
         let db = Arc::new(
             DegenbotDb::open(&copy)
                 .map(|(db, _state)| db)
@@ -2491,6 +2561,7 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
             probe: probe.clone(),
             market_id,
             provider: provider.clone(),
+            backrun_boot: Some(backrun_boot),
             chain: chain.clone(),
             gate,
             observer: Arc::new(SoakObservation {

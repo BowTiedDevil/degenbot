@@ -36,12 +36,24 @@ pub enum Action {
     Terminate,
 }
 
-/// The policy: the first interrupt cancels, the second terminates by SIGINT.
-pub const fn action(already_cancelled: bool) -> Action {
-    if already_cancelled {
-        Action::Terminate
-    } else {
-        Action::Cancel
+/// The interrupt policy's own history: the first interrupt cancels, the second
+/// terminates by SIGINT. The counter belongs to this state machine, never to the
+/// cooperative cancel flag — another producer setting that flag must not turn
+/// the operator's first Ctrl+C into a terminate.
+#[derive(Debug, Default)]
+struct InterruptPolicy {
+    interrupts: u8,
+}
+
+impl InterruptPolicy {
+    const fn on_interrupt(&mut self) -> Action {
+        if self.interrupts == 0 {
+            self.interrupts = 1;
+            Action::Cancel
+        } else {
+            self.interrupts = self.interrupts.saturating_add(1);
+            Action::Terminate
+        }
     }
 }
 
@@ -171,11 +183,12 @@ async fn listen(cancel: CancelHandle, ready: std::sync::mpsc::Sender<bool>) {
         return;
     };
     let _ = ready.send(true);
+    let mut policy = InterruptPolicy::default();
     loop {
         if interrupts.recv().await.is_none() {
             return;
         }
-        match action(cancel.is_cancelled()) {
+        match policy.on_interrupt() {
             Action::Cancel => {
                 cancel.cancel();
                 degenbot_core::op_warn!(
@@ -202,11 +215,29 @@ async fn listen(cancel: CancelHandle, ready: std::sync::mpsc::Sender<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{action, Action};
+    use super::{Action, InterruptPolicy};
+    use degenbot_cli_core::CancelHandle;
 
     #[test]
     fn first_interrupt_cancels_and_second_restores_default_disposition() {
-        assert_eq!(action(false), Action::Cancel);
-        assert_eq!(action(true), Action::Terminate);
+        let mut policy = InterruptPolicy::default();
+        assert_eq!(policy.on_interrupt(), Action::Cancel);
+        assert_eq!(policy.on_interrupt(), Action::Terminate);
+    }
+
+    /// A cancel source latching the cooperative flag before the first SIGINT
+    /// must not turn that first interrupt into an immediate terminate.
+    #[test]
+    fn a_prelatched_cancel_flag_does_not_consume_the_first_interrupt() {
+        let cancel = CancelHandle::new();
+        cancel.cancel();
+        assert!(cancel.is_cancelled());
+        let mut policy = InterruptPolicy::default();
+        assert_eq!(
+            policy.on_interrupt(),
+            Action::Cancel,
+            "the first interrupt is Cancel regardless of the shared cancel flag"
+        );
+        assert_eq!(policy.on_interrupt(), Action::Terminate);
     }
 }

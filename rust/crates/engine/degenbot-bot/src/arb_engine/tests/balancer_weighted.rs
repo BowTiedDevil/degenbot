@@ -245,12 +245,6 @@ fn balancer_weighted_5050_matches_v2_mobius_on_same_reserves() {
     .unwrap();
     let v2_results = engine.cycle.solve_all_ok(&engine.registry);
     let v2_profit = v2_results.values().next().unwrap().profit;
-    // Solve Balancer-V2-V2 path (clear and re-solve)
-    drop(
-        engine
-            .core
-            .write_at(degenbot_substrate::state_lock::LockSite::Solver),
-    );
     let resolved = resolve_unregistered(
         &engine,
         &[

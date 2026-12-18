@@ -112,11 +112,11 @@ const MIGRATION_DOC: &str = "docs/config-migration.md";
 /// migration doc — silent fail-open here would trade on settings the typed
 /// file layer never received.
 ///
-/// The endpoint tables and the database path are NOT here: `[nodes.http]`,
-/// `[nodes.ws]`, `[nodes.ipc]`, and `[database].path` are declared keys
-/// (ADR-062 D2/D4), so the old `[rpc]`/`[ws]` spellings are simply undeclared
-/// sections and keep the generic unknown-section shape. ADR-062 D13 declined a
-/// shim for them, so the refusal is not reshaped into a translation.
+/// The database path is declared by the schema, and `nodes.endpoints` is the
+/// one declared endpoint key (ADR-062 D2/D4). `nodes.http`, `nodes.ws`, and
+/// `nodes.ipc` are retired: their env families are refused by
+/// [`RETIRED_ENV_FAMILIES`], while an operator file carrying `[nodes.http]`
+/// is an undeclared section and takes the generic unknown-section refusal.
 pub(crate) const RETIRED_LAYOUT_ITEMS: &[(&str, &str)] = &[
     (
         "otel",
@@ -462,6 +462,9 @@ struct LoadState {
     /// env layer MERGES its entries onto the file's table, so the merge needs
     /// the entries the file supplied, not only the ones env adds.
     file_raw: BTreeMap<&'static str, String>,
+    /// The file layer's array-shaped `strlist` tables, kept as arrays so
+    /// element values containing commas survive object for object.
+    file_lists: BTreeMap<&'static str, BTreeMap<String, Vec<String>>>,
     /// Every problem found, in the order the layers found them.
     problems: Vec<String>,
 }
@@ -480,6 +483,7 @@ impl LoadState {
                 .map(|k| (k.env, BTreeMap::new()))
                 .collect(),
             file_raw: BTreeMap::new(),
+            file_lists: BTreeMap::new(),
             problems: Vec::new(),
         }
     }
@@ -594,28 +598,7 @@ impl LoadState {
                     }
                     continue;
                 };
-                // Map-kind keys accept the nested table form (the primary
-                // `[telemetry.diag]` and `[nodes.http]` surfaces) and the flat
-                // string form.
-                let raw = if is_map_kind(key) {
-                    map_value_to_raw(field_value, key, path, &mut self.problems)
-                } else {
-                    toml_value_to_raw(field_value, key.toml_path, path, &mut self.problems)
-                };
-                let Some(raw) = raw else {
-                    continue;
-                };
-                if let Err(problem) = self.config.assign(key.section, key.field, &raw) {
-                    self.problems.push(problem);
-                    continue;
-                }
-                self.provenance.insert(key.env, Source::File);
-                if is_map_kind(key) {
-                    // Kept so a later layer can merge onto the file's entries.
-                    let names = entry_names(&raw);
-                    self.file_raw.insert(key.env, raw);
-                    self.record_entries(key, names, Source::File);
-                }
+                self.apply_file_entry(key, field_value, path);
             }
         }
     }
@@ -645,24 +628,53 @@ impl LoadState {
                 ));
                 continue;
             };
-            let raw = if is_map_kind(key) {
-                map_value_to_raw(field_value, key, path, &mut self.problems)
-            } else {
-                toml_value_to_raw(field_value, key.toml_path, path, &mut self.problems)
+            self.apply_file_entry(key, field_value, path);
+        }
+    }
+
+    /// Assign one file-layer key, record its provenance, and retain map-kind
+    /// raw text for a later layer to merge onto.
+    fn apply_file_entry(
+        &mut self,
+        key: &'static crate::schema::KeyDecl,
+        field_value: &toml::Value,
+        path: &Path,
+    ) {
+        if key.kind.base == crate::schema::BaseKind::StrList {
+            let Some(lists) = map_value_to_list_map(field_value, key, path, &mut self.problems)
+            else {
+                return;
             };
-            let Some(raw) = raw else {
-                continue;
-            };
-            if let Err(problem) = self.config.assign(key.section, key.field, &raw) {
+            if let Err(problem) = self
+                .config
+                .assign_string_list_map(key.section, key.field, &lists)
+            {
                 self.problems.push(problem);
-                continue;
+                return;
             }
             self.provenance.insert(key.env, Source::File);
-            if is_map_kind(key) {
-                let names = entry_names(&raw);
-                self.file_raw.insert(key.env, raw);
-                self.record_entries(key, names, Source::File);
-            }
+            let names: Vec<String> = lists.keys().cloned().collect();
+            self.file_lists.insert(key.env, lists);
+            self.record_entries(key, names, Source::File);
+            return;
+        }
+        let raw = if is_map_kind(key) {
+            map_value_to_raw(field_value, key, path, &mut self.problems)
+        } else {
+            toml_value_to_raw(field_value, key.toml_path, path, &mut self.problems)
+        };
+        let Some(raw) = raw else {
+            return;
+        };
+        if let Err(problem) = self.config.assign(key.section, key.field, &raw) {
+            self.problems.push(problem);
+            return;
+        }
+        self.provenance.insert(key.env, Source::File);
+        if is_map_kind(key) {
+            let names = entry_names(&raw);
+            self.file_raw.insert(key.env, raw);
+            self.record_entries(key, names, Source::File);
         }
     }
 
@@ -759,11 +771,8 @@ impl LoadState {
     /// interleaved by no stated rule is exactly the ambiguity this key exists
     /// to remove.
     fn apply_env_list_family(&mut self, env: &dyn EnvVars, key: &'static KeyDecl, prefix: &str) {
-        let mut merged: BTreeMap<String, Vec<String>> = self
-            .file_raw
-            .get(key.env)
-            .and_then(|raw| crate::parse_string_list_map(raw).ok())
-            .unwrap_or_default();
+        let mut merged: BTreeMap<String, Vec<String>> =
+            self.file_lists.get(key.env).cloned().unwrap_or_default();
         let mut supplied: Vec<String> = Vec::new();
         for name in env.names_with_prefix(prefix) {
             let Some(chain) = name.strip_prefix(prefix) else {
@@ -796,17 +805,10 @@ impl LoadState {
         if supplied.is_empty() {
             return;
         }
-        let raw = merged
-            .iter()
-            .flat_map(|(chain, entries)| {
-                entries
-                    .iter()
-                    .map(move |entry| format!("{chain}={entry}"))
-                    .collect::<Vec<String>>()
-            })
-            .collect::<Vec<String>>()
-            .join(",");
-        if let Err(problem) = self.config.assign(key.section, key.field, &raw) {
+        if let Err(problem) = self
+            .config
+            .assign_string_list_map(key.section, key.field, &merged)
+        {
             self.problems.push(problem);
             return;
         }
@@ -906,6 +908,58 @@ fn entry_names(raw: &str) -> Vec<String> {
     crate::parse_string_map(raw).map_or_else(|_| Vec::new(), |table| table.into_keys().collect())
 }
 
+/// Parse a TOML `[section.table]` array map (`strlist`) into its array shape,
+/// preserving each entry element verbatim (commas included).
+fn map_value_to_list_map(
+    value: &toml::Value,
+    key: &'static crate::schema::KeyDecl,
+    path: &Path,
+    problems: &mut Vec<String>,
+) -> Option<BTreeMap<String, Vec<String>>> {
+    let toml::Value::Table(t) = value else {
+        problems.push(format!(
+            "--config {}: {} must be a table of endpoint lists",
+            path.display(),
+            key.toml_path
+        ));
+        return None;
+    };
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut bad = false;
+    for (k, v) in t {
+        let Some(entries) = v.as_array() else {
+            problems.push(format!(
+                "--config {}: {}.{k} must be {}",
+                path.display(),
+                key.toml_path,
+                map_entry_expectation(key.kind.base)
+            ));
+            bad = true;
+            continue;
+        };
+        let mut list = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Some(text) = entry.as_str() else {
+                problems.push(format!(
+                    "--config {}: {}.{k} must be {}",
+                    path.display(),
+                    key.toml_path,
+                    map_entry_expectation(key.kind.base)
+                ));
+                bad = true;
+                break;
+            };
+            list.push(text.to_string());
+        }
+        out.insert(k.clone(), list);
+    }
+    if bad {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 /// Render a TOML `[section.map]` table (or a flat string) into the
 /// `key=value,...` raw form the map parser consumes.
 fn map_value_to_raw(
@@ -917,39 +971,6 @@ fn map_value_to_raw(
     let toml::Value::Table(t) = value else {
         return toml_value_to_raw(value, key.toml_path, path, problems);
     };
-    if matches!(key.kind.base, crate::schema::BaseKind::StrList) {
-        let mut parts: Vec<String> = Vec::new();
-        let mut bad = false;
-        for (k, v) in t {
-            let Some(entries) = v.as_array() else {
-                problems.push(format!(
-                    "--config {}: {}.{k} must be {}",
-                    path.display(),
-                    key.toml_path,
-                    map_entry_expectation(key.kind.base)
-                ));
-                bad = true;
-                continue;
-            };
-            for entry in entries {
-                let Some(text) = entry.as_str() else {
-                    problems.push(format!(
-                        "--config {}: {}.{k} must be {}",
-                        path.display(),
-                        key.toml_path,
-                        map_entry_expectation(key.kind.base)
-                    ));
-                    bad = true;
-                    break;
-                };
-                parts.push(format!("{k}={text}"));
-            }
-        }
-        if bad {
-            return None;
-        }
-        return Some(parts.join(","));
-    }
     let mut table: BTreeMap<String, String> = BTreeMap::new();
     let mut bad = false;
     for (k, v) in t {

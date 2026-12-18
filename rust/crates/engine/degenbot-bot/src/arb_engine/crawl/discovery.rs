@@ -16,23 +16,12 @@
 //! (never of prices or pool state), which is why the crawl may key its
 //! sweep-completion latch on [`Edition`].
 //!
-//! # What moved off the driver
+//! # No pool/state work
 //!
-//! - `_prepare_graph` — candidate-token fetch, the edge filter, the typed graph;
-//! - `_resolve_boundary_token_ids` — address → token-id resolution, with the
-//!   missing-token refusal that is a named error here instead of a
-//!   `DegenbotValueError`;
-//! - `_prepare_traversals` — the Cartesian plan and the per-depth filter;
-//! - the `find_paths_async` batch loop — one [`DiscoverySweep`] step per
-//!   candidate, with the per-path `PathStep` construction replaced by the
-//!   typed [`DiscoveredHop`] the unit builds from.
-//!
-//! # What did not move
-//!
-//! No pool/state work. The graph's address and hash lookups are the edge's own
-//! identity, so a discovered candidate is decidable before any RPC: the family
-//! is the edge's [`PoolKind`] (the R1 decision, pinned by the unit's fixture),
-//! and the address/manager/hash are the lookups the same read produced.
+//! The graph's address and hash lookups are the edge's own identity, so a
+//! discovered candidate is decidable before any RPC: the family is the edge's
+//! [`PoolKind`] (pinned by the unit's fixture), and the
+//! address/manager/hash are the lookups the same read produced.
 //!
 //! # Cancellation
 //!
@@ -113,22 +102,26 @@ pub trait DiscoverySource: Send + Sync {
     /// [`CrawlDiscoveryError::Db`] when the read fails.
     fn native_sentinel_ids(&self) -> Result<Vec<u64>, CrawlDiscoveryError>;
 
-    /// The tokens appearing in at least [`CANDIDATE_TOKEN_DEGREE`] pools of the
-    /// requested families.
-    ///
-    /// # Errors
-    ///
-    /// [`CrawlDiscoveryError::Db`] when the read fails.
-    fn candidate_tokens(&self, kinds: &[PoolKind]) -> Result<HashSet<u64>, CrawlDiscoveryError>;
-
-    /// The flat edge list plus the address/hash lookups for the requested
-    /// families.
+    /// ONE snapshot read of the candidate-token set AND the edge/lookup graph
+    /// for the requested families: both halves come from the same database
+    /// snapshot so a write between two reads can never filter one structure
+    /// against another.
     ///
     /// # Errors
     ///
     /// [`CrawlDiscoveryError::Db`] when the read fails, or when a pool row's
     /// family is outside the graph vocabulary.
-    fn graph_data(&self, kinds: &[PoolKind]) -> Result<PathGraphData, CrawlDiscoveryError>;
+    fn candidate_graph(&self, kinds: &[PoolKind]) -> Result<DiscoveryGraph, CrawlDiscoveryError>;
+}
+
+/// The two halves one discovery snapshot answers: the degree-filtered candidate
+/// tokens and the graph data (edges + identity lookups), captured together.
+#[derive(Debug)]
+pub struct DiscoveryGraph {
+    /// Tokens appearing in at least [`CANDIDATE_TOKEN_DEGREE`] pools.
+    pub candidates: HashSet<u64>,
+    /// The flat edge list plus address/hash lookups.
+    pub data: PathGraphData,
 }
 
 /// The production discovery source: the file-backed [`DegenbotDb`] the Python
@@ -154,8 +147,7 @@ impl DbDiscoverySource {
     /// rather than discovering into an empty graph).
     pub fn open(path: &Path, chain_id: i64) -> Result<Self, CrawlDiscoveryError> {
         let (db, _schema) = DegenbotDb::open(path)?;
-        let scope = PoolChainScope::chain(path, chain_id)
-            .map_err(|error| CrawlDiscoveryError::Db(scope_failure(error)))?;
+        let scope = PoolChainScope::chain(path, chain_id).map_err(scope_failure)?;
         Ok(Self { db, scope })
     }
 
@@ -176,28 +168,22 @@ impl DbDiscoverySource {
     }
 }
 
-/// The database failure a chain-scope refusal carries.
-///
-/// A scope resolves through the database's own identity, so its refusal is the
-/// database's; anything else is stated as a decode so the crawl keeps ONE read
-/// arm and the same outer text.
-fn scope_failure(error: SyncError) -> DbError {
+/// The typed refusal a chain-scope resolution failure carries: the DB error
+/// keeps its own payload, and a coordinator refusal stays its own typed variant
+/// instead of being re-labelled as a decode error.
+fn scope_failure(error: SyncError) -> CrawlDiscoveryError {
     match error {
-        SyncError::Db(error) => error,
-        other => DbError::Decode(other.to_string()),
+        SyncError::Db(error) => CrawlDiscoveryError::Db(error),
+        other => CrawlDiscoveryError::Scope(other),
     }
 }
 
-/// A session refusal as the crawl's read failure.
-///
-/// The doors here read rows on one connection and judge no policy, so the
-/// reachable refusal is the database one and it keeps its own payload; a
-/// session-only variant is carried as a decode of its message, so no caller has
-/// to know a second error type to read the crawl's failure.
+/// A session refusal as the crawl's read failure, preserving the typed session
+/// variant so a caller can match it instead of reading a stringified decode.
 fn session_failure(error: ReadError) -> CrawlDiscoveryError {
     match error {
         ReadError::Db(error) => CrawlDiscoveryError::Db(error),
-        other => CrawlDiscoveryError::Db(DbError::Decode(other.to_string())),
+        other => CrawlDiscoveryError::Session(other),
     }
 }
 
@@ -235,14 +221,12 @@ impl DiscoverySource for DbDiscoverySource {
         Ok(catalog.native_sentinel_ids().to_vec())
     }
 
-    fn candidate_tokens(&self, kinds: &[PoolKind]) -> Result<HashSet<u64>, CrawlDiscoveryError> {
+    fn candidate_graph(&self, kinds: &[PoolKind]) -> Result<DiscoveryGraph, CrawlDiscoveryError> {
         let graph = self.read(|session| session.path_graph(kinds, CANDIDATE_TOKEN_DEGREE))?;
-        Ok(graph.candidate_tokens().iter().copied().collect())
-    }
-
-    fn graph_data(&self, kinds: &[PoolKind]) -> Result<PathGraphData, CrawlDiscoveryError> {
-        let graph = self.read(|session| session.path_graph(kinds, CANDIDATE_TOKEN_DEGREE))?;
-        Ok(graph.data().clone())
+        Ok(DiscoveryGraph {
+            candidates: graph.candidate_tokens().iter().copied().collect(),
+            data: graph.data().clone(),
+        })
     }
 }
 
@@ -257,6 +241,12 @@ pub enum CrawlDiscoveryError {
     /// A database read failed.
     #[error("discovery read failed: {0}")]
     Db(#[from] DbError),
+    /// A chain-scope resolution was refused by the coordinator (typed).
+    #[error("discovery scope failed: {0}")]
+    Scope(SyncError),
+    /// A chain read session refused with a typed session error.
+    #[error("discovery read session failed: {0}")]
+    Session(ReadError),
     /// A configured boundary token has no row in the chain's token table — the
     /// Python driver's `DegenbotValueError` ("was not found in the database"),
     /// named here so the shell can raise its own exception class.
@@ -313,6 +303,18 @@ contract address; name the native asset through the conceptual native token"
         /// The family the edge asserted.
         kind: PoolKind,
     },
+    /// A V4 pool row's hash column did not decode to a 32-byte pool id. The
+    /// column is NOT NULL and constrained to 66 hex characters, so a malformed
+    /// value is database corruption, never a legitimately hashless pool.
+    #[error("the V4 pool {pool_id} carries an undecodable pool_hash column {hash:?}: {detail}")]
+    MalformedPoolHash {
+        /// The graph-level pool id.
+        pool_id: u64,
+        /// The raw column text.
+        hash: String,
+        /// Why it did not decode.
+        detail: String,
+    },
 }
 
 // ── the values ──────────────────────────────────────────────────────────────
@@ -359,31 +361,42 @@ struct HopLookups {
 struct V4Lookup {
     /// The `PoolManager` hosting the pool.
     pool_manager: Address,
-    /// The pool id hash, `None` when the row's `0x`-hex column does not decode
-    /// to 32 bytes (the unit answers a hashless hop with its own skip).
-    pool_hash: Option<[u8; 32]>,
+    /// The pool id hash decoded from the row's constrained `0x`-hex column.
+    pool_hash: [u8; 32],
 }
 
 impl HopLookups {
     /// Split a graph read's lookups into the two identity shapes.
-    fn new(data: PathGraphData) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// [`CrawlDiscoveryError::MalformedPoolHash`] when a V4 row's hash column
+    /// does not decode to 32 bytes.
+    fn new(data: PathGraphData) -> Result<Self, CrawlDiscoveryError> {
         let v4 = data
             .v4_lookups
             .into_iter()
             .map(|(pool_id, (pool_manager, hash))| {
-                (
+                let pool_hash = parse_pool_hash(&hash).map_err(|detail| {
+                    CrawlDiscoveryError::MalformedPoolHash {
+                        pool_id,
+                        hash: hash.clone(),
+                        detail,
+                    }
+                })?;
+                Ok((
                     pool_id,
                     V4Lookup {
                         pool_manager,
-                        pool_hash: parse_pool_hash(&hash),
+                        pool_hash,
                     },
-                )
+                ))
             })
-            .collect();
-        Self {
+            .collect::<Result<HashMap<_, _>, CrawlDiscoveryError>>()?;
+        Ok(Self {
             v2v3: data.v2v3_addresses,
             v4,
-        }
+        })
     }
 
     /// Resolve one edge to the hop the unit builds from.
@@ -408,7 +421,7 @@ impl HopLookups {
                     .ok_or(CrawlDiscoveryError::UnknownHop { pool_id, kind })?;
                 Ok(DiscoveredHop::V4 {
                     pool_manager: lookup.pool_manager,
-                    pool_hash: lookup.pool_hash,
+                    pool_hash: Some(lookup.pool_hash),
                 })
             }
             _ => Err(CrawlDiscoveryError::UnsupportedHopKind { kind }),
@@ -417,10 +430,11 @@ impl HopLookups {
 }
 
 /// Decode a `V4` pool-hash column (`0x`-prefixed hex) into the `[u8; 32]` the
-/// unit's identity carries.
-fn parse_pool_hash(hex: &str) -> Option<[u8; 32]> {
-    let bytes = decode_hex(hex).ok()?;
-    <[u8; 32]>::try_from(bytes.as_slice()).ok()
+/// unit's identity carries, returning why a malformed column failed.
+fn parse_pool_hash(hex: &str) -> Result<[u8; 32], String> {
+    let bytes = decode_hex(hex).map_err(|error| error.to_string())?;
+    <[u8; 32]>::try_from(bytes.as_slice())
+        .map_err(|_| format!("expected 32 bytes, got {}", bytes.len()))
 }
 
 /// One discovery pass over a prepared plan.
@@ -454,18 +468,18 @@ impl DiscoverySweep {
         source: &dyn DiscoverySource,
         config: &DiscoveryConfig,
     ) -> Result<Self, CrawlDiscoveryError> {
-        // The candidate-token rule first: the degree filter means the edge
-        // filter below is a subset test, exactly `_prepare_graph`'s
-        // `_get_tokens_with_min_degree` + `candidate_tokens` intersection.
-        let candidates = source.candidate_tokens(&config.pool_kinds)?;
-        let data = source.graph_data(&config.pool_kinds)?;
+        // ONE snapshot read supplies both the candidate-token rule and the
+        // edge list: the degree filter means the edge filter is a subset test,
+        // exactly `_prepare_graph`'s `_get_tokens_with_min_degree` +
+        // `candidate_tokens` intersection, with no write able to land between.
+        let DiscoveryGraph { candidates, data } = source.candidate_graph(&config.pool_kinds)?;
         let mut edges = Vec::with_capacity(data.edges.len());
         for edge in &data.edges {
             if candidates.contains(&edge.0) && candidates.contains(&edge.1) {
                 edges.push(*edge);
             }
         }
-        let lookups = HopLookups::new(data);
+        let lookups = HopLookups::new(data)?;
 
         let starts = resolve_boundary(source, &config.start_tokens, "Start", config.chain_id)?;
         let ends = resolve_boundary(source, &config.end_tokens, "End", config.chain_id)?;
@@ -634,15 +648,14 @@ mod tests {
             Ok(self.sentinels.clone())
         }
 
-        fn candidate_tokens(
+        fn candidate_graph(
             &self,
             _kinds: &[PoolKind],
-        ) -> Result<HashSet<u64>, CrawlDiscoveryError> {
-            Ok(self.candidates.clone())
-        }
-
-        fn graph_data(&self, _kinds: &[PoolKind]) -> Result<PathGraphData, CrawlDiscoveryError> {
-            Ok(self.data.clone())
+        ) -> Result<DiscoveryGraph, CrawlDiscoveryError> {
+            Ok(DiscoveryGraph {
+                candidates: self.candidates.clone(),
+                data: self.data.clone(),
+            })
         }
     }
 
@@ -699,8 +712,13 @@ mod tests {
         for slot in 1..=2u64 {
             let graph_id = V4_OFFSET + slot;
             data.edges.push((TOKEN_A, TOKEN_B, graph_id, PoolKind::V4));
-            data.v4_lookups
-                .insert(graph_id, (addr(0xBB), "0xzz".to_owned()));
+            data.v4_lookups.insert(
+                graph_id,
+                (
+                    addr(0xBB),
+                    format!("0x{}", alloy::hex::encode([slot as u8; 32])),
+                ),
+            );
         }
         data
     }
@@ -726,14 +744,14 @@ mod tests {
         // A 4-pool graph, but only {A, B} are candidates: the C edges must be
         // filtered before the graph is built (`_prepare_graph`'s intersection).
         let mut data = two_pool_graph();
+        let valid = format!("0x{}", alloy::hex::encode([0xbb; 32]));
         data.edges
             .push((TOKEN_B, TOKEN_C, V4_OFFSET + 3, PoolKind::V4));
         data.v4_lookups
-            .insert(V4_OFFSET + 3, (addr(0xBB), "0xzz".to_owned()));
+            .insert(V4_OFFSET + 3, (addr(0xBB), valid.clone()));
         data.edges
             .push((TOKEN_C, TOKEN_A, V4_OFFSET + 4, PoolKind::V4));
-        data.v4_lookups
-            .insert(V4_OFFSET + 4, (addr(0xBB), "0xzz".to_owned()));
+        data.v4_lookups.insert(V4_OFFSET + 4, (addr(0xBB), valid));
 
         let mut sweep = sweep_of(
             data,
@@ -749,8 +767,8 @@ mod tests {
                     panic!("a V4-only graph yielded another family");
                 };
                 assert!(
-                    pool_hash.is_none(),
-                    "the fixture's hash columns do not decode"
+                    pool_hash.is_some(),
+                    "every fixture hash column decodes to a pool id"
                 );
             }
         }
@@ -817,9 +835,10 @@ mod tests {
             .push((TOKEN_A, TOKEN_B, V4_OFFSET + 1, PoolKind::V4));
         data.edges
             .push((TOKEN_A, TOKEN_B, V4_OFFSET + 2, PoolKind::V4));
+        let alternate = format!("0x{}", alloy::hex::encode([0xce; 32]));
         data.v4_lookups.insert(V4_OFFSET + 1, (addr(0xBB), valid));
         data.v4_lookups
-            .insert(V4_OFFSET + 2, (addr(0xCC), "0xnothex".to_owned()));
+            .insert(V4_OFFSET + 2, (addr(0xCC), alternate));
 
         let mut sweep = sweep_of(
             data,
@@ -846,7 +865,62 @@ mod tests {
             })
             .collect();
         assert!(hashes.contains(&Some([0xcd; 32])));
-        assert!(hashes.contains(&None), "a malformed hash column is no hash");
+        assert!(hashes.contains(&Some([0xce; 32])));
+    }
+
+    /// A malformed pool-hash column refuses the discovery pass by name; it is
+    /// never treated as a legitimately hashless hop.
+    #[test]
+    fn a_malformed_pool_hash_column_refuses_the_pass_not_hashless() {
+        let mut data = PathGraphData::default();
+        data.edges
+            .push((TOKEN_A, TOKEN_B, V4_OFFSET + 2, PoolKind::V4));
+        data.v4_lookups
+            .insert(V4_OFFSET + 2, (addr(0xCC), "0xnothex".to_owned()));
+        let source = Fixture {
+            data,
+            candidates: HashSet::from_iter([TOKEN_A, TOKEN_B]),
+            tokens: tokens(),
+            sentinels: Vec::new(),
+        };
+        let error =
+            match DiscoverySweep::prepare(&source, &config(vec![addr(0xA1)], vec![addr(0xA1)])) {
+                Err(error) => error,
+                Ok(_) => panic!("a malformed pool hash must refuse the pass"),
+            };
+        assert!(
+            matches!(
+                error,
+                CrawlDiscoveryError::MalformedPoolHash { pool_id, .. }
+                    if pool_id == V4_OFFSET + 2
+            ),
+            "expected the named malformed-hash refusal, got {error:?}"
+        );
+    }
+
+    /// A session-only refusal keeps its typed variant instead of becoming a
+    /// stringified decode error.
+    #[test]
+    fn session_and_scope_refusals_keep_their_typed_variants() {
+        let session = session_failure(ReadError::HeldReadClosed);
+        match session {
+            CrawlDiscoveryError::Session(ReadError::HeldReadClosed) => {}
+            other => panic!("expected the typed session refusal, got {other:?}"),
+        }
+        assert!(
+            !session_failure(ReadError::HeldReadClosed)
+                .to_string()
+                .contains("decode error"),
+            "a session refusal is never re-labelled as a decode"
+        );
+        let scope = scope_failure(SyncError::MarketHeld {
+            projection: "p".to_owned(),
+            lock_path: "l".to_owned(),
+        });
+        assert!(
+            matches!(scope, CrawlDiscoveryError::Scope(_)),
+            "expected the typed scope refusal, got {scope:?}"
+        );
     }
 
     #[test]
@@ -1291,37 +1365,38 @@ mod tests {
             [PoolKind::V3].as_slice(),
             [PoolKind::V2].as_slice(),
         ] {
+            let graph = source
+                .candidate_graph(kinds)
+                .expect("one candidate graph read");
+            let want_candidates = raw
+                .fetch_tokens_with_min_degree(CHAIN, CANDIDATE_TOKEN_DEGREE, kinds)
+                .expect("the raw degree read")
+                .into_iter()
+                .collect::<HashSet<u64>>();
             assert_eq!(
-                source
-                    .candidate_tokens(kinds)
-                    .expect("the candidate tokens"),
-                raw.fetch_tokens_with_min_degree(CHAIN, CANDIDATE_TOKEN_DEGREE, kinds)
-                    .expect("the raw degree read"),
+                graph.candidates, want_candidates,
                 "the degree filter is the caller's kinds at the graph door's own degree"
             );
             assert_eq!(
-                source.graph_data(kinds).expect("the graph data"),
+                graph.data,
                 raw.fetch_path_graph_edges(CHAIN, kinds)
                     .expect("the raw edge read"),
                 "the edge list is that same read"
             );
         }
+        let v2 = source
+            .candidate_graph(&[PoolKind::V2])
+            .expect("the V2-only edge list");
         assert_eq!(
-            source
-                .graph_data(&[PoolKind::V2])
-                .expect("the V2-only edge list")
-                .edges
-                .len(),
+            v2.data.edges.len(),
             1,
             "the kinds filter selects that family's pools alone"
         );
+        let v3 = source
+            .candidate_graph(&[PoolKind::V3])
+            .expect("the V3-only edge list");
         assert!(
-            source
-                .graph_data(&[PoolKind::V3])
-                .expect("the V3-only edge list")
-                .edges
-                .iter()
-                .all(|edge| edge.3 == PoolKind::V3),
+            v3.data.edges.iter().all(|edge| edge.3 == PoolKind::V3),
             "the kinds filter is the caller's, never the chain's whole graph"
         );
     }
@@ -1344,12 +1419,8 @@ mod tests {
                 source.native_sentinel_ids().unwrap_err(),
             ),
             (
-                "candidate_tokens",
-                source.candidate_tokens(&[PoolKind::V3]).unwrap_err(),
-            ),
-            (
-                "graph_data",
-                source.graph_data(&[PoolKind::V3]).unwrap_err(),
+                "candidate_graph",
+                source.candidate_graph(&[PoolKind::V3]).unwrap_err(),
             ),
         ] {
             assert!(
@@ -1367,8 +1438,9 @@ mod tests {
         drop(hold);
         assert_eq!(
             source
-                .candidate_tokens(&[PoolKind::V3])
-                .expect("the released fence admits the pass"),
+                .candidate_graph(&[PoolKind::V3])
+                .expect("the released fence admits the pass")
+                .candidates,
             HashSet::from_iter([1_u64, 2]),
             "the source holds no participation of its own between operations"
         );

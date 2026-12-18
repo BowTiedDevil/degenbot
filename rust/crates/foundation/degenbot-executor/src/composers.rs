@@ -18,11 +18,6 @@
 //! the WETH↔native boundary, an explicit `WETH_DEPOSIT` (wrap) or
 //! `WETH_WITHDRAW` (unwrap) bridges the representation gap inside `V4_UNLOCK`.
 
-// composers.rs — arbitrage path encoders for the `cmd_executor` contract.
-//
-// 2-hop and 3-hop composers all take a `&ComposerInputs` bundle beyond the
-// hops, so none trips `too_many_arguments`.
-
 // `emit_currency_bridge` (the only user of these) survives only as a
 // unit-test fixture.
 #[cfg(test)]
@@ -136,19 +131,18 @@ impl CurrencyBridge {
     /// WETH for `Wrap`, native for `Unwrap`) — the swap debited the opposite
     /// representation, so the executor settles the one it now holds.
     ///
-    /// Call only when [`needs_bridge`] is true; for [`Self::None`] both
-    /// indices are `0` (unused). `weth_idx` / `native_idx` are the
-    /// address-table sentinels (typically `SENTINEL_WETH` / `SENTINEL_NATIVE`).
-    ///
-    /// [`needs_bridge`]: Self::needs_bridge
+    /// Returns `None` for [`Self::None`]: there is no bridge boundary, so no
+    /// table index is meaningful (index 0 is a live address-table entry, not a
+    /// placeholder). `weth_idx` / `native_idx` are the address-table
+    /// sentinels (typically `SENTINEL_WETH` / `SENTINEL_NATIVE`).
     #[must_use]
-    pub const fn bridge_indices(self, weth_idx: u8, native_idx: u8) -> (u8, u8) {
+    pub const fn bridge_indices(self, weth_idx: u8, native_idx: u8) -> Option<(u8, u8)> {
         match self {
-            Self::None => (0, 0), // caller guards `needs_bridge()`
+            Self::None => None,
             // Wrap: take native out, deposit as WETH, swap consumes WETH → settle WETH.
-            Self::Wrap => (native_idx, weth_idx),
+            Self::Wrap => Some((native_idx, weth_idx)),
             // Unwrap: take WETH out, withdraw to native, swap consumes native → settle native.
-            Self::Unwrap => (weth_idx, native_idx),
+            Self::Unwrap => Some((weth_idx, native_idx)),
         }
     }
 }
@@ -194,7 +188,9 @@ pub(crate) fn emit_currency_bridge(
 // Top-level dispatcher
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Tuning knobs for [`encode_cmd_stream`]. All default to `false`/`0`.
+/// Tuning knobs for [`encode_cmd_stream`]. Bool flags default to `false`;
+/// economic axes default to `InitialCapital::Held`, `FundingSource::InPathFlash`,
+/// `ProfitCapture::Custody`, and `Bribe::None` (see each field).
 ///
 /// **Per-path output axes (ADR-029 D1):** `funding`, `capture`, and
 /// `bribe` carry the runtime economic choices the strategy/operator makes per
@@ -500,11 +496,9 @@ pub(crate) fn encode_cmd_stream_detailed(
     let num_hops = req.path.hops.len();
     let inputs = grammar_inputs(ctx, req);
 
-    // Facet A: a generic per-shape-class hop-grammar walk replaces the
-    // former 8 two-hop + 27 three-hop bespoke permutation bodies, producing
-    // byte-identical output (validated by the golden corpus). All-V2 any-N uses
-    // the Plan + validator path (`derive_all_v2` → `build_walk` → gate
-    // → `plan_to_bytes`); other 2/3-hop paths use the combo grammar walk.
+    // All-V2 any-N uses the Plan + validator path (`derive_all_v2` →
+    // `build_walk` → gate → `plan_to_bytes`); other 2/3-hop paths use the
+    // combo grammar walk.
     if num_hops >= 2 && req.path.hops.iter().all(|h| matches!(h, HopInfo::V2(_))) {
         crate::grammar_shape::derive_all_v2_detailed(&req.path, &inputs)
     } else {
@@ -549,9 +543,10 @@ pub struct EncodedCall {
 ///
 /// # Errors
 ///
-/// Returns [`crate::encoders::EncoderError`] if the resolved
-/// `bribe` axis is out of range (`bips > 10_000` or `recipient_idx >= 32`);
-/// `profit_mode` is always in range (statically resolved from `ProfitCapture`).
+/// Returns [`crate::config::ConfigError`] if the resolved `bribe` axis is out
+/// of range (`bips > 10_000` or `recipient_idx >= 32`) when packed into the
+/// config word; `profit_mode` is always in range (statically resolved from
+/// `ProfitCapture`).
 pub fn config_for_options(
     opts: EncodeOptions,
     min_profit: U256,
@@ -600,11 +595,10 @@ pub fn encode_execute_call(
 
 /// Encode a 3-hop arbitrage path as a `cmd_executor` command stream.
 ///
-/// Facet A: delegates to the generic per-shape-class grammar walk
+/// Delegates to the generic per-shape-class grammar walk
 /// ([`crate::grammar_shape`]), which dispatches to per-family hop adapters — the
-/// same byte-identical engine `encode_cmd_stream` now uses. Retained as a thin
-/// 3-hop convenience entry (public, `#[doc(hidden)]`) for callers/tests that
-/// previously reached the 27 `three_hop_*` dispatcher directly.
+/// same engine `encode_cmd_stream` uses. Retained as a thin 3-hop convenience
+/// entry (public, `#[doc(hidden)]`) for callers and tests.
 ///
 /// Returns `None` for an unknown combination or if any `enc_*` step fails.
 #[doc(hidden)]
@@ -715,7 +709,9 @@ mod tests {
     #[test]
     fn currency_bridge_indices_wrap_takes_native_settles_weth() {
         // Wrap = native out, WETH in: take native from PM, settle WETH after the swap.
-        let (take, settle) = CurrencyBridge::Wrap.bridge_indices(SENTINEL_WETH, SENTINEL_NATIVE);
+        let (take, settle) = CurrencyBridge::Wrap
+            .bridge_indices(SENTINEL_WETH, SENTINEL_NATIVE)
+            .expect("Wrap has bridge indices");
         assert_eq!(take, SENTINEL_NATIVE, "Wrap takes native out of the PM");
         assert_eq!(
             settle, SENTINEL_WETH,
@@ -726,7 +722,9 @@ mod tests {
     #[test]
     fn currency_bridge_indices_unwrap_takes_weth_settles_native() {
         // Unwrap = WETH out, native in: take WETH from PM, settle native after the swap.
-        let (take, settle) = CurrencyBridge::Unwrap.bridge_indices(SENTINEL_WETH, SENTINEL_NATIVE);
+        let (take, settle) = CurrencyBridge::Unwrap
+            .bridge_indices(SENTINEL_WETH, SENTINEL_NATIVE)
+            .expect("Unwrap has bridge indices");
         assert_eq!(take, SENTINEL_WETH, "Unwrap takes WETH out of the PM");
         assert_eq!(
             settle, SENTINEL_NATIVE,
@@ -759,18 +757,24 @@ mod tests {
         // The scoped indices: Wrap takes native and settles WETH, Unwrap
         // takes WETH and settles native — the sentinels are distinct table
         // entries, and WETH stays a distinct currency from native.
-        let (take, settle) = CurrencyBridge::Wrap.bridge_indices(SENTINEL_WETH, SENTINEL_NATIVE);
-        assert_eq!((take, settle), (SENTINEL_NATIVE, SENTINEL_WETH));
-        let (take, settle) = CurrencyBridge::Unwrap.bridge_indices(SENTINEL_WETH, SENTINEL_NATIVE);
-        assert_eq!((take, settle), (SENTINEL_WETH, SENTINEL_NATIVE));
+        assert_eq!(
+            CurrencyBridge::Wrap.bridge_indices(SENTINEL_WETH, SENTINEL_NATIVE),
+            Some((SENTINEL_NATIVE, SENTINEL_WETH))
+        );
+        assert_eq!(
+            CurrencyBridge::Unwrap.bridge_indices(SENTINEL_WETH, SENTINEL_NATIVE),
+            Some((SENTINEL_WETH, SENTINEL_NATIVE))
+        );
     }
 
     #[test]
-    fn currency_bridge_indices_none_is_unused_but_well_defined() {
-        // None never reaches `bridge_indices` (caller guards `needs_bridge()`);
-        // the method still returns a deterministic placeholder for safety.
-        let (take, settle) = CurrencyBridge::None.bridge_indices(SENTINEL_WETH, SENTINEL_NATIVE);
-        assert_eq!((take, settle), (0, 0));
+    fn currency_bridge_indices_none_carries_no_live_index() {
+        // None has no bridge boundary: absent indices are `None`, never a
+        // placeholder that collides with address-table index 0.
+        assert_eq!(
+            CurrencyBridge::None.bridge_indices(SENTINEL_WETH, SENTINEL_NATIVE),
+            None
+        );
     }
 
     #[test]
@@ -921,36 +925,90 @@ mod tests {
         let optimal_input = 44_421_383_036_608_956u128;
         let v4_predicted = 85_097_884u128;
         let v4_actual = 85_097_881u128;
-        let take_from = |consumed2| {
-            let rust = encode_cmd_3_hop(
-                &PathInfo::new(vec![
-                    HopInfo::V3(V3HopInfo {
-                        pool_address: address!("E0554a476A092703abdB3Ef35c80e0D76d32939F"),
-                        token0_address: address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
-                        token1_address: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
-                        fee: 100,
-                        zfo: false,
-                    }),
-                    HopInfo::V4(V4HopInfo {
-                        pool_manager_address: address!("000000000004444c5dc75cB358380D2e3dE08A90"),
-                        pool_id_hex:
-                            "0x8aa4e11cbdf30eedc92100f4c8a31ff748e201d44712cc8c90d189edaa8e4e47"
-                                .to_string(),
-                        currency0_address: address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
-                        currency1_address: address!("dAC17F958D2ee523a2206206994597C13D831ec7"),
-                        fee: 10,
-                        tick_spacing: 1,
-                        hook_address: address!("0000000000000000000000000000000000000000"),
-                        zfo: true,
-                    }),
-                    HopInfo::V3(V3HopInfo {
-                        pool_address: address!("c7bBeC68d12a0d1830360F8Ec58fA599bA1b0e9b"),
-                        token0_address: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
-                        token1_address: address!("dAC17F958D2ee523a2206206994597C13D831ec7"),
-                        fee: 100,
-                        zfo: false,
-                    }),
-                ]),
+        let path = PathInfo::new(vec![
+            HopInfo::V3(V3HopInfo {
+                pool_address: address!("E0554a476A092703abdB3Ef35c80e0D76d32939F"),
+                token0_address: address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+                token1_address: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+                fee: 100,
+                zfo: false,
+            }),
+            HopInfo::V4(V4HopInfo {
+                pool_manager_address: address!("000000000004444c5dc75cB358380D2e3dE08A90"),
+                pool_id_hex: "0x8aa4e11cbdf30eedc92100f4c8a31ff748e201d44712cc8c90d189edaa8e4e47"
+                    .to_string(),
+                currency0_address: address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+                currency1_address: address!("dAC17F958D2ee523a2206206994597C13D831ec7"),
+                fee: 10,
+                tick_spacing: 1,
+                hook_address: address!("0000000000000000000000000000000000000000"),
+                zfo: true,
+            }),
+            HopInfo::V3(V3HopInfo {
+                pool_address: address!("c7bBeC68d12a0d1830360F8Ec58fA599bA1b0e9b"),
+                token0_address: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+                token1_address: address!("dAC17F958D2ee523a2206206994597C13D831ec7"),
+                fee: 100,
+                zfo: false,
+            }),
+        ]);
+        let expected_stream = |consumed2: u128| {
+            let weth = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+            let executor = address!("DeAd0000000000000000000000000000000000Be");
+            let pm = address!("000000000004444c5dc75cB358380D2e3dE08A90");
+            let leading_pool = address!("E0554a476A092703abdB3Ef35c80e0D76d32939F");
+            let terminal_pool = address!("c7bBeC68d12a0d1830360F8Ec58fA599bA1b0e9b");
+            let usdc = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+            let usdt = address!("dAC17F958D2ee523a2206206994597C13D831ec7");
+            let mut at = AddressTable::with_sentinels(Some(weth), Some(executor), Some(pm));
+            let pm_idx = at.add(pm).unwrap();
+            let leading_idx = at.add(leading_pool).unwrap();
+            let terminal_idx = at.add(terminal_pool).unwrap();
+            let forward_lead_idx = at.add(usdc).unwrap();
+            let _ = at.add(usdt).unwrap();
+            let c0_idx = at.add(usdc).unwrap();
+            let c1_idx = at.add(usdt).unwrap();
+            let hooks_idx = at.add(Address::ZERO).unwrap();
+            let mut v4_inner = Vec::new();
+            v4_inner.extend_from_slice(&encoders::enc_v4_settle());
+            v4_inner.extend_from_slice(
+                &encoders::enc_v4_swap_compact(c0_idx, c1_idx, 10, 1, hooks_idx, true, 85_060_245)
+                    .unwrap(),
+            );
+            v4_inner.extend_from_slice(
+                &encoders::enc_v4_take_compact(c1_idx, terminal_idx, consumed2).unwrap(),
+            );
+            v4_inner.extend_from_slice(&encoders::enc_v4_settle_all());
+            let mut leading_callback = Vec::new();
+            leading_callback.extend_from_slice(
+                &encoders::enc_erc20_transfer(SENTINEL_WETH, leading_idx, optimal_input).unwrap(),
+            );
+            leading_callback.extend_from_slice(&encoders::enc_v4_unlock(&v4_inner).unwrap());
+            let leading_flash = encoders::enc_v3_swap_compact(
+                leading_idx,
+                false,
+                optimal_input,
+                pm_idx,
+                &leading_callback,
+            )
+            .unwrap();
+            let mut expected = encoders::enc_preamble(&at);
+            expected.extend_from_slice(&encoders::enc_v4_sync(forward_lead_idx));
+            expected.extend_from_slice(
+                &encoders::enc_v3_swap_compact(
+                    terminal_idx,
+                    false,
+                    consumed2,
+                    SENTINEL_SELF,
+                    &leading_flash,
+                )
+                .unwrap(),
+            );
+            expected
+        };
+        let take_from = |consumed2: u128| {
+            encode_cmd_3_hop(
+                &path,
                 optimal_input,
                 &[85_060_245, v4_predicted, 44_421_879_564_949_974],
                 // consumed_inputs = [opt, V4 swap-in, exact V4 output]
@@ -960,182 +1018,180 @@ mod tests {
                 address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
                 EncodeOptions::default(),
             )
-            .expect("V3-V4-V3 encodes");
-            // Locate the single V4_TAKE_COMPACT (0x52) and read the 12-byte amount.
-            let found = rust
-                .windows(15)
-                .find(|w| w[0] == 0x52 && w[3..].iter().any(|b| *b != 0))
-                .map(|w| {
-                    let mut a = [0u8; 16];
-                    a[4..].copy_from_slice(&w[3..15]); // 12 bytes at offset 3
-                    u128::from_be_bytes(a)
-                });
-            found
+            .expect("V3-V4-V3 encodes")
         };
-        // With the exact twin amount in consumed_inputs[2], the take = that amount.
-        assert_eq!(take_from(v4_actual), Some(v4_actual));
-        // And it is NOT the solver's over-predicted hop_outputs[1].
-        assert_eq!(take_from(v4_actual), Some(v4_actual));
-        assert_ne!(take_from(v4_actual), Some(v4_predicted));
+        assert_eq!(
+            take_from(v4_actual),
+            expected_stream(v4_actual),
+            "the stream's V4 take must carry consumed_inputs[2]"
+        );
+        assert_eq!(
+            take_from(v4_predicted),
+            expected_stream(v4_predicted),
+            "the parameterized stream tracks a different consumed_inputs[2]"
+        );
+        assert_ne!(
+            take_from(v4_actual),
+            take_from(v4_predicted),
+            "the take amount comes from consumed_inputs[2], not fixed bytes"
+        );
+        assert_ne!(
+            expected_stream(v4_actual),
+            expected_stream(v4_predicted),
+            "the two inputs produce distinguishable streams"
+        );
     }
-}
 
-// ── resolve_axes (ADR-029 D1) ────────────────────────────────
+    // ── resolve_axes (ADR-029 D1) ────────────────────────────────
 
-#[test]
-fn resolve_axes_default_is_custody_no_bribe() {
-    let (funding, capture, bribe) = resolve_axes(EncodeOptions::default());
-    assert_eq!(funding, crate::grammar_ledger::FundingSource::InPathFlash);
-    assert_eq!(capture, crate::grammar_ledger::ProfitCapture::Custody);
-    assert_eq!(bribe, crate::grammar_ledger::Bribe::None);
-}
-
-#[test]
-fn resolve_axes_capture_passes_through() {
-    for capture in [
-        crate::grammar_ledger::ProfitCapture::Custody,
-        crate::grammar_ledger::ProfitCapture::Owner,
-        crate::grammar_ledger::ProfitCapture::Native,
-        crate::grammar_ledger::ProfitCapture::Erc6909,
-    ] {
-        let opts = EncodeOptions {
-            use_v4_batch: false,
-            capture,
-            ..Default::default()
-        };
-        assert_eq!(resolve_axes(opts).1, capture);
+    #[test]
+    fn resolve_axes_default_is_custody_no_bribe() {
+        let (funding, capture, bribe) = resolve_axes(EncodeOptions::default());
+        assert_eq!(funding, crate::grammar_ledger::FundingSource::InPathFlash);
+        assert_eq!(capture, crate::grammar_ledger::ProfitCapture::Custody);
+        assert_eq!(bribe, crate::grammar_ledger::Bribe::None);
     }
-}
 
-#[test]
-fn resolve_axes_bribe_passes_through() {
-    let opts = EncodeOptions {
-        bribe: crate::grammar_ledger::Bribe::Some {
-            bips: 50,
-            recipient_idx: 0,
-        },
-        ..Default::default()
-    };
-    assert_eq!(
-        resolve_axes(opts).2,
-        crate::grammar_ledger::Bribe::Some {
-            bips: 50,
-            recipient_idx: 0
+    #[test]
+    fn resolve_axes_capture_passes_through() {
+        for capture in [
+            crate::grammar_ledger::ProfitCapture::Custody,
+            crate::grammar_ledger::ProfitCapture::Owner,
+            crate::grammar_ledger::ProfitCapture::Native,
+            crate::grammar_ledger::ProfitCapture::Erc6909,
+        ] {
+            let opts = EncodeOptions {
+                use_v4_batch: false,
+                capture,
+                ..Default::default()
+            };
+            assert_eq!(resolve_axes(opts).1, capture);
         }
-    );
-}
+    }
 
-#[test]
-fn resolve_axes_funding_passes_through() {
-    for funding in [
-        crate::grammar_ledger::FundingSource::SelfFund,
-        crate::grammar_ledger::FundingSource::PmLedger,
-        crate::grammar_ledger::FundingSource::ExternalLender,
-        crate::grammar_ledger::FundingSource::Erc6909BurnToSettle,
-    ] {
+    #[test]
+    fn resolve_axes_bribe_passes_through() {
         let opts = EncodeOptions {
-            funding,
+            bribe: crate::grammar_ledger::Bribe::Some {
+                bips: 50,
+                recipient_idx: 0,
+            },
             ..Default::default()
         };
-        assert_eq!(resolve_axes(opts).0, funding);
+        assert_eq!(
+            resolve_axes(opts).2,
+            crate::grammar_ledger::Bribe::Some {
+                bips: 50,
+                recipient_idx: 0
+            }
+        );
     }
-}
 
-// ── config_for_options axis→config mapping ───────────────────
+    #[test]
+    fn resolve_axes_funding_passes_through() {
+        for funding in [
+            crate::grammar_ledger::FundingSource::SelfFund,
+            crate::grammar_ledger::FundingSource::PmLedger,
+            crate::grammar_ledger::FundingSource::ExternalLender,
+            crate::grammar_ledger::FundingSource::Erc6909BurnToSettle,
+        ] {
+            let opts = EncodeOptions {
+                funding,
+                ..Default::default()
+            };
+            assert_eq!(resolve_axes(opts).0, funding);
+        }
+    }
 
-#[test]
-#[expect(clippy::unwrap_used)] // test asserts config bits; unwrap is fine
-fn config_for_options_default_is_profit_mode_1() {
-    // Defect fix: default (Custody, no bribe) → profit_mode=1 (WETH+ETH
-    // profit assert active). The contract reads its own combined balance at
-    // start+end and asserts combined_after >= combined_before. This is the
-    // "profit assert active nearly always" protection the operator wants.
-    let cfg = config_for_options(EncodeOptions::default(), U256::ZERO).unwrap();
-    assert_eq!(
-        cfg & U256::from(255u64),
-        U256::from(1u64),
-        "default → profit_mode=1"
-    );
-    assert_eq!(
-        (cfg >> 8) & U256::from(65535u64),
-        U256::ZERO,
-        "no bribe by default"
-    );
-}
+    // ── config_for_options axis→config mapping ───────────────────
 
-#[test]
-#[expect(clippy::unwrap_used)] // test asserts config bits; unwrap is fine
-fn config_for_options_capture_erc6909_sets_profit_mode_2() {
-    let opts = EncodeOptions {
-        capture: crate::grammar_ledger::ProfitCapture::Erc6909,
-        ..Default::default()
-    };
-    let cfg = config_for_options(opts, U256::ZERO).unwrap();
-    assert_eq!(
-        cfg & U256::from(255u64),
-        U256::from(2u64),
-        "Erc6909 → profit_mode=2"
-    );
-}
+    #[test]
+    fn config_for_options_default_is_profit_mode_1() {
+        // Default (Custody, no bribe) → profit_mode=1 (WETH+ETH combined profit
+        // assert active): the contract reads its own combined balance at start+end
+        // and asserts combined_after >= combined_before.
+        let cfg = config_for_options(EncodeOptions::default(), U256::ZERO).unwrap();
+        assert_eq!(
+            cfg & U256::from(255u64),
+            U256::from(1u64),
+            "default → profit_mode=1"
+        );
+        assert_eq!(
+            (cfg >> 8) & U256::from(65535u64),
+            U256::ZERO,
+            "no bribe by default"
+        );
+    }
 
-#[test]
-#[expect(clippy::unwrap_used)] // test asserts config bits; unwrap is fine
-fn config_for_options_capture_native_is_profit_mode_1() {
-    // Native capture also uses profit_mode=1 (WETH+ETH combined assert;
-    // the in-stream WETH_WITHDRAW leaves the profit as ETH, still counted in
-    // the combined balance). The profit assert is active for Native capture too.
-    let opts = EncodeOptions {
-        capture: crate::grammar_ledger::ProfitCapture::Native,
-        ..Default::default()
-    };
-    let cfg = config_for_options(opts, U256::ZERO).unwrap();
-    assert_eq!(
-        cfg & U256::from(255u64),
-        U256::from(1u64),
-        "Native → profit_mode=1 (assert active)"
-    );
-}
+    #[test]
+    fn config_for_options_capture_erc6909_sets_profit_mode_2() {
+        let opts = EncodeOptions {
+            capture: crate::grammar_ledger::ProfitCapture::Erc6909,
+            ..Default::default()
+        };
+        let cfg = config_for_options(opts, U256::ZERO).unwrap();
+        assert_eq!(
+            cfg & U256::from(255u64),
+            U256::from(2u64),
+            "Erc6909 → profit_mode=2"
+        );
+    }
 
-#[test]
-#[expect(clippy::unwrap_used)] // test asserts config bits; unwrap is fine
-fn config_for_options_bribe_packs_bips_and_recipient() {
-    let opts = EncodeOptions {
-        bribe: crate::grammar_ledger::Bribe::Some {
-            bips: 500,
-            recipient_idx: 3,
-        },
-        ..Default::default()
-    };
-    let cfg = config_for_options(opts, U256::ZERO).unwrap();
-    // bits 8-23: bribe_bips = 500
-    assert_eq!((cfg >> 8) & U256::from(65535u64), U256::from(500u64));
-    // bits 24-31: bribe_recipient_idx = 3
-    assert_eq!((cfg >> 24) & U256::from(255u64), U256::from(3u64));
-}
+    #[test]
+    fn config_for_options_capture_native_is_profit_mode_1() {
+        // Native capture also uses profit_mode=1 (WETH+ETH combined assert;
+        // the in-stream WETH_WITHDRAW leaves the profit as ETH, still counted in
+        // the combined balance). The profit assert is active for Native capture too.
+        let opts = EncodeOptions {
+            capture: crate::grammar_ledger::ProfitCapture::Native,
+            ..Default::default()
+        };
+        let cfg = config_for_options(opts, U256::ZERO).unwrap();
+        assert_eq!(
+            cfg & U256::from(255u64),
+            U256::from(1u64),
+            "Native → profit_mode=1 (assert active)"
+        );
+    }
 
-#[test]
-#[expect(clippy::unwrap_used)] // test asserts config bits; unwrap is fine
-fn config_for_options_packs_min_profit() {
-    let min_profit = U256::from(0xBEEFu64);
-    let cfg = config_for_options(EncodeOptions::default(), min_profit).unwrap();
-    assert_eq!(cfg >> 32, min_profit);
-}
+    #[test]
+    fn config_for_options_bribe_packs_bips_and_recipient() {
+        let opts = EncodeOptions {
+            bribe: crate::grammar_ledger::Bribe::Some {
+                bips: 500,
+                recipient_idx: 3,
+            },
+            ..Default::default()
+        };
+        let cfg = config_for_options(opts, U256::ZERO).unwrap();
+        // bits 8-23: bribe_bips = 500
+        assert_eq!((cfg >> 8) & U256::from(65535u64), U256::from(500u64));
+        // bits 24-31: bribe_recipient_idx = 3
+        assert_eq!((cfg >> 24) & U256::from(255u64), U256::from(3u64));
+    }
 
-#[test]
-#[expect(clippy::unwrap_used)] // test asserts config bits; unwrap is fine
-fn config_for_options_combines_all_axes() {
-    // Erc6909 check + 5% bribe to coinbase.
-    let opts = EncodeOptions {
-        capture: crate::grammar_ledger::ProfitCapture::Erc6909,
-        bribe: crate::grammar_ledger::Bribe::Some {
-            bips: 500,
-            recipient_idx: 0,
-        },
-        ..Default::default()
-    };
-    let cfg = config_for_options(opts, U256::from(1_000_000u64)).unwrap();
-    assert_eq!(cfg & U256::from(255u64), U256::from(2u64)); // profit_mode=2
-    assert_eq!((cfg >> 8) & U256::from(65535u64), U256::from(500u64)); // bips
-    assert_eq!((cfg >> 24) & U256::from(255u64), U256::ZERO); // recipient=0 (coinbase)
-    assert_eq!(cfg >> 32, U256::from(1_000_000u64));
+    #[test]
+    fn config_for_options_packs_min_profit() {
+        let min_profit = U256::from(0xBEEFu64);
+        let cfg = config_for_options(EncodeOptions::default(), min_profit).unwrap();
+        assert_eq!(cfg >> 32, min_profit);
+    }
+
+    #[test]
+    fn config_for_options_combines_all_axes() {
+        // Erc6909 check + 5% bribe to coinbase.
+        let opts = EncodeOptions {
+            capture: crate::grammar_ledger::ProfitCapture::Erc6909,
+            bribe: crate::grammar_ledger::Bribe::Some {
+                bips: 500,
+                recipient_idx: 0,
+            },
+            ..Default::default()
+        };
+        let cfg = config_for_options(opts, U256::from(1_000_000u64)).unwrap();
+        assert_eq!(cfg & U256::from(255u64), U256::from(2u64)); // profit_mode=2
+        assert_eq!((cfg >> 8) & U256::from(65535u64), U256::from(500u64)); // bips
+        assert_eq!((cfg >> 24) & U256::from(255u64), U256::ZERO); // recipient=0 (coinbase)
+        assert_eq!(cfg >> 32, U256::from(1_000_000u64));
+    }
 }

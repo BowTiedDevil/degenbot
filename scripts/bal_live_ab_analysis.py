@@ -34,41 +34,34 @@ Usage:
 
 `--format json` prints the computed structure instead of the markdown.
 
-# Migration notes (the additive `fanout` key and the `bal-head` rows)
+# Row attribution fields
 
-Three row families gained an optional `fanout=<id>` field and the simulation
-gained one new row family, all ADDITIVE — no existing field changed name or
-meaning, so this script reads an old committed capture and a new attributed one
-alike:
+The row families carry optional attribution fields, all additive:
 
 * `fan-out storage selection`, `storage prefetch` and the `[sim] cands=` row each
   append ` fanout=<id>` as their LAST field, inside the row's existing body (the
   two brace-delimited rows keep their `{...}` suffix);
 * `fanout-trace` appends `"fanout":<id>` as its last JSON key. A row emitted by
-  a caller OUTSIDE any fan-out (the inline hook re-quote arm) omits the key
-  entirely, and so does every row from a capture taken before the key existed;
-  those rows are reported UNATTRIBUTED, never assigned to a fan-out by block
-  number;
-* `bal-head {...}` is a new per-head row (one per head transition, on the same
+  a caller OUTSIDE any fan-out (the inline hook re-quote arm) omits the key and
+  is reported UNATTRIBUTED, never assigned to a fan-out by block number;
+* `bal-head {...}` is a per-head row (one per head transition, on the same
   `sim` domain) carrying the exact `(anchor, hash, parent)`, the transition's
   `outcome` (`settled` / `cold` / `superseded` / `foreign`), `chain`
   (`carried` / `cold` / `already-current`), the detailed `refusal` and `bal`
   causes a fan-out's collapsed cold label hides, and the head's `prepare_us` /
-  `apply_us` walls. An old capture carries none, and the report says so.
+  `apply_us` walls. A capture without `bal-head` rows reports that gap.
 
-# Migration notes (the additive `held` / `live` / `expired` fields)
+# Identity-count fields
 
-`bal-head` appended three integer identity counts after the write counts: `held`
-(every identity the generation's chain holds), `live` (the identities it still
-serves at its own anchor under the idle window) and `expired` (`held - live`, the
-garbage a compaction fold drops). A row written before they existed carries
-none, and a reader treats them as OPTIONAL: a missing count is `None` and the
-report says the capture cannot answer it rather than reporting zero. No existing
-field changed meaning — the keys are appended last, so an old reader of a new row
-and a new reader of an old row both keep working.
+`bal-head` carries three optional integer identity counts after the write
+counts: `held` (every identity the generation's chain holds), `live` (the
+identities it still serves at its own anchor under the idle window) and `expired`
+(`held - live`, the garbage a compaction fold drops). A missing count is `None`
+and the report says the capture cannot answer it rather than reporting zero.
+The keys are appended last, so old and new readers both keep working.
 
-The re-read gap distribution below needs no such migration: it is derived from
-the `fanout-trace` read walks, which every capture of this family carries.
+The re-read gap distribution below is derived from the `fanout-trace` read walks,
+which every capture of this family carries.
 
 # The trace schema version: this analysis is v2-only
 
@@ -2036,41 +2029,6 @@ def render_markdown(off: Capture, on: Capture) -> str:
         "   fan-out's own read against them.",
         "5. Any per-head repetition — each head appears once per capture, so a head-level",
         "   distribution (let alone a paired one) is not in this corpus.",
-        "",
-        "## Regeneration",
-        "",
-        "Both captures are copies of the launcher's log (`./run_bot.sh` writes",
-        "`logs/bot_run.log`), taken from two live windows that differ only in the",
-        "dispatch flag. The ON capture is byte-identical to the `logs/bot_run.log` the",
-        "second run left behind.",
-        "",
-        "```bash",
-        "# OFF window (then a copy of the launcher log)",
-        "DEGENBOT_DELTA_DISPATCH=0 DEGENBOT_DEBUG=1 \\",
-        "  RUST_LOG='degenbot=debug,degenbot::sim=trace' \\",
-        "  ./run_bot.sh start     # ... observe ... ./run_bot.sh stop",
-        "cp logs/bot_run.log logs/bal_dispatch_off.log",
-        "",
-        "# ON window",
-        "DEGENBOT_DELTA_DISPATCH=1 DEGENBOT_DEBUG=1 \\",
-        "  RUST_LOG='degenbot=debug,degenbot::sim=trace' \\",
-        "  ./run_bot.sh start     # ... observe ... ./run_bot.sh stop",
-        "cp logs/bot_run.log logs/bal_dispatch_on.log",
-        "",
-        "# trace-only extracts (the cross-check the validation table reports)",
-        "rg --no-filename 'fanout-trace ' logs/bal_dispatch_off.log \\",
-        "  > logs/bal_dispatch_off_trace.log",
-        "rg --no-filename 'fanout-trace ' logs/bal_dispatch_on.log \\",
-        "  > logs/bal_dispatch_on_trace.log",
-        "",
-        "# analysis",
-        "just bal-live-ab-report",
-        "```",
-        "",
-        "`just bal-live-ab-report` exits 1 when a capture check fails (an OFF window",
-        "that selected `delta`, a differing executor image / RPC / snapshot seed,",
-        "a trace extract that disagrees with its capture); it still writes the report,",
-        "so a failing pair is read, never silently accepted.",
         "",
     ]
     return "\n".join(lines) + "\n"

@@ -20,14 +20,13 @@ use degenbot_core::errors::ConcentratedLiquidityMathError;
 /// positive divisors, matching Rust's `rem_euclid`.
 #[must_use]
 pub const fn tick_position(compressed: i32) -> (i16, u8) {
-    // SAFETY: compressed is at most i32::MAX / 1 = 2147483, which fits in i16
-    // after >> 8 (= max 8388607/256 = 32767 which is i16::MAX).
-    // For negative values, >> 8 on i32 is arithmetic right shift.
+    // Precondition: `compressed` is a TickMath-bounded compressed tick
+    // (|tick| <= 887272, spacing >= 1), so `word_pos = compressed >> 8` stays
+    // within ±3465 and fits i16. An arbitrary i32 beyond ±8_388_607 would
+    // truncate in the `as i16` cast. For negatives, >> 8 is an arithmetic
+    // right shift; bit_pos is 0..255 and fits u8.
     let word_pos = compressed >> 8;
     let bit_pos = compressed.rem_euclid(256);
-    // SAFETY: word_pos after >> 8 fits in i16 for any valid compressed tick
-    // (max compressed tick ~887272 / 60 ~14787, which fits in i16)
-    // bit_pos is 0..255, fits in u8
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     (word_pos as i16, bit_pos as u8)
 }
@@ -95,7 +94,9 @@ pub fn to_int128(x: I256) -> Result<i128, ConcentratedLiquidityMathError> {
     if !high_all_same {
         return Err(ConcentratedLiquidityMathError::SafeCastOverflow);
     }
-    let low_bytes: [u8; 16] = bytes[16..32].try_into().unwrap_or([0u8; 16]);
+    let low_bytes: [u8; 16] = bytes[16..32]
+        .try_into()
+        .map_err(|_| ConcentratedLiquidityMathError::SafeCastOverflow)?;
     Ok(i128::from_be_bytes(low_bytes))
 }
 
@@ -146,6 +147,16 @@ mod tests {
     #[test]
     fn test_to_uint160_overflow() {
         assert!(to_uint160(U256::MAX).is_err());
+    }
+
+    #[test]
+    fn to_int128_never_defaults_low_bytes_on_malformed_width() {
+        // 16-byte slices are structurally fixed here; lock that a valid narrow
+        // value preserves its exact low bytes and an out-of-range value refuses.
+        let v = I256::try_from(-123_456_789_i64).unwrap();
+        assert_eq!(to_int128(v).unwrap(), i128::from(-123_456_789_i64));
+        assert!(to_int128(I256::MIN).is_err());
+        assert!(to_int128(I256::MAX).is_err());
     }
 
     #[test]

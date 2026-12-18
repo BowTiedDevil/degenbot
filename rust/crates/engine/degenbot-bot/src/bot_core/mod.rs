@@ -9,13 +9,14 @@ pub(crate) mod balancer_stable_state;
 pub(crate) mod balancer_weighted_state;
 pub(crate) mod block_pump;
 pub(crate) mod bot;
-/// The build cluster on the `Bot` facade (moved from the `PyO3` shell):
-/// the build-and-register entry points per family, the
-/// swap-simulation calc entries, and the construction-DB open — the shell
-/// keeps only arg parsing + `PyErr` mapping + the single-flight claim.
 pub use account_queries::AccountQueryError;
 pub(crate) mod account_queries;
+/// The build cluster on the `Bot` facade: the build-and-register entry points
+/// per family, the swap-simulation calc entries, and the construction-DB open —
+/// the shell keeps only arg parsing + `PyErr` mapping + the single-flight
+/// claim.
 pub(crate) mod build_register;
+pub use build_register::{BuildDoorScope, StandaloneBuildScope};
 pub(crate) mod construction_io;
 pub(crate) mod curve_data_provider_impl;
 pub(crate) mod curve_state;
@@ -109,10 +110,6 @@ pub use registration_lifecycle::{
     run_registration_lifecycle, run_verify_lifecycle, LifecycleOutcome,
 };
 
-/// The engine session's strategy-plane boot: the mint → register → attach →
-/// install → start ordering the composition root drives, with the plane's own
-/// values injected. The boot returns handles and never runs a consume loop
-/// (ADR-050 D9).
 pub use session_boot::{
     EngineSession, FacetBoot, FacetLoop, HeadTriggerComposer, HostedArmBoot, HostedArmFeed,
     HostedBoot, SessionBootError, SessionConstruction,
@@ -125,11 +122,9 @@ pub use stage_handlers::{
 };
 pub use verify_lifecycle::{build_verify_provider, VerifyLifecycle, VerifyLifecycleConfig};
 
-// Re-export the unified block stage machine : the
-// per-block state map + decision producer + watchdogs + gates in ONE pure
-// machine; the pump drives it (see `bot_core/stage_machine.rs`). The
-// retired `BlockClock`/`PumpFSM` types are gone (hard cutover, Q6) —
-// their sub-state lives inside `StageMachine`.
+// Re-export the unified block stage machine: the per-block state map,
+// decision producer, watchdogs, and gates in ONE pure machine; the pump drives
+// it (see `bot_core/stage_machine.rs`).
 pub use stage_machine::{
     BlockState, CompletenessDecision, HeaderDecision, LogDecision, StageDecision, StageMachine,
     WatchdogPhase,
@@ -142,7 +137,7 @@ pub use stage_machine::{
 // re-exported here at the core door so both drivers read one contract. A
 // canonical *defined* in `bot_core` would force the foundation consumers
 // (`degenbot-pathfinding`, `degenbot-db`) to depend on this engine crate: a
-// crate cycle. Same contract-door shape as the registration ledger (S12);
+// crate cycle. Same contract-door shape as the registration ledger;
 // Python derives its family sets from the FFI tag list the shell projects
 // from this enum.
 // ---------------------------------------------------------------------------
@@ -230,7 +225,6 @@ pub use reorg_coordinator::{ReorgCoordinator, ReorgError, ReorgOutcome};
 /// spans and counters through.
 pub use stage_telemetry::StageTelemetry;
 
-/// The bounded retry dance for transient registration-verify failures.
 pub use verification_retry::{
     is_retryable, retry_policy_from_config, retry_verification_call, RetryPolicy,
 };

@@ -108,10 +108,11 @@ pub fn build_prometheus_provider(
 /// ADR-043 §9: expose the live distinct-series count so a cardinality blowup
 /// is visible BEFORE the collector falls over.
 ///
-/// The value is taken from the registry at scrape time and includes this
-/// gauge's own series, so the floor is 1 and no threshold can be tuned to
-/// zero. It is the metric-side twin of the log-volume gate: an unexpected jump
-/// is a diff, not a surprise.
+/// The gauge callback reads the `SERIES_COUNT` atomic, refreshed by each
+/// successful `render_exposition` scrape, so the reported value lags one
+/// scrape and includes this gauge's own series (floor 1, never zero). It is
+/// the metric-side twin of the log-volume gate: an unexpected jump is a diff,
+/// not a surprise.
 fn install_metric_series_self_metric(provider: &SdkMeterProvider) {
     let _self_metric = provider
         .meter(METER_NAME)
@@ -234,8 +235,6 @@ fn read_request_path(stream: &mut TcpStream) -> Option<String> {
 pub fn metrics_addr_from_env() -> Result<SocketAddr, MetricsInitError> {
     // the address is a typed schema key (`telemetry.metrics_addr` /
     // `DEGENBOT_METRICS_ADDR`); the loader owns any env read.
-    // typed schema key `telemetry.metrics_addr`; the loader owns
-    // the env read — no direct env access here.
     let raw = degenbot_substrate::stance::config()
         .telemetry
         .metrics_addr
@@ -409,8 +408,9 @@ impl State {
     }
 }
 
-/// `NotStarted` is what [`GlobalMetrics::stop`] swaps out of the lock, so the
-/// live resources can be taken without cloning them.
+/// `NotStarted` is the placeholder `std::mem::take` leaves in the lock while
+/// [`GlobalMetrics::stop`] takes the current state out to retire it; `stop`
+/// then writes the next state back over it.
 impl Default for State {
     fn default() -> Self {
         Self::NotStarted
@@ -590,8 +590,9 @@ pub fn init_global_metrics() -> Result<MetricsInit, MetricsInitError> {
 
 /// [`init_global_metrics`] with an explicit scrape endpoint — for consumers
 /// that resolve the address from their own config layer (the Python-driven
-/// path: `DEGENBOT_METRICS_ADDR` env > `otel.metrics_addr` in config.toml >
-/// default). Same idempotence and stop contract as the env variant.
+/// path: `DEGENBOT_METRICS_ADDR` env > `telemetry.metrics_addr` in
+/// config.toml > default). Same idempotence and stop contract as the env
+/// variant.
 ///
 /// # Errors
 ///

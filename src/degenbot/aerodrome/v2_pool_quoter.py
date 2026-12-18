@@ -151,10 +151,10 @@ class AerodromeV2SwapQuoter(DoorSwapQuoter):
             InvalidSwapInputAmount: If ``quantity`` is not positive.
 
         """
-        if token not in self._host.tokens:  # pragma: no cover
+        if token not in self._host.tokens:
             msg = "token_in not recognized."
             raise DegenbotValueError(message=msg)
-        if quantity <= 0:  # pragma: no cover
+        if quantity <= 0:
             raise InvalidSwapInputAmount
         token_in_dir: Literal[0, 1] = 0 if token == self._host.tokens[0] else 1
 
@@ -198,14 +198,14 @@ class AerodromeV2SwapQuoter(DoorSwapQuoter):
             LiquidityPoolError: If the requested output exceeds the reserves.
 
         """
-        if quantity <= 0:  # pragma: no cover
+        if quantity <= 0:
             raise InvalidSwapInputAmount
         token0, token1 = self._host.tokens
         if token == token1:
             token_in: Literal[0, 1] = 0
         elif token == token0:
             token_in = 1
-        else:  # pragma: no cover
+        else:
             msg = f"Could not identify token_out: {token}! This pool holds: {token0} {token1}"
             raise DegenbotValueError(message=msg)
 

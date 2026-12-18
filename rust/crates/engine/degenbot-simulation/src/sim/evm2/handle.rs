@@ -1,8 +1,6 @@
-//! The evm2 per-block shared-EVM handle — the twin of the retired revm-side
-//! `sim::evm::simulator::BlockSimHandle` (ADR-089: the hard-swap wiring, not a
-//! genericization layer; the revm handle retires at cutover).
+//! The evm2 per-block shared-EVM handle.
 //!
-//! Same build inputs, same stack shape, same verbs: the layered DB
+//! Build inputs, stack shape and verbs: the layered DB
 //! (`AlloyAsyncDb` → `BlockingAsyncDb` → `BotStateDb` → `WarmCodeCache` →
 //! `CacheDB`), the state overrides applied ONCE, the block env pinned from
 //! the pump's primitives, the nonce check disabled (each bundle call is
@@ -11,19 +9,16 @@
 //! fresh counted instance of the same layers, lazily, once, and carries this
 //! handle's interpreter runner into every frame EVM it builds.
 //!
-//! The engine spec is `SpecId::OSAKA` — the same fork revm's mainnet
-//! production default pins (`SpecId::default` there is OSAKA too).
+//! The engine spec is `SpecId::OSAKA` (the production mainnet fork).
 
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 
 use ::evm2::env::BlockEnvExt;
-use ::evm2::ethereum::ethereum_tx_registry;
 use ::evm2::evm::{CacheDB, Db};
-use ::evm2::{BaseEvmTypes, Evm, EvmFeatures, Precompiles, SpecId, Version};
+use ::evm2::{BaseEvmTypes, Evm, SpecId};
 
-use alloy::primitives::U256;
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_substrate::SimAnchorOracle;
 
@@ -31,7 +26,6 @@ use super::alloy_async_db::AlloyAsyncDb;
 use super::blocking_async_db::BlockingAsyncDb;
 use super::bot_state_db::BotStateDb;
 use super::frame_replay::{Evm2CountingFrameDb, Evm2ScratchEvm};
-use super::inspectors::Evm2SimInspector;
 use super::session::Evm2SimSession;
 use super::state_override::apply_simulation_overrides;
 use super::storage_view::StorageView;
@@ -52,9 +46,9 @@ pub type Evm2ProductionBlockDb<'a> =
 pub type Evm2ScratchDb<'a> =
     CacheDB<Db<WarmCodeCache<Evm2CountingFrameDb<BotStateDb<'a, BlockingAsyncDb<'a>>>>>>;
 
-/// Owns a per-block shared evm2 EVM for the in-process sim fan-out (the
-/// revm-side `BlockSimHandle` contract — see its module docs for the serial
-/// fan-out rationale, which carries over unchanged).
+/// Owns a per-block shared evm2 EVM for the in-process sim fan-out. The
+/// fan-out is serial, so the EVM is borrowed for the scope of one
+/// [`Evm2SimSession`] at a time.
 pub struct Evm2BlockSimHandle<'a> {
     /// The shared evm2 EVM with the composite inspector baked in. Borrowed
     /// for the scope of one [`Evm2SimSession`] at a time; never aliased —
@@ -63,8 +57,7 @@ pub struct Evm2BlockSimHandle<'a> {
     /// The block env the EVM was built with (sessions capture it for the
     /// journaled sequence's throwaway EVM — the EVM exposes no getter).
     block_env: BlockEnvExt,
-    /// Build inputs retained ONLY to stack frame-replay scratch EVMs (the
-    /// revm handle's same retention contract).
+    /// Build inputs retained ONLY to stack frame-replay scratch EVMs.
     provider: &'a AlloyProvider,
     base_fee_next: u128,
     /// The exact block this handle's EVM reads at — the work item's solve
@@ -86,8 +79,7 @@ pub struct Evm2BlockSimHandle<'a> {
     /// — the production default — is the process-global tally).
     divergence_tally: Option<DivergenceTallyHandle>,
     /// The frame-replay scratch EVM, built lazily on the FIRST
-    /// [`Self::scratch_evm`] call (same lifetime contract as the revm
-    /// handle's).
+    /// [`Self::scratch_evm`] call and retained for later frames.
     scratch: Option<Evm2ScratchEvm<Evm2ScratchDb<'a>>>,
     /// The process-shared interpreter runner (the JIT spine), threaded into
     /// every session this handle opens and every frame EVM its scratch
@@ -100,7 +92,7 @@ impl<'a> Evm2BlockSimHandle<'a> {
     /// on a build failure (no ambient multi-threaded runtime for the
     /// blocking adapter); the caller tallies `rpc-failed` for every
     /// candidate in that case.
-    #[expect(clippy::too_many_arguments)] // mirrors the revm handle's build
+    #[expect(clippy::too_many_arguments)] // eleven orthogonal build inputs shared with build_inner
     #[must_use]
     pub fn build(
         provider: &'a AlloyProvider,
@@ -140,7 +132,7 @@ impl<'a> Evm2BlockSimHandle<'a> {
     /// representation-agnostic spelling of [`Self::build`]: the legacy
     /// per-anchor memo and a delta generation's `DeltaHub` are both views, and
     /// the caller (dispatch) selects which one the block reads through.
-    #[expect(clippy::too_many_arguments)] // the same eleven inputs as `build`
+    #[expect(clippy::too_many_arguments)] // eleven orthogonal build inputs shared with build_inner
     #[must_use]
     pub fn build_with_view(
         provider: &'a AlloyProvider,
@@ -155,8 +147,8 @@ impl<'a> Evm2BlockSimHandle<'a> {
         divergence_tally: Option<&DivergenceTallyHandle>,
         jit: Option<std::sync::Arc<dyn ::evm2::evm::InterpreterRunner<BaseEvmTypes>>>,
     ) -> Option<Self> {
-        // Lab: build cost (the amortization target — the build re-arms per
-        // dispatch; the fan-out line reports builds/build_ms).
+        // Time the shared build (the handle re-arms per dispatch; the
+        // fan-out line reports builds/build_ms).
         let (built, build_dur) = crate::sim::sim_metrics::timed(|| {
             Self::build_inner(
                 provider,
@@ -176,8 +168,9 @@ impl<'a> Evm2BlockSimHandle<'a> {
         built
     }
 
-    /// The verbatim pre-lab build body (extracted for the build timer).
-    #[expect(clippy::too_many_arguments)] // mirrors `build` above
+    /// Shared build body: constructs the EVM and handle; `build` and
+    /// `build_with_view` wrap it with the build timer.
+    #[expect(clippy::too_many_arguments)] // eleven orthogonal build inputs shared with the public builders
     fn build_inner(
         provider: &'a AlloyProvider,
         base_fee_next: u128,
@@ -200,26 +193,11 @@ impl<'a> Evm2BlockSimHandle<'a> {
             WarmCodeCache::with_owner(Arc::clone(warm_cache), anchor, bot_state_db);
         let current_block = anchor.number();
         let mut cache_db = CacheDB::new(Db::new(warm_code_cache));
-        // The same per-block-invariant overrides as the revm handle (owner
-        // funding, executor code injection, warmup slots).
-        apply_simulation_overrides(&mut cache_db, override_params);
-        let block_env = BlockEnvExt {
-            basefee: U256::from(base_fee_next),
-            number: U256::from(current_block),
-            timestamp: U256::from(block_timestamp),
-            ..Default::default()
-        };
-        let mut version = Version::new(EVM2_PRODUCTION_SPEC);
-        version.features.remove(EvmFeatures::NONCE_CHECK);
-        let mut evm = Evm::new_with_execution_config(
-            ::evm2::ExecutionConfig::for_spec_and_version(EVM2_PRODUCTION_SPEC, version),
-            EVM2_PRODUCTION_SPEC,
-            block_env,
-            ethereum_tx_registry(EVM2_PRODUCTION_SPEC),
-            cache_db,
-            Precompiles::base(EVM2_PRODUCTION_SPEC),
-        );
-        evm.set_inspector(Evm2SimInspector::default());
+        // The per-block-invariant simulation overrides (owner funding,
+        // executor code injection, warmup slots).
+        apply_simulation_overrides(&mut cache_db, override_params).ok()?;
+        let block_env = super::handle_block_env(base_fee_next, current_block, block_timestamp);
+        let evm = super::build_production_evm(cache_db, block_env);
         Some(Self {
             evm,
             block_env,
@@ -244,7 +222,7 @@ impl<'a> Evm2BlockSimHandle<'a> {
     }
 
     /// Open an [`Evm2SimSession`] over this block's shared EVM — the
-    /// engine's one door to it (the revm handle's `session` contract).
+    /// engine's one door to it.
     #[must_use]
     pub fn session(&mut self) -> Evm2SimSession<'_, 'a> {
         // The session's captures teach the session-scoped hot-slot store (the
@@ -260,8 +238,8 @@ impl<'a> Evm2BlockSimHandle<'a> {
 
     /// The frame-replay seam: a scratch engine over a FRESHLY STACKED
     /// instance of the layered DB with the counting bridge in the cold
-    /// path (the revm handle's `scratch_evm` contract, same lazy-once
-    /// lifetime). State overrides are NOT applied — a foreign frame runs
+    /// path, built lazily once. State overrides are NOT applied — a foreign
+    /// frame runs
     /// against chain state. The scratch carries this handle's interpreter
     /// runner, so a frame whose program the JIT backend holds replays
     /// compiled wherever the process has one.

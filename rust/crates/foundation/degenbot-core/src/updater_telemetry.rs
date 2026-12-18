@@ -57,12 +57,11 @@ impl UpdaterKind {
     }
 }
 
-/// The updater chunk-loop stage — the closed value set of the metric label
-/// `stage` (ADR-043 section 9 cardinality review; see
-/// `degenbot-bot`'s `tests/metric_cardinality.rs`). A superset of the four
-/// stages the two emitters report today: `chunk` and `cleanup` are the
-/// reviewed reserve names matching the `degenbot.updater.*` trace-span stage
-/// vocabulary.
+/// The updater chunk-loop stage vocabulary for the metric label `stage`
+/// (ADR-043 section 9 cardinality review; see `degenbot-bot`'s
+/// `tests/metric_cardinality.rs`). The emitters report `fetch`, `compute`,
+/// `verify` and `apply`; `chunk` and `cleanup` are reviewed reserve names
+/// matching the `degenbot.updater.*` trace-span stage vocabulary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdaterStage {
     /// Whole-chunk framing work.
@@ -110,18 +109,41 @@ pub struct UpdaterInstruments {
     pub add_rpc_round_trips: fn(updater: UpdaterKind, count: u64),
 }
 
-static PORT: OnceLock<Option<UpdaterInstruments>> = OnceLock::new();
+/// First-install-wins telemetry port. Kept as a value so tests exercise the
+/// unregistered/registered contract on a private instance instead of sharing
+/// the process-global slot.
+struct UpdaterPort {
+    slot: OnceLock<Option<UpdaterInstruments>>,
+}
+
+impl UpdaterPort {
+    const fn new() -> Self {
+        Self {
+            slot: OnceLock::new(),
+        }
+    }
+
+    fn register(&self, instruments: Option<UpdaterInstruments>) {
+        let _ = self.slot.set(instruments);
+    }
+
+    fn get(&self) -> Option<&UpdaterInstruments> {
+        self.slot.get().and_then(|p| p.as_ref())
+    }
+}
+
+static PORT: UpdaterPort = UpdaterPort::new();
 
 /// Install (or explicitly clear) the telemetry bundle. Later calls are
 /// no-ops (`OnceLock`).
 pub fn register(instruments: Option<UpdaterInstruments>) {
-    let _ = PORT.set(instruments);
+    PORT.register(instruments);
 }
 
 /// The installed bundle, or `None` when the host never registered one.
 #[must_use]
 pub fn updaters() -> Option<&'static UpdaterInstruments> {
-    PORT.get().and_then(|p| p.as_ref())
+    PORT.get()
 }
 
 impl UpdaterInstruments {
@@ -232,12 +254,25 @@ mod tests {
         );
     }
 
-    /// This test binary never registers the port, so the accessor is `None` —
-    /// the unregistered-build no-op discipline the no-metrics consumers rely
-    /// on. (Nothing above calls [`register`]; a registered test would make
-    /// this assert order-dependent.)
+    /// The unregistered-build no-op discipline the no-metrics consumers rely
+    /// on, and first-install-wins, exercised on a private port instance so the
+    /// process-global slot cannot make the assertion order-dependent.
     #[test]
     fn unregistered_builds_observe_every_hook_as_absent() {
-        assert!(updaters().is_none());
+        let port = UpdaterPort::new();
+        assert!(port.get().is_none(), "an uninstalled port observes absence");
+
+        let bundle = UpdaterInstruments {
+            observe_stage: capture_stage,
+            observe_lock_hold: capture_hold,
+            add_rpc_round_trips: capture_rounds,
+        };
+        port.register(Some(bundle));
+        assert!(port.get().is_some(), "the first installation owns the port");
+        port.register(None);
+        assert!(
+            port.get().is_some(),
+            "a later install cannot replace the first snapshot"
+        );
     }
 }

@@ -3,14 +3,12 @@
 //! # Why
 //!
 //! mimalloc's default purge delay (~10ms) discards freed pages almost
-//! immediately. The T2 baseline soak measured the consequence on a 12s-cadence
-//! chain: every block's transient working set (~194 MiB average, worst ~670
-//! MiB) is purged between blocks and re-faulted at the next burst —
-//! 49,612 ± 39,893 minor faults per block, paid at burst start, the worst
-//! moment for solve-phase p95. A purge delay on the order of a few block
-//! intervals keeps the working set resident across blocks while still
-//! self-correcting (no glibc-style arena ratchet: retention stays bounded by
-//! the actual working set, not scaled by arena count).
+//! immediately, so every block's transient working set is purged between
+//! blocks and re-faulted at the next burst (measurements: ADR-121). A purge
+//! delay on the order of a few block intervals keeps the working set resident
+//! across blocks while still self-correcting (no glibc-style arena ratchet:
+//! retention stays bounded by the actual working set, not scaled by arena
+//! count).
 //!
 //! # Design
 //!
@@ -59,7 +57,6 @@ const MI_OPTION_PURGE_DELAY: i32 = 15;
 /// default, best `on_drain` p95 of all arms, RSS delta fully reclaimable.
 #[cfg_attr(not(feature = "allocator-ctrl"), expect(dead_code))]
 const MI_OPTION_PURGE_DECOMMITS: i32 = 5;
-/// Also `mi_option_purge_decommits` (index 5) — same in v2/v3.
 /// The vendored C source ships BOTH mimalloc v2 (2.3.02,
 /// `MI_MALLOC_VERSION 20302`) and v3 sources; the dev `.so` observed live at
 /// `mi_version() == 30302` (v3). Index `15` was verified byte-identical in both
@@ -80,9 +77,6 @@ pub const MIN_DELAY_MS: i64 = 2_000;
 pub const MAX_DELAY_MS: i64 = 600_000;
 const WINDOW: usize = 30;
 const MIN_BLOCKS: usize = 20;
-// Hysteresis band: 10 percent of the applied value before re-applying,
-// written as integer math in `observe` (`delta * 10 > applied`) to avoid a
-// float cast under the cast-precision lint.
 const MIN_INTERVAL_SECS: f64 = 2.0;
 const MAX_INTERVAL_SECS: f64 = 60.0;
 
@@ -383,9 +377,11 @@ fn observe_at(now_ms: u64) {
     if !AUTO_ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    let Ok(mut guard) = CADENCE.lock() else {
-        return; // poisoned/contended: skip this beat, try the next header
-    };
+    // A poisoned cadence mutex is RECOVERED (the sibling policy modules' rule):
+    // skipping every later beat would silently disable auto-tuning forever.
+    let mut guard = CADENCE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let state = guard.get_or_insert_with(|| {
         let cfg = config_from_cfg(&degenbot_substrate::stance::config().allocator);
         CadenceState::new(cfg.mult, MIN_BLOCKS)
@@ -615,5 +611,28 @@ mod tests {
         assert!(supported_version(30_302), "vendored dev .so is mimalloc v3");
         assert!(!supported_version(18_106));
         assert!(!supported_version(40_000));
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic,
+        clippy::unwrap_used,
+        reason = "the fixture panics under the lock to poison the cadence mutex"
+    )]
+    fn a_poisoned_cadence_mutex_recovers_instead_of_disabling_tuning() {
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = CADENCE.lock().unwrap();
+            panic!("poison the cadence state");
+        });
+        assert!(CADENCE.is_poisoned(), "the fixture poisoned the mutex");
+        AUTO_ENABLED.store(true, Ordering::Relaxed);
+        observe_at(1_000);
+        let guard = CADENCE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            guard.is_some(),
+            "the poisoned cadence state is recovered, not skipped forever"
+        );
     }
 }

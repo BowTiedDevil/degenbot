@@ -34,6 +34,8 @@ _LIQUIDITY = 10_000_000_000_000
 _FEE = 3000
 _TICK_SPACING = 60
 _V4_POOL_MANAGER = "0x000000000004444c5dc75cB358380D2e3dE08A90"
+# The mainnet V4 StateView deployment: a sparse V4 tick-word read key names it.
+_V4_STATE_VIEW = "0xA3c0c9b65baD0b08107Aa264b0f3dB444b867A71"
 
 
 def _compute_v4_pool_id(
@@ -239,6 +241,7 @@ def sparse_mainline_twin() -> V4SparseTwin:
         py_bot=py_bot,
         coverage="sparse",
         tick_data_fetcher=fetcher,
+        state_view_address=_V4_STATE_VIEW,
     )
     return V4SparseTwin(
         dense=dense,
@@ -377,6 +380,7 @@ def _build_pool_from_corpus(
         py_bot=py_bot,
         coverage="sparse" if sparse else "tracked",
         tick_data_fetcher=fetcher if sparse else None,
+        state_view_address=_V4_STATE_VIEW if sparse else None,
     )
 
 
@@ -562,6 +566,7 @@ def min_tick_twin() -> V4SparseTwin:
         state_block=0,
         py_bot=py_bot,
         tick_data_fetcher=fetcher,
+        state_view_address=_V4_STATE_VIEW,
     )
     # No tick_data at registration → Rust coverage is Sparse (the regime under
     # test); the registered state needs no further write.

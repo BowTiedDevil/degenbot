@@ -22,8 +22,9 @@
 //! and decode the wait joined never counted a second time. Both windows share
 //! ONE clock origin, taken before the advance that carries the preparation is
 //! constructed and first polled, so the prepare is a sub-interval of the wait
-//! rather than a window that starts after it. The controlled parked window
-//! enters both windows and so cancels out of the difference.
+//! rather than a window that starts after it. The gate release happens only
+//! after both futures have been polled parked, so the lifecycle order is
+//! deterministic and not timed.
 //!
 //! The leg reads no node: the heads, hashes, lists, and relevance set come from
 //! the committed capture, so the apply it times is production-shaped and the run
@@ -50,21 +51,11 @@ use degenbot_core::canonical_head::ChainAnchor;
 
 use super::scripted_head;
 
-/// The park guard a waiter sample's resolve is bounded by: a wait that never
-/// resolves is a broken lifecycle, not a slow one.
-const SETTLE_DEADLINE: Duration = Duration::from_secs(10);
-
 /// A percentile of a duration series (nearest-rank over a sorted copy);
 /// `percent` in 1..=100.
 #[must_use]
 pub fn percentile(series: &[Duration], percent: usize) -> Duration {
-    let mut sorted = series.to_vec();
-    sorted.sort_unstable();
-    if sorted.is_empty() {
-        return Duration::ZERO;
-    }
-    let rank = (sorted.len() * percent).div_ceil(100).max(1);
-    sorted[rank.min(sorted.len()) - 1]
+    super::nearest_rank_percentile(series, percent).unwrap_or(Duration::ZERO)
 }
 
 /// The fresh-head leg's window over the node's tip, oldest head first.
@@ -115,7 +106,7 @@ impl WaiterChain {
     /// not carry.
     pub fn load(capture: &str, limit: u64) -> Result<Self, String> {
         let real = RealCoverage::load(capture)?;
-        let stub = ChainStub::serving();
+        let stub = ChainStub::serving_unscripted();
         let first = real.first();
         let count = real
             .last()
@@ -186,8 +177,8 @@ pub struct WaiterSample {
     /// overlapped, measured from that same origin (inside the advance's first
     /// poll), so it is a sub-interval of [`Self::wait`].
     pub prepare: Duration,
-    /// The parked window the sample waited out on the closed gate: the control
-    /// that makes the wait's registration observable before its notification.
+    /// Kept as zero: the leg observes registration through the gate poll (both
+    /// futures parked), not a wall-clock sleep, so no parked window is waited.
     pub hold: Duration,
     /// [`Self::wait`] net of [`Self::prepare`]: what a caller that joined the
     /// preparation pays once that preparation finishes, plus the advance's own
@@ -208,8 +199,9 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
 /// registered on the live attempt, releasing the deferred list only after both
 /// are parked.
 ///
-/// `hold` is the parked window both futures wait out; it is inside the wait and
-/// inside the prepare alike, so it cancels out of [`WaiterSample::net`]. The
+/// `_hold` is accepted for the probe's CLI/report shape but not slept: the leg
+/// proves both futures parked through the stub gate before releasing it, so the
+/// lifecycle order is determined by the gate and never by a wall clock. The
 /// clock origin both samples share is taken before the advance is constructed,
 /// so the wait always covers the whole prepare wall it subtracts.
 ///
@@ -222,7 +214,7 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
 pub async fn waiter_leg(
     driver: &BalHeadDriver,
     chain: &WaiterChain,
-    hold: Duration,
+    _hold: Duration,
 ) -> Result<Vec<WaiterSample>, String> {
     let relevance = chain.relevance();
     let mut samples = Vec::new();
@@ -257,14 +249,11 @@ pub async fn waiter_leg(
         }
 
         // Both futures are parked: the advance on the transport gate, the wait
-        // on the live attempt's completion. Only the release answers the fetch.
-        tokio::time::sleep(hold).await;
+        // on the live attempt's completion. Only the release answers the fetch;
+        // the join resolves from that gate, never from a wall-clock deadline.
         chain.stub().release_bal();
 
-        let (outcome, view) =
-            tokio::time::timeout(SETTLE_DEADLINE, async { tokio::join!(advance, waiter) })
-                .await
-                .map_err(|_| format!("head {}: the wait never resolved", anchor.number()))?;
+        let (outcome, view) = tokio::join!(advance, waiter);
         let wait = wait_started.elapsed();
 
         let HeadOutcome::Settled(report) = outcome else {
@@ -302,7 +291,7 @@ pub async fn waiter_leg(
             head: anchor.number(),
             wait,
             prepare,
-            hold,
+            hold: Duration::ZERO,
             net,
             readiness,
         });

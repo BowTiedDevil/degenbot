@@ -474,7 +474,7 @@ async fn a_startup_waiter_blocks_until_startup_resolves() {
         let handle = Arc::clone(&handle);
         async move { handle.await_startup().await }
     });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::task::yield_now().await;
     assert!(!waiter.is_finished(), "startup must not resolve early");
 
     handle.apply(LifecycleEvent::Started).unwrap();
@@ -656,7 +656,7 @@ async fn a_reconnecting_subscription_keeps_the_read_side_open() {
         let handle = Arc::clone(&handle);
         async move { handle.read_next().await }
     });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::task::yield_now().await;
     assert!(
         !reader.is_finished(),
         "a reconnect must not close the iteration"
@@ -707,7 +707,7 @@ async fn a_write_after_a_completed_read_wakes_the_waiting_reader() {
         let handle = Arc::clone(&handle);
         async move { handle.read_next().await }
     });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::task::yield_now().await;
     sender.send(Ok(log())).unwrap();
 
     let outcome = timeout(Duration::from_secs(1), reader)

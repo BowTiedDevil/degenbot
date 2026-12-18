@@ -54,8 +54,7 @@ pub enum FrameProduct {
         reason: ObserveReason,
     },
     /// The frame died at the replay seam with an unfillable nonce gap: the park
-    /// owns its claim and its expected nonce, which is also the one fact the
-    /// gap probe reads.
+    /// owns its claim and its expected nonce.
     Parked {
         /// Why the frame is parked (always the gap class).
         reason: ObserveReason,
@@ -80,8 +79,8 @@ pub enum FrameProduct {
 }
 
 impl FrameProduct {
-    /// The park's own nonce pair, when the frame is parked: the one fact the
-    /// park decision and the gap probe both read.
+    /// The park's own nonce pair, when the frame is parked: the driver records
+    /// the park and its journal entry from it.
     #[must_use]
     pub fn park_payload(&self) -> Option<(u64, u64)> {
         match self {

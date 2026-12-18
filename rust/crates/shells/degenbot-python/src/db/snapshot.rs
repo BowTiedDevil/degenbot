@@ -23,10 +23,8 @@
 //!
 //! The core owns the reads; these extract args, release the GIL via
 //! `py.detach()` for the `SQLite` I/O, call core, and wrap results into the
-//! Python shapes the shell's `DatabaseSnapshot` callers already read. The DB
-//! stores no per-word bitmap (the `initialization_maps` tables are dropped), so
-//! no `tick_bitmap` key is emitted. No business logic (three-layer
-//! architecture, ADR-005).
+//! Python shapes the shell's `DatabaseSnapshot` callers already read. No
+//! business logic (three-layer architecture, ADR-005).
 //!
 //! The Python `src/degenbot/uniswap/{v3,v4}_snapshot.py::DatabaseSnapshot`
 //! classes are delegating shells over this seam.
@@ -39,8 +37,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PySet, PyString, PyTuple};
 
+use crate::chain_observation::acquire_observation;
 use crate::conversion::alloy::u256_to_py;
-use crate::db::observation::acquire_observation;
 use crate::db::{db_open_err_to_py, read_err_to_py};
 use degenbot_db::read::ExchangeFamily;
 use degenbot_db::read_session::{
@@ -74,7 +72,7 @@ impl PyDatabaseSnapshot {
     #[new]
     #[pyo3(signature = (chain_id, database_path, rpc_url))]
     fn new(py: Python<'_>, chain_id: i64, database_path: &str, rpc_url: &str) -> PyResult<Self> {
-        let observation = acquire_observation(py, rpc_url)?;
+        let observation = acquire_observation(py, rpc_url)?.into_inner();
         let database = PathBuf::from(database_path);
         let (db, _state) =
             DegenbotDb::open(&database).map_err(|e| db_open_err_to_py(&database, &e))?;
@@ -91,8 +89,7 @@ impl PyDatabaseSnapshot {
     ///
     /// Keys: `tick_data` (`{tick: {"liquidity_gross": int, "liquidity_net":
     /// int}}`) and `update_block` (`int | None`, the block that pool's tick
-    /// data is exact at). No `tick_bitmap` key (the DB stores no per-word
-    /// bitmap).
+    /// data is exact at).
     fn get_pool_snapshot_v3<'py>(
         &self,
         py: Python<'py>,
@@ -245,7 +242,8 @@ fn extract_pool_hash(obj: &Bound<'_, PyAny>) -> PyResult<B256> {
 }
 
 /// Build one pool's Python snapshot dict: its tick data and its own update
-/// stamp, the two halves of one coherent read.
+/// stamp, the two halves of one coherent read. No `tick_bitmap` key is emitted
+/// (the DB stores no per-word bitmap).
 fn build_pool_snapshot_py<'py>(
     py: Python<'py>,
     map: &LiquidityMap,

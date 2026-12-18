@@ -80,12 +80,13 @@ pub(super) enum FrameOutcome {
     /// the next frontier pass re-enters it, re-solves, and signs FRESH bytes
     /// (the contended nonce is never reused).
     SubmitBlocked,
-    /// The pass re-parked the frame (the interim pool-pred path can repeat a
-    /// same-boundary re-park; the FSM guard and journal dedup bound it).
+    /// The pass re-parked the frame (a same-boundary re-park can repeat; the
+    /// FSM guard and journal dedup bound it).
     GapPending,
     /// No replay handle served this head (transient).
     ReplayUnavailable,
-    /// The replay died in an RPC hydrate (transient).
+    /// A transient replay failure: an RPC hydrate, a mispriced transaction, or
+    /// a retryable predecessor replay failure.
     ReplayFailed,
     /// A sequence predecessor failed structurally (unrunnable as fetched):
     /// the structural pool-pred lane owns it — record the guard WITH content,
@@ -168,9 +169,9 @@ pub(super) fn pinned_replay_head(loop_head: u64, anchor_head: Option<i64>) -> Op
 pub(super) enum ReentryOutcome {
     /// The frame's quarantine life is over (a bid, or a terminal observe/drop).
     Terminal,
-    /// The pass re-parked the frame itself. In the interim pool-pred path a
-    /// re-park can repeat the same gap; the FSM guard and the journal dedup
-    /// bound those repeats, so this is not proof of a new boundary. A blocked
+    /// The pass re-parked the frame itself. A re-park can repeat the same gap;
+    /// the FSM guard and the journal dedup bound those repeats, so this is not
+    /// proof of a new boundary. A blocked
     /// bid re-parks the same way: the pass wrote the park, and one re-entry per
     /// head advance is the whole retry budget.
     Reparked,
@@ -293,8 +294,7 @@ pub(super) fn park_blocked_frame(
 /// Record one frame's exit in the funnel: its counter bucket and the one
 /// decision INFO line. Every exit from [`run_frame`] — including the seam that
 /// refuses the work before any pipeline stage runs and the decode-stage reject —
-/// calls this exactly once, so no frame is a silent drop (regression for tx
-/// 0x3dcfe).
+/// calls this exactly once, so no frame is a silent drop.
 fn record_frame_decision(hash: B256, decision: &str, reason: Option<ObserveReason>) {
     let reason = reason.map_or("", ObserveReason::as_str);
     if let Some(pipeline) = degenbot_substrate::telemetry_port::pipeline() {
@@ -819,10 +819,10 @@ async fn finalized_block_number(provider: &AlloyProvider) -> Option<u64> {
 /// a receipt is `MinedAt`; its absence is `SlotTakenAt`, resolved to the
 /// same-nonce tx's carrying block when the index can see it. Evidence only:
 /// both the carrying block AND its hash must come from the node's records
-/// of the chain - never the observed head (the D2 adversarial-review find:
-/// a fallback anchored to the live canonical head writes a block/hash the
-/// reorg check then verifies against itself, an unrevivable fabricated
-/// death). `None` means no block evidence could be established; the frame
+/// of the chain - never the observed head (a fallback anchored to the live
+/// canonical head writes a block/hash the reorg check then verifies against
+/// itself, an unrevivable fabricated death). `None` means no block evidence
+/// could be established; the frame
 /// stays tracked and the next head retries.
 async fn classify_consumption(
     provider: &AlloyProvider,
@@ -872,15 +872,6 @@ async fn classify_consumption(
     })
 }
 
-/// Reload the durable quarantine journal and re-park the still-pending frames
-/// exactly as they left: a tracked park re-enters tracked, a tentative park
-/// re-enters tentative with its consumption evidence. Nothing is dropped for
-/// age or for a closed nonce -- the head-advance FSM tick classifies closed
-/// nonces (one receipt probe) and waits for finality.
-///
-/// Returns the append handle (None when persistence is unavailable -- a journal
-/// problem must never abort the bot). A missing journal, an unreadable one, and
-/// corrupt lines are all non-fatal.
 /// Resolve the quarantine journal path: the lane namespace when this driver
 /// is hosted (another strategy may share the process), the process-global
 /// state root for a standalone single-strategy boot.
@@ -892,6 +883,15 @@ pub(super) fn quarantine_journal_path(namespace_root: Option<&Path>) -> std::io:
     }
 }
 
+/// Reload the durable quarantine journal and re-park the still-pending frames
+/// exactly as they left: a tracked park re-enters tracked, a tentative park
+/// re-enters tentative with its consumption evidence. Nothing is dropped for
+/// age or for a closed nonce -- the head-advance FSM tick classifies closed
+/// nonces (one receipt probe) and waits for finality.
+///
+/// Returns the append handle (None when persistence is unavailable -- a journal
+/// problem must never abort the bot). A missing journal, an unreadable one, and
+/// corrupt lines are all non-fatal.
 fn reload_quarantine(
     quarantine: &mut Quarantine,
     namespace_root: Option<&Path>,
@@ -1530,8 +1530,8 @@ async fn drive(
                 for sender in quarantine.senders() {
                     // Evidence-only nonce lane: u64::MAX as a FAILURE default
                     // would fabricate consumption for every tracked frame of
-                    // the sender (the D1 adversarial-review find) - a failed
-                    // read skips the tick, holding every frame instead.
+                    // the sender - a failed read skips the tick, holding every
+                    // frame instead.
                     let Some(head_nonce) = nonce_lane_evidence(
                         sim_provider
                             .make_request(

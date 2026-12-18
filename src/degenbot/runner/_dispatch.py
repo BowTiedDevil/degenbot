@@ -23,6 +23,7 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING, Any
 
 from degenbot.dispatch import SkippedRecord, SubmitSkipReason, SubmittedRecord
+from degenbot.exceptions import DegenbotValueError
 from degenbot.logging import logger as bot_logger
 
 if TYPE_CHECKING:
@@ -33,8 +34,7 @@ if TYPE_CHECKING:
 
 #: Silent-veto smoke detector: a live-armed session whose candidates clear
 #: the sim gates but whose every dispatch batch ends in skips is running a
-#: configuration veto (the class the retired injection-flag divergence was
-#: the sharpest instance of). A streak of fully-vetoed live batches earns one
+#: configuration veto. A streak of fully-vetoed live batches earns one
 #: throttled WARN naming the skip histogram; per-batch detail lines carry the
 #: specifics.
 _STALL_STREAK = 3
@@ -62,8 +62,7 @@ class SubmissionSmoke:
     streak: int = 0
     # `None` (not 0.0) is "never warned": the monotonic clock's origin is the
     # boot, so a fresh host reads `now < _STALL_WARN_INTERVAL_S` and a 0.0
-    # anchor would park the FIRST warn inside the throttle window (never
-    # fired until the host is 300s up - the CI-runner flake).
+    # anchor would park the FIRST warn inside the throttle window.
     last_warn: float | None = None
 
     def observe(self, *, vetoed: bool, now: float) -> SubmissionSmokeVerdict:
@@ -152,6 +151,10 @@ def render_submit_records(
     Returns:
         The skip-reason histogram over the batch's submit records.
 
+    Raises:
+        DegenbotValueError: When a typed skip record carries a reason this
+            renderer has no arm for (wire/vocabulary drift).
+
     """
     skip_histogram: dict[str, int] = {}
     for record in records:
@@ -164,6 +167,11 @@ def render_submit_records(
                 logger.debug("[dispatch] skip path=%s: pools claimed after sim", path_id)
             case SkippedRecord(reason=SubmitSkipReason.DRY_RUN):
                 pass  # dry_run skip already logged above
+            case SkippedRecord(path_id=path_id, reason=SubmitSkipReason.NONCE_CONTENDED):
+                logger.info(
+                    "[dispatch] skip path=%s: nonce contended (candidate remains retryable)",
+                    path_id,
+                )
             case SkippedRecord(path_id=path_id, reason=SubmitSkipReason.INJECT_CODE):
                 logger.warning(
                     "[dispatch] path=%s: skipping submission - "
@@ -172,6 +180,10 @@ def render_submit_records(
                 )
             case SkippedRecord(reason=SubmitSkipReason.BROADCAST_FAILED, detail=detail):
                 logger.warning("[dispatch] broadcast failed: %s", detail or "no detail")
+            case SkippedRecord(path_id=path_id, reason=reason):
+                raise DegenbotValueError(
+                    message=f"Unhandled submit skip reason {reason!r} for path {path_id}"
+                )
     return skip_histogram
 
 

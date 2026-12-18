@@ -94,7 +94,7 @@ fn y() -> (Address, U256) {
 /// A chain hit answers from the generation's own state and dispatches nothing.
 #[tokio::test]
 async fn a_chain_hit_resolves_from_the_generation_and_dispatches_no_read() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, x().0, x().1, 7);
     let cache = DeltaSnapshotCache::new(&provider);
@@ -118,7 +118,7 @@ async fn a_chain_hit_resolves_from_the_generation_and_dispatches_no_read() {
 /// the answer settles into that generation — not into a single serial read.
 #[tokio::test]
 async fn a_miss_drains_as_a_batch_member_and_settles_into_its_generation() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let cache = DeltaSnapshotCache::new(&provider);
     let hub = start(&stub, &cache);
@@ -156,7 +156,7 @@ async fn a_miss_drains_as_a_batch_member_and_settles_into_its_generation() {
 /// handles are answered, and only one member is dispatched.
 #[tokio::test]
 async fn duplicate_misses_coalesce_onto_one_dispatched_member() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let cache = DeltaSnapshotCache::new(&provider);
     let hub = start(&stub, &cache);
@@ -185,7 +185,7 @@ async fn duplicate_misses_coalesce_onto_one_dispatched_member() {
 /// member is dispatched, and every handle gets the same answer.
 #[tokio::test]
 async fn a_planted_duplicate_read_of_one_identity_dispatches_exactly_one_member() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let cache = DeltaSnapshotCache::new(&provider);
     let hub = start(&stub, &cache);
@@ -213,7 +213,7 @@ async fn a_planted_duplicate_read_of_one_identity_dispatches_exactly_one_member(
 /// of queueing another member: single-flight holds across the await point.
 #[tokio::test]
 async fn a_duplicate_registered_while_a_round_is_in_flight_joins_that_single_flight() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.set_slow(true);
     let cache = DeltaSnapshotCache::new(&provider);
@@ -249,7 +249,7 @@ async fn a_duplicate_registered_while_a_round_is_in_flight_joins_that_single_fli
 /// Distinct misses share one batch: N identities, one round, N members.
 #[tokio::test]
 async fn distinct_misses_drain_in_one_storage_batch() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let cache = DeltaSnapshotCache::new(&provider);
     let hub = start(&stub, &cache);
@@ -272,7 +272,7 @@ async fn distinct_misses_drain_in_one_storage_batch() {
 /// in the same packet is answered, and the refused identity is readable again.
 #[tokio::test]
 async fn a_refused_member_fails_only_its_own_read_and_settles_nothing() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.refuse_at(HEIGHT, x().0, x().1);
     let cache = DeltaSnapshotCache::new(&provider);
@@ -315,7 +315,7 @@ async fn a_refused_member_fails_only_its_own_read_and_settles_nothing() {
 /// identity is readable again on the next round.
 #[tokio::test]
 async fn an_abandoned_round_settles_nothing_and_the_read_retries_normally() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.set_hold(true);
     let cache = DeltaSnapshotCache::new(&provider);
@@ -352,7 +352,7 @@ async fn an_abandoned_round_settles_nothing_and_the_read_retries_normally() {
 /// takes its own round.
 #[tokio::test]
 async fn a_settle_that_lands_after_an_advance_stays_handle_local() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, y().0, y().1, 5);
     stub.serve_at(HEIGHT + 1, y().0, y().1, 9);
@@ -405,7 +405,7 @@ async fn a_settle_that_lands_after_an_advance_stays_handle_local() {
 /// round path, answers the chain's current word, and re-settles a fresh window.
 #[tokio::test]
 async fn an_expired_re_read_takes_the_round_path_and_settles_a_fresh_window() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, x().0, x().1, 3);
     stub.serve_at(HEIGHT + 3, x().0, x().1, 8);

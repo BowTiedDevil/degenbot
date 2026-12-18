@@ -191,7 +191,7 @@ fn a_metadata_write_takes_no_projection_fence_and_records_no_run() {
 }
 
 #[test]
-fn the_write_keeps_the_null_semantics_and_a_miss_is_a_no_op() {
+fn the_write_keeps_the_null_semantics_and_a_miss_is_refused() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let writer = MetadataWriter::open(&db).unwrap();
@@ -208,13 +208,17 @@ fn the_write_keeps_the_null_semantics_and_a_miss_is_a_no_op() {
         "each None field writes NULL"
     );
 
-    writer
+    let miss = writer
         .update_erc20_token_metadata(CHAIN, ABSENT_TOKEN, Some("X"), Some("Y"), Some(1))
-        .unwrap();
+        .unwrap_err();
+    assert!(
+        matches!(miss, DbError::MissingRow(_)),
+        "a miss on (chain, address) must refuse, got {miss:?}"
+    );
     assert_eq!(
         stored_metadata(&db),
         (None, None, None),
-        "a miss on (chain, address) is a benign no-op"
+        "the refused miss writes nothing"
     );
 }
 
@@ -224,9 +228,13 @@ fn the_write_keeps_the_null_semantics_and_a_miss_is_a_no_op() {
 fn an_in_memory_capability_takes_no_participation() {
     let writer = MetadataWriter::open(Path::new(":memory:")).unwrap();
     assert_eq!(writer.database(), Path::new(":memory:"));
-    writer
+    let miss = writer
         .update_erc20_token_metadata(CHAIN, TOKEN, Some("Test"), Some("TST"), Some(6))
-        .unwrap();
+        .unwrap_err();
+    assert!(
+        matches!(miss, DbError::MissingRow(_)),
+        "an in-memory capability still refuses a zero-row metadata update"
+    );
     assert!(
         !std::env::current_dir()
             .unwrap()

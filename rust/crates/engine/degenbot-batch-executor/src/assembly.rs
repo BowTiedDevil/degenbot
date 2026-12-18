@@ -1,17 +1,12 @@
 //! Stage 1 — batch assembly: raw rows + payload rows → typed verdicts +
 //! sim-ready candidates.
 //!
-//! One home for the per-row raw-row checks both consumers applied driftedly:
-//! the `PyO3` seam skipped empty-hops + payload-served silently and raised on a
-//! resolve miss; the settlement bot's `plan_batch` folded the resolve miss
-//! into `SkipEmptyHops` and pre-applied suppression + thin margin on top of
-//! the fan-out's own re-application (a double `is_suppressed` read whose
-//! retry-stamp side effect could re-suppress a path due for its interval
-//! retry). Here the raw checks run once, the pre-sim policy is projected early
-//! by its own owner (below) and re-checked authoritatively at simulation time,
-//! and every skip emits a typed [`AssemblyVerdict`] record.
+//! One home for the per-row raw-row checks, the pre-sim policy projection by
+//! its own owner (below), and the typed [`AssemblyVerdict`] record emitted for
+//! every skip. The pre-sim policy is re-checked authoritatively at simulation
+//! time.
 //!
-//! Policy inputs stay DISTINCT typed values (task decision b): the
+//! Policy inputs stay DISTINCT typed values: the
 //! batch-local payload-served set and the cross-block `PathSuppression`
 //! registry are different decisions with different feedback loops, injected
 //! separately — never merged into one knob.
@@ -50,11 +45,12 @@
 //! join per reported drop — and nothing else.
 //!
 //! Everything an early drop reports is an EARLY drop: it stays unstamped (the
-//! projection is the non-stamping read), it never reaches the fan-out, and only
-//! the stages a record fold carries earn their typed [`AssemblyVerdict`] — a cap
-//! drop and a pre-selection stale drop stay drain-invisible. What survives is
-//! handed over as [`degenbot_arbitrage::AdmittedCandidate`] — the pre-admitted
-//! transport — to
+//! projection is the non-stamping read), it never reaches the fan-out, and
+//! EVERY reported drop earns its typed [`AssemblyVerdict`] record — including
+//! the cap drop (`SkipOverCap`) and the pre-selection stale drop
+//! (`SkipStale`), so a drain can tell "no candidates solved" from "the cap ate
+//! them" or "every row was stale". What survives is handed over as
+//! [`degenbot_arbitrage::AdmittedCandidate`] — the pre-admitted transport — to
 //! `degenbot_arbitrage::dispatch_admitted_across_deployments`, whose leaf
 //! finalizes it authoritatively at simulation time (`stamping suppression ->
 //! divergence -> fee-on-transfer -> staleness -> optional reorder -> same-cap
@@ -65,40 +61,15 @@
 //! so a policy fact that moved between here and simulation drops the candidate
 //! THERE, and the retry stamp is the leaf's to write. A candidate a stage before
 //! the cap dropped FREES its slot — a clean sibling takes it — while a candidate
-//! the cap itself dropped is simply gone (the drain-invisible drop), and a
-//! candidate the staleness gate dropped after it keeps the slot it already
-//! occupied.
-//!
-//! # Migrating a consumer of this stage
-//!
-//! [`AssembledBatch::candidates`] is that transport
-//! ([`degenbot_arbitrage::AdmittedCandidate`]) rather than a plain
-//! [`DispatchCandidate`] list:
-//!
-//! - a consumer that only drains [`AssembledBatch::outcomes`] is unaffected —
-//!   the record vocabulary and the per-row verdicts keep their shapes;
-//! - a consumer that read the candidate list reads `candidate()` off each entry
-//!   and hands the list to
-//!   `degenbot_arbitrage::dispatch_admitted_across_deployments`, never to the
-//!   RAW entry (which would re-apply the whole admission policy to rows this
-//!   stage already projected).
-//!
-//! [`AssemblyInputs`] gains one field, `bot_state`: pass the engine's shared
-//! state owner to have the projection run its PRE-SELECTION staleness gate in
-//! front of target selection, or `None` to skip the gate and own it yourself (the
-//! pre-admitted leaf's finalization skips the same `None`).
-//!
-//! Everything else this module constructs keeps its shape: the
-//! [`AssemblyVerdict`] set, the payload-arm helpers ([`merge_payload_results`],
-//! [`join_sim_result`], [`derive_path_pools`]), and the [`AssembledBatch`]
-//! record/join fields.
-//!
+//! the cap itself dropped earns a typed `SkipOverCap` record, and a candidate
+//! the staleness gate dropped after it keeps the slot it already occupied and
+//! earns a typed `SkipStale` record.
 use std::collections::{HashMap, HashSet};
 
 use crate::record::PathInfoView;
 
 use degenbot_arbitrage::{
-    AdmittedCandidate, DispatchCandidate, FeeOnTransferRegistry, PoolDivergence,
+    AdmittedCandidate, DispatchCandidate, FeeOnTransferRegistry, PathInfoIndex, PoolDivergence,
 };
 use degenbot_execution::{CandidateId, DeploymentId, PathInfo};
 use degenbot_submission::{PoolKey, SubmitCandidate};
@@ -248,20 +219,19 @@ fn refuse_duplicate_submit_rows(payloads: &[PayloadRow]) -> Result<(), AssemblyE
 
 /// The typed verdict this stage attributes to one early-projection drop.
 ///
-/// `None` for the two drops the record fold has never carried, both of which are
-/// drain-invisible (the batch's `candidate_count` excludes them):
-/// [`degenbot_arbitrage::EarlyDropReason::OverCap`] (a row the caller's cap left
-/// no room for) and [`degenbot_arbitrage::EarlyDropReason::Stale`] (a row the
-/// projection's PRE-SELECTION staleness gate dropped: a stale row never earned a
-/// record, so nothing is emitted for it here).
-fn early_drop_verdict(reason: degenbot_arbitrage::EarlyDropReason) -> Option<AssemblyVerdict> {
+/// Exhaustive over the projection's drop vocabulary: every early drop —
+/// including the caller's cap (`OverCap`) and the PRE-SELECTION staleness gate
+/// (`Stale`) — carries a distinct [`AssemblyVerdict`], so no drop is
+/// drain-invisible.
+fn early_drop_verdict(reason: degenbot_arbitrage::EarlyDropReason) -> AssemblyVerdict {
     use degenbot_arbitrage::EarlyDropReason;
     match reason {
-        EarlyDropReason::Suppressed => Some(AssemblyVerdict::SkipSuppressed),
-        EarlyDropReason::DivergentPool => Some(AssemblyVerdict::SkipDivergentPool),
-        EarlyDropReason::FeeOnTransfer => Some(AssemblyVerdict::SkipFeeOnTransfer),
-        EarlyDropReason::ThinMargin => Some(AssemblyVerdict::SkipThinMargin),
-        EarlyDropReason::OverCap | EarlyDropReason::Stale => None,
+        EarlyDropReason::Suppressed => AssemblyVerdict::SkipSuppressed,
+        EarlyDropReason::DivergentPool => AssemblyVerdict::SkipDivergentPool,
+        EarlyDropReason::FeeOnTransfer => AssemblyVerdict::SkipFeeOnTransfer,
+        EarlyDropReason::ThinMargin => AssemblyVerdict::SkipThinMargin,
+        EarlyDropReason::OverCap => AssemblyVerdict::SkipOverCap,
+        EarlyDropReason::Stale => AssemblyVerdict::SkipStale,
     }
 }
 
@@ -273,19 +243,18 @@ pub struct AssemblyInputs<'a> {
     pub payloads: &'a [PayloadRow],
     /// The path resolver.
     pub resolver: &'a dyn PathResolver,
-    /// The encode options stamped onto every candidate.
-    /// The batch-local payload-served set (decision b: THIS batch's already-
+    /// The batch-local payload-served set (THIS batch's already-
     /// simulated paths — an idempotency/dedup rule with no state of its own).
     pub payload_served: &'a HashSet<CandidateId>,
-    /// The cross-block suppression registry (decision b: persistent feedback
+    /// The cross-block suppression registry (persistent feedback
     /// state). The early projection reads it WITHOUT the retry stamp, so the
     /// one stamping read stays the leaf's at simulation time.
     pub suppression: &'a mut degenbot_submission::PathSuppression,
     /// The per-pool solver-divergence memo (skip + lifetime-tally read). A
-    /// poisoned mutex is recovered here; the leaf keeps panicking.
+    /// poisoned mutex panics here, the same loud contract the leaf keeps.
     pub divergence: &'a std::sync::Mutex<PoolDivergence>,
     /// The per-token fee-on-transfer registry (same skip + tally read, same
-    /// poison recovery).
+    /// loud poison contract).
     pub fot: &'a std::sync::Mutex<FeeOnTransferRegistry>,
     /// The engine's shared state owner — the projection's PRE-SELECTION staleness
     /// gate reads it (one retain, at `LockSite::Sim`) in front of the target
@@ -320,11 +289,11 @@ pub struct AssemblyInputs<'a> {
 pub struct AssembledBatch {
     /// The resolved `PathInfo` per sim-ready candidate id — the join map the
     /// sim leaf needs post-fan-out (the `SimResult` carries only a hop count).
-    pub path_info_by_id: HashMap<u64, PathInfo>,
+    pub path_info_by_id: PathInfoIndex,
     /// One record per processed row, in input order (raw rows, then payload
     /// rows). Candidates that reach the sim stage get their record AFTER the
-    /// fan-out (the sim leaf fills the verdicts); cap-dropped rows and
-    /// pre-selection stale rows produce no record — both are drain-invisible.
+    /// fan-out (the sim leaf fills the verdicts); every early-projection drop —
+    /// cap and pre-selection stale included — emits its own typed skip record.
     pub outcomes: Vec<BatchOutcome>,
     /// The sim-ready candidates as the PRE-ADMITTED transport, in input order,
     /// post cap and post staleness gate: each one owns the whole
@@ -378,7 +347,7 @@ pub fn assemble_batch(inputs: &AssemblyInputs<'_>) -> Result<AssembledBatch, Ass
     let mut batch = AssembledBatch::default();
     // Every raw row this session assembles targets the session deployment.
     let candidate_id = |path_id: u64| CandidateId::new(path_id, inputs.deployment_id);
-    let mut path_info_by_id: HashMap<u64, PathInfo> = HashMap::new();
+    let mut path_info_by_id: PathInfoIndex = PathInfoIndex::new();
     // The resolved raw candidates the policy stages below project. They stay
     // plain [`DispatchCandidate`]s until the cap, which is where this stage's
     // product becomes the pre-admitted transport.
@@ -452,12 +421,7 @@ pub fn assemble_batch(inputs: &AssemblyInputs<'_>) -> Result<AssembledBatch, Ass
         },
     );
     for dropped in projection.drops() {
-        // The cap and the pre-selection staleness gate are the two early drops
-        // the record fold never sees: the candidate_count the driver reports
-        // excludes them.
-        let Some(assembly) = early_drop_verdict(dropped.reason()) else {
-            continue;
-        };
+        let assembly = early_drop_verdict(dropped.reason());
         let candidate_id = dropped.candidate().candidate_id;
         batch.outcomes.push(BatchOutcome {
             candidate_id,
@@ -467,7 +431,7 @@ pub fn assemble_batch(inputs: &AssemblyInputs<'_>) -> Result<AssembledBatch, Ass
             submit: None,
             path_info: PathInfoView::from(
                 path_info_by_id
-                    .get(&candidate_id.path_id())
+                    .get(candidate_id.path_id())
                     .expect("resolved above"),
             ),
         });
@@ -480,7 +444,7 @@ pub fn assemble_batch(inputs: &AssemblyInputs<'_>) -> Result<AssembledBatch, Ass
     // ── Payload rows ─────────────────────────────────────────────────────
     // The already-simulated arm: join each payload to the submit-lane shape
     // and emit its record with the categorized simulate verdict. A resolve
-    // miss here is decision (a)'s LOUD-ABORT arm (see
+    // miss here is the payload arm's LOUD-ABORT (see
     // [`AssemblyVerdict::SkipResolveMiss`]): a payload row is engine-born —
     // the engine simulated the path inline — so a miss evidences
     // batch/registry divergence, and the pool keys could never be derived.
@@ -683,7 +647,7 @@ pub fn classify_raw_row<S: std::hash::BuildHasher>(
 }
 
 /// The loud-abort shape guard + candidate construction for one RESOLVED raw
-/// row — the corruption arm of decision (a): per-hop lengths that disagree
+/// row — the raw-row corruption arm: per-hop lengths that disagree
 /// with the resolved path's hop count prove the batch and the registry
 /// diverged, and abort the whole batch in the caller's frame. The outputs/
 /// inputs messages keep the historical wording both consumers' logs pinned.
@@ -759,7 +723,7 @@ pub struct MergedPayloadOutcome {
     /// Per-entry verdicts (non-failure entries, in entry order).
     pub verdicts: Vec<(CandidateId, PayloadArm)>,
     /// The resolved path infos, first-appearance over distinct path ids.
-    pub path_infos: Vec<(u64, PathInfo)>,
+    pub path_infos: PathInfoIndex,
 }
 
 /// Merge the inline-sim payload rows (stage 1's payload arm, standalone):
@@ -774,7 +738,7 @@ pub struct MergedPayloadOutcome {
 /// so a foreign row is refused rather than re-stamped — the same rule
 /// [`assemble_batch`] applies to its own payload arm.
 ///
-/// Decision (a), payload arm: a resolve miss here is the LOUD-ABORT arm, not
+/// Payload arm: a resolve miss here is the LOUD-ABORT arm, not
 /// the raw-row typed skip — a payload row is engine-born (the engine
 /// simulated the path inline), so a miss evidences batch/registry divergence,
 /// and the pool keys could never be derived.
@@ -798,7 +762,6 @@ pub fn merge_payload_results(
     refuse_duplicate_submit_rows(payloads)?;
 
     let mut merged = MergedPayloadOutcome::default();
-    let mut seen: HashSet<u64> = HashSet::with_capacity(payloads.len());
     for p in payloads {
         if p.candidate_id.deployment_id() != deployment_id {
             return Err(payload_deployment_mismatch(p.candidate_id, deployment_id));
@@ -815,11 +778,9 @@ pub fn merge_payload_results(
         };
         // One resolve per DISTINCT path id (multiple entries may share a
         // path), in first-appearance order.
-        if seen.insert(p.candidate_id.path_id()) {
-            merged
-                .path_infos
-                .push((p.candidate_id.path_id(), path_info.clone()));
-        }
+        merged
+            .path_infos
+            .insert(p.candidate_id.path_id(), path_info.clone());
         // The row's own failure record, projected through the ONE detail
         // builder: the payload carries the bucket/frame/deficit and the row
         // carries the capture, so the record renders what the sim saw. This arm
@@ -999,6 +960,14 @@ mod tests {
                 fot: Arc::new(Mutex::new(FeeOnTransferRegistry::new())),
             }
         }
+
+        fn take_suppression(&self) -> PathSuppression {
+            std::mem::take(&mut *self.suppression.lock().unwrap())
+        }
+
+        fn restore_suppression(&self, suppression: PathSuppression) {
+            *self.suppression.lock().unwrap() = suppression;
+        }
     }
 
     /// Assemble one batch at block 100 with no thin-margin floor and the
@@ -1012,9 +981,9 @@ mod tests {
         assemble_with(rows, payloads, res, p, 100, 0, 50)
     }
 
-    /// Assemble one batch under an explicit block, floor, and cap: only the
-    /// suppression ledger is pre-locked here (the stage locks the divergence and
-    /// fee-on-transfer registries itself, so pre-locking them would deadlock).
+    /// Assemble one batch under an explicit block, floor, and cap. The
+    /// suppression ledger is moved out of its mutex for the call and restored
+    /// after, so the test holds no policy-registry guard across the stage.
     fn assemble_with(
         rows: &[RawResult],
         payloads: &[PayloadRow],
@@ -1025,8 +994,8 @@ mod tests {
         max_candidates: usize,
     ) -> Result<AssembledBatch, AssemblyError> {
         let served: HashSet<CandidateId> = payloads.iter().map(|x| x.candidate_id).collect();
-        let mut suppression = p.suppression.lock().unwrap();
-        assemble_batch(&AssemblyInputs {
+        let mut suppression = p.take_suppression();
+        let result = assemble_batch(&AssemblyInputs {
             rows,
             payloads,
             resolver: res,
@@ -1040,7 +1009,9 @@ mod tests {
             max_candidates,
             target: EXECUTOR,
             deployment_id: deployment_id(),
-        })
+        });
+        p.restore_suppression(suppression);
+        result
     }
 
     /// [`assemble_with`] plus the engine's state owner, for the fixtures that
@@ -1051,8 +1022,8 @@ mod tests {
         p: &Policy,
         state: &StateLock<BotState>,
     ) -> Result<AssembledBatch, AssemblyError> {
-        let mut suppression = p.suppression.lock().unwrap();
-        assemble_batch(&AssemblyInputs {
+        let mut suppression = p.take_suppression();
+        let result = assemble_batch(&AssemblyInputs {
             rows,
             payloads: &[],
             resolver: res,
@@ -1066,7 +1037,9 @@ mod tests {
             max_candidates: 50,
             target: EXECUTOR,
             deployment_id: deployment_id(),
-        })
+        });
+        p.restore_suppression(suppression);
+        result
     }
 
     /// A `BotState` holding the fixture path's pool as a V2 pair, plus that
@@ -1193,11 +1166,9 @@ mod tests {
         // A NOT-due suppressed path (inside the retry interval, block 50 <
         // last_retry 0 + interval) skips — and because the projection is
         // no-stamp, a LATER batch at the due block still admits the retry.
-        // Only the suppression lock is held here (assemble_batch locks the
-        // divergence/FoT registries itself — pre-locking them deadlocks).
         let served: HashSet<CandidateId> = HashSet::new();
         {
-            let mut suppression = p.suppression.lock().unwrap();
+            let mut suppression = p.take_suppression();
             let batch = assemble_batch(&AssemblyInputs {
                 rows: &[row(5, 1_000, 10_000)],
                 payloads: &[],
@@ -1214,10 +1185,11 @@ mod tests {
                 deployment_id: deployment_id(),
             })
             .unwrap();
+            p.restore_suppression(suppression);
             assert_eq!(batch.outcomes[0].assembly, AssemblyVerdict::SkipSuppressed);
             assert!(batch.candidates.is_empty());
         }
-        // The guard is scoped: the retry-due read at the later block admits.
+        // The retry-due read at the later block admits.
         let batch = assemble(&[row(5, 1_000, 10_000)], &[], &res, &p).unwrap();
         assert_eq!(batch.candidates.len(), 1);
     }
@@ -1230,7 +1202,7 @@ mod tests {
         // = 100 bps → kept.
         let rows = [row(1, 1_000_000, 100), row(2, 1_000_000, 10_000)];
         let served: HashSet<CandidateId> = HashSet::new();
-        let mut suppression = p.suppression.lock().unwrap();
+        let mut suppression = p.take_suppression();
         let batch = assemble_batch(&AssemblyInputs {
             rows: &rows,
             payloads: &[],
@@ -1247,6 +1219,7 @@ mod tests {
             deployment_id: deployment_id(),
         })
         .unwrap();
+        p.restore_suppression(suppression);
         let by_id: std::collections::HashMap<u64, AssemblyVerdict> = batch
             .outcomes
             .iter()
@@ -1261,7 +1234,7 @@ mod tests {
     }
 
     #[test]
-    fn cap_truncates_silently_matching_today_s_drain_invisible_drop() {
+    fn cap_drop_emits_a_typed_skip_record() {
         let res = resolver(&[1, 2, 3]);
         let p = Policy::fresh();
         let rows = [
@@ -1270,7 +1243,7 @@ mod tests {
             row(3, 1_000_000, 10_000),
         ];
         let served: HashSet<CandidateId> = HashSet::new();
-        let mut suppression = p.suppression.lock().unwrap();
+        let mut suppression = p.take_suppression();
         let batch = assemble_batch(&AssemblyInputs {
             rows: &rows,
             payloads: &[],
@@ -1287,10 +1260,12 @@ mod tests {
             deployment_id: deployment_id(),
         })
         .unwrap();
+        p.restore_suppression(suppression);
         assert_eq!(batch.candidates.len(), 2);
-        // Rows the cap dropped produce NO record — the same drain-invisible
-        // drop today's truncate applies (candidate_count excludes them).
-        assert!(batch.outcomes.is_empty());
+        // The cap-dropped row emits its own typed record instead of vanishing.
+        assert_eq!(batch.outcomes.len(), 1);
+        assert_eq!(batch.outcomes[0].assembly, AssemblyVerdict::SkipOverCap);
+        assert_eq!(batch.outcomes[0].candidate_id.path_id(), 3);
     }
 
     // -- the pre-admitted transport --------------------------------------
@@ -1452,10 +1427,10 @@ mod tests {
     }
 
     /// The PRE-SELECTION staleness gate is the projection's, so this stage runs
-    /// it: a row whose hop nonce turned over is not transported and earns NO
-    /// record (the drain-invisible stale drop), while its fresh sibling rides.
+    /// it: a row whose hop nonce turned over is not transported and earns a
+    /// typed `SkipStale` record, while its fresh sibling rides.
     #[test]
-    fn a_stale_row_is_not_transported_and_earns_no_record() {
+    fn a_stale_row_is_not_transported_and_emits_a_typed_skip_record() {
         let res = resolver(&[7, 8]);
         let p = Policy::fresh();
         let (owner, live) = state_with_fixture_pool();
@@ -1475,9 +1450,12 @@ mod tests {
             vec![CandidateId::new(8, deployment_id())],
             "only the fresh row rides"
         );
-        assert!(
-            batch.outcomes.is_empty(),
-            "a stale row is drain-invisible — no record"
+        assert_eq!(batch.outcomes.len(), 1, "the stale drop emits a record");
+        assert_eq!(batch.outcomes[0].assembly, AssemblyVerdict::SkipStale);
+        assert_eq!(
+            batch.outcomes[0].candidate_id.path_id(),
+            7,
+            "the record names the stale row"
         );
     }
 
@@ -1570,14 +1548,27 @@ mod tests {
             .map(|id| CandidateId::new(id, deployment_id()))
             .collect();
         assert_eq!(ids(&batch), expected, "the input prefix survives");
-        assert!(batch.outcomes.is_empty(), "cap-dropped rows hold no record");
+        let dropped: Vec<u64> = batch
+            .outcomes
+            .iter()
+            .map(|outcome| outcome.candidate_id.path_id())
+            .collect();
+        let expected_dropped: Vec<u64> = ((ceiling + 1)..=over).collect();
+        assert_eq!(dropped, expected_dropped, "each over-cap row is recorded");
+        assert!(
+            batch
+                .outcomes
+                .iter()
+                .all(|outcome| outcome.assembly == AssemblyVerdict::SkipOverCap),
+            "every cap drop carries the typed cap verdict"
+        );
     }
 
-    /// Batch assembly RECOVERS a poisoned policy registry (the driver's frame
-    /// keeps running); the fan-out leaves keep panicking loudly, so a poisoned
-    /// ledger is never silently read as "nothing flagged".
+    /// Batch assembly REFUSES a poisoned policy registry loudly, the same
+    /// contract the fan-out leaves keep, rather than reading torn policy state.
     #[test]
-    fn assembly_recovers_a_poisoned_divergence_registry() {
+    #[should_panic(expected = "pool_divergence mutex poisoned")]
+    fn assembly_refuses_a_poisoned_divergence_registry() {
         let res = resolver_paths(&[(1, v2_path_through(POOL_A)), (2, v2_path_through(POOL_B))]);
         let p = Policy::fresh();
         p.divergence
@@ -1587,14 +1578,12 @@ mod tests {
         poison_under_guard(&p.divergence);
 
         let rows = [row(1, 1_000_000, 10_000), row(2, 1_000_000, 10_000)];
-        let batch = assemble(&rows, &[], &res, &p).unwrap();
-
-        assert_eq!(ids(&batch), vec![CandidateId::new(2, deployment_id())]);
-        assert_eq!(verdicts(&batch), vec![AssemblyVerdict::SkipDivergentPool]);
+        let _ = assemble(&rows, &[], &res, &p);
     }
 
     #[test]
-    fn assembly_recovers_a_poisoned_fee_on_transfer_registry() {
+    #[should_panic(expected = "fot_registry mutex poisoned")]
+    fn assembly_refuses_a_poisoned_fee_on_transfer_registry() {
         let res = resolver_paths(&[
             (1, v2_path_between(POOL_A, TOKEN_IN, TOKEN_OUT)),
             (2, v2_path_between(POOL_B, OTHER_IN, OTHER_OUT)),
@@ -1608,10 +1597,7 @@ mod tests {
         poison_under_guard(&p.fot);
 
         let rows = [row(1, 1_000_000, 10_000), row(2, 1_000_000, 10_000)];
-        let batch = assemble(&rows, &[], &res, &p).unwrap();
-
-        assert_eq!(ids(&batch), vec![CandidateId::new(2, deployment_id())]);
-        assert_eq!(verdicts(&batch), vec![AssemblyVerdict::SkipFeeOnTransfer]);
+        let _ = assemble(&rows, &[], &res, &p);
     }
 
     /// A payload row is ENGINE-BORN: it carries the identity of the deployment
@@ -2137,8 +2123,6 @@ mod tests {
         // Every payload path must resolve — including the failure row's
         // (engine-born rows; the merge's loud-abort arm fires otherwise).
         let res = resolver(&[7, 8, 9]);
-        let p = Policy::fresh();
-        let _ = p;
         let payloads = [
             PayloadRow {
                 candidate_id: CandidateId::new(7, deployment_id()),
@@ -2209,11 +2193,11 @@ mod tests {
         assert_eq!(merged.failures[0].candidate_id.path_id(), 9);
         // Path infos in first-appearance order over DISTINCT ids (including
         // the failure row's — the render source covers it).
-        let ids: Vec<u64> = merged.path_infos.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<u64> = merged.path_infos.iter().map(|(id, _)| id).collect();
         assert_eq!(ids, vec![7, 8, 9]);
     }
 
-    /// Decision (a), payload arm: a payload row is engine-born, so a resolve
+    /// Payload arm: a payload row is engine-born, so a resolve
     /// miss evidences batch/registry divergence — the LOUD-ABORT arm (the
     /// raw-row arm above stays the typed skip).
     #[test]

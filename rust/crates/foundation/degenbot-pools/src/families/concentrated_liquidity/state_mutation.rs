@@ -17,11 +17,9 @@
 //! Every verb that changes observable state bumps `state_nonce` exactly once.
 //! The nonce is the dispatch seam's staleness gate (`Observe::StateNonce`): a
 //! solver candidate computed against pre-mutation state is rejected only if the
-//! nonce moved. Writing these verbs twice already cost exactly that — V4 bumped
-//! on a tick-map replace and a word merge while V3 did not, so a V3 candidate
-//! solved against a superseded tick map survived the gate. `state_mutation`'s
-//! merged battery (`tests.rs`) pins the bump per verb on BOTH adapters, which
-//! makes that drift unrepresentable rather than merely untested.
+//! nonce moved. `state_mutation`'s merged battery (`tests.rs`) pins the bump per
+//! verb on BOTH adapters, so drift between adapter verbs is unrepresentable
+//! rather than merely untested.
 //!
 //! The one deliberate exception is `mark_bitmap_words_known`: the known-word set
 //! is a miss-detection fact the solver never reads, so it neither bumps the
@@ -72,6 +70,16 @@ pub(crate) trait StateMutationHost: WalkHost + SeedingHost + JournalHost {
     fn set_current_tick(&mut self, tick: i32);
 }
 
+/// A sparse tick mutation's boundary bitmap word has not been checked yet.
+/// The checked liquidity door refuses the write and returns the first missing
+/// word; the caller may backfill that word and retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("boundary bitmap word {word} has not been checked for this sparse pool")]
+pub struct UnknownBoundaryWord {
+    /// The first unchecked boundary word.
+    pub word: i32,
+}
+
 /// The journal prior for one tick: its full pre-mutation row, with `None`
 /// marking a tick the mutation is the first to initialize (a rollback deletes
 /// it).
@@ -92,20 +100,26 @@ fn tick_before(prior: Option<&TickInfo>) -> TickBefore {
 /// replace never claims the price is fresh (two-stamp rule).
 /// `tick_data_block` is the block the new tick map is from.
 ///
-/// No journal delta — a wholesale replace has undefined rollback semantics;
-/// the pump is the authority for event-derived ticks (mirrors
-/// `sync_v3_pool_state`).
+/// Refuses (returns `false`) when the reorg journal holds history: a
+/// wholesale replace cannot be reverse-applied by the journal's prior deltas,
+/// so accepting it over a non-empty journal would let a later reorg restore
+/// priors onto a map the replace created. With an empty journal the replace is
+/// journal-free and returns `true`.
 pub(crate) fn replace_tick_data<H: StateMutationHost>(
     host: &mut H,
     tick_data: HashMap<i32, TickInfo>,
     tick_data_block: u64,
     tick_spacing: i32,
-) {
+) -> bool {
+    if !JournalHost::journal(host).is_empty() {
+        return false;
+    }
     *host.tick_data_mut() = tick_data;
     state_walk::advance_tick_data_block(host, tick_data_block);
     host.bump_state_nonce();
     state_seeding::seed_known_bitmap_words(host, tick_spacing);
     state_walk::invalidate_tick_range_cache(host);
+    true
 }
 
 /// `ConcentratedLiquidityPoolMut::merge_tick_word` — merge a fetched
@@ -159,6 +173,31 @@ pub(crate) fn mark_bitmap_words_known<H: StateMutationHost>(host: &mut H, words:
 /// carries new tick values from the event), whereas [`apply_liquidity_update`]
 /// *reads* the current tick priors before mutating — same loop shape, different
 /// work.
+/// The one after-event clock transition: live applies are STRICT monotonic (a
+/// backward stamp outside a reorg panics); backfill replays (block <= seed)
+/// drain older events and clamp monotonically so they never rewind a
+/// head-fresh pool below seed. The liquidity clock always advances; the price
+/// clock advances only when `advance_price` (every swap, in-range liquidity).
+fn advance_clocks_after_event<H: StateMutationHost>(
+    host: &mut H,
+    block_number: u64,
+    advance_price: bool,
+) {
+    if block_number > host.initial_state_block() {
+        state_walk::advance_tick_data_block(host, block_number);
+        if advance_price {
+            state_walk::advance_update_block(host, block_number);
+        }
+    } else {
+        if block_number > WalkHost::tick_data_block(host) {
+            host.set_tick_data_block(block_number);
+        }
+        if advance_price && block_number > WalkHost::update_block(host) {
+            host.set_update_block(block_number);
+        }
+    }
+}
+
 pub(crate) fn apply_swap<H: StateMutationHost>(
     host: &mut H,
     sqrt_price_x96: U256,
@@ -194,22 +233,7 @@ pub(crate) fn apply_swap<H: StateMutationHost>(
     host.set_sqrt_price_x96(sqrt_price_x96);
     host.set_active_liquidity(liquidity);
     host.set_current_tick(tick);
-    // A Swap arrives LIVE (block > seed) in the steady state or as a backfill
-    // replay (block <= seed). Live applies are STRICT monotonic (a backward
-    // stamp outside a reorg panics); backfill replays drain older events and
-    // are a sanctioned monotonic no-op on clocks they already cover (never
-    // rewind a head-fresh pool below seed).
-    if block_number > host.initial_state_block() {
-        state_walk::advance_update_block(host, block_number);
-        state_walk::advance_tick_data_block(host, block_number);
-    } else {
-        if block_number > WalkHost::update_block(host) {
-            host.set_update_block(block_number);
-        }
-        if block_number > WalkHost::tick_data_block(host) {
-            host.set_tick_data_block(block_number);
-        }
-    }
+    advance_clocks_after_event(host, block_number, true);
     host.bump_state_nonce();
     // Only invalidate the tick-range cache when the swap actually changes the
     // walk inputs (tick_data via tick_priors, or current tick). An in-range
@@ -237,7 +261,38 @@ pub(crate) fn apply_swap<H: StateMutationHost>(
 /// events mutate `tick_data` only and carry `scalar_priors: None` (ADR-004 —
 /// restore skips the scalar write-back). The two boundary-tick priors (captured
 /// BEFORE mutation) are reverse-applied in both cases.
+/// `ConcentratedLiquidityPoolMut::apply_liquidity_update` — the checked
+/// liquidity write: a `Sparse` pool's unchecked boundary word refuses BEFORE
+/// any mutation (no tick-data write, no journal delta, no nonce bump), so a
+/// new apply path cannot write into an unchecked region by forgetting a
+/// caller-side predicate. A known-word (or `Tracked`) mutation proceeds
+/// through [`apply_liquidity_update_unchecked`].
+///
+/// # Errors
+///
+/// [`UnknownBoundaryWord`] naming the first unchecked boundary bitmap word.
 pub(crate) fn apply_liquidity_update<H: StateMutationHost>(
+    host: &mut H,
+    tick_lower: i32,
+    tick_upper: i32,
+    liquidity_delta: i128,
+    block_number: u64,
+    tick_spacing: i32,
+) -> Result<(), UnknownBoundaryWord> {
+    if let Some(word) =
+        state_seeding::first_unknown_boundary_word(host, tick_lower, tick_upper, tick_spacing)
+    {
+        return Err(UnknownBoundaryWord { word });
+    }
+    apply_liquidity_update_unchecked(host, tick_lower, tick_upper, liquidity_delta, block_number);
+    Ok(())
+}
+
+/// The explicit lazy write: apply a liquidity update even over a `Sparse`
+/// pool's unchecked boundary word. Only the lazy production posture (backfill
+/// the word later at solve time) may name this door; the checked
+/// [`apply_liquidity_update`] is the default.
+pub(crate) fn apply_liquidity_update_unchecked<H: StateMutationHost>(
     host: &mut H,
     tick_lower: i32,
     tick_upper: i32,
@@ -261,7 +316,7 @@ pub(crate) fn apply_liquidity_update<H: StateMutationHost>(
         journaled_priors.push((tick_idx, tick_before(prior.as_ref())));
     }
 
-    LiquidityMap::apply_movement(
+    let movement = LiquidityMap::apply_movement(
         host.tick_data_mut(),
         &LiquidityDelta::range_i128(
             ChainPosition::at_block(block_number),
@@ -269,6 +324,11 @@ pub(crate) fn apply_liquidity_update<H: StateMutationHost>(
             tick_upper,
             liquidity_delta,
         ),
+    );
+    assert!(
+        movement.is_ok(),
+        "tick-mapping row bounds are enforced before apply: {:?}",
+        movement.err()
     );
 
     // A liquidity event ALWAYS mutates the tick map (advance the liquidity
@@ -306,18 +366,7 @@ pub(crate) fn apply_liquidity_update<H: StateMutationHost>(
         host.set_active_liquidity(liquidity);
     }
 
-    if block_number > host.initial_state_block() {
-        state_walk::advance_tick_data_block(host, block_number);
-        if in_range {
-            state_walk::advance_update_block(host, block_number);
-        }
-    } else {
-        // Backfill replay (block <= seed): sanctioned monotonic no-op — mutate
-        // the tick map but never rewind the liquidity clock it already covers.
-        if block_number > WalkHost::tick_data_block(host) {
-            host.set_tick_data_block(block_number);
-        }
-    }
+    advance_clocks_after_event(host, block_number, in_range);
     host.bump_state_nonce();
     state_walk::invalidate_tick_range_cache(host);
 }
@@ -415,9 +464,25 @@ pub trait ConcentratedLiquidityPoolMut: ConcentratedLiquidityPool + TickWordMerg
         tick_priors: &[(i32, TickInfo)],
     );
 
-    /// Apply a liquidity update (V3 Mint/Burn, V4 `ModifyLiquidity`) — see
+    /// Apply a liquidity update (V3 Mint/Burn, V4 `ModifyLiquidity`), refusing
+    /// a sparse pool's unchecked boundary word before any write — see
     /// [`apply_liquidity_update`].
+    ///
+    /// # Errors
+    ///
+    /// [`UnknownBoundaryWord`] naming the first unchecked boundary word.
     fn apply_liquidity_update(
+        &mut self,
+        tick_lower: i32,
+        tick_upper: i32,
+        liquidity_delta: i128,
+        block_number: u64,
+        tick_spacing: i32,
+    ) -> Result<(), UnknownBoundaryWord>;
+
+    /// The explicit lazy liquidity write: apply even over an unchecked sparse
+    /// boundary word — see [`apply_liquidity_update_unchecked`].
+    fn apply_liquidity_update_unchecked(
         &mut self,
         tick_lower: i32,
         tick_upper: i32,
@@ -475,8 +540,7 @@ impl ConcentratedLiquidityPoolMut for V3PoolState {
         tick_data_block: u64,
         tick_spacing: i32,
     ) -> bool {
-        replace_tick_data(self, tick_data, tick_data_block, tick_spacing);
-        true
+        replace_tick_data(self, tick_data, tick_data_block, tick_spacing)
     }
 
     fn merge_tick_word(&mut self, fetched: &FetchedTickWord) -> bool {
@@ -512,8 +576,32 @@ impl ConcentratedLiquidityPoolMut for V3PoolState {
         tick_upper: i32,
         liquidity_delta: i128,
         block_number: u64,
+        tick_spacing: i32,
+    ) -> Result<(), UnknownBoundaryWord> {
+        apply_liquidity_update(
+            self,
+            tick_lower,
+            tick_upper,
+            liquidity_delta,
+            block_number,
+            tick_spacing,
+        )
+    }
+
+    fn apply_liquidity_update_unchecked(
+        &mut self,
+        tick_lower: i32,
+        tick_upper: i32,
+        liquidity_delta: i128,
+        block_number: u64,
     ) {
-        apply_liquidity_update(self, tick_lower, tick_upper, liquidity_delta, block_number);
+        apply_liquidity_update_unchecked(
+            self,
+            tick_lower,
+            tick_upper,
+            liquidity_delta,
+            block_number,
+        );
     }
 
     fn seed_genesis(&mut self, block: u64) {
@@ -528,8 +616,7 @@ impl ConcentratedLiquidityPoolMut for V4PoolState {
         tick_data_block: u64,
         tick_spacing: i32,
     ) -> bool {
-        replace_tick_data(self, tick_data, tick_data_block, tick_spacing);
-        true
+        replace_tick_data(self, tick_data, tick_data_block, tick_spacing)
     }
 
     fn merge_tick_word(&mut self, fetched: &FetchedTickWord) -> bool {
@@ -565,8 +652,32 @@ impl ConcentratedLiquidityPoolMut for V4PoolState {
         tick_upper: i32,
         liquidity_delta: i128,
         block_number: u64,
+        tick_spacing: i32,
+    ) -> Result<(), UnknownBoundaryWord> {
+        apply_liquidity_update(
+            self,
+            tick_lower,
+            tick_upper,
+            liquidity_delta,
+            block_number,
+            tick_spacing,
+        )
+    }
+
+    fn apply_liquidity_update_unchecked(
+        &mut self,
+        tick_lower: i32,
+        tick_upper: i32,
+        liquidity_delta: i128,
+        block_number: u64,
     ) {
-        apply_liquidity_update(self, tick_lower, tick_upper, liquidity_delta, block_number);
+        apply_liquidity_update_unchecked(
+            self,
+            tick_lower,
+            tick_upper,
+            liquidity_delta,
+            block_number,
+        );
     }
 
     fn seed_genesis(&mut self, block: u64) {

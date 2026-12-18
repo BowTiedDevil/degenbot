@@ -96,10 +96,10 @@ pub use degenbot_pools as pools;
 /// `QuantAMM` Balancer basket solver) — the solve door (ADR-084).
 pub use degenbot_pools::solve as solvers;
 
-/// Pathfinding graph (`PathGraph`) + edge graph.
 /// Dense-index primitives — key interning and frozen key→id lookup.
 pub use degenbot_primitives as primitives;
 
+/// Pathfinding graph (`PathGraph`) + edge graph.
 pub use degenbot_pathfinding as pathfinding;
 
 /// family modules, byte-verified against canonical sources by the tier-3 oracles.
@@ -121,7 +121,6 @@ pub use degenbot_strategy::{CmdExecutorAdapter, ExecutionContext};
 /// implements; `degenbot-arbitrage` implements it as the default adapter.
 pub use degenbot_execution as execution;
 
-/// co-implementation.
 pub use degenbot_arbitrage as arbitrage;
 
 /// The core batch executor (the per-batch dispatch choreography: assembly,
@@ -138,7 +137,6 @@ pub use degenbot_simulation as simulation;
 /// cmd-executor domain — simulation warmup-slot storage math (pure-Rust leaf).
 pub use degenbot_executor as cmd_executor;
 
-/// consumer by this crate.
 pub use degenbot_order_index as order_index;
 
 // ---------------------------------------------------------------------------

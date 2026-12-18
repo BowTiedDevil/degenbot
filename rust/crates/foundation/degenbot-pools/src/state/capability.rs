@@ -30,17 +30,11 @@
 //!   but only the three [`ENCODER_FAMILIES`] `compose`; Solidly / Balancer /
 //!   Curve have no `HopInfo` arm (`arb_engine::path_info` returns
 //!   `UnsupportedHopType`).
-//! - [`Family::LfjBinned`] is roadmap-only: both arms declare it unsupported
-//!   (D8), and the descriptor seam carries the loud `family-unsupported`
-//!   observation when its rows appear. The family also has a taxonomy
-//!   identity ([`crate::sim::pool::Identity::BinnedLiquidity`]), so these NONE rows
-//!   describe a real identity rather than an unreachable enum arm.
 
 use std::fmt;
 
 use crate::sim::pool::{
-    BalanceVectorVariant, BinnedLiquidityVariant, ConcentratedLiquidityVariant, Identity,
-    ReservePairVariant,
+    BalanceVectorVariant, ConcentratedLiquidityVariant, Identity, ReservePairVariant,
 };
 use crate::sim::registry::RegisteredPoolFamily;
 
@@ -88,18 +82,16 @@ pub enum Family {
     BalancerStable,
     /// Curve stableswap pool.
     CurveStableswap,
-    /// LFJ binned liquidity — roadmap-only (ADR-059 D8); no tier admits it.
-    LfjBinned,
 }
 
 /// The identity-layer family table's key: which variant of which identity kind
 /// a pool names, with the per-pool payload (`dex`) stripped so the table can be
 /// data instead of a function.
 ///
-/// The four identity kinds' variant enums are exhaustive over these keys, so a
+/// The three identity kinds' variant enums are exhaustive over these keys, so a
 /// variant added to [`ReservePairVariant`] / [`ConcentratedLiquidityVariant`] /
-/// [`BalanceVectorVariant`] / [`BinnedLiquidityVariant`] fails to compile in
-/// [`FamilyKey::index`] until it is given a [`FAMILY_ROWS`] row.
+/// [`BalanceVectorVariant`] fails to compile in [`FamilyKey::index`] until it
+/// is given a [`FAMILY_ROWS`] row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FamilyKey {
     /// A two-token reserve pair — constant-product, or the Aerodrome species.
@@ -108,8 +100,6 @@ pub(crate) enum FamilyKey {
     ConcentratedLiquidity(ConcentratedLiquidityVariant),
     /// An N-token balance-vector pool.
     BalanceVector(BalanceVectorVariant),
-    /// A discrete-bin liquidity pool (roadmap-only, ADR-059 D8).
-    BinnedLiquidity(BinnedLiquidityVariant),
 }
 
 impl FamilyKey {
@@ -120,7 +110,7 @@ impl FamilyKey {
     /// the compiler-checked projection, so a lib build has no caller for the
     /// enumeration.
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::ReservePair(ReservePairVariant::UniswapV2),
         Self::ReservePair(ReservePairVariant::AerodromeV2 { stable: false }),
         Self::ReservePair(ReservePairVariant::AerodromeV2 { stable: true }),
@@ -129,12 +119,11 @@ impl FamilyKey {
         Self::BalanceVector(BalanceVectorVariant::Curve),
         Self::BalanceVector(BalanceVectorVariant::BalancerWeighted),
         Self::BalanceVector(BalanceVectorVariant::BalancerStable),
-        Self::BinnedLiquidity(BinnedLiquidityVariant::Lfj),
     ];
 
     /// The key's [`FAMILY_ROWS`] index.
     ///
-    /// Exhaustive over the four variant enums, so the table cannot lose a row
+    /// Exhaustive over the three variant enums, so the table cannot lose a row
     /// silently and a new identity variant cannot reach a family by default.
     const fn index(self) -> usize {
         match self {
@@ -146,7 +135,6 @@ impl FamilyKey {
             Self::BalanceVector(BalanceVectorVariant::Curve) => 5,
             Self::BalanceVector(BalanceVectorVariant::BalancerWeighted) => 6,
             Self::BalanceVector(BalanceVectorVariant::BalancerStable) => 7,
-            Self::BinnedLiquidity(BinnedLiquidityVariant::Lfj) => 8,
         }
     }
 
@@ -155,9 +143,14 @@ impl FamilyKey {
         FAMILY_ROWS[self.index()].family
     }
 
-    /// The registry family this identity variant registers as; `None` for the
-    /// roadmap-only binned identity, which the registry vocabulary does not
-    /// name (no tier admits it).
+    /// The registry family this identity variant registers as.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the registry projection now matches PoolEntry exhaustively; this remains the identity-table answer for tests"
+        )
+    )]
     pub(crate) const fn registered_family(self) -> Option<RegisteredPoolFamily> {
         FAMILY_ROWS[self.index()].registered
     }
@@ -169,12 +162,11 @@ struct FamilyRow {
     key: FamilyKey,
     /// The capability family the variant declares (ADR-059 D1).
     family: Family,
-    /// The registry family it registers as (`None`: the binned identity, which
-    /// [`RegisteredPoolFamily`] does not name).
+    /// The registry family it registers as.
     registered: Option<RegisteredPoolFamily>,
 }
 
-/// The ONE identity-layer family table, keyed over all four identity kinds.
+/// The ONE identity-layer family table, keyed over all three identity kinds.
 ///
 /// Every projection from a pool's identity onto a family vocabulary reads this
 /// table: [`Family::from_identity`] for the capability families, the
@@ -185,7 +177,7 @@ struct FamilyRow {
 ///
 /// This table and [`TABLE`] are different axes: this one maps an identity onto
 /// a family, [`TABLE`] declares what an `(arm, family)` cell may do.
-const FAMILY_ROWS: [FamilyRow; 9] = [
+const FAMILY_ROWS: [FamilyRow; 8] = [
     FamilyRow {
         key: FamilyKey::ReservePair(ReservePairVariant::UniswapV2),
         family: Family::V2,
@@ -225,11 +217,6 @@ const FAMILY_ROWS: [FamilyRow; 9] = [
         key: FamilyKey::BalanceVector(BalanceVectorVariant::BalancerStable),
         family: Family::BalancerStable,
         registered: Some(RegisteredPoolFamily::BalancerStable),
-    },
-    FamilyRow {
-        key: FamilyKey::BinnedLiquidity(BinnedLiquidityVariant::Lfj),
-        family: Family::LfjBinned,
-        registered: None,
     },
 ];
 
@@ -274,16 +261,14 @@ impl Family {
     /// Project a taxonomy [`Identity`] onto the capability family (ADR-059 D1).
     ///
     /// One family-table row per identity variant: every taxonomy identity
-    /// names exactly one capability family, including the roadmap-only
-    /// [`Self::LfjBinned`] — the declaration table's NONE rows are therefore a
-    /// verdict about a real identity, not a placeholder.
+    /// names exactly one capability family.
     #[must_use]
     pub const fn from_identity(identity: &Identity) -> Self {
         identity.family_key().family()
     }
 
-    /// Every family, including the roadmap-only [`Self::LfjBinned`].
-    pub const ALL: [Self; 8] = [
+    /// Every family, exactly the [`Self::SOLVER`] set.
+    pub const ALL: [Self; 7] = [
         Self::V2,
         Self::V3,
         Self::V4,
@@ -291,7 +276,6 @@ impl Family {
         Self::BalancerWeighted,
         Self::BalancerStable,
         Self::CurveStableswap,
-        Self::LfjBinned,
     ];
 
     /// The seven families the mixed solver's `HopType` dispatch solves.
@@ -318,7 +302,6 @@ impl Family {
             Self::BalancerWeighted => "balancer-weighted",
             Self::BalancerStable => "balancer-stable",
             Self::CurveStableswap => "curve-stableswap",
-            Self::LfjBinned => "lfj-binned",
         }
     }
 
@@ -438,7 +421,6 @@ pub const TABLE: &[(Arm, Family, FamilyCapabilities)] = &[
         Family::CurveStableswap,
         FamilyCapabilities::NONE,
     ),
-    (Arm::Backrun, Family::LfjBinned, FamilyCapabilities::NONE),
     // Settlement (`degenbot-bot` arb engine).
     (
         Arm::Settlement,
@@ -475,7 +457,6 @@ pub const TABLE: &[(Arm, Family, FamilyCapabilities)] = &[
         Family::CurveStableswap,
         FamilyCapabilities::new(true, true, false, false),
     ),
-    (Arm::Settlement, Family::LfjBinned, FamilyCapabilities::NONE),
 ];
 
 impl TryFrom<(&RegisteredPoolFamily, bool)> for Family {
@@ -524,10 +505,9 @@ mod tests {
     #![expect(clippy::expect_used)] // `capabilities` returning `None` is the assertion failure
 
     use super::{
-        capabilities, Arm, Family, FamilyCapabilities, FamilyKey, NoFamilyRow, ENCODER_FAMILIES,
-        FAMILY_ROWS, TABLE,
+        capabilities, Arm, Family, FamilyKey, NoFamilyRow, ENCODER_FAMILIES, FAMILY_ROWS, TABLE,
     };
-    use crate::sim::pool::{BinnedLiquidityVariant, Identity};
+    use crate::sim::pool::Identity;
     use crate::RegisteredPoolFamily;
 
     /// One identity per [`FamilyKey`], so a test can walk the table by identity.
@@ -538,7 +518,6 @@ mod tests {
                 Identity::ConcentratedLiquidity { variant, dex: None }
             }
             FamilyKey::BalanceVector(variant) => Identity::BalanceVector { variant, dex: None },
-            FamilyKey::BinnedLiquidity(variant) => Identity::BinnedLiquidity { variant, dex: None },
         }
     }
 
@@ -559,19 +538,17 @@ mod tests {
 
     #[test]
     fn every_identity_kind_is_keyed() {
-        // What: all four identity kinds are rows, not just the reserve pairs —
-        // the taxonomy's roadmap-only binned identity included.
-        let mut seen = [false; 4];
+        // What: all three identity kinds are rows, not just the reserve pairs.
+        let mut seen = [false; 3];
         for row in &FAMILY_ROWS {
             seen[match row.key {
                 FamilyKey::ReservePair(..) => 0,
                 FamilyKey::ConcentratedLiquidity(..) => 1,
                 FamilyKey::BalanceVector(..) => 2,
-                FamilyKey::BinnedLiquidity(..) => 3,
             }] = true;
         }
         assert_eq!(
-            seen, [true; 4],
+            seen, [true; 3],
             "every identity kind carries at least one row"
         );
     }
@@ -625,16 +602,6 @@ mod tests {
     }
 
     #[test]
-    fn the_binned_identity_names_no_registry_family() {
-        // What: LFJ is roadmap-only (ADR-059 D8) — the capability family exists
-        // and the registry vocabulary has no name for it, which is why the row's
-        // registry column is `None` and the reverse lookup cannot reach it.
-        let lfj = FamilyKey::BinnedLiquidity(BinnedLiquidityVariant::Lfj);
-        assert_eq!(lfj.family(), Family::LfjBinned);
-        assert_eq!(lfj.registered_family(), None);
-    }
-
-    #[test]
     fn no_family_row_names_the_lookup_that_failed() {
         let err = NoFamilyRow {
             registered: RegisteredPoolFamily::Curve,
@@ -684,33 +651,6 @@ mod tests {
                 caps.compose,
                 ENCODER_FAMILIES.contains(&family),
                 "settlement {family:?}: compose must track the executor's HopInfo arm set"
-            );
-        }
-    }
-
-    #[test]
-    fn lfj_identity_reaches_the_declared_lfj_family() {
-        let identity = crate::sim::pool::Identity::BinnedLiquidity {
-            variant: crate::sim::pool::BinnedLiquidityVariant::Lfj,
-            dex: None,
-        };
-        assert_eq!(Family::from_identity(&identity), Family::LfjBinned);
-        for arm in Arm::ALL {
-            assert_eq!(
-                capabilities(arm, Family::from_identity(&identity)),
-                Some(FamilyCapabilities::NONE),
-                "the LFJ taxonomy identity must reach the NONE declaration",
-            );
-        }
-    }
-
-    #[test]
-    fn lfj_is_declared_unsupported_on_every_arm() {
-        for arm in Arm::ALL {
-            assert_eq!(
-                capabilities(arm, Family::LfjBinned),
-                Some(FamilyCapabilities::NONE),
-                "LFJ is roadmap-only (D8) and must stay all-false"
             );
         }
     }

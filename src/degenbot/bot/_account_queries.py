@@ -1,9 +1,7 @@
 """Account-query surface of the ``Bot`` facade (ADR-006 D5).
 
-Split out of ``_bot.py`` as an inherited extension so the ``Bot`` class body
-stays under the public-method complexity bar without trimming the facade:
-the MRO puts these methods back on ``Bot`` unchanged, and every signature a
-caller holds stays identical.
+The methods are mixed into ``Bot`` through its MRO so callers see them on
+``Bot`` itself; this module owns the account-query boundary.
 """
 
 from __future__ import annotations

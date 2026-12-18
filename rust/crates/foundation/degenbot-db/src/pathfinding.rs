@@ -3,26 +3,19 @@
 //! address lookups) composable with
 //! [`degenbot_pathfinding::PathGraph::from_edges`], without Python.
 //!
-//! Mirrors `src/degenbot/pathfinding.py` `_prepare_graph` / `_get_tokens_with_min_degree`
-//! (the parity oracle — `docs/architecture/parity-gate.md`): same query
-//! shapes, same row transforms. The
-//! Python path positions pathfinding DISCOVERY reads against the DB
-//! (`db=bot.db` in `find_paths`/`find_paths_async`); these fns expose that
-//! same substrate to standalone Rust consumers (ADR-005 standalone path:
-//! `DB → fetch_path_graph_edges → PathGraph::from_edges`).
+//! These fns expose the graph substrate to standalone Rust consumers
+//! (ADR-005 standalone path: `DB → fetch_path_graph_edges →
+//! PathGraph::from_edges`); the edge read is chain-filtered.
 //!
 //! # Decomposition
 //!
-//! The Python `_prepare_graph` conflates two concerns: degree filtering
-//! (`_get_tokens_with_min_degree`) and edge selection. Here they are split
-//! into three composable fns so a standalone consumer can drive graph
-//! construction at any granularity:
+//! Graph construction splits into three composable fns so a standalone
+//! consumer can drive graph construction at any granularity:
 //!
 //! 1. [`DegenbotDb::fetch_tokens_with_min_degree`] — the `GROUP BY token
 //!    HAVING count(*) >= degree` candidate-token set.
 //! 2. [`DegenbotDb::fetch_path_graph_edges`] — ALL chain-filtered edges
-//!    (unfiltered; the caller applies the degree whitelist just like the
-//!    Python `_prepare_graph` does inline).
+//!    (unfiltered; the caller applies the degree whitelist).
 //! 3. [`DegenbotDb::fetch_token_ids_by_address`] — start/end +
 //!    `allowed_intermediate_tokens` resolution.
 //!
@@ -89,10 +82,16 @@ pub const fn is_v4_graph_id(graph_id: u64) -> bool {
     graph_id >= V4_POOL_ID_OFFSET
 }
 
-/// Recover the raw `managed_pools.id` from an offset V4 graph id.
+/// Recover the raw `managed_pools.id` from an offset V4 graph id, or `None`
+/// when the id is a V2/V3 graph id (below the offset) — the type of the answer
+/// carries the fact that the caller proved the id space.
 #[must_use]
-pub const fn demangle_v4_pool_id(graph_id: u64) -> u64 {
-    graph_id - V4_POOL_ID_OFFSET
+pub const fn demangle_v4_pool_id(graph_id: u64) -> Option<u64> {
+    if graph_id < V4_POOL_ID_OFFSET {
+        None
+    } else {
+        Some(graph_id - V4_POOL_ID_OFFSET)
+    }
 }
 
 /// The flat edge list + address lookup maps produced by
@@ -308,7 +307,8 @@ pub(crate) fn fetch_path_graph_edges_on_conn(
         let mut stmt = conn.prepare(&format!(
             "SELECT {MANAGED_POOLS}.id, \
              {UNISWAP_V4_POOLS}.currency0_id, {UNISWAP_V4_POOLS}.currency1_id, \
-             {POOL_MANAGERS}.address, {UNISWAP_V4_POOLS}.pool_hash \
+             {POOL_MANAGERS}.address, {UNISWAP_V4_POOLS}.pool_hash, \
+             {MANAGED_POOLS}.kind \
              FROM {UNISWAP_V4_POOLS} \
              JOIN {MANAGED_POOLS} ON {MANAGED_POOLS}.id = {UNISWAP_V4_POOLS}.managed_pool_id \
              JOIN {POOL_MANAGERS} ON {POOL_MANAGERS}.id = {MANAGED_POOLS}.manager_id \
@@ -321,6 +321,7 @@ pub(crate) fn fetch_path_graph_edges_on_conn(
             let currency1_id: i64 = row.get(2)?;
             let manager_address: String = row.get(3)?;
             let pool_hash: String = row.get(4)?;
+            let kind_string: String = row.get(5)?;
 
             let pool_id = u64::try_from(id)
                 .map_err(|e| DbError::Decode(format!("v4 pool id {id} out of u64 range: {e}")))?;
@@ -338,8 +339,7 @@ pub(crate) fn fetch_path_graph_edges_on_conn(
             data.v4_lookups
                 .insert(graph_id, (decode_address(&manager_address)?, pool_hash));
             data.pool_id_to_kind.insert(graph_id, PoolKind::V4);
-            data.pool_id_to_kind_string
-                .insert(graph_id, "uniswap_v4".to_string());
+            data.pool_id_to_kind_string.insert(graph_id, kind_string);
         }
     }
 
@@ -494,6 +494,14 @@ mod tests {
 
     use super::*;
     use crate::migrate::SchemaState;
+
+    #[test]
+    fn demangle_refuses_a_non_v4_graph_id() {
+        assert_eq!(demangle_v4_pool_id(42), None);
+        assert_eq!(demangle_v4_pool_id(V4_POOL_ID_OFFSET - 1), None);
+        assert_eq!(demangle_v4_pool_id(V4_POOL_ID_OFFSET), Some(0));
+        assert_eq!(demangle_v4_pool_id(V4_POOL_ID_OFFSET + 7), Some(7));
+    }
 
     fn write_db() -> DegenbotDb {
         let (db, state) = DegenbotDb::open_in_memory_for_writes().unwrap();

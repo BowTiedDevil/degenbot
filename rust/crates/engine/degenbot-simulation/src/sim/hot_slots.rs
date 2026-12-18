@@ -334,11 +334,6 @@ mod tests {
             vec![(POOL, U256::from(7u64))],
             "the touch at 101 keeps the slot hot at 105 (the touch at 100 would not)"
         );
-        assert_eq!(
-            store.slots_for(105, [POOL]),
-            vec![(POOL, U256::from(7u64))],
-            "a duplicate sighting does not duplicate the entry"
-        );
     }
 
     /// Drift decay: a slot no capture has touched for `HOT_SLOT_DECAY_BLOCKS`

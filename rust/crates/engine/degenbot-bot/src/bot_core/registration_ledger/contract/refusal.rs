@@ -180,8 +180,8 @@ pub enum RefusalKind {
     IdentityMismatch {
         /// The family the refusal concerns.
         family: Option<RegisteredPoolFamily>,
-        /// The pipeline phase (always [`RegistrationPhase::Identity`]: this
-        /// refusal IS identity resolution, whichever entry raised it).
+        /// The pipeline phase (normally [`RegistrationPhase::Identity`];
+        /// [`RefusalKind::at_phase`] can re-stamp it with the caller's phase).
         phase: RegistrationPhase,
         /// The divergence shape.
         shape: IdentityMismatchShape,
@@ -204,6 +204,14 @@ pub enum RefusalKind {
         /// What could not be served.
         subject: UnsupportedSubject,
         /// The source rendering (log-only).
+        detail: String,
+    },
+    /// A single-flight build leader vanished (panic or cancellation) without
+    /// publishing an answer. Loud, never a benign counted skip.
+    LeaderLost {
+        /// The pipeline phase.
+        phase: RegistrationPhase,
+        /// What the flight key named.
         detail: String,
     },
     /// A construction refusal that keeps skip semantics; the
@@ -306,6 +314,7 @@ impl RefusalKind {
             Self::IdentityMismatch { .. } => "identity-mismatch",
             Self::MissingConstructionIo { .. } => "missing-construction-io",
             Self::UnsupportedFamily { .. } => "unsupported-family",
+            Self::LeaderLost { .. } => "leader-lost",
             Self::BuildRefused { .. } => "build-refused",
             Self::RegisterRefused { .. } => "register-refused",
             Self::UnreadableIdentity { .. } => "unreadable-identity",
@@ -326,6 +335,7 @@ impl RefusalKind {
             Self::MalformedInput { detail, .. }
             | Self::UnreadableIdentity { detail, .. }
             | Self::UnsupportedFamily { detail, .. }
+            | Self::LeaderLost { detail, .. }
             | Self::VerifyFailed { detail, .. }
             | Self::VerifyNotConfigured { detail, .. } => Some(detail),
             Self::IdentityMismatch { shape, .. } => Some(match shape {
@@ -392,6 +402,7 @@ impl RefusalKind {
                 subject,
                 detail,
             },
+            Self::LeaderLost { detail, .. } => Self::LeaderLost { phase, detail },
             Self::BuildRefused {
                 family, failure, ..
             } => Self::BuildRefused {

@@ -187,7 +187,7 @@ class Erc20Token(AbstractErc20Token):
         """Price.
 
         Raises:
-            NoPriceOracle: See function documentation.
+            NoPriceOracle: If no price oracle was supplied to ``from_handle``.
 
         """
         if self._price_oracle is None:

@@ -148,6 +148,7 @@ is a command; where the repair is an edit, it names the file and the rule.
 | Environment surface | Route the read through `degenbot-config` (the schema key, or a resolver), or add an enumerated, justified entry to `PYTHON_ALLOWLIST` in `scripts/env_surface.py`; for a `DEGENBOT_*` inventory finding, declare the key in `SCHEMA` or classify it in `schema_completeness.rs`'s documented sets |
 | Hex strip-then-decode | Read hex through `degenbot_core::hex_utils` (`strip_hex_prefix`, `decode_hex`, `parse_hex_body`, `parse_hex_digits`, `parse_hex_quantity`) instead of a hand-rolled strip in front of a tolerant decoder; a reader that must spell the shape gets a row, with its reason, in `scripts/hex-strip-decode-exceptions.txt` |
 | Fact-minting fabricated default | Return the absence to the caller and let the registry door refuse instead of inventing a domain value; an honest default carries one `// fact-fallback: <why this is not a measurement>` line at the site, and a module at the boundary belongs in `scripts/hooks/fact-minting-zone.txt` with its reason |
+| Valuation masked default | Propagate the valuation read's absence or error (Result, honored Option, typed refusal) instead of `unwrap_or*`; a saturating operation that is exact carries one `// valuation-saturating: <why>` line at the site, and a new valuation module belongs in `scripts/hooks/valuation-paths.txt` with its reason |
 | Parity ledger | Reconcile `docs/architecture/rust-settlement-bot-parity.md` with the boot oracle |
 | Executor release ratchet | `python3 scripts/executor_release_ratchet.py generate`, only while adding a release |
 | Retirement-tripwire ratchet | Delete the artifact, or label it with the D2 marker naming the present code it watches (a Markdown revival ban is outside the scan — review owns it) |
@@ -172,6 +173,7 @@ it survives by keeping its document true, or it is deleted (ADR-087).
 | Pools and solve doors | The stale direction caught the solve census's own seven rows — no external reference named any of them any more, because the tree reaches the door items directly — so the census retired and the solve door now reports bypasses without one |
 | Tool catalog | **None recorded** — keeps `rust/tools/README.md` complete; 53 of the last 200 commits touch it |
 | Fact-minting fabricated default | **None recorded** — the gate's first run found 29 sites in the zone and every one was honest (display placeholders, saturating conversions, pre-London zero base fees, poisoned-lock recovery), so each carries its reason at the site; the population is the boundary the fabricated-metadata, epoch-timestamp, default-decimals and zero-clock defects landed on |
+| Valuation masked default | **None recorded** — the masked-value sweep landed the fixes before the gate; the gate's first run over the named valuation paths is clean (zero `unwrap_or` sites, one reasoned saturating operation), and its red fixtures pin the provider-read, wrapped `U256`, and pre-epoch clock defect shapes |
 | Hex strip-then-decode | A test loader in `degenbot-submission` no census listed (`tests/builder_relay.rs`: a lowercase `0x` strip handed to `alloy::hex::decode`, which strips a second one), found on the gate's first run beside the eighteen census sites the same sweep closed (2026-12-08) |
 
 The three unrecorded rows are the repository's highest-churn bookkeeping, and
@@ -192,10 +194,11 @@ comments. The 2026-09-15 tech-debt survey found 237 in-code tracker
 citations, zero resolvable. The rules live in
 [comment hygiene](comments.md) and `AGENTS.md` ("Comment Hygiene").
 
-**Gate body.** `scripts/hooks/comment-hygiene.sh`, one anchored detector with
-zero tolerance: a finding is always an edit to the code, because there is no
-census, no waiver and no override to add an exception to (ADR-087). Two
-case-aware `rg` passes:
+**Gate body.** `scripts/hooks/comment-hygiene.sh`: anchored shapes are zero
+tolerance (a finding is always an edit to the code, because there is no census,
+no waiver and no override to add an exception to — ADR-087), and three
+review-owned residue classes are ratcheted against
+`scripts/hooks/comment-hygiene-ratchet.txt`. The anchored `rg` passes:
 
 - The **citation** pass is case-sensitive, because a shape's uppercase classes
   are part of it: tracker citations (`ergo <ID>`, `ergo epic|task|slice <ID>`, a
@@ -217,6 +220,31 @@ case-aware `rg` passes:
   so the phase shape wants a letter+digit token and the slice shape a token
   containing a digit.
 
+The three **ratcheted residue passes** cover the review-owned defects the
+anchored shapes cannot see:
+
+- **dangling citation artifacts**: a comma or semicolon before a closing paren,
+  an em/en dash before a closing paren, a word followed by spaces and a closing
+  paren with no opener on the line, or a space before a terminal
+  period/colon/semicolon. Code-block closers, quoted signatures and spaced math
+  expressions remain valid neighbors and pass.
+- **deleted-seam and deleted-API references**: the retired `revm` engine name
+  (evm2 is the engine), the deleted `sim::evm::` module path, the deleted
+  `BotStateDb::storage_ref` accessor (live: `get_storage`), and an affirmative
+  fallback-to-`eth_abi` claim. Parity pins/comparisons to `eth_abi` and a
+  negative no-fallback contract pass.
+- **bare six-character tracker tokens**: the mixed letter+digit tracker shape,
+  excluding standard, opcode, token-ordering and version-family spellings.
+
+**Ratchet.** `scripts/hooks/comment-hygiene-ratchet.txt` holds one row per
+existing hit in those three classes, keyed by path plus the trimmed comment
+line (line numbers are absent so unrelated edits do not churn it; duplicate rows
+represent duplicate occurrences). The gate fails a hit absent from the baseline
+or any count above the recorded rows, and reports a stale row for deletion on a
+normal tree run. The baseline burns down to zero; it never admits a new hit.
+The anchored shapes have no baseline. `scripts/hooks/comment-hygiene.sh
+--ratchet-rows` prints the current rows for paste-and-review.
+
 **Scope.** The code-ish file classes — `*.py`, `*.rs`, `*.pyi`, `*.toml`,
 `*.yml`, `*.yaml`, `*.sh`, `*.sol` and the extensionless `justfile` — enumerated
 from git's **index**. The commit being certified contains the index, so this
@@ -233,13 +261,15 @@ sha256-pinned in `tier3-oracle/artifacts/manifest.json` — a comment edit there
 fails the committed-artifact match tests until a solc/vyper rebuild). Markdown
 stays out: docs are where tracker discussion legitimately lives.
 
-**Review-owned classes.** Two classes are prose rules, not gate rules; [comment
-hygiene](comments.md) names both. A **bare six-character token** with no anchor
-word is review-owned because a citation, an acronym, an EVM opcode and a
-scream-case static share one surface form — telling them apart needs a lexicon
-row per legitimate identifier, which no reviewer can keep true. **Broad
-past-voice narration** is review-owned for the same reason: a permanence
-assertion, the value a change replaced, slice-dated deletion and then-future
+**Review-owned classes.** The remaining classes are prose rules, not gate rules;
+[comment hygiene](comments.md) names them. An **all-letter six-character token
+or bare commit hash** with no anchor word is review-owned because an acronym, an
+EVM opcode and an all-letter citation share one surface form — telling them
+apart needs a lexicon row per legitimate identifier, which no reviewer can keep
+true (the mixed letter+digit tracker shape is gate-owned above). **Unresolvable
+labels** and **broad past-voice narration** are review-owned for the same
+reason: a permanence assertion, the value a change replaced, slice-dated
+deletion and then-future
 prose, the containing change's play-by-play, the fix's history voice, past-voiced
 removal and the past-habitual `used to <verb>` forms all collide with live
 present-tense prose ("the mode STAYS WatchLive", "is removed when", a runtime
@@ -249,11 +279,14 @@ the anchored ones.
 **Run it.** `just lint-comment-hygiene` (also the `comment-hygiene` pre-commit
 hook; `pass_filenames = false`, the gate derives the index population itself).
 `tests/test_comment_hygiene_gate.py` is the committed probe: it runs the real
-hook with `HCR` pointing the scan at a throwaway tree (the only override, and a
-fixture seam — a gate run always examines the commit's own content) and requires
-the red path, every retained shape firing on its own source, the review-owned
-classes and the legitimate prose passing, the index-vs-untracked population, and
-the trigger/class reconciliation.
+hook with `HCR` pointing the scan at a throwaway tree (the fixture-root seam;
+a normal run always examines the commit's own content) and `HCR_BASELINE` as
+the fixture ratchet seam (a fixture tree with HCR set and no baseline runs
+against an empty baseline). It requires the red path, every retained shape and
+ratcheted residue shape firing on its own source, the review-owned classes and
+the legitimate prose/valid neighbors passing, the ratchet's admission and
+count-increase refusal plus its missing-baseline refusal, the index-vs-untracked
+population, and the trigger/class reconciliation.
 
 ---
 
@@ -1007,6 +1040,98 @@ spellings reds on its own, a marker stops at a completed statement, a stale or
 reasonless marker fails, comments and string literals stay green, the zone list
 cannot be shrunk below the defect-history modules, the zone fails closed when it
 is empty, unjustified or names nothing, and the committed tree is clean.
+
+---
+
+## 11. The valuation masked default
+
+**Failure class.** A fallible provider, price, identity, or clock read on a
+valuation path whose absence, error, or overflow becomes a plausible number:
+`block_timestamp(..).unwrap_or(0)`, fee parameters folded through
+`unwrap_or_default()`, a position priced by a missing oracle entry, a
+wrapping `U256` product in the Aave health factor, or a clock error emitted as
+the Unix epoch. The invented value is indistinguishable from a measurement and
+then decides money, so the boundary that can refuse must refuse.
+
+**Contract.** The gate body is
+`scripts/hooks/valuation_masked_fallback_gate.py` and the population is
+`scripts/hooks/valuation-paths.txt`, a reviewed
+`path<TAB>file|tree<TAB>reason` list. Inside the named valuation paths
+(`curve_dy_io.rs`, the Aave analysis and fixed-point math, the Aave position
+seam, the price-oracle sources, and `walk_telemetry.rs`):
+
+- `unwrap_or`, `unwrap_or_else`, and `unwrap_or_default` are forbidden outright.
+  The repair is to propagate the absence or error to the caller as a
+  `Result`, an `Option` the caller honors, or a typed refusal — never a
+  default.
+- `saturating_add`, `saturating_sub`, `saturating_mul`, and their siblings
+  carry one reason line at the site:
+  `// valuation-saturating: <why saturation is the intended bound>`. The
+  marker annotates the nearest saturating operation below it in the same
+  non-blank block (a trailing comment annotates its own line); a marker that
+  annotates nothing or carries a token instead of a reason fails the run.
+  Legitimate neighbors stay accepted: the Curve metapool expiry test
+  `timestamp <= updated.saturating_add(BASE_CACHE_EXPIRES)` is exact for u64
+  timestamps and carries its reason.
+
+The contract's evidence is the masked-value family in the December 2026 audit:
+the verified provider-read and valuation sites in `curve_dy_io.rs` (`block_timestamp`,
+`a_precision`, the four fee fields), the wrapped `U256` products in
+`degenbot-aave`'s `analysis.rs`, and `rfc3339_now` folding a pre-epoch clock to
+1970 (and the `saturating_sub` classification contradiction in
+`probe_report.rs`). Earlier fixes in those paths carry named regression tests:
+`failing_block_timestamp_read_refuses_instead_of_timestamp_zero`,
+`ramping_pool_without_provider_refuses_instead_of_assuming_timestamp_zero`,
+`out_of_range_a_precision_refuses_instead_of_zeroing_the_amp`, the four
+`*_missing_*_refuses` fee tests, `metapool_cache_updated_ahead_of_timestamp_is_refused`,
+`price_adjusted_balance_refuses_overflow`,
+`debt_price_adjusted_balance_refuses_overflow`,
+`health_factor_refuses_weighted_collateral_overflow`,
+`health_factor_refuses_numerator_overflow`,
+`health_factor_refuses_total_debt_overflow`,
+`analyze_refuses_total_collateral_overflow`,
+`analyze_refuses_ltv_capacity_overflow`,
+`analyze_refuses_a_missing_price_map`,
+`analyze_refuses_a_partial_price_map`,
+`a_clock_behind_the_epoch_answers_absent_not_epoch_zero`, and
+`sort_by_risk_ranks_zero_first_and_absent_last`.
+
+**The compiled arithmetic backstop.** `degenbot-aave`'s
+`src/analysis.rs` carries
+`#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]`, so an
+unchecked integer operator on the valuation path is a clippy error in every
+non-test build (the unit-test module keeps raw operators for constructing
+expected values). The module's valuation arithmetic already routes through
+`checked_mul` / `checked_add` / `checked_div`, so the workspace gate passes
+today without a baseline or a blanket exception. A future valuation operator
+must be `checked_*` (or carry one reasoned, smallest-scope expect), which is
+what makes the hidden-wrapping defect unrepresentable rather than merely
+scanned.
+
+**Mechanism.** The scan gate owns the lexical forbidden combinators and the
+per-site saturating reason; the compiled clippy deny owns arithmetic
+operators on the Aave valuation module. A blanket `unwrap_or` clippy ban would
+churn the tree's honest defaults and launder the defect into `map_or`, so the
+gate constrains the named valuation boundary instead. Zip/length validation
+and typed errors stay with the owning modules.
+
+**Proof and tests.** `tests/test_valuation_masked_fallback_gate.py` drives the
+real gate over fixture trees: each of the three fallback spellings reds and
+names the file and line; an unreasoned saturating operation reds and a reasoned
+one passes in both spellings; a marker does not excuse a fallback; stale and
+reasonless markers fail; an identical source outside the path list is
+unrestricted; comments and string literals naming the pattern stay green; an
+empty path list, a short justification, or an absent module fails closed; the
+defect-history paths cannot leave the list; the registry entry, data file and
+CI probe are pinned; and `test_the_committed_tree_is_clean` runs the real gate
+over the real tree.
+
+**Rollout and blind spots.** The gate denies immediately (no census baseline):
+the current valuation paths carry zero `unwrap_or` sites and one reasoned
+`saturating_add`. The scan is lexical, so `map_or`, an `if` branch that
+returns a default, and a match arm that invents a value stay review-owned;
+modules that become valuation paths must be added to
+`scripts/hooks/valuation-paths.txt` with their reason.
 
 ---
 

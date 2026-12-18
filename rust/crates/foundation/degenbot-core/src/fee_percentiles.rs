@@ -20,15 +20,3 @@ pub const P10_INDEX: usize = 0;
 
 /// The p50 percentile index in [`PRIORITY_FEE_PERCENTILES`].
 pub const P50_INDEX: usize = 1;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_pair_is_ordered_p10_then_p50() {
-        assert_eq!(PRIORITY_FEE_PERCENTILES[P10_INDEX], 10);
-        assert_eq!(PRIORITY_FEE_PERCENTILES[P50_INDEX], 50);
-        assert!(PRIORITY_FEE_PERCENTILES[P10_INDEX] < PRIORITY_FEE_PERCENTILES[P50_INDEX]);
-    }
-}

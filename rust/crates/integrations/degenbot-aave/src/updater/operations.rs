@@ -25,6 +25,7 @@
 //! that slice. The orchestrator owns the underlying `Vec<Log>` (the
 //! RPC-fetched receipt list) and hands a `&[&Log]` view to the parser.
 
+use crate::updater::operations_parser::ParseError;
 use alloy::primitives::{Address, U256};
 use alloy::rpc::types::Log;
 use std::collections::HashSet;
@@ -340,29 +341,45 @@ impl Operation<'_> {
 
     /// Mark every log this operation owns as claimed. The parser claims only
     /// through here, so an operation's ownership has one definition.
-    pub fn claim_into(&self, claimed: &mut HashSet<u64>) {
-        claimed.extend(self.claimed_log_indices());
+    ///
+    /// # Errors
+    ///
+    /// [`ParseError::MissingLogIndex`] when an owned log carries no index.
+    pub fn claim_into(&self, claimed: &mut HashSet<u64>) -> Result<(), ParseError> {
+        claimed.extend(self.claimed_log_indices()?);
+        Ok(())
     }
 
     /// Every log index this operation consumed: its Pool anchor, its
     /// scaled-token events, and its transfer reports. The receipt's ownership
     /// ledger claims these, so one operation is the one owner of every log it
     /// reads (ADR-105 D5).
-    pub fn claimed_log_indices(&self) -> impl Iterator<Item = u64> + '_ {
-        self.pool_event
-            .map(log_idx)
-            .into_iter()
-            .chain(self.scaled_events.iter().map(|ev| ev.log_index))
-            .chain(self.transfer_events.iter().map(|log| log_idx(log)))
-            .chain(self.balance_transfer_events.iter().map(|log| log_idx(log)))
+    ///
+    /// # Errors
+    ///
+    /// [`ParseError::MissingLogIndex`] when an owned log carries no index.
+    pub fn claimed_log_indices(&self) -> Result<Vec<u64>, ParseError> {
+        let mut indices: Vec<u64> = self.scaled_events.iter().map(|ev| ev.log_index).collect();
+        if let Some(pool_event) = self.pool_event {
+            indices.push(log_idx(pool_event)?);
+        }
+        for log in self
+            .transfer_events
+            .iter()
+            .chain(self.balance_transfer_events.iter())
+        {
+            indices.push(log_idx(log)?);
+        }
+        Ok(indices)
     }
 }
 
-/// Read the `logIndex` from a log; `0` if absent (matches the parser's
-/// pre-existing `ev["logIndex"]` access — every log from a real RPC receipt
-/// has one, but the field is `Option` on alloy's `Log`).
-fn log_idx(log: &Log) -> u64 {
-    log.log_index.unwrap_or(0)
+/// Read the `logIndex` from a log, refusing absence rather than folding it to
+/// the legal index 0.
+fn log_idx(log: &Log) -> Result<u64, ParseError> {
+    log.log_index.ok_or(ParseError::MissingLogIndex {
+        emitter: log.address(),
+    })
 }
 
 // ── liquidation-pattern types ─────────────────────────────────────────────
@@ -435,6 +452,24 @@ pub struct LiquidationGroup {
     pub debt_movements: Vec<(u64, U256)>,
 }
 
+impl LiquidationPattern {
+    /// Classify a liquidation group's shape from its leg count and its debt
+    /// movement count. `None` when movements exceed legs — there is no valid
+    /// pattern for that shape.
+    #[must_use]
+    pub fn classify(liquidations: usize, movements: usize) -> Option<Self> {
+        if liquidations == 1 {
+            Some(Self::Single)
+        } else if movements > liquidations {
+            None
+        } else if movements == liquidations {
+            Some(Self::SeparateBurns)
+        } else {
+            Some(Self::CombinedBurn)
+        }
+    }
+}
+
 impl LiquidationGroup {
     #[must_use]
     pub fn liquidation_count(&self) -> usize {
@@ -461,12 +496,7 @@ impl LiquidationGroup {
     /// (`CombinedBurn`).
     #[must_use]
     pub fn detect_pattern(&self) -> LiquidationPattern {
-        if self.liquidation_count() == 1 {
-            LiquidationPattern::Single
-        } else if self.liquidation_count() == self.debt_movement_count() {
-            LiquidationPattern::SeparateBurns
-        } else {
-            LiquidationPattern::CombinedBurn
-        }
+        LiquidationPattern::classify(self.liquidation_count(), self.debt_movement_count())
+            .unwrap_or(LiquidationPattern::CombinedBurn)
     }
 }

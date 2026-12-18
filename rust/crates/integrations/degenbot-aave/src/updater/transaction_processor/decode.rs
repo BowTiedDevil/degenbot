@@ -11,6 +11,7 @@ use alloy::primitives::{Address, U256};
 use alloy::rpc::types::Log;
 
 use crate::operations::{Operation, OperationType, ScaledTokenEvent, ScaledTokenEventType};
+use crate::updater::operations_parser::ParseError;
 
 use super::super::projection::DeltaEffect;
 use super::ResolvedDelta;
@@ -19,43 +20,60 @@ use super::ResolvedDelta;
 /// This is the `raw_amount` for SUPPLY/WITHDRAW/BORROW/REPAY
 /// (supplyAmount/withdrawAmount/borrowAmount/repayAmount — ABI-encoded as the
 /// first word of the non-indexed `data`).
-pub(super) fn extract_pool_amount_word0(pool_event: &Log) -> U256 {
+pub(super) fn extract_pool_amount_word0(pool_event: &Log) -> Result<U256, ParseError> {
     let data = pool_event.data().data.as_ref();
     if data.len() < 32 {
-        return U256::ZERO;
+        return Err(ParseError::IllFormedEvent {
+            log_index: event_log_index(pool_event)?,
+            event: "PoolEvent",
+            detail: format!(
+                "data carries {} bytes, need at least 32 for word 0",
+                data.len()
+            ),
+        });
     }
     let mut buf = [0u8; 32];
     buf.copy_from_slice(&data[0..32]);
-    U256::from_be_bytes::<32>(buf)
+    Ok(U256::from_be_bytes::<32>(buf))
 }
 
 /// Extract data word 1 (bytes 32..64) from a Pool event's `data` field. This
-/// is the `liquidatedCollateralAmount` for `LiquidationCall` (the collateral-
-/// extraction path of `RawAmountExtractor::extract_liquidation_collateral`).
-pub(super) fn extract_pool_amount_word1(pool_event: &Log) -> U256 {
+/// is the `liquidatedCollateralAmount` for a `LiquidationCall` collateral leg.
+pub(super) fn extract_pool_amount_word1(pool_event: &Log) -> Result<U256, ParseError> {
     let data = pool_event.data().data.as_ref();
     if data.len() < 64 {
-        return U256::ZERO;
+        return Err(ParseError::IllFormedEvent {
+            log_index: event_log_index(pool_event)?,
+            event: "PoolEvent",
+            detail: format!(
+                "data carries {} bytes, need at least 64 for word 1",
+                data.len()
+            ),
+        });
     }
     let mut buf = [0u8; 32];
     buf.copy_from_slice(&data[32..64]);
-    U256::from_be_bytes::<32>(buf)
+    Ok(U256::from_be_bytes::<32>(buf))
 }
 
-/// The per-event-type raw-amount extractor for an Operation (mirrors
-/// `EnrichmentContext::extract_pool_amount`). For standard operations
-/// (Supply/Withdraw/Borrow/Repay), the `raw_amount` is data word 0. For
-/// `LiquidationCall`, the `raw_amount` depends on the scaled event's type:
+/// The log's own index, refusing absence instead of folding it into log 0.
+fn event_log_index(log: &Log) -> Result<u64, ParseError> {
+    log.log_index.ok_or(ParseError::MissingLogIndex {
+        emitter: log.address(),
+    })
+}
+
+/// The per-event-type raw-amount extractor for an Operation. For standard
+/// operations (Supply/Withdraw/Borrow/Repay), the `raw_amount` is data word 0.
+/// For `LiquidationCall`, the `raw_amount` depends on the scaled event's type:
 /// debt burn/transfer → word 0 (`debtToCover`); collateral burn/transfer →
-/// word 1 (`liquidatedCollateralAmount`). This is the
-/// `extract_liquidation_debt` / `extract_liquidation_collateral` special
-/// path.
+/// word 1 (`liquidatedCollateralAmount`).
 #[expect(clippy::match_same_arms)] // the debt-burn + fallback arms both return word0 (the LiquidationCall word0 = debtToCover)
 pub(super) fn extract_raw_amount_for_event(
     pool_event: &Log,
     ev: &ScaledTokenEvent,
     op: &Operation,
-) -> U256 {
+) -> Result<U256, ParseError> {
     let is_liquidation = op.operation_type == OperationType::Liquidation
         || op.operation_type == OperationType::GhoLiquidation;
     if is_liquidation {
@@ -72,11 +90,9 @@ pub(super) fn extract_raw_amount_for_event(
             _ => extract_pool_amount_word0(pool_event),
         }
     } else {
-        // the per-event selector: Supply + Borrow encode `user`
-        // (address) at data word 0, with `amount` at word 1; Repay, RepayWithAtokens,
-        // and Withdraw encode `amount` at word 0. Using word 0 uniformly here
-        // produced SENDER balances equal to the user ADDRESS interpreted as
-        // a U256 (the "~10^69 oddity").
+        // The per-event selector: Supply + Borrow (and GhoBorrow) encode `user`
+        // (address) at data word 0 with `amount` at word 1; Repay,
+        // RepayWithAtokens, Withdraw, and GhoRepay encode `amount` at word 0.
         match op.operation_type {
             OperationType::Supply | OperationType::Borrow | OperationType::GhoBorrow => {
                 extract_pool_amount_word1(pool_event)
@@ -93,20 +109,17 @@ pub(super) fn extract_raw_amount_for_event(
 /// If `build_scaled_event_chunk_event` reduced a `ScaledTransfer` delta for the
 /// ERC20 `Transfer` event (carrying the ERC20's UNDERLYING amount as
 /// `scaled_amount`), override it with the paired `BalanceTransfer` event's
-/// scaled amount (the actual scaled balance moved). For Liquidation paths
-/// (handled by `dispatch_liquidation`, not here) the override is a no-op.
+/// scaled amount (the actual scaled balance moved) and liquidity index. The
+/// caller must supply the pair: an underlying amount is not a scaled amount and
+/// the missing index is not zero, so there is no fallback. For Liquidation
+/// paths (handled by `dispatch_liquidation`, not here) the override is a no-op.
 pub(super) fn override_transfer_with_paired_bt(
     resolved: ResolvedDelta,
-    bt_pair: Option<(U256, U256)>,
-    fallback_amount: U256,
-    fallback_index: U256,
+    scaled_amount: U256,
+    index: U256,
 ) -> ResolvedDelta {
     let DeltaEffect::ScaledTransfer { from, to, .. } = resolved.effect else {
         return resolved;
-    };
-    let (scaled_amount, index) = match bt_pair {
-        Some((value, index)) => (value, index),
-        None => (fallback_amount, fallback_index),
     };
     ResolvedDelta {
         effect: DeltaEffect::ScaledTransfer {
@@ -152,6 +165,7 @@ pub(super) fn topic_to_address(topic: alloy::primitives::B256) -> Address {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "complete fixture logs decode")]
 mod tests {
     use super::*;
 
@@ -187,7 +201,10 @@ mod tests {
             ],
             Bytes::from(data),
         );
-        assert_eq!(extract_pool_amount_word0(&log), U256::from(4_096u64));
+        assert_eq!(
+            extract_pool_amount_word0(&log).expect("word 0 decodes"),
+            U256::from(4_096u64)
+        );
     }
 
     /// `extract_pool_amount_word1` reads data word 1 (bytes 32..64) — the
@@ -226,7 +243,35 @@ mod tests {
             ],
             Bytes::from(data),
         );
-        assert_eq!(extract_pool_amount_word0(&log), U256::from(1_000u64));
-        assert_eq!(extract_pool_amount_word1(&log), U256::from(500u64));
+        assert_eq!(
+            extract_pool_amount_word0(&log).expect("word 0 decodes"),
+            U256::from(1_000u64)
+        );
+        assert_eq!(
+            extract_pool_amount_word1(&log).expect("word 1 decodes"),
+            U256::from(500u64)
+        );
+    }
+
+    /// A truncated Pool payload refuses instead of decoding a zero amount.
+    #[test]
+    fn a_short_pool_event_data_refuses_instead_of_zero() {
+        use degenbot_decoders::aave_event_decoder::AAVE_SUPPLY_TOPIC;
+        let log = make_log(
+            7,
+            Address::from([0xAA; 20]),
+            vec![AAVE_SUPPLY_TOPIC],
+            Bytes::from(vec![0u8; 16]),
+        );
+        let error = extract_pool_amount_word0(&log).expect_err("short data refuses");
+        assert!(
+            matches!(error, ParseError::IllFormedEvent { .. }),
+            "{error:?}"
+        );
+        let error = extract_pool_amount_word1(&log).expect_err("short data refuses");
+        assert!(
+            matches!(error, ParseError::IllFormedEvent { .. }),
+            "{error:?}"
+        );
     }
 }

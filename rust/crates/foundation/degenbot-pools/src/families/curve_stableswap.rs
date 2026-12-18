@@ -32,20 +32,21 @@
 //! base-pool port, and the live-state bookkeeping; this module owns the
 //! family behavior.
 //!
-//! # The gate-bounds contract is NOT re-litigated here
+//! # The gate-bounds contract
 //!
 //! Curve stableswap keeps the native reserve cap ALONE in the solve-side
 //! profit gate (no entry tangent — the leaf's out-curve was measured
-//! non-concave; the evaluation doc was removed in the stale-docs cleanup
-//! `9e8db621e` (recoverable from git history) and ADR-108 scopes the
-//! bound-certified search; this file's nested `solve` module curve lines are the
-//! contract). Nothing in this read module touches envelope lines.
+//! non-concave); ADR-108 scopes the bound-certified search; this file's nested
+//! `solve` module curve lines are the contract. Nothing in this read module
+//! touches envelope lines.
 
 use alloy::primitives::U256;
 
 use degenbot_math::curve::{resolve_ramping_a, SwapStyle};
 
-use crate::sim::curve_dy_io::{check_pool_liquidity, resolve_dy_inputs, CurveInputsError};
+use crate::sim::curve_dy_io::{
+    check_pool_liquidity, ramping_params, resolve_dy_inputs, CurveInputsError,
+};
 use crate::state::state_history::BalanceVectorPoolState as _;
 use crate::state::v3_state::SimulateSwapError;
 
@@ -132,21 +133,16 @@ pub fn capture_hop(
 /// descale, `ConversionStyle.FEE_THEN_RATE`) plus the typed refusal for the
 /// non-`STANDARD` swap styles (crypto, live-admin, metapool `get_dy`
 /// base-pool dispatch). Those styles' `get_dy` math is owned by the
-/// calculator path (`curve_dy_calculator`), not this read arm — this door
-/// answers typed refusals for non-computable cases, so a zero output must
-/// mean a real zero-output swap; the typed refusal says "not this door's
-/// computation" instead. The companion's Curve read path consumes
-/// `curve_get_dy`, never this door, and no consumer distinguishes a zero
-/// output from the refusal.
+/// calculator path (`curve_dy_calculator`); this read arm answers
+/// [`SimulateSwapError::NotComputable`] for them because only the standard
+/// path is ported here. No consumer currently distinguishes a zero output
+/// from the refusal.
 ///
 /// # Errors
 ///
 /// [`SimulateSwapError::NotComputable`] on arithmetic overflow / invariant
-/// violation / non-positive amount, and on the degenerate-structure shapes
-/// (`n_coins < 2`, `xp.len() != n_coins`) — both answer the typed refusal,
-/// never a zero output: the companion's Curve read path consumes
-/// `curve_get_dy`, never this door, and no consumer distinguishes a zero
-/// output from a refusal.
+/// violation / non-positive amount, on a non-`STANDARD` swap style, and on
+/// the degenerate-structure shapes (`n_coins < 2`, `xp.len() != n_coins`).
 /// (The family carries no sparse-map miss — a balance-vector slice has no
 /// tick words to miss.)
 #[must_use]
@@ -157,14 +153,19 @@ pub fn read_swap(
 ) -> ReadOutcome {
     // The family answers only the exact-input read; every other variant of
     // the shared request vocabulary (the pair reads, the concentrated liquidity canonical
-    // request) is a typed refusal.
+    // request) names itself as unsupported.
     let SwapReadRequest::ExactIn {
         zero_for_one,
         amount_in,
     } = request
     else {
-        return ReadOutcome::NotComputable;
+        return ReadOutcome::Refused(super::door::SwapReadRefusal::UnsupportedRequest(
+            request.kind_name(),
+        ));
     };
+    if amount_in.is_zero() {
+        return ReadOutcome::ZeroInput;
+    }
     ReadOutcome::simple(read_standard_swap(state, identity, zero_for_one, amount_in))
 }
 
@@ -366,7 +367,7 @@ pub fn calc_token_amount(
     }
     let provider = state.data_provider.as_deref();
     let timestamp = curve_block_timestamp(identity, provider, block_number)?;
-    let amp = resolve_ramping_a(curve_ramping_params(identity), timestamp)?;
+    let amp = resolve_ramping_a(ramping_params(identity)?, timestamp)?;
     let a_precision = U256::from(identity.a_precision);
     let d_variant = identity.d_variant;
     let n_u = U256::from(n);
@@ -417,7 +418,7 @@ pub fn calc_withdraw_one_coin(
     }
     let provider = state.data_provider.as_deref();
     let timestamp = curve_block_timestamp(identity, provider, block_number)?;
-    let amp = resolve_ramping_a(curve_ramping_params(identity), timestamp)?;
+    let amp = resolve_ramping_a(ramping_params(identity)?, timestamp)?;
     let a_precision = U256::from(identity.a_precision);
     let d_variant = identity.d_variant;
     let yd_variant = identity.yd_variant;
@@ -430,7 +431,6 @@ pub fn calc_withdraw_one_coin(
     let d_1 = d_0 - token_amount * d_0 / total_supply;
     let new_y =
         degenbot_math::curve::stableswap_get_y_d(amp, i, &xp, d_1, n_u, a_precision, yd_variant)?;
-    let raw_dy_0 = (xp[i] - new_y) / precisions[i];
 
     let n_u64 = n as u64;
     let mut xp_reduced = xp.clone();
@@ -455,7 +455,6 @@ pub fn calc_withdraw_one_coin(
             a_precision,
             yd_variant,
         )?;
-    let _ = raw_dy_0; // kept only to mirror the companion's tuple shape; not returned
     Ok((dy - U256::from(1u8)) / precisions[i])
 }
 
@@ -466,29 +465,7 @@ fn curve_base_xp(
     identity: &CurvePoolIdentity,
     balances: &[U256],
 ) -> Result<Vec<U256>, CurveInputsError> {
-    if identity.rate_multipliers.len() != balances.len() {
-        return Err(CurveInputsError::LengthMismatch("rates/balances"));
-    }
-    Ok(identity
-        .rate_multipliers
-        .iter()
-        .zip(balances)
-        .map(|(r, b)| *r * *b / U256::from(CURVE_PRECISION))
-        .collect())
-}
-
-/// Build the `ARampingParams` the `resolve_ramping_a` twin reads, from a
-/// pool's immutable A-ramping identity fields.
-fn curve_ramping_params(identity: &CurvePoolIdentity) -> degenbot_math::curve::ARampingParams {
-    degenbot_math::curve::ARampingParams {
-        a_coefficient: identity.a_coefficient,
-        initial_a_coefficient: identity.initial_a_coefficient,
-        future_a_coefficient: identity.future_a_coefficient,
-        initial_a_coefficient_time: identity.initial_a_coefficient_time,
-        future_a_coefficient_time: identity.future_a_coefficient_time,
-        create_timestamp: identity.create_timestamp,
-        a_precision: u32::try_from(identity.a_precision).unwrap_or(0),
-    }
+    crate::sim::curve_dy_io::xp(&identity.rate_multipliers, balances)
 }
 
 /// Resolve the block timestamp for A-ramping. Only a pool that actually ramps
@@ -521,6 +498,7 @@ fn curve_total_supply(
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "test assertions fail loudly")]
 mod tests {
     use super::*;
     use crate::state::curve_state::CurvePoolIdentity;
@@ -529,9 +507,7 @@ mod tests {
     };
 
     // A non-STANDARD Curve swap style answers the TYPED refusal at the read
-    // door, never a zero output (the companion's Curve read path consumes
-    // curve_get_dy, which still computes those styles through the calculator,
-    // and no consumer distinguishes a zero output from the refusal).
+    // door, never a zero output; only the standard path is ported here.
     #[test]
     fn non_standard_swap_style_answers_the_typed_refusal_not_a_zero() {
         let identity = CurvePoolIdentity {
@@ -673,6 +649,32 @@ mod tests {
             "xp.len() != n_coins answers the typed refusal, got {verdict:?}"
         );
     }
+
+    #[test]
+    fn calc_doors_refuse_out_of_range_a_precision_instead_of_zeroing_it() {
+        let mut identity = degenerate_identity(2);
+        identity.a_precision = u128::from(u32::MAX) + 1;
+        let state = degenerate_state(2);
+        let amounts = [U256::from(1_000u64), U256::from(1_000u64)];
+        let err = calc_token_amount(&state, &identity, &amounts, true, 1)
+            .expect_err("calc_token_amount must refuse an unrepresentable a_precision");
+        assert!(
+            matches!(
+                err,
+                CurveInputsError::Swap(degenbot_math::curve::CurveSwapError::Overflow)
+            ),
+            "expected Swap(Overflow), got {err:?}"
+        );
+        let err = calc_withdraw_one_coin(&state, &identity, U256::from(1_000u64), 0, 1)
+            .expect_err("calc_withdraw_one_coin must refuse an unrepresentable a_precision");
+        assert!(
+            matches!(
+                err,
+                CurveInputsError::Swap(degenbot_math::curve::CurveSwapError::Overflow)
+            ),
+            "expected Swap(Overflow), got {err:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -709,7 +711,10 @@ pub(crate) mod solve {
     use crate::solve::gate::{GateDeps, GateStats, HopMath, Line, PathBoundLines, PrefixCache};
     use crate::solve::runtime::SolveRuntimeConfig;
     use crate::solve::solve_golden_section_path_int;
-    use crate::solve::{MixedPathError, ResolvedHop, ResolvedMixedPath, SolvePathResult};
+    use crate::solve::{
+        HopType, MixedPathError, MixedPathErrorKind, ResolvedHop, ResolvedMixedPath,
+        SolvePathResult,
+    };
 
     /// Resolved state for a Curve stableswap pool hop, ready for the curve
     /// solve branch.
@@ -810,10 +815,20 @@ pub(crate) mod solve {
 
         solve_golden_section_path_int(
             &v2_equiv,
-            // The Curve leaf is total, so this arm has no pricing failure of
-            // its own to report.
-            &|x| Ok::<U256, MixedPathError>(simulate_curve_path(x, hops)),
-            &|x| Ok::<Vec<U256>, MixedPathError>(simulate_curve_path_outputs(x, hops)),
+            &|x| simulate_curve_path(x, hops),
+            &|x| simulate_curve_path_outputs(x, hops),
+            HopType::CurveStableswap,
+            &|error| {
+                matches!(
+                    error.kind,
+                    MixedPathErrorKind::V2(degenbot_math::v2::HopSwapError::Overflow)
+                        | MixedPathErrorKind::Curve(
+                            degenbot_math::curve::CurveMathError::Overflow
+                                | degenbot_math::curve::CurveMathError::NotConverged
+                                | degenbot_math::curve::CurveMathError::UnsafeValue
+                        )
+                )
+            },
         )
     }
 
@@ -825,7 +840,7 @@ pub(crate) mod solve {
             ResolvedHop::CurveStableswap { state } => {
                 // Curve fee is fee/fee_denom; gamma = 1 - fee/fee_denom.
                 // IntHopState wants gamma_numer/fee_denom.
-                let gn: u64 = state.fee_denom.saturating_sub(state.fee).try_into().ok()?;
+                let gn: u64 = state.fee_denom.checked_sub(state.fee)?.try_into().ok()?;
                 let fd: u64 = state.fee_denom.try_into().ok()?;
                 Some(IntHopState::new(
                     state.xp[state.token_index_in],
@@ -839,44 +854,80 @@ pub(crate) mod solve {
     }
 
     /// Simulate the full path and return the final output.
-    fn simulate_curve_path(x: U256, hops: &[ResolvedHop]) -> U256 {
-        let outputs = simulate_curve_path_outputs(x, hops);
-        outputs.last().copied().unwrap_or(U256::ZERO)
+    fn simulate_curve_path(x: U256, hops: &[ResolvedHop]) -> Result<U256, MixedPathError> {
+        let outputs = simulate_curve_path_outputs(x, hops)?;
+        outputs.last().copied().ok_or(MixedPathError::at(
+            MixedPathErrorKind::EmptyPath,
+            0,
+            HopType::CurveStableswap,
+        ))
     }
 
     /// Simulate the full path and return each hop's output.
-    fn simulate_curve_path_outputs(x: U256, hops: &[ResolvedHop]) -> Vec<U256> {
+    fn simulate_curve_path_outputs(
+        x: U256,
+        hops: &[ResolvedHop],
+    ) -> Result<Vec<U256>, MixedPathError> {
         let mut amount = x;
         let mut outputs = Vec::with_capacity(hops.len());
-        for hop in hops {
+        for (hop_index, hop) in hops.iter().enumerate() {
             if amount.is_zero() {
                 outputs.push(U256::ZERO);
                 continue;
             }
             let out = match hop {
-                ResolvedHop::V2 { state } => state.swap(amount).unwrap_or(U256::ZERO),
-                ResolvedHop::CurveStableswap { state } => simulate_curve_hop(amount, state),
-                _ => U256::ZERO,
+                ResolvedHop::V2 { state } => state.swap(amount).map_err(|error| {
+                    MixedPathError::at(
+                        MixedPathErrorKind::V2(error),
+                        hop_index,
+                        HopType::CurveStableswap,
+                    )
+                })?,
+                ResolvedHop::CurveStableswap { state } => simulate_curve_hop(amount, state)
+                    .map_err(|kind| {
+                        MixedPathError::at(kind, hop_index, HopType::CurveStableswap)
+                    })?,
+                other => {
+                    return Err(MixedPathError::at(
+                        MixedPathErrorKind::UnexpectedHop {
+                            hop_type: other.hop_type(),
+                        },
+                        hop_index,
+                        HopType::CurveStableswap,
+                    ))
+                }
             };
             outputs.push(out);
             amount = out;
         }
-        outputs
+        Ok(outputs)
     }
 
     /// Simulate a single Curve stableswap hop (rate-adjusted XP, `get_y`,
-    /// fee+rate conversion).
-    fn simulate_curve_hop(amount_in: U256, hop: &CurveStableswapHopState) -> U256 {
+    /// fee+rate conversion). Every failure is a typed hop error, never a zero
+    /// quote.
+    fn simulate_curve_hop(
+        amount_in: U256,
+        hop: &CurveStableswapHopState,
+    ) -> Result<U256, MixedPathErrorKind> {
         use degenbot_math::curve::stableswap::stableswap_get_y;
+        use degenbot_math::curve::CurveMathError;
         if amount_in.is_zero() {
-            return U256::ZERO;
+            return Ok(U256::ZERO);
         }
         let i = hop.token_index_in;
         let j = hop.token_index_out;
+        if hop.precision.is_zero() || hop.fee_denom.is_zero() || hop.rate_multiplier_out.is_zero() {
+            return Err(MixedPathErrorKind::Curve(CurveMathError::Overflow));
+        }
         // Rate-adjust the input: x = xp[i] + dx * rate_in / PRECISION
+        let scaled_in = amount_in
+            .checked_mul(hop.rate_multiplier_in)
+            .ok_or(MixedPathErrorKind::Curve(CurveMathError::Overflow))?;
         let x = hop.xp[i]
-            .saturating_add(amount_in.saturating_mul(hop.rate_multiplier_in) / hop.precision);
-        let Ok(y) = stableswap_get_y(
+            .checked_add(scaled_in / hop.precision)
+            .ok_or(MixedPathErrorKind::Curve(CurveMathError::Overflow))?;
+        let y = stableswap_get_y(
             i,
             j,
             x,
@@ -886,16 +937,26 @@ pub(crate) mod solve {
             hop.a_precision,
             hop.y_variant,
             hop.d_variant,
-        ) else {
-            return U256::ZERO;
-        };
+        )
+        .map_err(MixedPathErrorKind::Curve)?;
         // dy = xp[j] - y - 1
-        let dy_raw = hop.xp[j].saturating_sub(y).saturating_sub(U256::from(1u64));
+        let dy_raw = hop.xp[j]
+            .checked_sub(y)
+            .and_then(|v| v.checked_sub(U256::from(1u64)))
+            .ok_or(MixedPathErrorKind::Curve(CurveMathError::Overflow))?;
         // Fee on dy, then rate convert: (dy - fee) * PRECISION / rate_out
-        let fee = dy_raw.saturating_mul(hop.fee) / hop.fee_denom;
-        let dy_after_fee = dy_raw.saturating_sub(fee);
+        let fee = dy_raw
+            .checked_mul(hop.fee)
+            .ok_or(MixedPathErrorKind::Curve(CurveMathError::Overflow))?
+            / hop.fee_denom;
+        let dy_after_fee = dy_raw
+            .checked_sub(fee)
+            .ok_or(MixedPathErrorKind::Curve(CurveMathError::Overflow))?;
         // Rate-convert from XP-space to native token space
-        dy_after_fee.saturating_mul(hop.precision) / hop.rate_multiplier_out
+        Ok(dy_after_fee
+            .checked_mul(hop.precision)
+            .ok_or(MixedPathErrorKind::Curve(CurveMathError::Overflow))?
+            / hop.rate_multiplier_out)
     }
 
     /// The Curve family's line builder: the native reserve cap alone — its entry
@@ -966,6 +1027,31 @@ pub(crate) mod solve {
 
         use crate::solve::gate::path_output_bound_at;
 
+        #[test]
+        fn curve_hop_refuses_checked_arithmetic_errors_instead_of_zero_quote() {
+            let hop = CurveStableswapHopState {
+                amp: U256::from(2_000u64),
+                a_precision: U256::from(100u64),
+                xp: vec![U256::from(1_000_000u64), U256::from(1_000_000u64)],
+                token_index_in: 0,
+                token_index_out: 1,
+                n_coins: U256::from(2u64),
+                fee: U256::ZERO,
+                fee_denom: U256::from(10_000_000_000u64),
+                precision: U256::ZERO,
+                rate_multiplier_in: U256::ONE,
+                rate_multiplier_out: U256::ONE,
+                y_variant: YVariant::Standard,
+                d_variant: DVariant::Standard,
+            };
+            assert!(matches!(
+                simulate_curve_hop(U256::from(1u64), &hop),
+                Err(MixedPathErrorKind::Curve(
+                    degenbot_math::curve::CurveMathError::Overflow
+                ))
+            ));
+        }
+
         proptest! {
             /// Curve stableswap: the reserve cap (`xp[out]·PRECISION/rate_out` = the
             /// native output-token reserve) must dominate the real Curve leaf output
@@ -1021,7 +1107,9 @@ pub(crate) mod solve {
                     y_variant: YVariant::Standard,
                     d_variant: DVariant::Standard,
                 };
-                let true_out = simulate_curve_hop(U256::from(x), &state);
+                let Ok(true_out) = simulate_curve_hop(U256::from(x), &state) else {
+                    return Ok(()); // leaf rejected the input; not soundness-relevant
+                };
                 if x > 0 && true_out.is_zero() {
                     return Ok(()); // leaf rejected the input; not soundness-relevant
                 }

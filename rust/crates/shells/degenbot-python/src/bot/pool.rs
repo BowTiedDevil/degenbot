@@ -795,14 +795,7 @@ impl PyLiquidityPool {
         self.with_state(py, |core| {
             let entry = core.pool_entry(self.pool_id)?;
             let pool = degenbot_pools::Pool::new(entry, self.chain_id);
-            match pool.identity() {
-                degenbot_pools::Identity::ReservePair { dex, .. }
-                | degenbot_pools::Identity::ConcentratedLiquidity { dex, .. }
-                | degenbot_pools::Identity::BalanceVector { dex, .. }
-                | degenbot_pools::Identity::BinnedLiquidity { dex, .. } => {
-                    dex.map(|name| name.as_str().to_string())
-                }
-            }
+            pool.identity().dex().map(|name| name.as_str().to_string())
         })
     }
 
@@ -1108,12 +1101,15 @@ impl PyLiquidityPool {
         // that genuinely differs from the handle's current stamp.
         let block = match block {
             Some(block) => block,
-            // An unregistered id resolves to `0`, which no fetch ever sees:
-            // the read below answers `UnknownPool` first.
-            None => self.with_state(py, |core| {
-                core.pool_entry(self.pool_id)
-                    .map_or(0, PoolEntry::update_block)
-            }),
+            None => match self.with_state(py, |core| {
+                core.pool_entry(self.pool_id).map(PoolEntry::update_block)
+            }) {
+                Some(block) => block,
+                // An unregistered id has no current block to resolve; its
+                // refusal is explicit here, never a sentinel `0` that a later
+                // core read could mistake for a historical block.
+                None => return Err(swap_unknown_pool(self.pool_id)),
+            },
         };
         if let Some(state) = override_state.filter(|s| !s.is_none()) {
             let outcome = self.sim_override_inner(
@@ -1125,14 +1121,14 @@ impl PyLiquidityPool {
                 sqrt_price_limit_x96,
             )?;
             return match outcome {
-                Some(OverrideOutcome::ConcentratedLiquidity(o)) => Ok(cl_swap_read(
+                Some(OverrideOutcome::ConcentratedLiquidity(o)) => cl_swap_read(
                     zero_for_one,
                     amount_specified,
                     o.amount0,
                     o.amount1,
                     (o.sqrt_price_x96, o.liquidity, o.tick),
-                )),
-                Some(OverrideOutcome::ReservePair(o)) => Ok(rp_swap_read(zero_for_one, &o)),
+                ),
+                Some(OverrideOutcome::ReservePair(o)) => rp_swap_read(zero_for_one, &o),
                 // The request the hypothetical could not meet, signed: the
                 // negative arm is the exact-input side.
                 None => Err(swap_refused_err(
@@ -1162,13 +1158,13 @@ impl PyLiquidityPool {
                     ));
                 }
                 let (amount0, amount1) = o.raw_token_amounts(zero_for_one);
-                Ok(cl_swap_read(
+                cl_swap_read(
                     zero_for_one,
                     amount_specified,
                     amount0,
                     amount1,
                     (o.end_sqrt_price_x96, o.end_liquidity, o.end_tick),
-                ))
+                )
             }
             // The mainline route is concentrated-liquidity-only by contract:
             // a reserve-pair payload here would be the route's bug, never a
@@ -1471,8 +1467,9 @@ impl PyLiquidityPool {
     /// `"balancer-stable"`). Raises if unregistered.
     /// This is the uniform family-guard primitive every `from_handle`
     /// seam asserts against — dispatches on the `PoolEntry` variant
-    /// directly, so it is correct for every registered family (unlike
-    /// `variant`, which is V2-only and returns `""` for non-V2).
+    /// directly, so it is correct for every registered family. `variant` is
+    /// the reserve-pair discriminator (V2 and AerodromeV2) and returns `""`
+    /// for families with no string variant.
     #[getter]
     fn pool_family(&self, py: Python<'_>) -> PyResult<String> {
         Ok(self.family_of(py)?.to_string())
@@ -2087,18 +2084,6 @@ fn extract_signed_amount(obj: &Bound<'_, PyAny>) -> PyResult<I256> {
     Ok(if negative { -magnitude } else { magnitude })
 }
 
-/// Convert a signed 256-bit delta to a Python `int`.
-fn i256_to_py(py: Python<'_>, value: I256) -> PyResult<Py<PyAny>> {
-    let (sign, magnitude) = value.into_sign_and_abs();
-    let magnitude = u128::try_from(magnitude).unwrap_or(u128::MAX);
-    let signed: i128 = if sign.is_negative() {
-        -i128::try_from(magnitude).unwrap_or(i128::MAX)
-    } else {
-        i128::try_from(magnitude).unwrap_or(i128::MAX)
-    };
-    Ok(signed.into_pyobject(py)?.into_any().unbind())
-}
-
 /// The swap-simulation read's family arm (ADR-037): the computed read is
 /// a sum by family, carried as data (never a subclass test).
 #[pyclass(
@@ -2155,13 +2140,13 @@ impl PySwapRead {
     /// Signed token0 delta (deposited `+`, sent `-`).
     #[getter]
     fn amount0_delta(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        i256_to_py(py, self.amount0_delta)
+        Ok(crate::conversion::alloy::i256_to_py(py, &self.amount0_delta)?.unbind())
     }
 
     /// Signed token1 delta (deposited `+`, sent `-`).
     #[getter]
     fn amount1_delta(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        i256_to_py(py, self.amount1_delta)
+        Ok(crate::conversion::alloy::i256_to_py(py, &self.amount1_delta)?.unbind())
     }
 
     /// The end `sqrt_price_x96` (the concentrated-liquidity arm).
@@ -2281,14 +2266,14 @@ pub(crate) fn swap_refused_err(
 /// THE sign-mapping site (ADR-037): an unsigned per-token amount pair becomes
 /// signed per-token deltas in the deposited-`+`/sent-`-` convention — the
 /// input side positive, the output side negative — keyed by the direction.
-fn token_deltas(zero_for_one: bool, input: U256, output: U256) -> (I256, I256) {
-    let input_delta = I256::try_from(input).unwrap_or(I256::MAX);
-    let output_delta = -I256::try_from(output).unwrap_or(I256::MAX);
-    if zero_for_one {
+fn token_deltas(zero_for_one: bool, input: U256, output: U256) -> PyResult<(I256, I256)> {
+    let input_delta = I256::try_from(input).map_err(|_| swap_math_overflow())?;
+    let output_delta = -I256::try_from(output).map_err(|_| swap_math_overflow())?;
+    Ok(if zero_for_one {
         (input_delta, output_delta)
     } else {
         (output_delta, input_delta)
-    }
+    })
 }
 
 /// The concentrated-liquidity computed read: the signed deltas, the end
@@ -2299,20 +2284,20 @@ fn cl_swap_read(
     amount0: U256,
     amount1: U256,
     end: (U256, u128, i32),
-) -> PySwapRead {
+) -> PyResult<PySwapRead> {
     let (sqrt_price_x96, liquidity, tick) = end;
     let (input, output) = if zero_for_one {
         (amount0, amount1)
     } else {
         (amount1, amount0)
     };
-    let (amount0_delta, amount1_delta) = token_deltas(zero_for_one, input, output);
+    let (amount0_delta, amount1_delta) = token_deltas(zero_for_one, input, output)?;
     let specified_met = if amount_specified.is_negative() {
         (-amount_specified).into_raw() <= input
     } else {
         amount_specified.into_raw() <= output
     };
-    PySwapRead {
+    Ok(PySwapRead {
         family: PySwapReadFamily::ConcentratedLiquidity,
         amount0_delta,
         amount1_delta,
@@ -2322,18 +2307,18 @@ fn cl_swap_read(
         specified_met,
         reserves_token0: None,
         reserves_token1: None,
-    }
+    })
 }
 
 /// The reserve-pair computed read — the deltas PLUS the POST-swap reserves
 /// (the hypothetical read's own end state, which no caller may re-derive
 /// from the deltas). The concentrated-liquidity end scalars are absent by
 /// construction: a constant-product pool has no price or tick state.
-fn rp_swap_read(zero_for_one: bool, outcome: &ReservePairSwapOutcome) -> PySwapRead {
+fn rp_swap_read(zero_for_one: bool, outcome: &ReservePairSwapOutcome) -> PyResult<PySwapRead> {
     let input = (-outcome.consumed).into_raw();
     let output = outcome.delivered.into_raw();
-    let (amount0_delta, amount1_delta) = token_deltas(zero_for_one, input, output);
-    PySwapRead {
+    let (amount0_delta, amount1_delta) = token_deltas(zero_for_one, input, output)?;
+    Ok(PySwapRead {
         family: PySwapReadFamily::ReservePair,
         amount0_delta,
         amount1_delta,
@@ -2343,7 +2328,7 @@ fn rp_swap_read(zero_for_one: bool, outcome: &ReservePairSwapOutcome) -> PySwapR
         specified_met: false,
         reserves_token0: Some(outcome.end_reserves_token0.try_into().unwrap_or(u128::MAX)),
         reserves_token1: Some(outcome.end_reserves_token1.try_into().unwrap_or(u128::MAX)),
-    }
+    })
 }
 
 /// The registration-lifecycle tick-data seed boundary: a Python
@@ -2496,6 +2481,43 @@ mod tests {
         });
     }
 
+    /// The swap read's signed deltas round-trip the full int256 range through
+    /// Python: a value past int128 must never clamp to `i128::MAX/MIN`.
+    #[test]
+    fn swap_read_deltas_are_exact_int256_not_clamped_to_i128() {
+        Python::attach(|py| {
+            let read = PySwapRead {
+                family: PySwapReadFamily::ConcentratedLiquidity,
+                amount0_delta: I256::MAX,
+                amount1_delta: I256::MIN,
+                sqrt_price_x96: None,
+                liquidity: None,
+                tick: None,
+                specified_met: false,
+                reserves_token0: None,
+                reserves_token1: None,
+            };
+            let amount0 = read.amount0_delta(py).unwrap();
+            let amount1 = read.amount1_delta(py).unwrap();
+            assert_eq!(
+                amount0.bind(py).str().unwrap().to_string(),
+                I256::MAX.to_string()
+            );
+            assert_eq!(
+                amount1.bind(py).str().unwrap().to_string(),
+                I256::MIN.to_string()
+            );
+        });
+    }
+
+    /// The delta sign mapping refuses a uint256 input that cannot fit int256
+    /// instead of silently saturating it.
+    #[test]
+    fn token_deltas_refuses_an_amount_above_int256() {
+        assert!(token_deltas(true, U256::MAX, U256::ZERO).is_err());
+        assert!(token_deltas(true, U256::ZERO, U256::MAX).is_err());
+    }
+
     /// The 2-tuple backfill variant fills the caller's REAL sync block onto
     /// every row (a real block, never a hardcoded `0`).
     #[test]
@@ -2521,7 +2543,8 @@ mod tests {
                 U256::from(1_000_u64),
                 U256::from(400_u64),
                 (U256::from(1_u64), 7, 3),
-            );
+            )
+            .unwrap();
             assert_eq!(computed.family, PySwapReadFamily::ConcentratedLiquidity);
             assert!(computed.specified_met);
             assert_eq!(computed.liquidity, Some(7));
@@ -2976,6 +2999,25 @@ mod tests {
         });
     }
 
+    /// An unregistered id refuses at the default-block resolution instead of
+    /// passing a sentinel block 0 into a historical read.
+    #[test]
+    fn simulate_unregistered_id_refuses_without_a_block_sentinel() {
+        Python::attach(|py| {
+            let unknown = handle_for(BotState::new(), 999);
+            let amount = pyo3::types::PyInt::new(py, -1_000i64);
+            let error = unknown
+                .simulate(py, true, amount.as_any(), None, None, None)
+                .map(|_| ())
+                .expect_err("an unregistered pool cannot resolve a current block");
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert!(
+                error.to_string().contains("pool 999 is not registered"),
+                "{error}"
+            );
+        });
+    }
+
     /// A registered V4 pool — the family whose domain identity is its
     /// 32-byte pool ID.
     fn v4_handle() -> PyLiquidityPool {
@@ -2996,7 +3038,12 @@ mod tests {
                 liquidity: 1_000_000,
                 tick: 0,
                 update_block: 9,
-                ..Default::default()
+                state_view: alloy::primitives::Address::ZERO,
+                tick_data: hashbrown::HashMap::new(),
+                tick_data_block: None,
+                coverage: degenbot_pools::PoolTickCoverage::Sparse,
+                fetcher: None,
+                known_bitmap_words: Vec::new(),
             })
             .expect("v4 registration");
         handle_for(state, pool_id)
@@ -3028,7 +3075,12 @@ mod tests {
                     liquidity: 1_000_000,
                     tick: 0,
                     update_block: 9,
-                    ..Default::default()
+                    state_view: alloy::primitives::Address::ZERO,
+                    tick_data: hashbrown::HashMap::new(),
+                    tick_data_block: None,
+                    coverage: degenbot_pools::PoolTickCoverage::Sparse,
+                    fetcher: None,
+                    known_bitmap_words: Vec::new(),
                 })
                 .expect("v4 registration");
             let handle = handle_for(state, pool_id);
@@ -3473,6 +3525,19 @@ pub struct PyCurveView {
     pool: PyLiquidityPool,
 }
 
+/// Translate a Curve provider failure into a Python exception naming what
+/// failed, instead of letting callers read it as a provider-less pool.
+fn curve_provider_err(context: &str, error: CurveDataProviderError) -> pyo3::PyErr {
+    let reason = match error {
+        CurveDataProviderError::FetchFailed => "RPC fetch failed",
+        CurveDataProviderError::LengthMismatch => "returned vector length mismatched the pool",
+        CurveDataProviderError::Unsupported => "the request is outside the provider's support",
+    };
+    pyo3::exceptions::PyRuntimeError::new_err(format!(
+        "curve data provider {context} failed: {reason}"
+    ))
+}
+
 impl PyCurveView {
     /// The Curve identity for this handle, mapped through `f`.
     ///
@@ -3509,7 +3574,8 @@ impl PyCurveView {
     }
 
     /// Read a `Vec<U256>` from the stored Curve data provider via `f`,
-    /// converting to a Python list. Empty list ⇔ no provider / error.
+    /// converting to a Python list. An empty list means a stored pool has no
+    /// provider; a provider failure raises rather than masquerading as one.
     fn read_provider_vec(
         &self,
         py: Python<'_>,
@@ -3518,11 +3584,13 @@ impl PyCurveView {
         let Some(provider) = self.curve_provider(py) else {
             return Ok(pyo3::types::PyList::empty(py).into_any().unbind());
         };
-        u256_list(py, &f(&provider).unwrap_or_default())
+        let values = f(&provider).map_err(|error| curve_provider_err("vector read", error))?;
+        u256_list(py, &values)
     }
 
     /// Read a single `U256` from the stored Curve data provider via `f`,
-    /// converting to a Python int. `None` ⇔ no provider / error.
+    /// converting to a Python int. `None` means no stored provider; a provider
+    /// failure raises instead of reporting the pool as provider-less.
     fn read_provider_opt(
         &self,
         py: Python<'_>,
@@ -3531,10 +3599,10 @@ impl PyCurveView {
         let Some(provider) = self.curve_provider(py) else {
             return Ok(None);
         };
-        match f(&provider) {
-            Ok(v) => Ok(Some(crate::conversion::alloy::u256_to_py(py, &v)?.unbind())),
-            Err(_) => Ok(None),
-        }
+        let value = f(&provider).map_err(|error| curve_provider_err("scalar read", error))?;
+        Ok(Some(
+            crate::conversion::alloy::u256_to_py(py, &value)?.unbind(),
+        ))
     }
 }
 
@@ -3991,12 +4059,24 @@ impl PyCurveView {
     // stored — or a provider error — answers `None`/empty, so the Python calc
     // path raises the `MissingCurveData` it already expects.
 
-    fn fetch_block_number(&self, py: Python<'_>) -> Option<u64> {
-        self.curve_provider(py)?.block_number().ok()
+    fn fetch_block_number(&self, py: Python<'_>) -> PyResult<Option<u64>> {
+        let Some(provider) = self.curve_provider(py) else {
+            return Ok(None);
+        };
+        provider
+            .block_number()
+            .map(Some)
+            .map_err(|error| curve_provider_err("block_number", error))
     }
 
-    fn fetch_block_timestamp(&self, py: Python<'_>, block_number: u64) -> Option<u64> {
-        self.curve_provider(py)?.block_timestamp(block_number).ok()
+    fn fetch_block_timestamp(&self, py: Python<'_>, block_number: u64) -> PyResult<Option<u64>> {
+        let Some(provider) = self.curve_provider(py) else {
+            return Ok(None);
+        };
+        provider
+            .block_timestamp(block_number)
+            .map(Some)
+            .map_err(|error| curve_provider_err("block_timestamp", error))
     }
 
     fn fetch_token_balance(
@@ -4009,16 +4089,22 @@ impl PyCurveView {
         let Some(provider) = self.curve_provider(py) else {
             return Ok(None);
         };
-        let Ok(token) = address_utils::parse_address(token_address) else {
-            return Ok(None);
-        };
-        let Ok(holder) = address_utils::parse_address(holder_address) else {
-            return Ok(None);
-        };
-        match provider.token_balance(token, holder, block_number) {
-            Ok(v) => Ok(Some(crate::conversion::alloy::u256_to_py(py, &v)?.unbind())),
-            Err(_) => Ok(None),
-        }
+        let token = address_utils::parse_address(token_address).map_err(|error| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "token_address {token_address:?} is not an address: {error}"
+            ))
+        })?;
+        let holder = address_utils::parse_address(holder_address).map_err(|error| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "holder_address {holder_address:?} is not an address: {error}"
+            ))
+        })?;
+        let value = provider
+            .token_balance(token, holder, block_number)
+            .map_err(|error| curve_provider_err("token_balance", error))?;
+        Ok(Some(
+            crate::conversion::alloy::u256_to_py(py, &value)?.unbind(),
+        ))
     }
 
     fn fetch_token_total_supply(
@@ -4030,13 +4116,17 @@ impl PyCurveView {
         let Some(provider) = self.curve_provider(py) else {
             return Ok(None);
         };
-        let Ok(token) = address_utils::parse_address(token_address) else {
-            return Ok(None);
-        };
-        match provider.token_total_supply(token, block_number) {
-            Ok(v) => Ok(Some(crate::conversion::alloy::u256_to_py(py, &v)?.unbind())),
-            Err(_) => Ok(None),
-        }
+        let token = address_utils::parse_address(token_address).map_err(|error| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "token_address {token_address:?} is not an address: {error}"
+            ))
+        })?;
+        let value = provider
+            .token_total_supply(token, block_number)
+            .map_err(|error| curve_provider_err("token_total_supply", error))?;
+        Ok(Some(
+            crate::conversion::alloy::u256_to_py(py, &value)?.unbind(),
+        ))
     }
 
     fn fetch_lending_rates(&self, py: Python<'_>, block_number: u64) -> PyResult<Py<PyAny>> {
@@ -4067,10 +4157,14 @@ impl PyCurveView {
         self.read_provider_opt(py, |p| p.redemption_price(block_number))
     }
 
-    fn fetch_base_cache_updated(&self, py: Python<'_>, block_number: u64) -> Option<u64> {
-        self.curve_provider(py)?
+    fn fetch_base_cache_updated(&self, py: Python<'_>, block_number: u64) -> PyResult<Option<u64>> {
+        let Some(provider) = self.curve_provider(py) else {
+            return Ok(None);
+        };
+        provider
             .base_cache_updated(block_number)
-            .ok()
+            .map(Some)
+            .map_err(|error| curve_provider_err("base_cache_updated", error))
     }
 
     fn fetch_base_virtual_price(

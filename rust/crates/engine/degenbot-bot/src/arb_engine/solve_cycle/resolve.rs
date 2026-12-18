@@ -33,6 +33,7 @@ struct ResolveChunkOut {
     projections: u64,
     invalid_reasons: HashMap<String, u64>,
     deferred: Vec<u64>,
+    fatal: Option<String>,
 }
 
 /// The dirty-status scan: the drawn ledger keys become the affected-path set
@@ -74,14 +75,12 @@ pub(super) fn scan_dirty_status(
 /// The solve-block anchor: the block the pool state actually reflects, never
 /// the possibly-lagging drain block.
 pub(super) fn resolve_anchor(ctx: &EpochContext<'_>, block_number: u64) -> SolveAnchor {
-    // Solve-block anchor (rule owner + history: `crate::bot_core::solve_anchor`):
-    // the batch's `solve_block` (= `results_block`) is the block the pool
-    // state actually reflects — the pool-state head, NOT the
-    // (possibly-lagging) drain `block_number`. Since the fix, the pump
-    // pre-promotes `active_block` before calling `on_drain`, so
-    // `block_number` here is already >= the head and the re-anchor is a
-    // defensive no-op on the pump path — it stays the guard for callers
-    // that bypass the pump (e.g. tests driving `solve_dirty` directly).
+    // The batch's `solve_block` (= `results_block`) is the block the pool
+    // state actually reflects — the pool-state head, NOT the (possibly-lagging)
+    // drain `block_number`. The pump pre-promotes `active_block` before calling
+    // `on_drain`, so on the pump path `block_number` is already >= the head and
+    // this re-anchor is a defensive no-op; it stays the guard for callers that
+    // bypass the pump (e.g. tests driving `solve_dirty` directly).
     crate::bot_core::solve_anchor::SolveAnchor::resolve(
         block_number,
         &ctx.core
@@ -108,7 +107,7 @@ pub(super) fn resolve_epoch(
     solve_block: u64,
     affected_path_ids: &HashSet<u64>,
     cycle_start: std::time::Instant,
-) -> ResolvePhase {
+) -> Result<ResolvePhase, String> {
     let mut same_state_total;
     let mut projections_total;
     // Re-resolve and solve only affected paths — update results in-place
@@ -118,21 +117,11 @@ pub(super) fn resolve_epoch(
     // Option A: one core-lock window per `solve_dirty`). The guard drops
     // before `solve_path` runs, which is pure `&self`.
     //
-    // Lesson: a per-path `update_block`-MIX freshness gate was
-    // attempted here and REVERTED — it deferred every legitimate
-    // single-pool-update arb (Sync pool A, solve with a stable reference
-    // pool B at an older `update_block`). A zero-tolerance `update_block`
-    // check cannot distinguish "this pool had no block-N event" (normal)
-    // from "this pool is genuinely far behind" (missed swap events), so
-    // its false-positive rate is catastrophic.
-    //
-    // NO solve-time staleness gate here. The former
-    // bounded-window gate deferred a whole path on any co-hop trailing
-    // >10 blocks, but `update_block` is a last-activity clock, so a quiet-but-
-    // current pool was falsely deferred (3,550 proved live).
-    // `deferred_paths` is now reserved for the genuinely illegitimate future-
-    // price case below; genuine chain/solver divergence is left to the ADR-021
-    // verifier, which fatal-aborts loudly (the preferred failure, esp. in dev).
+    // NO solve-time staleness gate here: `update_block` is a last-activity
+    // clock and cannot distinguish a quiet-but-current pool from a lagging one
+    // (measurements: ADR-121). `deferred_paths` is reserved for the
+    // genuinely illegitimate future-price case below; genuine chain/solver
+    // divergence is left to the ADR-021 verifier, which fatal-aborts loudly.
     *ctx.paths_same_state_this_cycle = 0;
     // these accumulate from the chunk merges inside the resolve
     // block below (same content the serial loop used to produce inline).
@@ -175,6 +164,7 @@ pub(super) fn resolve_epoch(
                 projections: 0u64,
                 invalid_reasons: HashMap::new(),
                 deferred: Vec::new(),
+                fatal: None,
             };
             for (chunk_pos, &path_id) in path_ids.iter().enumerate() {
                 let Some(path) = ctx.registry.get(path_id) else {
@@ -229,14 +219,20 @@ pub(super) fn resolve_epoch(
                 }
                 let mut resolved = ResolvedMixedPath::default();
                 let mut chunk_projections = out.projections;
-                let deficits = resolve_hops(
+                let deficits = match resolve_hops(
                     &core,
                     &path.pools,
                     &mut resolved,
                     ctx.hop_projection_cache,
                     Some(&mut chunk_projections),
                     ctx.concentrated_liquidity_projection_memo,
-                );
+                ) {
+                    Ok(deficits) => deficits,
+                    Err(error) => {
+                        out.fatal = Some(format!("path {path_id}: {error}"));
+                        continue;
+                    }
+                };
                 out.projections = chunk_projections;
                 for d in &deficits {
                     *out.invalid_reasons
@@ -320,8 +316,12 @@ pub(super) fn resolve_epoch(
                 projections,
                 invalid_reasons: chunk_invalid,
                 deferred,
+                fatal,
             } in chunk_outs
             {
+                if let Some(fatal) = fatal {
+                    return Err(fatal);
+                }
                 same_state_total += same_state;
                 projections_total += projections;
                 deferred_paths.extend(deferred);
@@ -350,25 +350,27 @@ pub(super) fn resolve_epoch(
     // admission budget, and retention window. This folds the future-price
     // deferral onto the one retained-lead mechanism (no second queue, no
     // cycle-local carry vector). Pids are sorted for a deterministic
-    // payload; keys ride path order. When the hook is unset (direct
-    // engine drives — unit tests, the cold-start `solve_all`), the
-    // deferred path keeps today's dropped behavior and its retry stays
-    // log-driven.
-    if let Some(re_record) = deferred_re_record {
-        if !deferred_paths.is_empty() {
-            let mut deferred_sorted: Vec<u64> = deferred_paths.iter().copied().collect();
-            deferred_sorted.sort_unstable();
-            let mut keys: Vec<degenbot_pools::AffectedKey> = Vec::new();
-            for path_id in deferred_sorted {
-                if let Some(path) = ctx.registry.get(path_id) {
-                    keys.extend(path.pools.iter().map(|pool_ref| {
-                        degenbot_pools::AffectedKey::new(pool_ref.hop_type, pool_ref.pool_key)
-                    }));
-                }
+    // payload; keys ride path order. A deferral with no hook is REFUSED
+    // (never silently dropped with retry left log-driven).
+    if !deferred_paths.is_empty() {
+        let Some(re_record) = deferred_re_record else {
+            return Err(format!(
+                "{} future-price deferred path(s) have no deferred re-record hook; refusing to silently drop them",
+                deferred_paths.len()
+            ));
+        };
+        let mut deferred_sorted: Vec<u64> = deferred_paths.iter().copied().collect();
+        deferred_sorted.sort_unstable();
+        let mut keys: Vec<degenbot_pools::AffectedKey> = Vec::new();
+        for path_id in deferred_sorted {
+            if let Some(path) = ctx.registry.get(path_id) {
+                keys.extend(path.pools.iter().map(|pool_ref| {
+                    degenbot_pools::AffectedKey::new(pool_ref.hop_type, pool_ref.pool_key)
+                }));
             }
-            if !keys.is_empty() {
-                re_record(&keys, solve_block);
-            }
+        }
+        if !keys.is_empty() {
+            re_record(&keys, solve_block);
         }
     }
     // Per-cycle resolve funnel (hotpath_gauge{key=...}). Reason keys come
@@ -401,9 +403,9 @@ pub(super) fn resolve_epoch(
         "resolved hop snapshots"
     );
     drop(resolve_ctx);
-    ResolvePhase {
+    Ok(ResolvePhase {
         same_state: same_state_total,
         projections: projections_total,
         deferred: deferred_paths,
-    }
+    })
 }

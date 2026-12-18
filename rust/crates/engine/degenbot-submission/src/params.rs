@@ -28,8 +28,7 @@ pub struct TxParams {
     /// Gas limit (units). `gas` in `tx_params`.
     pub gas_limit: u64,
     /// Sender account nonce. `nonce` in `tx_params` (the dispatcher's claimed
-    /// nonce — [`TxSigner`](crate::signer::TxSigner) does NOT claim it; see
-    /// the submit-orchestration sibling task).
+    /// nonce — [`TxSigner`](crate::signer::TxSigner) does NOT claim it).
     pub nonce: u64,
     /// Ether value to transfer. The deployment's encoded transaction decides
     /// it: the built-in `execute` call sends none, a contract that prepays for

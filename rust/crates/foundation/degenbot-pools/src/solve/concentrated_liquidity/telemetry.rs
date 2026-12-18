@@ -38,8 +38,7 @@ pub struct WalkEventCensus {
     pub early: [u64; 4],
     /// Prediction later than the bracket (`pred > hi`).
     pub late: [u64; 4],
-    /// Bracketed piece but no prediction (the loop-14 composed-model
-    /// phenomenon — 232/233 there).
+    /// Bracketed piece but no prediction.
     pub pred_none: u64,
     /// Terminal pieces where both agree the region is unbounded.
     pub terminal_agree: u64,

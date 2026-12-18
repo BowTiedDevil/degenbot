@@ -6,6 +6,55 @@ use degenbot_substrate::concentrated_liquidity_orchestration::{
     validate_backfill_blocks, MalformedBackfillLog,
 };
 
+/// Why a backfill range was refused: a malformed log row, or an
+/// `eth_getLogs` fetch failure. Both refuse the whole range so the caller does
+/// not advance its cursor or recovery anchor over state that was never applied.
+#[derive(Debug)]
+pub(super) enum BackfillRefusal {
+    /// The fetched batch carried a log with no `block_number`.
+    Malformed(MalformedBackfillLog),
+    /// The range fetch itself failed (transport/timeout/decode).
+    FetchFailed {
+        /// Range start.
+        from_block: u64,
+        /// Range end.
+        to_block: u64,
+        /// The transport's own account of the failure.
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for BackfillRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed(error) => write!(f, "{error}"),
+            Self::FetchFailed {
+                from_block,
+                to_block,
+                detail,
+            } => write!(
+                f,
+                "eth_getLogs failed for blocks {from_block}-{to_block}: {detail}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BackfillRefusal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Malformed(error) => Some(error),
+            Self::FetchFailed { .. } => None,
+        }
+    }
+}
+
+impl From<MalformedBackfillLog> for BackfillRefusal {
+    fn from(error: MalformedBackfillLog) -> Self {
+        Self::Malformed(error)
+    }
+}
+
 impl BlockPump {
     /// Backfill a range of blocks via `eth_getLogs`, applying each backfilled
     /// log through the SAME per-block state machine as a live WS log (ADR-008
@@ -16,18 +65,16 @@ impl BlockPump {
     ///
     /// # Errors
     ///
-    /// [`MalformedBackfillLog`] when the fetched batch carries a log with no
-    /// `block_number`. The whole batch is validated before any log is
-    /// dispatched or any FSM cursor moves, so the refusal leaves the range's
-    /// state and cursors as they were. An `eth_getLogs` transport failure stays
-    /// the logged degraded path it has always been: the range is left
-    /// unapplied and no error is returned.
+    /// [`BackfillRefusal::Malformed`] when the fetched batch carries a log with
+    /// no `block_number`, or [`BackfillRefusal::FetchFailed`] when the
+    /// `eth_getLogs` fetch fails. Either refusal leaves the range unapplied and
+    /// its cursor/anchor untouched, so no caller advances over missing logs.
     pub(super) async fn backfill_range(
         &self,
         from_block: u64,
         to_block: u64,
         fsm: &mut StageMachine,
-    ) -> Result<(), MalformedBackfillLog> {
+    ) -> Result<(), BackfillRefusal> {
         if from_block > to_block {
             return Ok(());
         }
@@ -45,9 +92,13 @@ impl BlockPump {
         // apply/solve loop below stays on the driver (its FSM + dispatch).
         let logs = match self.ingestor.fetch_logs(from_block, to_block).await {
             Ok(logs) => logs,
-            Err(e) => {
-                op_error!(domain = pump, %e, "BlockPump: backfill eth_getLogs failed");
-                return Ok(());
+            Err(error) => {
+                op_error!(domain = pump, %error, "BlockPump: backfill eth_getLogs failed");
+                return Err(BackfillRefusal::FetchFailed {
+                    from_block,
+                    to_block,
+                    detail: error.to_string(),
+                });
             }
         };
 
@@ -229,9 +280,6 @@ impl BlockPump {
         }
     }
 
-    /// The exact anchor of a block the backfill solves, resolved from the
-    /// node's header (one read, no body). `None` when the node holds no block
-    /// there or the header names no identity — never a zero-filled anchor.
     /// The historical block's OWN metadata, from the header the node answers.
     ///
     /// `None` when the header cannot be read: the caller then refuses that
@@ -259,6 +307,9 @@ impl BlockPump {
         }
     }
 
+    /// The exact anchor of a block the backfill solves, resolved from the
+    /// node's header (one read, no body). `None` when the node holds no block
+    /// there or the header names no identity — never a zero-filled anchor.
     async fn backfill_anchor(
         &self,
         block: u64,
@@ -321,7 +372,7 @@ impl BlockPump {
             Err(e) => {
                 op_error!(domain = pump, block,
                     %e,
-                    "BlockPump: WS-completeness eth_getLogs failed (not a mismatch; "
+                    "BlockPump: WS-completeness eth_getLogs failed (not a mismatch; check skipped)"
                 );
                 return;
             }

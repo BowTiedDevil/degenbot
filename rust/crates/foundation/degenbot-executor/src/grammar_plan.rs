@@ -557,8 +557,9 @@ pub fn declare_held_seed(plan: &mut Plan) {
     let mut seeds: Vec<PlanStep> = Vec::new();
     for _ in 0..=plan_to_ledger_ops(plan).len() {
         let candidate = declared(&seeds, plan);
-        let mut validator = crate::grammar_ledger::LedgerValidator::default();
-        let Ok(shortfall) = validator.undeclared_seed(&plan_to_ledger_ops(&candidate)) else {
+        let Ok(shortfall) = crate::grammar_ledger::LedgerValidator::default()
+            .undeclared_seed(&plan_to_ledger_ops(&candidate))
+        else {
             // An ordering violation is not a capital fact: leave the Plan as
             // the grammar wrote it, so the validation gate reports it.
             return;

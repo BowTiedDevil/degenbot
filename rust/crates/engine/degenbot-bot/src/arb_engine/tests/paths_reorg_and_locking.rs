@@ -52,7 +52,12 @@ fn inspect_path_returns_hop_details() {
             tick: 0,
             tick_data: HashMap::new(),
             coverage: degenbot_pools::PoolTickCoverage::Tracked,
-            ..Default::default()
+            state_view: alloy::primitives::Address::ZERO,
+            protocol_fee: 0,
+            update_block: 0,
+            tick_data_block: None,
+            fetcher: None,
+            known_bitmap_words: Vec::new(),
         })
         .expect("V4 registration should succeed");
     // Register a 3-hop path: V2 → V3 → V4
@@ -218,14 +223,28 @@ fn solve_3hop_v3_v3_v3_path() {
     assert!(resolved.hops[0].as_int_sequence().is_some());
     assert!(resolved.hops[1].as_int_sequence().is_some());
     assert!(resolved.hops[2].as_int_sequence().is_some());
-    // Solve the path — previously returned None for 3+ hop concentrated liquidity paths.
-    // Now the N-hop concentrated liquidity solver runs. With 3 pools at the same price but
-    // different liquidity, the path is unlikely to be profitable after fees,
-    // but the solver must not reject due to hop count.
-    let result =
-        ::degenbot_pools::solve::solve_path(resolved, &::degenbot_pools::GateDeps::offline())
-            .result;
-    let _ = result; // No panic = test passes
+    // The N-hop concentrated liquidity solver runs for 3+ hop paths: it may
+    // find no profit after fees, but it must neither refuse nor error on hop
+    // count.
+    let outcome =
+        ::degenbot_pools::solve::solve_path(resolved, &::degenbot_pools::GateDeps::offline());
+    assert!(
+        matches!(
+            outcome.refusal,
+            None | Some(::degenbot_pools::solve::WalkRefusal::EnvelopeRejected)
+        ),
+        "3-hop V3 path must not be refused on shape: {:?}",
+        outcome.refusal
+    );
+    assert!(
+        outcome.error.is_none(),
+        "3-hop V3 path must be priced, not errored: {:?}",
+        outcome.error
+    );
+    if let Some(result) = &outcome.result {
+        assert_eq!(result.hop_outputs.len(), 3);
+        assert_eq!(result.consumed_inputs.len(), 3);
+    }
 }
 #[test]
 fn solve_3hop_mixed_v2_v3_v2_path() {
@@ -307,11 +326,24 @@ fn solve_3hop_mixed_v2_v3_v2_path() {
     assert_eq!(resolved.hops[0].hop_type(), HopType::V2);
     assert_eq!(resolved.hops[1].hop_type(), HopType::V3);
     assert_eq!(resolved.hops[2].hop_type(), HopType::V2);
-    // Key: previously this returned None due to hop_types.len() != 2
-    let result =
-        ::degenbot_pools::solve::solve_path(resolved, &::degenbot_pools::GateDeps::offline())
-            .result;
-    let _ = result;
+    // The mixed solver handles the 3-hop shape: it must neither refuse nor
+    // error on hop count.
+    let outcome =
+        ::degenbot_pools::solve::solve_path(resolved, &::degenbot_pools::GateDeps::offline());
+    assert!(
+        outcome.refusal.is_none(),
+        "3-hop V2-V3-V2 path must not be refused: {:?}",
+        outcome.refusal
+    );
+    assert!(
+        outcome.error.is_none(),
+        "3-hop V2-V3-V2 path must be priced, not errored: {:?}",
+        outcome.error
+    );
+    if let Some(result) = &outcome.result {
+        assert_eq!(result.hop_outputs.len(), 3);
+        assert_eq!(result.consumed_inputs.len(), 3);
+    }
 }
 // Hop-projection cache (shared-pool dedup): a dirty pool shared by N
 // paths must be projected ONCE per solve cycle, not once per path; a
@@ -319,7 +351,7 @@ fn solve_3hop_mixed_v2_v3_v2_path() {
 #[test]
 fn hop_projection_cached_until_pool_state_nonce_advances() {
     let mut oracle = crate::arb_engine::tests::test_keys::DirtyKeys::new();
-    oracle.insert(0x00C0_FFEE, HopType::V2); // legacy intake probe
+    oracle.insert(0x00C0_FFEE, HopType::V2);
     let mut engine = ArbitrageEngine::new();
     // Three V2 pools: A-B and A-C cycles share pool A.
     let pool_a = Address::from([0x11u8; 20]);
@@ -398,12 +430,10 @@ fn handle_reorg_rolls_back_v2_sync_and_expires_delivered_result() {
     // creates a mispricing (arb appears, delivered to Python). A reorg
     // targeting block 5 rolls back that Sync; the next solve finds no arb
     // and the previously-delivered result expires.
-    // Why: a `removed: true` log drives
-    // `ReorgCoordinator::dispatch_reorg_log` (per-pool restore + notify →
-    // engine dirties → re-solve), which restores BotState state and emits
-    // an `expired` diff against `delivered`. This test exercises the
-    // engine-level outcome (re-solve expires the delivered result) by
-    // inlining the restore + re-dirty the bulk path used to do in one call.
+    // Why: the per-event `ReorgCoordinator::dispatch_reorg_log` path runs a
+    // per-pool restore + notify → engine dirties → re-solve. This test
+    // exercises the engine-level restore + re-dirty outcome (the re-solve
+    // expires the delivered result) without driving the dispatch seam itself.
     use tokio::sync::mpsc;
     let mut engine = ArbitrageEngine::new();
     // Two balanced V2 pools forming a cycle (price ≈ 1:1875).
@@ -466,20 +496,20 @@ fn handle_reorg_rolls_back_v2_sync_and_expires_delivered_result() {
         "arbitrage should appear after the mispricing Sync"
     );
     assert!(
-        engine.delivery.delivered.contains_key(&path_id),
+        engine.delivery.delivered_contains(path_id),
         "profitable result should be delivered"
     );
     // Drain all batches queued so far (sanity + post-Sync) so the next
     // receive is the reorg batch.
     while crate::arb_engine::test_harness::expect_batch(rx.try_recv()).is_ok() {}
-    // Reorg: roll back block 5 (the Sync that created the arb). Inline the
-    // restore+re-dirty the per-event `ReorgCoordinator::dispatch_reorg_log`
-    // performs; this test verifies the engine-level outcome holds under the
-    // restore.
+    // Reorg: roll back block 5 (the Sync that created the arb) through the
+    // engine-level restore + re-dirty; this test verifies the engine-level
+    // outcome holds under the restore.
     engine
         .core
         .write_at(degenbot_substrate::state_lock::LockSite::Solver)
-        .restore_all_pools_before_block(5);
+        .restore_all_pools_before_block(5)
+        .expect("bulk restore succeeds");
     engine.cycle.path_resolved.clear();
     // the re-restored pools re-enter the epoch delta; the solve
     // consumes the delta's taken keys (all registered hop keys here).
@@ -498,7 +528,7 @@ fn handle_reorg_rolls_back_v2_sync_and_expires_delivered_result() {
         "path should be unprofitable after reorg rollback"
     );
     assert!(
-        !engine.delivery.delivered.contains_key(&path_id),
+        !engine.delivery.delivered_contains(path_id),
         "previously-delivered result should expire out of `delivered`"
     );
     // The reorg batch must carry an `expired` entry for this path.
@@ -623,7 +653,8 @@ fn handle_reorg_rolls_back_v3_swap_and_mint_to_prior_state() {
     let restored = engine
         .core
         .write_at(degenbot_substrate::state_lock::LockSite::Solver)
-        .restore_all_pools_before_block(5);
+        .restore_all_pools_before_block(5)
+        .expect("bulk restore succeeds");
     assert_eq!(restored, 1, "the single registered V3 pool was rolled back");
     {
         let core = engine
@@ -942,14 +973,15 @@ fn with_core_shares_the_same_core_arc_as_a_peer_bot() {
 /// core-only paths (`PyBot`/`PyLiquidityPool` getters) take `core` alone
 /// and never re-enter the engine — the ADR-003 rule keeping the deadlock
 /// surface empty. This test drives that contention concretely: the
-/// `solve_dirty` writer (engine lock + core write — the pump's drain
+/// `run_test_cycle` writer (engine lock + core write — the pump's drain
 /// path) interleaves with reader threads taking `core.read()` alone (the
 /// companion-getter path). `parking_lot` `RwLock` is writer-preferenced, so
-/// no reader starves the writer; the join is bounded so a real deadlock
-/// would surface as a panic.
+/// no reader starves the writer; the join has a 10 s deadline so a real
+/// deadlock fails as a panic rather than a hang.
 #[test]
 fn engine_then_core_lock_order_survives_concurrent_readers_and_writer() {
     use degenbot_substrate::BlockMetadata;
+    use std::sync::mpsc;
     use std::sync::Arc;
     use std::thread;
     let core = Arc::new(degenbot_substrate::state_lock::StateLock::new(
@@ -970,14 +1002,16 @@ fn engine_then_core_lock_order_survives_concurrent_readers_and_writer() {
     let writer_engine = Arc::clone(&engine);
     let writer_done = Arc::clone(&done);
     let metadata = BlockMetadata::default();
+    let (writer_tx, writer_rx) = mpsc::channel();
     let writer = thread::spawn(move || {
         for block in 1..=2_000u64 {
             if writer_done.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
+                break;
             }
             // engine.lock() then, inside, core.write() — engine-then-core.
             run_test_cycle(&mut writer_engine.lock(), block, &metadata, &[]);
         }
+        let _ = writer_tx.send(());
     });
     // Readers: companion-getter path — core.read() alone, never the engine.
     let mut readers = Vec::new();
@@ -993,25 +1027,33 @@ fn engine_then_core_lock_order_survives_concurrent_readers_and_writer() {
         }));
     }
     // The writer must finish within a sane bound. A real deadlock
-    // (core-then-engine nesting, or a re-entrant core guard) would hit
-    // this timeout.
-    let writer_result = writer.join();
+    // (core-then-engine nesting, or a re-entrant core guard) hits this
+    // deadline and fails as a panic.
+    let writer_result = writer_rx.recv_timeout(std::time::Duration::from_secs(10));
     done.store(true, std::sync::atomic::Ordering::Relaxed);
-    for handle in readers {
-        handle.join().expect("reader panicked");
+    match writer_result {
+        Ok(()) => {
+            writer.join().expect("writer panicked");
+            for handle in readers {
+                handle.join().expect("reader panicked");
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("writer deadlocked within 10s (engine-then-core ordering broken)");
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            writer.join().expect("writer panicked");
+            unreachable!("writer exited without signalling completion");
+        }
     }
-    writer_result.expect("writer deadlocked (engine-then-core ordering broken)");
 }
 // --- Rust parallel solve fan-out --------------------------------------
 //
-// `solve_dirty`'s affected-path solve loop is parallelized via executor bins
-// `par_iter`. The tracer bullet below pins the invariant the parallel
-// fan-out must preserve: equivalence with the serial baseline. This test
-// runs green against the current serial `solve_all()`; after the parallel
-// refactor, the test must stay green — proving the fan-out introduces no
-// correctness drift. The companion stress test below it characterizes the
-// engine-then-core lock ordering under the new parallel solve path with
-// many paths (drives the par_iter loop across non-trivial batch sizes).
+// `run_epoch`'s affected-path solve runs across executor bins via `par_iter`.
+// The tracer bullet below pins the invariant the parallel fan-out preserves:
+// equivalence with the per-path eager baseline. The companion stress test
+// below characterizes the engine-then-core lock ordering across non-trivial
+// batch sizes.
 /// Pin the parallel-fan-out equivalence invariant: the batch re-solver
 /// (`solve_all_paths` → `solve_all` → executor bins of `solve_path`)
 /// must produce results identical to the per-path eager baseline captured
@@ -1062,10 +1104,9 @@ fn solve_all_parallel_fanout_matches_per_path_eager_baseline() {
             .expect("register_and_solve_path must eagerly solve a profitable path");
         baseline.insert(path_id, eager.result.clone());
     }
-    // Full batch re-solve via solve_all_paths — this is the call path
-    // whose solve loop gets parallelized. Equivalent eager results must
-    // survive the batch re-solve (today in the resolve fan-out; a batch
-    // `par_iter`).
+    // Full batch re-solve via solve_all_paths — the path that runs through
+    // `run_epoch`'s executor-bin `par_iter`. Equivalent eager results must
+    // survive the batch re-solve.
     solve_all_paths(&mut engine, 1);
     let (results, block) = latest_results(&engine);
     assert_eq!(block, 1);
@@ -1082,28 +1123,29 @@ fn solve_all_parallel_fanout_matches_per_path_eager_baseline() {
     }
 }
 /// Characterize the engine-then-core lock ordering for the parallel solve
-/// fan-out:
-/// when the engine's `solve_dirty` solve loop runs under executor bins.
+/// fan-out when the solve cycle's `run_epoch` executor bins run.
 /// The `par_iter` workers operate only on owned/Cloned data (`ResolvedMixedPath`
 /// clones + collected `(pid, SolvePathResult)` pairs); they acquire NO
 /// engine `Mutex` and NO core lock — so the engine-then-core lock order
 /// is preserved unchanged even with multiple workers spawned.
 ///
 /// This test drives the contention with N=8 paths registered (so the
-/// `par_iter` batch is non-trivial — at least 8 work items per `solve_dirty`)
-/// under one writer (`solve_dirty`) + four readers (core.read companions).
-/// Bounded join; a real deadlock (bins re-entering the engine `Mutex`, or
-/// a re-entrant core guard) surfaces as a panic on the writer thread.
+/// `par_iter` batch is non-trivial — at least 8 work items per `run_epoch`)
+/// under one writer (`run_test_cycle` → `run_epoch`) + four readers
+/// (core.read companions).
+/// A 10 s deadline bounds the join; a real deadlock (bins re-entering the
+/// engine `Mutex`, or a re-entrant core guard) surfaces as a panic.
 #[test]
 fn solve_cycle_parallel_fanout_survives_concurrent_readers_and_writer() {
     use degenbot_substrate::BlockMetadata;
+    use std::sync::mpsc;
     use std::sync::Arc;
     use std::thread;
     let core = Arc::new(degenbot_substrate::state_lock::StateLock::new(
         degenbot_substrate::BotState::new(),
     ));
     let mut engine = ArbitrageEngine::with_core(Arc::clone(&core));
-    // Register N paths so `solve_dirty` exercises a real par_iter batch.
+    // Register N paths so `run_epoch` exercises a real par_iter batch.
     for i in 0u8..8 {
         let addr_a = Address::from([0x10_u8 + i; 20]);
         let v2_fwd_a = engine.register_v2_pool(
@@ -1138,21 +1180,23 @@ fn solve_cycle_parallel_fanout_survives_concurrent_readers_and_writer() {
     }
     let engine = Arc::new(parking_lot::Mutex::new(engine));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Writer: `solve_dirty` invokes `solve_all_paths` semantically via
-    // `run_epoch` → `par_iter` of `Self::solve_path`. The
+    // Writer: `run_test_cycle` reaches `run_epoch` → `par_iter` of
+    // `Self::solve_path`. The
     // writer holds the engine `Mutex` then (inside) `core.read()` (path
     // resolution) and briefly `core.write()` (V3/V4 buffer expiry). The bins'
     // internal workers touch no engine/core state.
     let writer_engine = Arc::clone(&engine);
     let writer_done = Arc::clone(&done);
     let metadata = BlockMetadata::default();
+    let (writer_tx, writer_rx) = mpsc::channel();
     let writer = thread::spawn(move || {
         for block in 1..=2_000u64 {
             if writer_done.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
+                break;
             }
             run_test_cycle(&mut writer_engine.lock(), block, &metadata, &[]);
         }
+        let _ = writer_tx.send(());
     });
     // Readers: core.read alone — the companion-getter path. Mirrors slice
     // 10's reader pattern (never the engine lock).
@@ -1168,15 +1212,24 @@ fn solve_cycle_parallel_fanout_survives_concurrent_readers_and_writer() {
             }
         }));
     }
-    let writer_result = writer.join();
+    let writer_result = writer_rx.recv_timeout(std::time::Duration::from_secs(10));
     done.store(true, std::sync::atomic::Ordering::Relaxed);
-    for handle in readers {
-        handle.join().expect("reader panicked");
+    match writer_result {
+        Ok(()) => {
+            writer.join().expect("writer panicked");
+            for handle in readers {
+                handle.join().expect("reader panicked");
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+            "writer deadlocked within 10s — engine-lock re-entry in `run_epoch` bins \
+                 reintroduced a core/engine lock nesting or re-entrant guard (ADR-006 D2 violated)"
+        ),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            writer.join().expect("writer panicked");
+            unreachable!("writer exited without signalling completion");
+        }
     }
-    writer_result.expect(
-        "writer deadlocked — engine-lock re-entry in `solve_dirty` bins reintroduced a \
-             core/engine lock nesting or re-entrant guard (ADR-006 D2 violated)",
-    );
 }
 // ── Block stream  ────────────────────────────────────────
 //

@@ -31,6 +31,8 @@
 #![expect(clippy::doc_markdown)]
 
 use alloy::primitives::Address;
+#[cfg(test)]
+use alloy::primitives::U256;
 use alloy::rpc::types::Log;
 use degenbot_core::canonical_head::TxRef;
 use degenbot_db::sync::AavePreparation;
@@ -173,8 +175,8 @@ pub(crate) struct ReserveFacts {
     pub(crate) underlying: Address,
     pub(crate) a_token: Address,
     pub(crate) v_token: Address,
-    pub(crate) a_token_revision: i64,
-    pub(crate) v_token_revision: i64,
+    pub(crate) a_token_revision: u32,
+    pub(crate) v_token_revision: u32,
     pub(crate) metadata: [TokenMetadataFields; 3],
 }
 
@@ -265,7 +267,6 @@ impl ChunkSeed {
         substrate
             .intern_identities(conn, market_id, &demands)
             .expect("the fixture identities intern");
-        substrate.fixture_complete = true;
         Self { substrate }
     }
 
@@ -282,32 +283,35 @@ impl ChunkSeed {
         chain_id: i64,
         reserves: &[ReserveFacts],
     ) -> Self {
-        let seed =
-            Self::load(conn, market_id, chain_id, &[], reserves).expect("the fixture seed loads");
-        let mut substrate = seed.substrate;
-        substrate
-            .load_all_identity_families(conn, market_id)
-            .expect("the fixture identity families load");
-        substrate.fixture_complete = true;
-        Self { substrate }
+        Self::for_tests_reserve_with_users(conn, market_id, chain_id, reserves, &[])
     }
 
-    /// A fixture seed that additionally interns the given users, for the
-    /// in-crate dispatches whose events are decoded structs rather than logs
-    /// (so the demand walk cannot see them).
-    ///
-    /// FIXTURE-ONLY, like [`Self::for_tests`].
+    /// A fixture seed with both interned reserve identities (whose event tokens
+    /// are proven absent until their `ReserveInitialized` projects them) and
+    /// demanded users, for dispatches whose events are decoded structs rather
+    /// than logs.
     #[cfg(test)]
     #[expect(clippy::expect_used)]
-    pub(crate) fn for_tests_users(
+    pub(crate) fn for_tests_reserve_with_users(
         conn: &Connection,
         market_id: i64,
         chain_id: i64,
+        reserves: &[ReserveFacts],
         users: &[Address],
     ) -> Self {
-        let seed = Self::for_tests(conn, market_id, chain_id, &[]);
+        let seed =
+            Self::load(conn, market_id, chain_id, &[], reserves).expect("the fixture seed loads");
         let mut substrate = seed.substrate;
-        substrate.fixture_complete = true;
+        let mut reserve_addresses = Vec::new();
+        for facts in reserves {
+            reserve_addresses.push(addr_to_hex(facts.underlying));
+            reserve_addresses.push(addr_to_hex(facts.a_token));
+            reserve_addresses.push(addr_to_hex(facts.v_token));
+        }
+        substrate.cache_asset_absences(&reserve_addresses);
+        substrate
+            .load_all_identity_families(conn, market_id)
+            .expect("the fixture identity families load");
         let mut demands = IdentityDemands::default();
         let asset_ids: Vec<i64> = substrate.asset_ids();
         for user in users {
@@ -330,6 +334,117 @@ impl ChunkSeed {
             .expect("the fixture users intern");
         Self { substrate }
     }
+
+    /// A fixture seed that additionally interns the given users, for the
+    /// in-crate dispatches whose events are decoded structs rather than logs
+    /// (so the demand walk cannot see them).
+    ///
+    /// FIXTURE-ONLY, like [`Self::for_tests`].
+    #[cfg(test)]
+    #[expect(clippy::expect_used)]
+    pub(crate) fn for_tests_users(
+        conn: &Connection,
+        market_id: i64,
+        chain_id: i64,
+        users: &[Address],
+    ) -> Self {
+        Self::for_tests_users_with_logs(conn, market_id, chain_id, &[], users)
+    }
+
+    /// A user-demand fixture seed over the chunk's logs: the log walk proves
+    /// the candidate token addresses absent alongside the demanded users.
+    #[cfg(test)]
+    #[expect(clippy::expect_used)]
+    pub(crate) fn for_tests_users_with_logs(
+        conn: &Connection,
+        market_id: i64,
+        chain_id: i64,
+        logs: &[&Log],
+        users: &[Address],
+    ) -> Self {
+        let seed = Self::for_tests(conn, market_id, chain_id, logs);
+        let mut substrate = seed.substrate;
+        let mut demands = IdentityDemands::default();
+        let asset_ids: Vec<i64> = substrate.asset_ids();
+        for user in users {
+            let address = addr_to_hex(*user);
+            demands.users.push(address.clone());
+            for asset_id in &asset_ids {
+                demands
+                    .positions
+                    .push((PositionTable::Collateral, address.clone(), *asset_id));
+                demands
+                    .positions
+                    .push((PositionTable::Debt, address.clone(), *asset_id));
+            }
+        }
+        substrate
+            .load_identity_families(conn, market_id, &demands)
+            .expect("the fixture users load");
+        substrate
+            .intern_identities(conn, market_id, &demands)
+            .expect("the fixture users intern");
+        Self { substrate }
+    }
+
+    /// A fixture seed over `logs` with the given debt positions starting at
+    /// their captured parent state. Returns the seed plus the resolved position
+    /// ids, aligned with `positions`. The seam owns the intern → seed-balance →
+    /// substrate-build order and the position-row lookup, so an oracle test
+    /// states only the starting balance.
+    #[cfg(test)]
+    #[expect(clippy::expect_used)]
+    pub(crate) fn for_tests_logs_with_debt_positions(
+        conn: &Connection,
+        market_id: i64,
+        chain_id: i64,
+        logs: &[&Log],
+        positions: &[TestDebtPositionSeed],
+    ) -> (Self, Vec<i64>) {
+        // Interning creates the position rows the updates below target.
+        drop(Self::for_tests(conn, market_id, chain_id, logs));
+        let mut position_ids = Vec::with_capacity(positions.len());
+        for position in positions {
+            let id: i64 = conn
+                .query_row(
+                    "SELECT p.id FROM aave_v3_debt_positions p \
+                     JOIN aave_v3_users u ON u.id = p.user_id \
+                     JOIN aave_v3_assets a ON a.id = p.asset_id \
+                     JOIN erc20_tokens t ON t.id = a.v_token_id \
+                     WHERE u.address = ?1 AND t.address = ?2",
+                    rusqlite::params![
+                        position.user.to_checksum(None),
+                        position.v_token.to_checksum(None)
+                    ],
+                    |row| row.get(0),
+                )
+                .expect("the captured debt position row exists");
+            conn.execute(
+                "UPDATE aave_v3_debt_positions SET balance = ?1, last_index = ?2 WHERE id = ?3",
+                rusqlite::params![
+                    position.balance.to_string(),
+                    position.last_index.to_string(),
+                    id
+                ],
+            )
+            .expect("the seeded position takes the captured starting state");
+            position_ids.push(id);
+        }
+        // The substrate caches the position state at load, so build it after
+        // the starting balances are written.
+        let seed = Self::for_tests(conn, market_id, chain_id, logs);
+        (seed, position_ids)
+    }
+}
+
+/// One captured debt position's starting state for
+/// [`ChunkSeed::for_tests_logs_with_debt_positions`].
+#[cfg(test)]
+pub(crate) struct TestDebtPositionSeed {
+    pub(crate) user: Address,
+    pub(crate) v_token: Address,
+    pub(crate) balance: U256,
+    pub(crate) last_index: U256,
 }
 
 /// The users and positions the chunk's own events name.
@@ -526,7 +641,7 @@ pub(crate) async fn acquire_reserve_facts(
                 erc20::MetadataShape::LowerUpperStopOnCallError,
                 None,
             )
-            .await,
+            .await?,
         )?;
         let a_token_impl = read_implementation_slot(&reads, &event.a_token).await?;
         let v_token_impl = read_implementation_slot(&reads, &event.variable_debt_token).await?;
@@ -545,8 +660,8 @@ pub(crate) async fn acquire_reserve_facts(
             underlying: event.asset,
             a_token: event.a_token,
             v_token: event.variable_debt_token,
-            a_token_revision: discount_to_i64(a_revision, "ATOKEN_REVISION()", &a_token_target)?,
-            v_token_revision: discount_to_i64(
+            a_token_revision: revision_to_u32(a_revision, "ATOKEN_REVISION()", &a_token_target)?,
+            v_token_revision: revision_to_u32(
                 v_revision,
                 "DEBT_TOKEN_REVISION()",
                 &v_token_target,
@@ -557,11 +672,25 @@ pub(crate) async fn acquire_reserve_facts(
     Ok(facts)
 }
 
+/// Turn one chain revision word into the `u32` the asset row holds, refusing a
+/// word outside the column instead of clamping it to a generation.
+fn revision_to_u32(
+    value: alloy::primitives::U256,
+    read: &str,
+    target: &str,
+) -> Result<u32, ConfigDispatchError> {
+    let signed = discount_to_i64(value, read, &target)?;
+    u32::try_from(signed).map_err(|_| {
+        ConfigDispatchError::DecodeShape(format!(
+            "{read} on {target} answered {value}, which does not fit a u32 revision"
+        ))
+    })
+}
+
 /// Read the two scaled-token revision facts of one reserve in ONE transport
 /// pass when both miss the memo: `ATOKEN_REVISION()` and
 /// `DEBT_TOKEN_REVISION()` fold into a single Multicall3 `aggregate3` pinned to
-/// the reserve's own anchor, exactly as the pre-seed dispatch's
-/// `read_revision_batch` did. A memo hit issues no call, and a single remaining
+/// the reserve's own anchor. A memo hit issues no call, and a single remaining
 /// miss keeps the direct `eth_call` shape (a 1-call aggregate3 wrapper would
 /// change the recorded request set for no round-trip gain).
 ///
@@ -725,42 +854,80 @@ mod tests {
         use alloy::primitives::{Bytes, Log as AlloyLog, B256};
         use degenbot_decoders::aave_event_decoder::AAVE_MINT_TOPIC;
 
-        let db = market_db();
+        let (db, _state) = FixtureDb::open_in_memory_for_writes().expect("in-memory db");
         let conn = db.lock();
+        conn.execute(
+            "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) VALUES (1, 1, 'm', 1, 0)",
+            [],
+        )
+        .expect("market row");
+        let underlying = Address::repeat_byte(0x01);
+        let a_token = Address::repeat_byte(0x02);
+        let v_token = Address::repeat_byte(0x03);
+        let addr_str = |address: Address| addr_to_hex(address);
+        for (id, address) in [(1_i64, underlying), (2, a_token), (3, v_token)] {
+            conn.execute(
+                "INSERT INTO erc20_tokens (id, chain, address) VALUES (?1, 1, ?2)",
+                rusqlite::params![id, addr_str(address)],
+            )
+            .expect("erc20 token row");
+        }
+        conn.execute(
+            "INSERT INTO aave_v3_assets \
+                (id, market_id, underlying_asset_id, a_token_id, a_token_revision, \
+                 v_token_id, v_token_revision, liquidity_index, liquidity_rate, \
+                 borrow_index, borrow_rate) \
+             VALUES (1, 1, 1, 2, 1, 3, 2, '0', '0', '0', '0')",
+            [],
+        )
+        .expect("asset row");
         let seed = ChunkSeed::for_tests(&conn, 1, 1, &[]);
         let substrate = seed.into_substrate();
-        let emitter = Address::repeat_byte(0x11);
         let owner = Address::repeat_byte(0x22);
-        let mut data = Vec::new();
-        data.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>());
-        data.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>());
-        data.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>());
-        let mint = Log {
-            inner: AlloyLog::new_unchecked(
-                emitter,
-                vec![AAVE_MINT_TOPIC, owner.into_word(), owner.into_word()],
-                Bytes::from(data),
-            ),
-            block_hash: Some(B256::repeat_byte(0x01)),
-            block_number: Some(100),
-            block_timestamp: None,
-            transaction_hash: Some(B256::repeat_byte(0x02)),
-            transaction_index: Some(0),
-            log_index: Some(0),
-            removed: false,
+        let mint_log = |emitter: Address| {
+            let mut data = Vec::new();
+            data.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>());
+            data.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>());
+            data.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>());
+            Log {
+                inner: AlloyLog::new_unchecked(
+                    emitter,
+                    vec![AAVE_MINT_TOPIC, owner.into_word(), owner.into_word()],
+                    Bytes::from(data),
+                ),
+                block_hash: Some(B256::repeat_byte(0x01)),
+                block_number: Some(100),
+                block_timestamp: None,
+                transaction_hash: Some(B256::repeat_byte(0x02)),
+                transaction_index: Some(0),
+                log_index: Some(0),
+                removed: false,
+            }
         };
-        let logs = vec![&mint];
-        let demands = IdentityDemands::of_logs(&logs, &substrate);
+
+        let census_mint = mint_log(a_token);
+        let demands = IdentityDemands::of_logs(&[&census_mint], &substrate);
+        assert_eq!(
+            demands.users,
+            vec![addr_to_hex(owner)],
+            "a mint on a census aToken interns the owner side"
+        );
+        assert_eq!(
+            demands.positions,
+            vec![(PositionTable::Collateral, addr_to_hex(owner), 1)],
+            "the owner-side mint names its collateral position"
+        );
+
+        let outside_mint = mint_log(Address::repeat_byte(0x11));
+        let outside = IdentityDemands::of_logs(&[&outside_mint], &substrate);
         assert!(
-            demands.users.is_empty() && demands.positions.is_empty(),
+            outside.users.is_empty() && outside.positions.is_empty(),
             "an emitter outside the market's census names no identity: the reduction skips it"
         );
-        let _ = owner;
     }
 
     /// A reserve's two revision facts share ONE Multicall3 transport pass when
-    /// both miss the memo, and a memo hit issues no call at all: the batched
-    /// shape the pre-seed dispatch's batch reader had.
+    /// both miss the memo, and a memo hit issues no call at all.
     #[test]
     #[expect(clippy::expect_used)]
     fn the_two_reserve_revisions_share_one_multicall3_pass() {

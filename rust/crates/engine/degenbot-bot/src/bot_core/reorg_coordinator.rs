@@ -5,22 +5,23 @@
 //! resolved hop + every path pool":
 //!
 //! - Pump, on a WS log with `removed: true`, calls
-//!   `bot.dispatch_reorg_log(&log)` — reorg is a Bot concern, parallel to
-//!   `dispatch_log`, never a stage-hook seam. The engine re-solves
-//!   at the next drained-settle gate from the freshly recorded `EpochDelta`.
+//!   `self.reorg_coordinator.dispatch_reorg_log(&log, reorg_parent.as_ref())`
+//!   — reorg is a coordinator concern, never a stage-hook seam. The engine
+//!   re-solves at the next drained-settle gate from the freshly recorded
+//!   `EpochDelta`.
 //! - `ReorgCoordinator::dispatch_reorg_log` decodes the log to resolve the
 //!   target `pool_id` (V2/V3 via `pool_id_by_address`, V4 via
 //!   `pool_id_by_key`), RESTORES that pool's state via
 //!   `BotState::restore_before_block` (every family reports `Result`), and
-//!   only on `Ok` records the pool into the `EpochDelta` (the sole dirt
-//!   owner).
+//!   records the pool into the `EpochDelta` (the sole dirt owner), returning
+//!   `Ok(ReorgOutcome::Restored)` or `Ok(ReorgOutcome::IdempotentNoop)`.
 //!
 //! **Optimistic + order-insensitive.** The WS `removed: true` replay ordering
 //! is unspecified by any standard. `ReorgJournal::restore_before_block` is
-//! idempotent + order-insensitive (verified `state_history.rs:340-375`):
-//! newest `< B` → no-op; newest `≥ B` → while-loop pops every
-//! `back().block() >= B`. Chronological / reverse-chronological / out-of-order
-//! all land at the same state.
+//! idempotent + order-insensitive (the trait and family impls in
+//! `degenbot-pools/src/state/state_history.rs`): newest `< B` → no-op; newest
+//! `≥ B` → while-loop pops every `back().block() >= B`. Chronological /
+//! reverse-chronological / out-of-order all land at the same state.
 //!
 //! **`max_depth` graceful shutdown (NOT panic).** A `removed: true` event the
 //! journal cannot serve → `Err(NoStatePriorToBlock)`, classified by
@@ -28,11 +29,11 @@
 //! own refusal. What that means is per family (see [`ReorgError`]): a
 //! genesis-anchored journal rejects a target at or before its earliest
 //! surviving delta, an anchorless V3/V4 journal only an empty one.
-//! `dispatch_reorg_log` returns `Result<(), ReorgError>`;
-//! the pump sees the error, logs it, sets its shutdown flag, and exits the
-//! loop — graceful shutdown, not a task panic. Skipping a too-deep pool
-//! silently would leave stale state, a correctness bug, so the restore is
-//! refused rather than skipped.
+//! `dispatch_reorg_log` returns `Result<ReorgOutcome, ReorgError>`; the pump
+//! treats `Restored` and `IdempotentNoop` as handled and on `Err` logs it,
+//! sets its shutdown flag, and exits the loop — graceful shutdown, not a task
+//! panic. Skipping a too-deep pool silently would leave stale state, a
+//! correctness bug, so the restore is refused rather than skipped.
 //!
 //! **Lock order (D2):** `ReorgCoordinator` holds `Arc<Bot>`; restore takes
 //! the `BotState` write guard (under the `Bot`'s shared `RwLock`), applies +
@@ -243,10 +244,10 @@ mod tests {
     use hashbrown::HashMap;
     use std::sync::Arc;
 
-    // Journal-level invariants the coordinator relies on. These are
-    // restatements of existing `state_history.rs` semantics at the coordinator
-    // layer — the coordinator delegates to `restore_before_block`, so the
-    // invariants MUST hold here for any arrival ordering (ADR-006 Q8-Q9).
+    // Coordinator-level restores across arrival orders: each case drives a
+    // removed `Sync` log through `dispatch_reorg_log` (decode -> restore ->
+    // record), so a journal contract change fails in the crate that owns it
+    // while the coordinator path keeps its own coverage.
 
     fn v2_genesis(block: u64, r0: u64, r1: u64) -> V2BlockDelta {
         V2BlockDelta {
@@ -257,72 +258,142 @@ mod tests {
             reserve1_after: U112::from(r1),
         }
     }
-    fn v2_transition(
-        block: u64,
-        r0_before: u64,
-        r1_before: u64,
-        r0_after: u64,
-        r1_after: u64,
-    ) -> V2BlockDelta {
-        V2BlockDelta {
-            block,
-            reserve0_before: U112::from(r0_before),
-            reserve1_before: U112::from(r1_before),
-            reserve0_after: U112::from(r0_after),
-            reserve1_after: U112::from(r1_after),
-        }
+    /// Duplicate removed event (same pool, same block) is a coordinator
+    /// idempotent no-op: the first call restores to registration state and the
+    /// second reports `IdempotentNoop` without moving state.
+    #[test]
+    fn duplicate_removed_event_is_an_idempotent_noop() {
+        let pool_addr = Address::from([0x44u8; 20]);
+        let (bot, pool_id) = bot_with_v2(pool_addr, 5);
+        bot.dispatch_log(&make_sync_log(
+            pool_addr,
+            U256::from(1_500),
+            U256::from(2_500),
+            7,
+            false,
+        ));
+        let coordinator = ReorgCoordinator::new(Arc::clone(&bot));
+        let removed = make_sync_log(pool_addr, U256::ZERO, U256::ZERO, 7, true);
+        assert!(matches!(
+            coordinator
+                .dispatch_reorg_log(&removed, None)
+                .expect("first restore"),
+            ReorgOutcome::Restored
+        ));
+        assert!(matches!(
+            coordinator
+                .dispatch_reorg_log(&removed, None)
+                .expect("second restore"),
+            ReorgOutcome::IdempotentNoop
+        ));
+        assert_eq!(
+            bot.state_arc()
+                .read_at(degenbot_substrate::state_lock::LockSite::Core)
+                .pool_reserves(pool_id),
+            Some((U256::from(1_000), U256::from(2_000), 5)),
+            "state stays at registration reserves"
+        );
     }
 
-    /// Duplicate removed event (same pool, same block) is a
-    /// no-op — `restore_before_block` is idempotent. The second call finds the
-    /// newest delta already below the target and returns the current state
-    /// without mutating.
+    /// Chronological removed events (D then C, D > C) unwind two single
+    /// blocks through the coordinator, landing at pre-C.
     #[test]
-    fn restore_before_block_is_idempotent_on_duplicate() {
-        let mut j = ReorgJournal::<V2BlockDelta>::new(8);
-        j.push_delta(v2_genesis(5, 1_000, 2_000));
-        j.push_delta(v2_transition(7, 1_000, 2_000, 1_100, 2_200));
-
-        // First restore at block 7 → pops the block-7 delta, lands at genesis.
-        let first = j.restore_before_block(7).expect("first restore ok");
-        assert_eq!(first, (U112::from(1_000), U112::from(2_000), 5));
-
-        // Second restore at block 7 → newest delta (5) < target (7) → no-op.
-        let second = j.restore_before_block(7).expect("second restore ok");
-        assert_eq!(second, first, "second restore is a no-op");
+    fn chronological_removed_events_land_at_pre_c() {
+        let pool_addr = Address::from([0x45u8; 20]);
+        let (bot, pool_id) = bot_with_v2(pool_addr, 5);
+        bot.dispatch_log(&make_sync_log(
+            pool_addr,
+            U256::from(1_500),
+            U256::from(2_500),
+            6,
+            false,
+        ));
+        bot.dispatch_log(&make_sync_log(
+            pool_addr,
+            U256::from(1_900),
+            U256::from(2_900),
+            8,
+            false,
+        ));
+        let coordinator = ReorgCoordinator::new(Arc::clone(&bot));
+        let removed = |block| make_sync_log(pool_addr, U256::ZERO, U256::ZERO, block, true);
+        assert!(matches!(
+            coordinator
+                .dispatch_reorg_log(&removed(8), None)
+                .expect("restore before 8"),
+            ReorgOutcome::Restored
+        ));
+        assert_eq!(
+            bot.state_arc()
+                .read_at(degenbot_substrate::state_lock::LockSite::Core)
+                .pool_reserves(pool_id),
+            Some((U256::from(1_500), U256::from(2_500), 6)),
+            "land at block-6 after-state"
+        );
+        assert!(matches!(
+            coordinator
+                .dispatch_reorg_log(&removed(6), None)
+                .expect("restore before 6"),
+            ReorgOutcome::Restored
+        ));
+        assert_eq!(
+            bot.state_arc()
+                .read_at(degenbot_substrate::state_lock::LockSite::Core)
+                .pool_reserves(pool_id),
+            Some((U256::from(1_000), U256::from(2_000), 5)),
+            "land at genesis (pre-C)"
+        );
     }
 
-    /// Chronological rollback (D then C, D > C) unwinds two
-    /// single blocks, landing at pre-C. Order-insensitive by construction.
+    /// Reverse-chronological removed events (C then D): the first call pops
+    /// both at-or-after-block-6 deltas, the second is an idempotent no-op, and
+    /// state stays at pre-C.
     #[test]
-    fn chronological_rollback_lands_at_pre_c() {
-        let mut j = ReorgJournal::<V2BlockDelta>::new(8);
-        j.push_delta(v2_genesis(5, 1_000, 2_000));
-        j.push_delta(v2_transition(6, 1_000, 2_000, 1_500, 2_500));
-        j.push_delta(v2_transition(8, 1_500, 2_500, 1_900, 2_900));
-
-        let (r0, _, _) = j.restore_before_block(8).expect("restore before 8");
-        assert_eq!(r0, U112::from(1_500), "land at block-6 after-state");
-        let (r0, _, _) = j.restore_before_block(6).expect("restore before 6");
-        assert_eq!(r0, U112::from(1_000), "land at genesis (pre-C)");
-    }
-
-    /// Reverse-chronological rollback (C then D) — first call
-    /// pops both at-or-after-block-6 deltas, second is a no-op; lands at pre-C.
-    #[test]
-    fn reverse_chronological_rollback_lands_at_pre_c() {
-        let mut j = ReorgJournal::<V2BlockDelta>::new(8);
-        j.push_delta(v2_genesis(5, 1_000, 2_000));
-        j.push_delta(v2_transition(6, 1_000, 2_000, 1_500, 2_500));
-        j.push_delta(v2_transition(8, 1_500, 2_500, 1_900, 2_900));
-
-        // Reverse: target C=6 first — pops both block-6 and block-8 deltas.
-        let (r0, _, _) = j.restore_before_block(6).expect("restore before 6");
-        assert_eq!(r0, U112::from(1_000), "land at genesis");
-
-        // Then target D=8 — newest is now 5 < 8 → no-op, stays at genesis.
-        let (r0_2, _, _) = j.restore_before_block(8).expect("restore before 8 (no-op)");
-        assert_eq!(r0_2, U112::from(1_000), "no-op: still at genesis");
+    fn reverse_chronological_removed_events_land_at_pre_c() {
+        let pool_addr = Address::from([0x46u8; 20]);
+        let (bot, pool_id) = bot_with_v2(pool_addr, 5);
+        bot.dispatch_log(&make_sync_log(
+            pool_addr,
+            U256::from(1_500),
+            U256::from(2_500),
+            6,
+            false,
+        ));
+        bot.dispatch_log(&make_sync_log(
+            pool_addr,
+            U256::from(1_900),
+            U256::from(2_900),
+            8,
+            false,
+        ));
+        let coordinator = ReorgCoordinator::new(Arc::clone(&bot));
+        let removed = |block| make_sync_log(pool_addr, U256::ZERO, U256::ZERO, block, true);
+        assert!(matches!(
+            coordinator
+                .dispatch_reorg_log(&removed(6), None)
+                .expect("restore before 6"),
+            ReorgOutcome::Restored
+        ));
+        assert_eq!(
+            bot.state_arc()
+                .read_at(degenbot_substrate::state_lock::LockSite::Core)
+                .pool_reserves(pool_id),
+            Some((U256::from(1_000), U256::from(2_000), 5)),
+            "land at genesis"
+        );
+        assert!(matches!(
+            coordinator
+                .dispatch_reorg_log(&removed(8), None)
+                .expect("restore before 8 (no-op)"),
+            ReorgOutcome::IdempotentNoop
+        ));
+        assert_eq!(
+            bot.state_arc()
+                .read_at(degenbot_substrate::state_lock::LockSite::Core)
+                .pool_reserves(pool_id),
+            Some((U256::from(1_000), U256::from(2_000), 5)),
+            "no-op: still at genesis"
+        );
     }
 
     /// A too-deep reorg (target at/below the journal's
@@ -674,15 +745,11 @@ mod tests {
         }
     }
 
-    /// Regression (perm-V3-V4-V3 reorg crash): a V3 pool whose journal holds
-    /// ONLY the forward swap at the reorg target block must restore to
-    /// registration state — NOT fail-stop as "too-deep". V3 journals carry no
-    /// genesis anchor: the first delta's `scalar_priors` ARE the registration
-    /// scalars, so `restore_before_block(B)` pops it and returns registration
-    /// state. A `has_state_prior_to` that rejects `earliest >= block`
-    /// uniformly shuts the pump down on the exact single-delta-at-target
-    /// case `restore_before_block` handles correctly — the crash in
-    /// `logs/perm-V3-V4-V3-reorg_crash.log` (pool 16, block 25350592).
+    /// A V3 pool whose journal holds ONLY the forward swap at the reorg
+    /// target block restores to registration state — not fail-stop as
+    /// "too-deep". V3 journals carry no genesis anchor: the first delta's
+    /// `scalar_priors` ARE the registration scalars, so
+    /// `restore_before_block(B)` pops it and returns registration state.
     #[test]
     fn dispatch_reorg_log_v3_single_delta_at_target_restores_to_registration() {
         let pool_addr = Address::from([0x33u8; 20]);
@@ -805,10 +872,9 @@ mod tests {
 
     // ── V4 mirror ────────────────────────────────────────────────────
     //
-    // V4 uses the same `V3BlockDelta` journal shape as V3 (no genesis anchor).
-    // The crash log's permutation (`V3-V4-V3`) means V4 pools are registered
-    // alongside V3 — the same single-delta-at-target restore must work, and
-    // the same empty-journal guard must hold.
+    // V4 uses the same `V3BlockDelta` journal shape as V3 (no genesis anchor),
+    // so a V4 pool alongside a V3 pool needs the same single-delta-at-target
+    // restore and the same empty-journal guard.
 
     /// Build a `Bot` with a V4 pool registered under `pool_manager` + `pool_id`
     /// at `update_block` (no tick data, `Sparse` coverage). Registration

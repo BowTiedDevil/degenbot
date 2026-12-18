@@ -28,11 +28,9 @@ pub(crate) const fn finish_label(cause: SweepEnd) -> &'static str {
     }
 }
 
-/// Minimum elapsed wall-clock between discovery heartbeat emissions.
-///
-/// ~10s keeps a long search quiet but surfaces a hang within the ~5-min
-/// bounded-time target. Tuned so small synthetic test fixtures
-/// (which complete in µs) never emit.
+/// Minimum elapsed wall-clock between discovery heartbeat emissions: a
+/// long-running search reports progress on this cadence, while a search that
+/// finishes within it emits no heartbeat.
 const DISCOVERY_HEARTBEAT: Duration = Duration::from_secs(10);
 
 /// Check the heartbeat clock every this many stack-frame iterations (amortizes

@@ -35,9 +35,26 @@ use alloy::primitives::Bytes;
 
 use crate::release::{GetterObservations, GetterOutcome};
 
+/// Which declared metadata getter a [`MetadataGetter`] is — the typed
+/// identity `GetterAnswers` records under, so a getter's name text is never
+/// the dispatch key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetadataGetterKind {
+    /// `release_id()`.
+    ReleaseId,
+    /// `protocol_major()`.
+    ProtocolMajor,
+    /// `call_encoding_version()`.
+    CallEncodingVersion,
+    /// `capabilities_hash()`.
+    CapabilitiesHash,
+}
+
 /// One metadata getter as the deployment declares it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataGetter {
+    /// The getter's typed identity.
+    pub kind: MetadataGetterKind,
     /// The getter's name (the manifest and the error messages use it).
     pub name: &'static str,
     /// Its canonical signature, whose keccak selector an `eth_call` carries.
@@ -49,21 +66,25 @@ pub struct MetadataGetter {
 /// The four metadata getters, in declaration order.
 pub const METADATA_GETTERS: [MetadataGetter; 4] = [
     MetadataGetter {
+        kind: MetadataGetterKind::ReleaseId,
         name: "release_id",
         signature: "release_id()",
         selector: [0x43, 0x64, 0x36, 0x76],
     },
     MetadataGetter {
+        kind: MetadataGetterKind::ProtocolMajor,
         name: "protocol_major",
         signature: "protocol_major()",
         selector: [0x07, 0x41, 0x73, 0x56],
     },
     MetadataGetter {
+        kind: MetadataGetterKind::CallEncodingVersion,
         name: "call_encoding_version",
         signature: "call_encoding_version()",
         selector: [0x76, 0xc4, 0x34, 0x5b],
     },
     MetadataGetter {
+        kind: MetadataGetterKind::CapabilitiesHash,
         name: "capabilities_hash",
         signature: "capabilities_hash()",
         selector: [0xb8, 0xca, 0x45, 0x9e],
@@ -160,16 +181,15 @@ impl GetterAnswers {
 
     /// Record one getter's classified outcome.
     pub fn record(&mut self, getter: &MetadataGetter, outcome: GetterOutcome<'_>) {
-        self.set(getter.name, outcome.data().map(Bytes::copy_from_slice));
+        self.set(getter.kind, outcome.data().map(Bytes::copy_from_slice));
     }
 
-    fn set(&mut self, name: &'static str, data: Option<Bytes>) {
-        match name {
-            "release_id" => self.release_id = data,
-            "protocol_major" => self.protocol_major = data,
-            "call_encoding_version" => self.call_encoding_version = data,
-            "capabilities_hash" => self.capabilities_hash = data,
-            _ => {}
+    fn set(&mut self, kind: MetadataGetterKind, data: Option<Bytes>) {
+        match kind {
+            MetadataGetterKind::ReleaseId => self.release_id = data,
+            MetadataGetterKind::ProtocolMajor => self.protocol_major = data,
+            MetadataGetterKind::CallEncodingVersion => self.call_encoding_version = data,
+            MetadataGetterKind::CapabilitiesHash => self.capabilities_hash = data,
         }
     }
 
@@ -188,5 +208,53 @@ impl GetterAnswers {
     #[must_use]
     pub fn answered_count(&self) -> usize {
         self.observations().answered_count()
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_declared_getter_kind_is_distinct() {
+        let kinds: Vec<MetadataGetterKind> =
+            METADATA_GETTERS.iter().map(|getter| getter.kind).collect();
+        for (i, kind) in kinds.iter().enumerate() {
+            assert!(
+                !kinds[..i].contains(kind),
+                "getter kind {kind:?} appears twice; each declaration owns one slot"
+            );
+        }
+        assert_eq!(kinds.len(), 4, "four metadata getters are declared");
+    }
+
+    #[test]
+    fn recording_each_declared_getter_fills_its_own_observation_slot() {
+        let mut answers = GetterAnswers::all_absent();
+        let data = [
+            Bytes::from_static(&[0x01]),
+            Bytes::from_static(&[0x02]),
+            Bytes::from_static(&[0x03]),
+            Bytes::from_static(&[0x04]),
+        ];
+        for (getter, bytes) in METADATA_GETTERS.iter().zip(&data) {
+            answers.record(getter, GetterOutcome::Answered(bytes));
+        }
+        assert_eq!(answers.answered_count(), 4);
+        let observations = answers.observations();
+        assert_eq!(observations.release_id, GetterOutcome::Answered(&data[0]));
+        assert_eq!(
+            observations.protocol_major,
+            GetterOutcome::Answered(&data[1])
+        );
+        assert_eq!(
+            observations.call_encoding_version,
+            GetterOutcome::Answered(&data[2])
+        );
+        assert_eq!(
+            observations.capabilities_hash,
+            GetterOutcome::Answered(&data[3])
+        );
     }
 }

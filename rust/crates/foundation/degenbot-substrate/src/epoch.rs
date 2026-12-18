@@ -1,15 +1,5 @@
 //! `Epoch` + `BlockContext` — THE single block coordinate.
 //!
-//! Before this module, "what block is this work about" had several answers
-//! living in parallel field soups: the solve anchor ([`super::solve_anchor`]),
-//! the cold-start `results_block` seed, the ADR-021 verifier anchor carried in
-//! the Published-edge verifier anchor, the pump FSM's recovery anchor (`record_backfill`),
-//! the engine's `last_solved_block`, the coordinator's `last_drained_block`,
-//! and the bare `(block, BlockMetadata)` parameter pairs threaded through the
-//! drain seam. Each answer was locally correct; none shared a coordinate
-//! system, so a reorg that rewound work had no way to say "every context
-//! minted before the rewind is void".
-//!
 //! ## `Epoch`
 //!
 //! One per-block coordinate: `block` (the block) + `seq` (a monotone
@@ -33,8 +23,7 @@
 //! (`BlockMetadata`). It carries the coordinate only — no `BotState`
 //! representation attaches here; the `StateView` mechanism is a separate
 //! data-plane decision. `StageMachine::context_for` mints contexts
-//! at the pump's decision points; the stage-machine task  makes the
-//! stages consume them.
+//! at the pump's decision points, and the stages consume them.
 
 /// The block header facts a drain tick carries alongside its coordinate.
 ///
@@ -79,7 +68,6 @@ impl Epoch {
     /// the decision block stamped with the FSM's current generation).
     #[must_use]
     pub const fn with_generation(block: u64, seq: u64) -> Self {
-        // Literal field order matches the (load-bearing) definition order.
         Self { seq, block }
     }
 

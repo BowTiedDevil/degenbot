@@ -114,14 +114,9 @@ _RETIRED_INJECTION_KEY_REFUSAL = (
 def _refuse_retired_injection_key() -> None:
     """Refuse the retired bare injection name in the process environment.
 
-    The bare name was a hard ``ValueError`` from the OS environment but
-    authoritative from the example dotenv mapping, so the same spelling meant
-    two different things depending on the layer and an operator's dotenv-only
-    ``INJECT_EXECUTOR_CODE=1`` produced a live bot that never submitted (the
-    divergence surfaced as WARNING-only skip lines, not an error). One
-    declaration means one name: the dotenv mapping is gone, the bare spelling
-    is refused in the process environment, and the stance itself is the
-    declared ``simulation.inject_executor_code`` key.
+    The retired bare spelling is refused here; the injection stance is the
+    declared ``simulation.inject_executor_code`` key (env
+    ``DEGENBOT_INJECT_EXECUTOR_CODE``).
 
     Raises:
         ValueError: The retired bare name is present in the environment.
@@ -149,16 +144,13 @@ class RpcCascadeOverrides:
 
 @dataclasses.dataclass(frozen=True)
 class ArbitrageConfig:
-    """Unified settlement-arbitrage configuration — one object for the ~20 tunables `main()` reads.
+    """Unified settlement-arbitrage configuration: the driver's resolved config values.
 
-    Replaces the scattered config sources (the example's dotenv file,
-    module-top constants, and CLI flags) with a single frozen value object.
-    Construct via :meth:`build`; the bridge onto ``main()`` lives in the
+    Construct via :meth:`build`; the bridge onto the run loop lives in the
     ``BotRunner`` orchestration. Every operational stance and the
     operator/executor identity resolve through the core verdict's declared
     keys, so the operator file and the environment reach them through the one
-    cascade. Live defaults reproduce ``main()``'s behavior exactly — no new
-    defaults invented.
+    cascade.
     """
 
     # Operator identity

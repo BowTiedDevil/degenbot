@@ -152,8 +152,10 @@ impl AaveForwardClaim {
     }
 }
 
-/// The underlying token row's metadata a reserve seed states: the GHO reserve
-/// carries its name/symbol/decimals, and every other reserve leaves them NULL.
+/// The underlying token row's metadata a reserve seed may state. Fixture
+/// convention: the GHO reserve carries its name/symbol/decimals and every
+/// other reserve leaves them NULL; the type admits `Option<Erc20SeedMetadata>`
+/// for every reserve and enforces no rule.
 #[derive(Clone, Copy, Debug)]
 pub struct Erc20SeedMetadata<'a> {
     /// The token name (the chain's `name()` answer).

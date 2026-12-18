@@ -43,7 +43,7 @@ pub fn prepare_traversal_plan(
     min_depth: usize,
     filter_len: Option<usize>,
 ) -> Vec<TraversalSpec> {
-    let effective_min_depth = filter_len.map_or(min_depth, |n| min_depth.max(n));
+    let effective_min_depth = crate::graph::SearchSpec::effective_min_depth(min_depth, filter_len);
 
     let starts = dedup_ordered(start_token_ids);
     let ends = dedup_ordered(end_token_ids);

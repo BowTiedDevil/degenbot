@@ -7,21 +7,24 @@ Example:
     >>> from degenbot.contract import Contract, get_function_selector
     >>> from degenbot import Bot
     >>>
-    >>> bot = Bot.from_config_file()
+    >>> bot = Bot(chain_id=1)
     >>>
     >>> # Create contract instance
     >>> token = Contract(
-    ...     address="0xA0b86a33E6441e3D4e4b8b8b8b8b8b8b8b8b8b8",
-    ...     provider=bot.get_provider(chain_id=1),
+    ...     address="0xA0b86a33E6441e3D4e4b8b8b8b8b8b8b8b8b8b8b8",
+    ...     provider=bot.get_provider(),
     ... )
     >>>
     >>> # Call functions with automatic encoding/decoding
     >>> balance = token.call("balanceOf(address)", ["0x1234..."])
-    >>> name, symbol, decimals = token.batch_call([
-    ...     ("name()", []),
-    ...     ("symbol()", []),
-    ...     ("decimals()", []),
-    ... ])
+    >>> name, symbol, decimals = [
+    ...     r[0]
+    ...     for r in token.batch_call([
+    ...         ("name()", []),
+    ...         ("symbol()", []),
+    ...         ("decimals()", []),
+    ...     ])
+    ... ]
 
 """
 
@@ -59,12 +62,12 @@ class Contract:
         >>> from degenbot.contract import Contract
         >>> from degenbot import Bot
         >>>
-        >>> bot = Bot.from_config_file()
+        >>> bot = Bot(chain_id=1)
         >>>
         >>> # Create contract for an ERC20 token
         >>> token = Contract(
         ...     address="0xA0b86a33E6441e3D4e4b8b8b8b8b8b8b8b8b8b8",
-        ...     provider=bot.get_provider(chain_id=1),
+        ...     provider=bot.get_provider(),
         ... )
         >>>
         >>> # Call balanceOf function
@@ -76,11 +79,14 @@ class Contract:
         Balance: 1000000000000000000
         >>>
         >>> # Batch multiple calls for efficiency
-        >>> name, symbol, decimals = token.batch_call([
-        ...     ("name()", []),
-        ...     ("symbol()", []),
-        ...     ("decimals()", []),
-        ... ])
+        >>> name, symbol, decimals = [
+        ...     r[0]
+        ...     for r in token.batch_call([
+        ...         ("name()", []),
+        ...         ("symbol()", []),
+        ...         ("decimals()", []),
+        ...     ])
+        ... ]
 
     """
 
@@ -169,17 +175,18 @@ class Contract:
         calls: Sequence[tuple[str, Sequence[str] | None]],
         block_number: int | str | None = None,
     ) -> list[list[str]]:
-        """Execute multiple contract calls efficiently.
+        """Call each function sequentially and return the results in order.
 
         Args:
             calls: List of (function_signature, args) tuples
             block_number: Block to query (default: latest)
 
         Returns:
-            List of results, where each result is a list of decoded return values
+            List of results in the same order as `calls`, where each result is a
+            list of decoded return values
 
         Example:
-            >>> # Fetch multiple token properties in one batch
+            >>> # Fetch several token properties in order
             >>> results = contract.batch_call([
             ...     ("name()", []),
             ...     ("symbol()", []),

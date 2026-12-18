@@ -321,6 +321,34 @@ def test_a_recipe_a_job_runs_without_a_row_fails(tmp_path: Path) -> None:
     assert "no row" in result.stderr
 
 
+def test_a_missing_tool_needed_below_a_recipe_dependency_fails(tmp_path: Path) -> None:
+    """A transitive dependency's tool requirement is reconciled too.
+
+    test-rust-dev directly depends on test-rust-nextest; with test-rust-dev's
+    own uv requirement removed, the job still misses uv because the transitive
+    recipe needs it.
+    """
+    mutated_ci = _mutate(
+        tmp_path,
+        CI_YML,
+        _ci_step(CI_YML, "Install uv (nextest lane LIBDIR)"),
+        "      - name: Provision nothing\n        run: echo skipped",
+    )
+    mutated_tools = _mutate(
+        tmp_path,
+        TOOLS,
+        "test-rust-dev|cargo-nextest,uv,python3|",
+        "test-rust-dev|cargo-nextest,python3|",
+    )
+
+    result = _run_ci_parity(CI=str(mutated_ci), TOOLS=str(mutated_tools))
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "test-rust-nextest" in result.stderr
+    assert "uv" in result.stderr
+    assert "nothing in that job provisions it" in result.stderr
+
+
 def test_a_row_no_job_runs_fails(tmp_path: Path) -> None:
     """A requirement row that outlives its CI caller is a stale claim."""
     mutated = _mutate(

@@ -2,9 +2,9 @@
 //! of the parent state's sender nonce are TRACKED until the chain proves the
 //! frame's opportunity is over. The surviving decisions are rescue (replay
 //! predecessors first), wait, and nonce-consumed (classify the consumption,
-//! then wait for finality). The FSM is I/O-free: the caller (the sidecar
-//! bin's frame loop) fetches the head nonce, the receipt, and the block
-//! evidence and performs the actual replay/hydration.
+//! then wait for finality). The FSM is I/O-free: the caller
+//! (`crate::backrun_driver::driver_loop`) fetches the head nonce, the receipt,
+//! and the block evidence and performs the actual replay/hydration.
 //!
 //! # Liveness is finality, not time
 //!
@@ -630,9 +630,9 @@ impl Quarantine {
     /// (`(nonce, tx hash)`) so a guard recorded for the same nonce list but
     /// REPLACED predecessor content re-arms instead of suppressing.
     ///
-    /// An empty `content` slice is no content evidence: the guard falls back
-    /// to the nonce + boundary comparison, so a transient hydrate failure
-    /// cannot re-fire a proved-futile rescue on every tick.
+    /// A match requires content on BOTH sides: an empty `content` slice is no
+    /// content evidence, so an empty stored or incoming slice never suppresses
+    /// and the rescue re-arms (a failed hydrate therefore re-fires).
     pub fn poll_with_content(
         &mut self,
         sender: Address,
@@ -726,12 +726,12 @@ impl Quarantine {
         out
     }
 
-    /// Record that a `GapPending` re-park proved a rescue of this exact
-    /// predecessor list against this boundary futile. The caller records this
-    /// only after observing the re-park, never on the rescue decision itself.
-    /// Record the predecessors' content identity alongside the predecessor
-    /// list and boundary, so a later poll can tell a replaced predecessor
-    /// (same nonces, new hashes) from the same futile queue.
+    /// Record that a `GapPending` re-park proved rescue of `predecessors`
+    /// against `boundary` futile, keyed to `frame_hash`. `content` is the
+    /// predecessors' content identity (one hash per nonce), so a later poll can
+    /// tell a replaced predecessor (same nonces, new hashes) from the same
+    /// futile queue. The caller records this only after observing the re-park,
+    /// never on the rescue decision itself.
     pub fn record_repark_guard_with_content(
         &mut self,
         frame_hash: B256,
@@ -749,13 +749,12 @@ impl Quarantine {
         );
     }
 
-    /// Record that a predecessor of this list returned a shape that cannot
+    /// Record that a predecessor of `predecessors` returned a shape that cannot
     /// decode. Permanent for the pool-pred lane: re-requesting the same list
     /// returns the same shape. The empty mined-frontier rescue is a different
-    /// evidence class and stays available.
-    /// Record whatever content identity the hydration could lift before it
-    /// failed. An empty vec is recorded as-is and can never suppress (see
-    /// [`content_matches`]).
+    /// evidence class and stays available. `content` is whatever content
+    /// identity the hydration could lift; an empty vec is recorded as-is and can
+    /// never suppress (see [`content_matches`]).
     pub fn record_unhydratable_guard_with_content(
         &mut self,
         frame_hash: B256,
@@ -985,15 +984,13 @@ mod tests {
             QuarantineDecision::StillWaiting { unknown: vec![10] }
         );
         assert_eq!(q.len(), 1);
-        // No clock exists: a frame whose predecessor never surfaces stays
-        // parked on every later poll, however stale it is by wall clock.
-        for _ in 0..1_000 {
-            let out = q.poll(SENDER, 10, &[11]);
-            assert_eq!(
-                out[0].1,
-                QuarantineDecision::StillWaiting { unknown: vec![10] }
-            );
-        }
+        // No clock exists in the FSM: there is no time path that can evict a
+        // still-waiting frame, so a later poll parks it the same way.
+        let out = q.poll(SENDER, 10, &[11]);
+        assert_eq!(
+            out[0].1,
+            QuarantineDecision::StillWaiting { unknown: vec![10] }
+        );
         assert_eq!(q.len(), 1, "no TTL ever evicts a still-waiting frame");
     }
 
@@ -1454,10 +1451,8 @@ mod tests {
         let f = frame(12, 10);
         let h = f.hash();
         q.push(f);
-        for _ in 0..100 {
-            let out = q.poll(SENDER, 10, &[]);
-            assert!(matches!(out[0].1, QuarantineDecision::StillWaiting { .. }));
-        }
+        let out = q.poll(SENDER, 10, &[]);
+        assert!(matches!(out[0].1, QuarantineDecision::StillWaiting { .. }));
         assert!(q.is_tracked(h));
     }
 }

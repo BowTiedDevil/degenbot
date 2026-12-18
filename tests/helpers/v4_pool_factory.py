@@ -125,6 +125,7 @@ def make_v4_pool(
         coverage=coverage,
         tick_data_fetcher=tick_data_fetcher,
         known_bitmap_words=(list(known_bitmap_words) if known_bitmap_words is not None else None),
+        state_view=state_view_address,
     )
     handle = bot.get_pool(pool_id_int)
 

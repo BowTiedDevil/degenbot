@@ -53,9 +53,7 @@ fn quarantine_pool_seam_is_idempotent_and_dirties_nonce() {
 // defers ALL live events (swap + liquidity) to the buffer until
 // drain+pin+verify completes; `mark_registration_live` flushes the retained tail.
 //
-// These tests cover the CORE lifecycle + deferral invariants; the
-// positional 25647112 reproduction + concurrent-registration stress live
-// in the wiring/seam task  and the robust-suite task .
+// These tests cover the CORE lifecycle + deferral invariants.
 /// Register a V4 pool on `core` with a single tick at 60 (gross/net 100)
 /// and `update_block`, returning its `pool_id`. Test helper. `pool_id`
 /// distinguishes concurrent registrations (default `[0xee;32]`).
@@ -71,7 +69,7 @@ fn register_v4_on_core_with_pid(
     update_block: u64,
 ) -> u64 {
     use crate::PoolTickCoverage;
-    use crate::{RegisterV4PoolParams, TickInfo, V4PoolKey};
+    use crate::TickInfo;
     use alloy::primitives::U128;
     let mut tick_data = HashMap::new();
     tick_data.insert(
@@ -82,29 +80,23 @@ fn register_v4_on_core_with_pid(
             block: 0,
         },
     );
-    let pool_manager = Address::from([0x44u8; 20]);
-    core.register_v4_pool(&RegisterV4PoolParams {
-        pool_manager,
-        pool_id: pool_id_bytes,
-        pool_key: V4PoolKey {
-            currency0: Address::ZERO,
-            currency1: Address::from([1u8; 20]),
-            fee: 500,
-            tick_spacing: 10,
-            hooks: Address::ZERO,
+    tick_data.insert(
+        120,
+        TickInfo {
+            liquidity_gross: U128::from(100),
+            liquidity_net: -100i128,
+            block: 0,
         },
-        state_view: Address::ZERO,
-        protocol_fee: 0,
-        sqrt_price_x96: U256::from(1u128) << 96,
-        liquidity: 1_000_000,
-        tick: 0,
-        tick_data,
+    );
+    core.register_v4_pool(&v4_pool_params(
+        Address::from([0x44u8; 20]),
+        pool_id_bytes,
+        500,
+        10,
         update_block,
-        tick_data_block: None,
-        coverage: PoolTickCoverage::Tracked,
-        fetcher: None,
-        known_bitmap_words: Vec::new(),
-    })
+        PoolTickCoverage::Tracked,
+        tick_data,
+    ))
     .expect("test setup: V4 registration")
 }
 
@@ -138,9 +130,7 @@ fn fresh_pool_lifecycle_is_coverage_aware() {
         RegistrationLifecycle::Live
     );
 
-    // Sparse V4 → Live: trim the Tracked helper's params to Sparse, then
-    // release the Tracked pool to free its key space isn't needed — use a
-    // fresh pool_id.
+    // Sparse V4 → Live: use a fresh pool_id for the Sparse shape.
     let mut tick_data = HashMap::new();
     tick_data.insert(
         60,
@@ -253,7 +243,7 @@ fn sparse_pool_ignores_set_quarantined() {
 fn release_all_quarantined_flushes_and_marks_live() {
     use alloy::primitives::U128;
     let mut core = BotState::new();
-    // Two Tracked pools — both register `Quarantined`.
+    // One Sparse pool (stays Live) and two Tracked pools (register Quarantined).
     let tracked_v3 = register_v3_on_core(&mut core, Address::from([0x55u8; 20]), 0);
     // register_v3_on_core is Sparse — build a Tracked V3 explicitly.
     let mut tick_data = HashMap::new();
@@ -717,7 +707,7 @@ fn set_v4_pool_live_flushes_retained_tail_and_marks_live() {
 }
 
 /// A `Live` (un-quarantined) registered pool applies events directly — the
-/// The quarantine change does NOT regress the steady-state live-apply path.
+/// quarantine change does NOT regress the steady-state live-apply path.
 #[test]
 fn live_pool_applies_modify_liquidity_directly() {
     use alloy::primitives::U128;
@@ -965,110 +955,146 @@ fn quarantined_pool_backfill_always_fully_drained() {
 #[test]
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn concurrent_registration_lifecycle_invariant() {
+    use crate::state_lock::{LockSite, StateLock};
     use alloy::primitives::U128;
     let pool_manager = Address::from([0x44u8; 20]);
-    let mut core = BotState::new();
-    // Register three V4 pools (distinct pool_ids), quarantine each.
-    let pool_ids: Vec<([u8; 32], u64)> = (0..3)
-        .map(|i| {
-            let pid_byte = 0xeeu8 + i as u8;
-            let pid_bytes = [pid_byte; 32];
-            let pool_id = register_v4_on_core_with_pid(&mut core, pid_bytes, 10);
-            PoolLookup::V4 {
-                pool_manager,
-                pool_id: pid_bytes,
-            }
-            .begin_registration_quarantine(&mut core);
-            (pid_bytes, pool_id)
-        })
-        .collect();
+    let core = std::sync::Arc::new(StateLock::new(BotState::new()));
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    // Register three V4 pools concurrently (distinct pool_ids), quarantining
+    // each under the shared state lock.
+    let pool_ids: Vec<([u8; 32], u64)> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for i in 0..3u8 {
+            let core = std::sync::Arc::clone(&core);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(scope.spawn(move || {
+                barrier.wait();
+                let pid_bytes = [0xeeu8 + i; 32];
+                let mut guard = core.write_at(LockSite::Core);
+                let pool_id = register_v4_on_core_with_pid(&mut guard, pid_bytes, 10);
+                PoolLookup::V4 {
+                    pool_manager,
+                    pool_id: pid_bytes,
+                }
+                .begin_registration_quarantine(&mut guard);
+                (pid_bytes, pool_id)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("registration joins"))
+            .collect()
+    });
     // The pump has fully delivered block 10 (tombstone).
-    core.concentrated_liquidity_mut()
+    core.write_at(LockSite::Core)
+        .concentrated_liquidity_mut()
         .advance_pump_complete_cutoff(10);
-    // Interleaved live events: a ModifyLiquidity on pool 0, a Swap on
-    // pool 1, a ModifyLiquidity on pool 2 — all at the in-progress block
-    // 11. All deferred to their respective pump buffers.
-    assert_eq!(
-        core.apply_liquidity_update(
-            PoolLookup::V4 {
-                pool_manager,
-                pool_id: pool_ids[0].0,
-            },
-            PoolLiquidityUpdate::from_v4_wire(60, 120, I256::try_from(-10i128).unwrap(), 11)
-                .unwrap(),
-        ),
-        Ok(ApplyOutcome::Buffered(BufferKind::Pump)),
-        "pool 0's Burn is staged, not dropped"
-    );
-    assert_eq!(
-        core.apply_swap_update(
-            &V4SwapUpdate {
-                pool_manager,
-                pool_id: pool_ids[1].0,
-                sqrt_price_x96: U256::from(2u128) << 96,
-                liquidity: 2_000_000,
-                tick: 1,
-                tick_priors: Box::default(),
-            },
-            11,
-        ),
-        Ok(ApplyOutcome::Buffered(BufferKind::Pump)),
-        "pool 1's Swap is staged, not dropped"
-    );
-    assert_eq!(
-        core.apply_liquidity_update(
-            PoolLookup::V4 {
-                pool_manager,
-                pool_id: pool_ids[2].0,
-            },
-            PoolLiquidityUpdate::from_v4_wire(60, 120, I256::try_from(5i128).unwrap(), 11).unwrap(),
-        ),
-        Ok(ApplyOutcome::Buffered(BufferKind::Pump)),
-        "pool 2's Mint is staged, not dropped"
-    );
+    // Interleaved live events from concurrent threads: a ModifyLiquidity on
+    // pool 0, a Swap on pool 1, a ModifyLiquidity on pool 2 — all at the
+    // in-progress block 11. All deferred to their respective pump buffers.
+    let events = std::sync::Arc::new(std::sync::Barrier::new(3));
+    std::thread::scope(|scope| {
+        for (i, (pid_bytes, _)) in pool_ids.iter().enumerate() {
+            let core = std::sync::Arc::clone(&core);
+            let events = std::sync::Arc::clone(&events);
+            let pid_bytes = *pid_bytes;
+            scope.spawn(move || {
+                events.wait();
+                let mut guard = core.write_at(LockSite::Core);
+                let outcome = match i {
+                    0 => guard.apply_liquidity_update(
+                        PoolLookup::V4 {
+                            pool_manager,
+                            pool_id: pid_bytes,
+                        },
+                        PoolLiquidityUpdate::from_v4_wire(
+                            60,
+                            120,
+                            I256::try_from(-10i128).unwrap(),
+                            11,
+                        )
+                        .unwrap(),
+                    ),
+                    1 => guard.apply_swap_update(
+                        &V4SwapUpdate {
+                            pool_manager,
+                            pool_id: pid_bytes,
+                            sqrt_price_x96: U256::from(2u128) << 96,
+                            liquidity: 2_000_000,
+                            tick: 1,
+                            tick_priors: Box::default(),
+                        },
+                        11,
+                    ),
+                    _ => guard.apply_liquidity_update(
+                        PoolLookup::V4 {
+                            pool_manager,
+                            pool_id: pid_bytes,
+                        },
+                        PoolLiquidityUpdate::from_v4_wire(
+                            60,
+                            120,
+                            I256::try_from(5i128).unwrap(),
+                            11,
+                        )
+                        .unwrap(),
+                    ),
+                };
+                assert_eq!(
+                    outcome,
+                    Ok(ApplyOutcome::Buffered(BufferKind::Pump)),
+                    "pool {i}'s event is staged, not dropped"
+                );
+            });
+        }
+    });
     // Drain + pin each pool. For every pool, the pin's `update_block`
     // MUST be ≤ `last_complete_block` (10) — the in-progress block 11
     // events were retained by the gate, NOT applied.
-    for (pid_bytes, _) in &pool_ids {
-        PoolLookup::V4 {
-            pool_manager,
-            pool_id: *pid_bytes,
+    {
+        let mut guard = core.write_at(LockSite::Core);
+        for (pid_bytes, _) in &pool_ids {
+            PoolLookup::V4 {
+                pool_manager,
+                pool_id: *pid_bytes,
+            }
+            .pump(&mut guard);
+            PoolLookup::V4 {
+                pool_manager,
+                pool_id: *pid_bytes,
+            }
+            .pin_post_drain(&mut guard);
+            let (_, pinned_block) = PoolLookup::V4 {
+                pool_manager,
+                pool_id: *pid_bytes,
+            }
+            .take_post_drain(&mut guard)
+            .expect("each Tracked pool pins");
+            assert!(
+                pinned_block <= 10,
+                "pool {pid_bytes:?}: pin update_block {pinned_block} must be ≤ last_complete_block 10"
+            );
         }
-        .pump(&mut core);
-        PoolLookup::V4 {
-            pool_manager,
-            pool_id: *pid_bytes,
-        }
-        .pin_post_drain(&mut core);
-        let (_, pinned_block) = PoolLookup::V4 {
-            pool_manager,
-            pool_id: *pid_bytes,
-        }
-        .take_post_drain(&mut core)
-        .expect("each Tracked pool pins");
-        assert!(
-            pinned_block <= 10,
-            "pool {pid_bytes:?}: pin update_block {pinned_block} must be ≤ last_complete_block 10"
-        );
     }
     // Pool 0's tick 60 unchanged (block-11 Burn retained). Pool 2's
     // tick 60 unchanged (block-11 Mint retained). Pool 1's scalars
     // unchanged (block-11 Swap retained).
-    let s0 = core
+    let guard = core.read_at(LockSite::Core);
+    let s0 = guard
         .pool_slice::<degenbot_pools::V4PoolState>(pool_ids[0].1)
         .unwrap();
     assert_eq!(
         s0.tick_data.get(&60).unwrap().liquidity_gross,
         U128::from(100)
     );
-    let s2 = core
+    let s2 = guard
         .pool_slice::<degenbot_pools::V4PoolState>(pool_ids[2].1)
         .unwrap();
     assert_eq!(
         s2.tick_data.get(&60).unwrap().liquidity_gross,
         U128::from(100)
     );
-    let s1 = core
+    let s1 = guard
         .pool_slice::<degenbot_pools::V4PoolState>(pool_ids[1].1)
         .unwrap();
     assert_eq!(s1.sqrt_price_x96, U256::from(1u128) << 96, "swap deferred");
@@ -1076,16 +1102,16 @@ fn concurrent_registration_lifecycle_invariant() {
 
 /// Lifecycle invariant property: for any interleaving of (live pump
 /// events, drain, pin) over a Quarantined pool, the pin's `update_block`
-// ≤ `last_complete_block` AND the pinned `tick_data` excludes any
-// in-progress-block liquidity event. Enumerated interleaving ( Swap arrives
-// before the Mint, both same-block in-progress — both retained).
+/// ≤ `last_complete_block` AND the pinned `tick_data` excludes any
+/// in-progress-block liquidity event. Enumerated interleaving (Swap arrives
+/// before the Mint, both same-block in-progress — both retained).
 #[test]
 fn lifecycle_invariant_swap_before_mint_same_inprogress_block() {
     use alloy::primitives::U128;
     let pool_manager = Address::from([0x44u8; 20]);
     let pool_id_bytes: [u8; 32] = [0xeeu8; 32];
     let mut core = BotState::new();
-    let _pool_id = register_v4_on_core(&mut core, 10);
+    let pool_id = register_v4_on_core(&mut core, 10);
     PoolLookup::V4 {
         pool_manager,
         pool_id: pool_id_bytes,
@@ -1151,6 +1177,21 @@ fn lifecycle_invariant_swap_before_mint_same_inprogress_block() {
         pool_id: pool_id_bytes,
     }
     .mark_registration_live(&mut core);
+    let s = core
+        .pool_slice::<degenbot_pools::V4PoolState>(pool_id)
+        .unwrap();
+    assert_eq!(
+        s.sqrt_price_x96,
+        U256::from(3u128) << 96,
+        "flushed Swap applied"
+    );
+    assert_eq!(s.tick, 2, "flushed Swap applied its tick");
+    assert_eq!(s.liquidity, 3_000_000, "flushed Swap applied liquidity");
+    assert_eq!(
+        s.tick_data.get(&60).unwrap().liquidity_gross,
+        U128::from(125),
+        "flushed Mint applied after the Swap (seed 100 + 25)"
+    );
 }
 
 /// Reorg-during-quarantine edge (documented): a reorg that changes
@@ -1226,14 +1267,12 @@ fn reorg_during_quarantine_pin_is_independent_of_live_rollback() {
     // (No re-assertion of the pin value: it was moved out by take_*.)
 }
 
-// ── the apply doors report the routing verdict, unflattened ──────────
+// ── the apply doors report the routing verdict whole ─────────────────
 //
-// `apply_liquidity_update` / `apply_swap` / `apply_swap_update` used to
-// flatten the router's `ApplyOutcome` to `Option<pool_id>`, which made the
-// staging that keeps a not-yet-live pool's tick mutation alive
-// (`Buffered(Pump)`) indistinguishable from a sanctioned `NoOp` drop. These
-// tests pin the verdict AT THE DOOR, per family, so a re-flattening
-// regresses here first.
+// `apply_liquidity_update` / `apply_swap` / `apply_swap_update` return the
+// router's `ApplyOutcome` per family, so the staging that keeps a not-yet-live
+// pool's tick mutation alive (`Buffered(Pump)`) stays distinguishable from a
+// sanctioned `NoOp` drop. These tests pin the verdict at the door.
 
 #[test]
 fn v3_liquidity_update_door_reports_the_pump_buffer_for_a_quarantined_pool() {

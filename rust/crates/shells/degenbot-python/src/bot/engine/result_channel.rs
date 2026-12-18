@@ -14,21 +14,21 @@ impl PyArbEngine {
     /// Inspect a registered path by ID.
     ///
     /// Returns a dict with:
-    ///   - "`path_id"`: int
+    ///   - "`path_id`": int
     ///   - "hops": list of dicts, each with:
     ///     - "type": the hop's internal family tag (`"v2"` / `"v3"` / `"v4"` /
     ///       `"aerodrome-v2"` / `"balancer-weighted"` / `"balancer-stable"` /
     ///       `"curve"` — `HopType::as_tag`)
     ///     - "address": str (the identity's own contract address — V2 / V3 /
     ///       Solidly — or V4's `pool_manager`)
-    ///     - "`pool_id"`: str (V4 only — the pool ID hex)
-    ///     - "`zero_for_one"`: bool
+    ///     - "`pool_id`": str (V4 only — the pool ID hex)
+    ///     - "`zero_for_one`": bool
     ///     - "fee": int (V2: retained `gamma_numer`; V3: pool fee; V4: pool
     ///       fee; Solidly, whichever identity it registered under: the
     ///       direction-selected CHARGED numerator — an Aerodrome identity
     ///       carries the fee fraction, a Camelot `stable_swap` V2 identity a
     ///       retained gamma, so this is V2's gamma complement)
-    ///     - "`tick_spacing"`: int (V3/V4 only)
+    ///     - "`tick_spacing`": int (V3/V4 only)
     ///   Returns None if the `path_id` is not found.
     #[pyo3(signature = (path_id))]
     fn inspect_path(&self, path_id: u64, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
@@ -92,11 +92,9 @@ impl PyArbEngine {
     /// Only paths with `profit > min_profit` and `profit <= max_profit`
     /// appear in batch `fresh` / `updated` entries.
     ///
-    /// Both bounds accept full `uint256`-scale Python integers (matching the
-    /// `U256` profits the solver produces); the previous `u64` signature
-    /// silently dropped any profit above `u64::MAX` (~1.84e19), which is
-    /// reachable for 18-decimal tokens with large reserves and within the
-    /// V4 `int128` guard's `2^127-1` ceiling.
+    /// Both bounds accept full `uint256`-scale Python integers, matching the
+    /// `U256` profits the solver produces (including values above `u64::MAX`
+    /// and within the V4 `int128` guard's `2^127-1` ceiling).
     ///
     /// `max_profit` defaults to `None`, which means "no upper cap"
     /// (`U256::MAX`) — the only safe unbounded setting. Callers should prefer

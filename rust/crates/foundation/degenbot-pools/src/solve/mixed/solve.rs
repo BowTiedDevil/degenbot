@@ -3,9 +3,7 @@
 //! Receiver-free: `solve_path(&ResolvedMixedPath) -> Option<SolvePathResult>`
 //! is the dispatcher; the `solve_*_path_int` arms are golden-section / mixed
 //! Möbius searches over the math leaves; the `simulate_*_hop` leaves are the
-//! per-hop swap functions the searches call. Relocated from
-//! `degenbot-bot/src/solvers/arb_engine/solver_dispatch.rs` (where they were
-//! `impl ArbitrageEngine` associated fns with `#[allow(unused_self)]`).
+//! per-hop swap functions the searches call.
 //!
 //! The concentrated liquidity hop uses `crate::solve::concentrated_liquidity::*` (same crate); the V2 + concentrated liquidity
 //! Möbius arms call `crate::solve::mobius_int::*` / `crate::solve::mobius_int_anchor::*`.
@@ -32,29 +30,20 @@ use crate::solve::gate::{
 use crate::solve::runtime::SolveRuntimeConfig;
 
 use crate::solve::{
-    HopType, MixedPathError, ResolvedHop, ResolvedMixedPath, SolveArmOutcome, SolvePathResult,
-    INT128_MAX,
+    HopType, MixedPathError, MixedPathErrorKind, ResolvedHop, ResolvedMixedPath, SolveArmOutcome,
+    SolvePathResult, INT128_MAX,
 };
 
-/// Dispatches based on path composition:
-/// - V2-V2: integer-exact Möbius solver (closed-form U512 isqrt)
-/// - V3-V3 / V4-V4 / V3-V4 / V4-V3: integer piecewise-Möbius (concentrated liquidity × concentrated liquidity)
-/// - V2-V3 / V3-V2 / V2-V4 / V4-V2: mixed integer-exact solver
-///
-/// A freestanding fn, not a method: the body is pure dispatch to the math
-/// helpers, and the static form lets `rebuild_and_solve_affected` and
-/// `solve_all` invoke `solve_path` from a rayon `par_iter` closure without
-/// borrowing `self` (which would conflict with the `&mut self` write to
-/// `self.results` that follows the solve).
 /// The mixed solve entry's whole return: result + typed envelope verdict +
 /// returned walk telemetry (no frozen thread-locals on the
 /// read-back path).
 #[derive(Debug)]
 pub struct SolveOutcome {
     pub result: Option<SolvePathResult>,
-    /// Set only when a solve surface declined without walking (see
-    /// [`crate::solve::concentrated_liquidity::WalkRefusal`]); `None` on every walked outcome,
-    /// profitable or not. The envelope gate's rejection rides [`Self::envelope`].
+    /// Set when a solve surface produced no value for a named cause other than
+    /// "no profitable composition": a pre-walk refusal, the envelope gate's
+    /// rejection (which also rides [`Self::envelope`]), the V4 int128 bound
+    /// reject, or a degenerate walk terminal.
     pub refusal: Option<crate::solve::concentrated_liquidity::WalkRefusal>,
     /// Set only when the arm ran and a hop's math leaf refused to price the
     /// quote it would have returned: `result` is `None` for a reason that is
@@ -70,6 +59,13 @@ pub struct SolveOutcome {
     pub gate_stats: GateStats,
 }
 
+/// Dispatches based on path composition:
+/// - V2-V2: integer-exact Möbius solver (closed-form U512 isqrt)
+/// - V3-V3 / V4-V4 / V3-V4 / V4-V3: integer piecewise-Möbius (concentrated liquidity × concentrated liquidity)
+/// - V2-V3 / V3-V2 / V2-V4 / V4-V2: mixed integer-exact solver
+///
+/// A freestanding fn over pure dispatch to the math helpers; the static form
+/// lets callers invoke it from parallel iterators without borrowing the engine.
 #[must_use]
 pub fn solve_path(resolved: &ResolvedMixedPath, gate: &GateDeps<'_>) -> SolveOutcome {
     solve_path_with_min_profit(resolved, U256::ZERO, gate)
@@ -87,7 +83,6 @@ pub fn solve_path_with_min_profit(
     min_profit: U256,
     gate: &GateDeps<'_>,
 ) -> SolveOutcome {
-    // Hard cutover : the gate is unconditional.
     let views: Vec<Option<crate::solve::gate::HopMath<'_>>> =
         resolved.hops.iter().map(hop_math_for).collect();
     let (envelope, mut gate_stats) = path_profit_bound_with_floor(&views, gate, min_profit);
@@ -104,7 +99,9 @@ pub fn solve_path_with_min_profit(
                 gate_stats.skipped += 1;
                 return SolveOutcome {
                     result: None,
-                    refusal: None,
+                    refusal: Some(
+                        crate::solve::concentrated_liquidity::WalkRefusal::EnvelopeRejected,
+                    ),
                     error: None,
                     envelope,
                     stats: crate::solve::concentrated_liquidity::WalkStats::default(),
@@ -113,13 +110,11 @@ pub fn solve_path_with_min_profit(
             }
         }
     }
-    // Loop-21 `envelope_pruned_refine`: hand the walk the composed bound so
-    // its refine windows skip the inputs the bound disproves. This is the
-    // SECOND query against the gate's chain-composition path — it shares the
-    // gate's prefix store, so the concentrated liquidity tangent fans and composed prefixes are
-    // reused rather than re-derived. Its derive / prune / exact-compose
-    // counters merge into the same returned `GateStats` the gate call
-    // produced.
+    // Hand the walk the composed envelope bound so its refine windows skip
+    // inputs the bound disproves. The query shares the gate's prefix store, so
+    // the concentrated liquidity tangent fans and composed prefixes are reused
+    // rather than re-derived; its derive/prune/exact-compose counters merge into
+    // the returned `GateStats`.
     let walk_env = if gate.runtime.envelope_pruned_refine {
         crate::solve::gate::path_bound_lines_with_stats(
             &views,
@@ -378,15 +373,17 @@ pub(crate) static RESERVE_CAP_ROW: FamilyRow = FamilyRow {
 
 /// Classify a path by the SET of hop families it contains — the dispatch key.
 /// The table is consulted in order and the first matching row wins.
+fn row_matches(row: &FamilyRow, families: &BTreeSet<HopType>) -> bool {
+    row.required.is_none_or(|f| families.contains(&f))
+        && row
+            .allowed
+            .is_none_or(|allowed| families.iter().all(|f| allowed.contains(f)))
+}
+
 fn family_row(families: &BTreeSet<HopType>) -> &'static FamilyRow {
     FAMILY_DISPATCH
         .iter()
-        .find(|row| {
-            row.required.is_none_or(|f| families.contains(&f))
-                && row
-                    .allowed
-                    .is_none_or(|allowed| families.iter().all(|f| allowed.contains(f)))
-        })
+        .find(|row| row_matches(row, families))
         .unwrap_or(&WALKABLE_ROW)
 }
 
@@ -409,12 +406,10 @@ pub fn composes_families(families: &BTreeSet<HopType>) -> bool {
 /// sites. The narrow accept rows sit above the refusal rows, so a singleton
 /// set always reaches the family's accept row.
 pub(crate) fn family_row_for(ht: HopType) -> &'static FamilyRow {
+    let families = BTreeSet::from([ht]);
     FAMILY_DISPATCH
         .iter()
-        .find(|row| {
-            row.required.is_none_or(|f| f == ht)
-                && row.allowed.is_none_or(|allowed| allowed.contains(&ht))
-        })
+        .find(|row| !row.refuses && row_matches(row, &families))
         .unwrap_or(&WALKABLE_ROW)
 }
 
@@ -446,14 +441,10 @@ fn solve_exact_v2_entry(
                 .ok()
                 .and_then(|r| {
                     if r.is_profitable && !r.optimal_input.is_zero() && !r.profit.is_zero() {
-                        // V2 constant-product pools: each hop's consumed input
-                        // is the previous hop's output (hop_outputs[i-1]),
-                        // with hop 0 consuming optimal_input.
-                        let mut consumed_inputs = Vec::with_capacity(r.hop_outputs.len());
-                        consumed_inputs.push(r.optimal_input);
-                        for i in 1..r.hop_outputs.len() {
-                            consumed_inputs.push(r.hop_outputs[i - 1]);
-                        }
+                        let consumed_inputs = crate::solve::mixed::consumed_inputs_from_hop_outputs(
+                            r.optimal_input,
+                            &r.hop_outputs,
+                        );
                         Some(SolvePathResult {
                             optimal_input: r.optimal_input,
                             profit: r.profit,
@@ -501,23 +492,7 @@ pub fn solve_path_inner(
     // entry is a fn pointer on the row, so no central `match` arm names it.
     let arm = (family_row(&families).solve.f)(resolved, gate, walk_env);
 
-    // V4 int128 guard: reject paths where any V4 hop's consumed input or
-    // output exceeds int128_max. V4's toBalanceDelta() calls toInt128() on
-    // swap amounts — if either doesn't fit, V4 reverts with SafeCastOverflow.
-    if let Some(ref r) = arm.result {
-        for (i, hop) in resolved.hops.iter().enumerate() {
-            if matches!(hop, ResolvedHop::V4 { .. }) {
-                let consumed = r.consumed_inputs.get(i).copied().unwrap_or(U256::ZERO);
-                let output = r.hop_outputs.get(i).copied().unwrap_or(U256::ZERO);
-                if consumed > INT128_MAX || output > INT128_MAX {
-                    // A hard reject AFTER the walk (not a refusal): the
-                    // stats show the walk ran and its value is unexecutable
-                    // on-chain.
-                    return SolveArmOutcome::walked(None, arm.stats);
-                }
-            }
-        }
-    }
+    let arm = apply_v4_int128_guard(resolved, arm);
 
     let result = arm.result.map(|mut r| {
         r.state_nonces.clone_from(&resolved.state_nonces);
@@ -537,36 +512,7 @@ pub fn solve_path_inner(
             return r;
         }
         // Capture solver pool state for diagnostic cross-referencing.
-        let pool_states: Vec<String> = resolved
-            .hops
-            .iter()
-            .map(|hop| match hop {
-                ResolvedHop::V3 { prepared, .. } | ResolvedHop::V4 { prepared, .. } => {
-                    if let Some(range) = prepared.int_seq.ranges.first() {
-                        let family = if matches!(hop, ResolvedHop::V3 { .. }) {
-                            "V3"
-                        } else {
-                            "V4"
-                        };
-                        #[expect(clippy::cast_possible_truncation)]
-                        let fee_bps = 10000u64.saturating_sub(range.gamma_numer / 100) as u16;
-                        format!(
-                            "{family}:sq={},liq={},fee={fee_bps},zfo={}",
-                            range.sqrt_price_x96, range.liquidity, range.zero_for_one
-                        )
-                    } else {
-                        String::new()
-                    }
-                }
-                ResolvedHop::V2 { state } => {
-                    format!("V2:rin={},rout={}", state.reserve_in, state.reserve_out)
-                }
-                ResolvedHop::SolidlyStable { state } => {
-                    format!("Solidly:r0={},r1={}", state.reserves_0, state.reserves_1)
-                }
-                _ => String::new(),
-            })
-            .collect();
+        let pool_states: Vec<String> = resolved.hops.iter().map(solver_pool_state).collect();
         r.solver_pool_states = pool_states;
         r
     });
@@ -578,9 +524,92 @@ pub fn solve_path_inner(
     }
 }
 
-/// Golden-section iteration count for ANCHORED brackets (mirrors Python's
-/// `SolidlyStableSolver.GOLDEN_SECTION_ITERATIONS`). Unanchored full-width
-/// brackets size the count to the width instead (see
+/// The V4 int128 guard: reject a walked value whose V4 hop consumed input or
+/// output exceeds `int128_max`, because V4's `toBalanceDelta()` calls
+/// `toInt128()` and reverts with `SafeCastOverflow` outside that bound.
+fn apply_v4_int128_guard(resolved: &ResolvedMixedPath, arm: SolveArmOutcome) -> SolveArmOutcome {
+    if let Some(ref r) = arm.result {
+        if r.consumed_inputs.len() != resolved.hops.len()
+            || r.hop_outputs.len() != resolved.hops.len()
+        {
+            return SolveArmOutcome {
+                result: None,
+                refusal: Some(
+                    crate::solve::concentrated_liquidity::WalkRefusal::MalformedWalkResult,
+                ),
+                error: None,
+                stats: arm.stats,
+            };
+        }
+        for (i, hop) in resolved.hops.iter().enumerate() {
+            if matches!(hop, ResolvedHop::V4 { .. }) {
+                let consumed = r.consumed_inputs[i];
+                let output = r.hop_outputs[i];
+                if consumed > INT128_MAX || output > INT128_MAX {
+                    return SolveArmOutcome {
+                        result: None,
+                        refusal: Some(
+                            crate::solve::concentrated_liquidity::WalkRefusal::Int128Overflow,
+                        ),
+                        error: None,
+                        stats: arm.stats,
+                    };
+                }
+            }
+        }
+    }
+    arm
+}
+
+/// One hop's diagnostic pool-state description. Exhaustive over every resolved
+/// hop family; a missing range sequence renders its family instead of an empty
+/// string so the diagnostic never collapses two families into one value.
+fn solver_pool_state(hop: &ResolvedHop) -> String {
+    match hop {
+        ResolvedHop::V3 { prepared, .. } | ResolvedHop::V4 { prepared, .. } => {
+            let family = if matches!(hop, ResolvedHop::V3 { .. }) {
+                "V3"
+            } else {
+                "V4"
+            };
+            if let Some(range) = prepared.int_seq.ranges.first() {
+                #[expect(clippy::cast_possible_truncation)]
+                let fee_bps = 10000u64.saturating_sub(range.gamma_numer / 100) as u16;
+                format!(
+                    "{family}:sq={},liq={},fee={fee_bps},zfo={}",
+                    range.sqrt_price_x96, range.liquidity, range.zero_for_one
+                )
+            } else {
+                format!("{family}:noranges")
+            }
+        }
+        ResolvedHop::V2 { state } => {
+            format!("V2:rin={},rout={}", state.reserve_in, state.reserve_out)
+        }
+        ResolvedHop::SolidlyStable { state } => {
+            format!(
+                "Solidly:r0={},r1={},stable={}",
+                state.reserves_0, state.reserves_1, state.stable
+            )
+        }
+        ResolvedHop::BalancerWeighted { state } => format!(
+            "BalancerWeighted:bin={},bout={},win={},wout={},fee={}",
+            state.balance_in, state.balance_out, state.weight_in, state.weight_out, state.swap_fee
+        ),
+        ResolvedHop::BalancerStable { state } => format!(
+            "BalancerStable:amp={},in={},out={},fee={}",
+            state.amp, state.token_index_in, state.token_index_out, state.swap_fee
+        ),
+        ResolvedHop::CurveStableswap { state } => format!(
+            "Curve:amp={},in={},out={},fee={}",
+            state.amp, state.token_index_in, state.token_index_out, state.fee
+        ),
+    }
+}
+
+/// Golden-section iteration count for ANCHORED brackets: 25 iterations is the
+/// fixed budget for a bracket narrowed around the Möbius optimum. Unanchored
+/// full-width brackets size the count to the width instead (see
 /// [`solve_golden_section_path_int`]).
 const GOLDEN_SECTION_ITERATIONS: usize = 25;
 
@@ -600,25 +629,21 @@ const GOLDEN_SECTION_ITERATIONS: usize = 25;
 /// smooth argmax of the simulated profit curve; the midpoint therefore sits
 /// within loop resolution of that argmax, and an integer polish could harvest
 /// only the leaf's floor-division jog — the wei-scale staircase the true argmax
-/// sits on. Measured against a swept-best reference across 1230 paths (the
-/// drift-net corpora plus thin-margin grids), that jog is: at most 1 wei for
-/// Solidly and Curve stableswap, at most 4 wei for Balancer weighted at 4e18
-/// balances, and at most 1014 wei for a 2:1-imbalanced Balancer-stable hop at
-/// 1e18 balances — the stable leaf's floor jitter at its largest observed
-/// scale, and still ~12 orders of magnitude below gas. No family's jog reaches
-/// an executable profit signal, so the sweep costs simulations without ever
-/// changing a dispatch decision.
+/// sits on. That jog is orders of magnitude below any executable profit signal,
+/// so the sweep costs simulations without ever changing a dispatch decision.
 ///
 /// Fallible simulation: `simulate` and `simulate_outputs` answer the family's
 /// own error type `E` instead of a sentinel. A PROBE that errors steers the
 /// bracket as a zero-profit input ([`probe_profit`]); the quote the template
 /// RETURNS is evaluated by [`verify_best`], whose error propagates — so a path
 /// the leaf cannot price is never reported as an unprofitable one.
-pub(crate) fn solve_golden_section_path_int<E>(
+pub(crate) fn solve_golden_section_path_int(
     v2_equiv: &[degenbot_math::v2::IntHopState],
-    simulate: &impl Fn(U256) -> Result<U256, E>,
-    simulate_outputs: &impl Fn(U256) -> Result<Vec<U256>, E>,
-) -> Result<Option<SolvePathResult>, E> {
+    simulate: &impl Fn(U256) -> Result<U256, MixedPathError>,
+    simulate_outputs: &impl Fn(U256) -> Result<Vec<U256>, MixedPathError>,
+    family: HopType,
+    out_of_domain: &impl Fn(&MixedPathError) -> bool,
+) -> Result<Option<SolvePathResult>, MixedPathError> {
     use crate::solve::mobius_int::compute_int_mobius_coefficients;
     use crate::solve::mobius_int_anchor::compute_mobius_model_optimal_input;
 
@@ -638,7 +663,11 @@ pub(crate) fn solve_golden_section_path_int<E>(
     // An unbuildable proxy declines the search: nothing was priced, so there
     // is no quote for the failure to be about.
     let Ok(coeffs) = compute_int_mobius_coefficients(v2_equiv) else {
-        return Ok(None);
+        return Err(MixedPathError::at(
+            MixedPathErrorKind::Unpriceable,
+            0,
+            family,
+        ));
     };
     let x_mobius = compute_mobius_model_optimal_input(&coeffs);
 
@@ -651,7 +680,11 @@ pub(crate) fn solve_golden_section_path_int<E>(
         .max()
         .unwrap_or(U256::ZERO);
     if max_reserve.is_zero() {
-        return Ok(None);
+        return Err(MixedPathError::at(
+            MixedPathErrorKind::Unpriceable,
+            0,
+            family,
+        ));
     }
     let mut x_low = one;
     let mut x_high = max_reserve;
@@ -696,8 +729,8 @@ pub(crate) fn solve_golden_section_path_int<E>(
     };
     let mut x1 = x_high - phi_span(x_low, x_high);
     let mut x2 = x_low + phi_span(x_low, x_high);
-    let mut p1 = probe_profit(simulate, x1);
-    let mut p2 = probe_profit(simulate, x2);
+    let mut p1 = probe_profit(simulate, x1, out_of_domain)?;
+    let mut p2 = probe_profit(simulate, x2, out_of_domain)?;
 
     for _ in 0..iterations {
         if p1 < p2 {
@@ -705,13 +738,13 @@ pub(crate) fn solve_golden_section_path_int<E>(
             x1 = x2;
             p1 = p2;
             x2 = x_low + phi_span(x_low, x_high);
-            p2 = probe_profit(simulate, x2);
+            p2 = probe_profit(simulate, x2, out_of_domain)?;
         } else {
             x_high = x2;
             x2 = x1;
             p2 = p1;
             x1 = x_high - phi_span(x_low, x_high);
-            p1 = probe_profit(simulate, x1);
+            p1 = probe_profit(simulate, x1, out_of_domain)?;
         }
     }
 
@@ -719,18 +752,23 @@ pub(crate) fn solve_golden_section_path_int<E>(
     verify_best(simulate, simulate_outputs, x_opt)
 }
 
-/// One golden-section PROBE's profit: the simulated output minus the input, or
-/// zero when the leaf refuses that input.
+/// One golden-section PROBE's profit: the simulated output minus the input.
 ///
-/// WHY a refusal reads as zero HERE and nowhere else: a probe asks a
-/// hypothetical question at an input the loop never returns — the answer only
-/// steers the bracket. An input the leaf rejects lies outside the pool's swap
-/// domain (Balancer's 30%-of-balance input cap is the common case), so it cannot
-/// be the argmax; reading it as "no profit" moves the bracket away from it
-/// exactly as a real zero output would. The quote that IS returned is evaluated
-/// separately in [`verify_best`], where a refusal propagates.
-fn probe_profit<E>(simulate: &impl Fn(U256) -> Result<U256, E>, x: U256) -> U256 {
-    simulate(x).map_or(U256::ZERO, |out| out.saturating_sub(x))
+/// A leaf error classified OUT OF DOMAIN by the family predicate (e.g.
+/// Balancer's 30%-of-balance cap at a hypothetical oversized probe) reads as
+/// zero so it steers the bracket away from the domain edge; every other leaf
+/// error propagates, so an internal math failure can never be mistaken for an
+/// unprofitable path.
+fn probe_profit(
+    simulate: &impl Fn(U256) -> Result<U256, MixedPathError>,
+    x: U256,
+    out_of_domain: &impl Fn(&MixedPathError) -> bool,
+) -> Result<U256, MixedPathError> {
+    match simulate(x) {
+        Ok(out) => Ok(out.saturating_sub(x)),
+        Err(error) if out_of_domain(&error) => Ok(U256::ZERO),
+        Err(error) => Err(error),
+    }
 }
 
 /// Result construction for the golden-section template: evaluate the loop's
@@ -741,9 +779,8 @@ fn probe_profit<E>(simulate: &impl Fn(U256) -> Result<U256, E>, x: U256) -> U256
 ///
 /// WHY the midpoint stands in for an integer polish: see
 /// [`solve_golden_section_path_int`]'s anchor rationale — the loop converges to
-/// the smooth argmax of the real leaf, and the leaf's floor jog (≤ 1 wei
-/// Solidly/Curve, ≤ 4 wei weighted at 4e18, ≤ 1014 wei a 2:1 stable hop at
-/// 1e18) is orders of magnitude below any executable profit signal.
+/// the smooth argmax of the real leaf, and the leaf's floor jog is orders of
+/// magnitude below any executable profit signal.
 fn verify_best<E>(
     simulate: &impl Fn(U256) -> Result<U256, E>,
     simulate_outputs: &impl Fn(U256) -> Result<Vec<U256>, E>,
@@ -755,11 +792,8 @@ fn verify_best<E>(
     }
 
     let hop_outputs = simulate_outputs(center)?;
-    let mut consumed_inputs = Vec::with_capacity(hop_outputs.len());
-    consumed_inputs.push(center);
-    for i in 1..hop_outputs.len() {
-        consumed_inputs.push(hop_outputs[i - 1]);
-    }
+    let consumed_inputs =
+        crate::solve::mixed::consumed_inputs_from_hop_outputs(center, &hop_outputs);
     Ok(Some(SolvePathResult {
         optimal_input: center,
         profit,
@@ -790,18 +824,6 @@ mod gate_tests {
     fn v2_hop(r_in: u64, r_out: u64) -> ResolvedHop {
         ResolvedHop::V2 {
             state: IntHopState::new(U256::from(r_in), U256::from(r_out), 997_000, 1_000_000),
-        }
-    }
-
-    /// A trivially profitable V2 round trip: 1000 A→B then B→A with the
-    /// second pool's price shifted so the round trip nets positive output.
-    fn profitable_path() -> ResolvedMixedPath {
-        ResolvedMixedPath {
-            hops: vec![v2_hop(1_000_000, 1_000_000), v2_hop(1_010_000, 990_000)],
-            valid: true,
-            state_nonces: vec![1, 2],
-            max_update_block: 0,
-            ..Default::default()
         }
     }
 
@@ -844,18 +866,25 @@ mod gate_tests {
     }
 
     #[test]
-    fn gate_disabled_matches_ungated_result() {
-        let p = profitable_path();
+    fn zero_floor_gate_matches_ungated_result() {
+        let p = profitable_round_trip();
+        let gated = solve_path_with_min_profit(&p, U256::ZERO, &GateDeps::offline());
+        let ungated = solve_path_inner(&p, &GateDeps::offline(), None);
+        assert!(
+            gated.result.is_some(),
+            "the profitable fixture must survive the zero-floor gate"
+        );
         assert_eq!(
-            solve_path_with_min_profit(&p, U256::from(u64::MAX), &GateDeps::offline()).result,
-            solve_path_inner(&p, &GateDeps::offline(), None).result,
+            gated.result, ungated.result,
             "offline deps (no prefix cache) must be bit-for-bit identical"
         );
+        assert_eq!(gated.gate_stats.evaluated, 1);
+        assert_eq!(gated.gate_stats.skipped, 0);
     }
 
     #[test]
     fn gate_huge_floor_skips_and_counts() {
-        let p = profitable_path();
+        let p = profitable_round_trip();
         let r = solve_path_with_min_profit(&p, U256::MAX, &GateDeps::offline());
         assert!(
             r.result.is_none(),
@@ -866,6 +895,11 @@ mod gate_tests {
         assert_eq!(stats.evaluated, 1);
         assert_eq!(stats.unsupported, 0);
         assert!(matches!(r.envelope, Envelope::Bound(_)));
+        assert_eq!(
+            r.refusal,
+            Some(crate::solve::concentrated_liquidity::WalkRefusal::EnvelopeRejected),
+            "a gate rejection is a named refusal, not an unexplained None"
+        );
         assert_eq!(r.stats.sims, 0, "gate skip carries no walk simulations");
     }
 
@@ -889,6 +923,223 @@ mod gate_tests {
         let stats = r.gate_stats;
         assert_eq!(stats.skipped, 1);
         assert_eq!(stats.evaluated, 1);
+        assert_eq!(
+            r.refusal,
+            Some(crate::solve::concentrated_liquidity::WalkRefusal::EnvelopeRejected)
+        );
+    }
+
+    #[test]
+    fn v4_int128_guard_reports_a_named_refusal() {
+        let prepared =
+            crate::solve::concentrated_liquidity::PreparedConcentratedLiquidityHop::derive(
+                std::sync::Arc::new(
+                    crate::state::int_v3_hop::IntV3TickRangeSequence::empty_for_fingerprint(),
+                ),
+            );
+        let resolved = ResolvedMixedPath {
+            hops: vec![ResolvedHop::V4 { prepared }],
+            valid: true,
+            state_nonces: vec![1],
+            ..Default::default()
+        };
+        let result = SolvePathResult {
+            consumed_inputs: vec![INT128_MAX + U256::from(1u8)],
+            hop_outputs: vec![U256::ZERO],
+            ..Default::default()
+        };
+        let arm = SolveArmOutcome::walked(
+            Some(result),
+            crate::solve::concentrated_liquidity::WalkStats::default(),
+        );
+        let guarded = apply_v4_int128_guard(&resolved, arm);
+        assert!(guarded.result.is_none());
+        assert_eq!(
+            guarded.refusal,
+            Some(crate::solve::concentrated_liquidity::WalkRefusal::Int128Overflow)
+        );
+    }
+
+    #[test]
+    fn golden_section_propagates_a_non_domain_probe_error() {
+        use degenbot_math::balancer::BalancerMathError;
+        let hops = [
+            IntHopState::new(
+                U256::from(1_000_000u64),
+                U256::from(1_000_000u64),
+                997_000,
+                1_000_000,
+            ),
+            IntHopState::new(
+                U256::from(1_000_000u64),
+                U256::from(1_010_000u64),
+                997_000,
+                1_000_000,
+            ),
+        ];
+        let res = solve_golden_section_path_int(
+            &hops,
+            &|_| {
+                Err(MixedPathError::at(
+                    MixedPathErrorKind::Balancer(BalancerMathError::ZeroDivision),
+                    0,
+                    HopType::BalancerStable,
+                ))
+            },
+            &|_| Ok(Vec::new()),
+            HopType::BalancerStable,
+            &|_| false,
+        );
+        assert!(
+            matches!(
+                res,
+                Err(error) if error.kind == MixedPathErrorKind::Balancer(BalancerMathError::ZeroDivision)
+            ),
+            "a non-domain leaf error must propagate, never read as zero profit"
+        );
+    }
+
+    #[test]
+    fn golden_section_refuses_unpriceable_proxy_instead_of_ok_none() {
+        let hops = [IntHopState::new(U256::ZERO, U256::ZERO, 997, 1_000)];
+        let res = solve_golden_section_path_int(
+            &hops,
+            &|_| Ok(U256::ZERO),
+            &|_| Ok(Vec::new()),
+            HopType::BalancerStable,
+            &|_| true,
+        );
+        assert!(
+            matches!(
+                res,
+                Err(error) if error.kind == MixedPathErrorKind::Unpriceable
+            ),
+            "an empty/degenerate hop state is a refusal, not Ok(None)"
+        );
+    }
+
+    #[test]
+    fn v4_int128_guard_refuses_mismatched_result_lengths() {
+        let prepared =
+            crate::solve::concentrated_liquidity::PreparedConcentratedLiquidityHop::derive(
+                std::sync::Arc::new(
+                    crate::state::int_v3_hop::IntV3TickRangeSequence::empty_for_fingerprint(),
+                ),
+            );
+        let resolved = ResolvedMixedPath {
+            hops: vec![ResolvedHop::V4 { prepared }],
+            valid: true,
+            state_nonces: vec![1],
+            ..Default::default()
+        };
+        let result = SolvePathResult {
+            consumed_inputs: Vec::new(),
+            hop_outputs: vec![U256::ZERO],
+            ..Default::default()
+        };
+        let arm = SolveArmOutcome::walked(
+            Some(result),
+            crate::solve::concentrated_liquidity::WalkStats::default(),
+        );
+        let guarded = apply_v4_int128_guard(&resolved, arm);
+        assert!(guarded.result.is_none());
+        assert_eq!(
+            guarded.refusal,
+            Some(crate::solve::concentrated_liquidity::WalkRefusal::MalformedWalkResult)
+        );
+    }
+
+    #[test]
+    fn every_hop_family_has_a_nonempty_pool_state_description() {
+        use crate::families::balancer_stable::solve::BalancerStableHopState;
+        use crate::families::balancer_weighted::solve::BalancerWeightedHopState;
+        use crate::families::curve_stableswap::solve::CurveStableswapHopState;
+        use crate::solve::SolidlyHopState;
+        use degenbot_math::balancer::PowVersion;
+        use degenbot_math::curve::stableswap::{DVariant, YVariant};
+        use degenbot_uniswap::dex_identity::DexVariant;
+
+        let prepared =
+            crate::solve::concentrated_liquidity::PreparedConcentratedLiquidityHop::derive(
+                std::sync::Arc::new(
+                    crate::state::int_v3_hop::IntV3TickRangeSequence::empty_for_fingerprint(),
+                ),
+            );
+        let hops = [
+            ResolvedHop::V3 {
+                prepared: prepared.clone(),
+            },
+            ResolvedHop::V4 { prepared },
+            v2_hop(1_000, 2_000),
+            ResolvedHop::SolidlyStable {
+                state: SolidlyHopState {
+                    reserves_0: U256::from(1u64),
+                    reserves_1: U256::from(2u64),
+                    decimals_0: U256::from(1u64),
+                    decimals_1: U256::from(1u64),
+                    token_in: 0,
+                    fee_numer: U256::from(3u64),
+                    fee_denom: U256::from(1000u64),
+                    stable: true,
+                    variant: DexVariant::AerodromeV2Stable,
+                },
+            },
+            ResolvedHop::BalancerWeighted {
+                state: BalancerWeightedHopState {
+                    balance_in: U256::from(1u64),
+                    balance_out: U256::from(2u64),
+                    weight_in: U256::from(5u64),
+                    weight_out: U256::from(5u64),
+                    swap_fee: U256::from(3u64),
+                    pow_version: PowVersion::V2,
+                    scaling_factor_in: U256::from(1u64),
+                    scaling_factor_out: U256::from(1u64),
+                },
+            },
+            ResolvedHop::BalancerStable {
+                state: BalancerStableHopState {
+                    amp: U256::from(1u64),
+                    balances: vec![U256::from(1u64), U256::from(2u64)],
+                    token_index_in: 0,
+                    token_index_out: 1,
+                    invariant: U256::from(3u64),
+                    swap_fee: U256::from(3u64),
+                    scaling_factor_in: U256::from(1u64),
+                    scaling_factor_out: U256::from(1u64),
+                },
+            },
+            ResolvedHop::CurveStableswap {
+                state: CurveStableswapHopState {
+                    amp: U256::from(1u64),
+                    a_precision: U256::from(100u64),
+                    xp: vec![U256::from(1u64), U256::from(2u64)],
+                    token_index_in: 0,
+                    token_index_out: 1,
+                    n_coins: U256::from(2u64),
+                    fee: U256::from(3u64),
+                    fee_denom: U256::from(10_000u64),
+                    precision: U256::from(1u64),
+                    rate_multiplier_in: U256::from(1u64),
+                    rate_multiplier_out: U256::from(1u64),
+                    y_variant: YVariant::Standard,
+                    d_variant: DVariant::Standard,
+                },
+            },
+        ];
+        for hop in &hops {
+            let rendered = solver_pool_state(hop);
+            assert!(
+                !rendered.is_empty(),
+                "hop family {hop:?} rendered an empty diagnostic state"
+            );
+        }
+        assert_eq!(solver_pool_state(&hops[0]), "V3:noranges");
+        assert_eq!(solver_pool_state(&hops[1]), "V4:noranges");
+        assert!(solver_pool_state(&hops[2]).starts_with("V2:"));
+        assert!(solver_pool_state(&hops[3]).starts_with("Solidly:"));
+        assert!(solver_pool_state(&hops[4]).starts_with("BalancerWeighted:"));
+        assert!(solver_pool_state(&hops[5]).starts_with("BalancerStable:"));
+        assert!(solver_pool_state(&hops[6]).starts_with("Curve:"));
     }
 
     #[test]
@@ -1151,10 +1402,10 @@ mod gate_tests {
     /// row reorder or predicate edit cannot silently change the selection.
     ///
     /// WHY the FOUR refusal rows and the default exist: a path that pairs a
-    /// Solidly, Balancer, or Curve hop with a concentrated liquidity hop — or with a second such
-    /// family — has no single engine. The per-hop `swap_fn` solves are
-    /// incompatible with concentrated liquidity tick-range enumeration (Python rejects these too),
-    /// so such a path MUST be refused, not silently composed. The rows above
+    /// Solidly, Balancer, or Curve hop with a concentrated liquidity hop — or
+    /// with a second such family — has no single engine. The per-hop family
+    /// solvers are incompatible with concentrated liquidity tick-range
+    /// enumeration, so such a path MUST be refused, not silently composed. The rows above
     /// each refusal row are the narrower accept rows; the refusal rows are the
     /// `allowed: None` catch-alls that fire only once those fail. `WALKABLE_ROW`
     /// is the fallback — the mixed V2+concentrated liquidity case, the ONLY cross-family
@@ -1251,10 +1502,41 @@ mod gate_tests {
             let expected = expected_entry(hop_type);
             let row = family_row_for(hop_type);
             assert_eq!(row.label, expected.0, "{hop_type:?} entry row label");
+            assert!(
+                !row.refuses,
+                "{hop_type:?} singleton must select its accept row, never a refusal row"
+            );
             assert_eq!(
                 entry_identity_mismatch(row, &expected),
                 None,
                 "{hop_type:?} entry row must register the family's own entry fns, not a cross-wired or refusal pointer (mismatch is (field, registered, expected))"
+            );
+        }
+    }
+
+    /// The singleton row lookup filters refusal rows explicitly, so reversing
+    /// the table's declaration order cannot turn a family's projection into
+    /// `refuse_to_math` and solve the path unscreened.
+    #[test]
+    fn singleton_family_rows_are_order_independent() {
+        fn pick(iter: impl Iterator<Item = &'static FamilyRow>, ht: HopType) -> &'static FamilyRow {
+            iter.filter(|row| {
+                !row.refuses
+                    && row.required.is_none_or(|f| f == ht)
+                    && row.allowed.is_none_or(|allowed| allowed.contains(&ht))
+            })
+            .next()
+            .unwrap_or(&WALKABLE_ROW)
+        }
+        for &ht in HopType::ALL {
+            assert_eq!(
+                family_row_for(ht).label,
+                pick(FAMILY_DISPATCH.iter(), ht).label
+            );
+            assert_eq!(
+                family_row_for(ht).label,
+                pick(FAMILY_DISPATCH.iter().rev(), ht).label,
+                "{ht:?} row selection must not depend on declaration order"
             );
         }
     }

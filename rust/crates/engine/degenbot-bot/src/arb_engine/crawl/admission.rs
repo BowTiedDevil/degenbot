@@ -193,10 +193,16 @@ impl DiscoveredHop {
     pub const fn pre_build_identity(self) -> Option<PreBuildIdentity> {
         match self {
             Self::V2 { address } | Self::V3 { address } => Some(PreBuildIdentity::Address(address)),
-            Self::V4 { pool_hash, .. } => match pool_hash {
-                Some(pool_id) => Some(PreBuildIdentity::V4(pool_id)),
-                None => None,
-            },
+            Self::V4 {
+                pool_manager,
+                pool_hash: Some(pool_id),
+            } => Some(PreBuildIdentity::V4 {
+                pool_manager,
+                pool_id,
+            }),
+            Self::V4 {
+                pool_hash: None, ..
+            } => None,
         }
     }
 
@@ -382,6 +388,23 @@ impl RegistrationAdmission {
     #[must_use]
     pub(crate) fn verify(&self) -> &Arc<VerifyLifecycle> {
         &self.verify
+    }
+
+    /// Release every pool still `Quarantined` at the terminal edge of a clean
+    /// crawl — orphan pools that were built but never reached per-path
+    /// registration.
+    pub(crate) fn release_orphaned_quarantines(&self) {
+        let core = self.bot.state_arc();
+        let mut state = core.write_at(LockSite::Registration);
+        state.release_all_quarantined();
+    }
+
+    /// The shared `BotState` the admission writes registrations into.
+    #[cfg(test)]
+    pub(crate) fn bot_state(
+        &self,
+    ) -> Arc<degenbot_substrate::state_lock::StateLock<degenbot_substrate::BotState>> {
+        self.bot.state_arc()
     }
 
     /// Admit one candidate path.
@@ -633,14 +656,9 @@ impl RegistrationAdmission {
             v4_hops,
         } = built;
         let Some(facts) = self.registered_hops(&pool_ids) else {
-            return Ok(StageAnswer::Answered(clock.answer(
-                seq,
-                reject(Some(
-                    "a hop the crawl just built is not registered".to_owned(),
-                )),
-                None,
-                None,
-            )));
+            return Err(CrawlAbort::Invariant {
+                detail: "a hop the crawl just built is not registered".to_owned(),
+            });
         };
 
         let resolved = self.resolve_hop_directions(directions, &facts)?;
@@ -1105,7 +1123,7 @@ impl RegistrationAdmission {
             return Some(Err(refusal));
         }
         let path_info = self.route_path_info(hop_sig, hop_types)?;
-        Some(compose_capability::assess_route(hop_types, &path_info))
+        Some(compose_capability::assess_route(&path_info))
     }
 
     /// The whole-route `PathInfo` for one direction-resolved candidate — the
@@ -1374,7 +1392,8 @@ pub(crate) fn classify_construction_refusal(
 ) -> HopRefusal {
     let failure = match &refusal {
         ConstructionRefusal::UnsupportedFamily { .. }
-        | ConstructionRefusal::IdentityMismatch(_) => {
+        | ConstructionRefusal::IdentityMismatch(_)
+        | ConstructionRefusal::LeaderLost { .. } => {
             return HopRefusal::Abort(RefusalKind::from_construction_refusal(
                 refusal,
                 registered_family(hop.kind()),

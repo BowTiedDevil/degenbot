@@ -203,6 +203,34 @@ fn composed_fetch_and_filter_matches_python_prepare_graph() {
     );
 }
 
+/// Regression (SP-4): the graph's kind string comes from the row's own
+/// managed_pools.kind, never a fabricated "uniswap_v4".
+#[test]
+fn v4_kind_string_is_read_from_the_row_not_fabricated() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("pathfinding.db");
+    std::fs::copy(fixture_db_path(), &path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    db.lock()
+        .execute(
+            "UPDATE managed_pools SET kind = 'sushiswap_v4' WHERE kind = 'uniswap_v4'",
+            [],
+        )
+        .unwrap();
+    let expected = fixture_expected();
+    let data = db
+        .fetch_path_graph_edges(expected.chain_id, &[PoolKind::V4])
+        .unwrap();
+    assert!(!data.pool_id_to_kind_string.is_empty());
+    assert!(
+        data.pool_id_to_kind_string
+            .values()
+            .all(|kind| kind == "sushiswap_v4"),
+        "the row's raw kind must survive verbatim: {:?}",
+        data.pool_id_to_kind_string
+    );
+}
+
 #[test]
 fn empty_pool_kinds_returns_empty() {
     let db = open_db();

@@ -179,7 +179,8 @@ impl PySessionObject {
         self.kind
     }
 
-    /// The family tag: a pool's registration family, or `"erc20"` for a token.
+    /// The family tag: a pool's registration family, `"erc20"` for an ERC-20
+    /// token, or `"native"` for the chain's native token.
     #[getter]
     fn family(&self) -> &str {
         &self.family
@@ -244,11 +245,12 @@ impl PyBot {
     }
 
     /// The session's canonical pool object at `address`, or `None` when no
-    /// address-keyed identity in this session claims it.
+    /// address-keyed identity in this session claims it or several families do.
     ///
     /// The read surface for a caller that knows a pool's address but not its
-    /// family. It names the identity that registered the address first; a V4
-    /// pool is never named here (a `PoolManager` is not a pool address).
+    /// family. A unique claimant resolves; an ambiguous address is refused
+    /// instead of resolved by registration order. A V4 pool is never named here
+    /// (a `PoolManager` is not a pool address).
     fn resolve_session_pool_by_address(
         &self,
         py: Python<'_>,

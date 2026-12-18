@@ -35,8 +35,8 @@ pub enum ExchangeFamily {
 }
 
 impl ExchangeFamily {
-    /// The SQL SUFFIX pattern (used with an explicit ESCAPE so the `_` is
-    /// treated as a literal underscore, not a wildcard (`LIKE '%!_v3' ESCAPE`).
+    /// The SQL SUFFIX pattern, used with `ESCAPE '\'` so the `_` is treated as
+    /// a literal underscore (the pattern is `%\_v3` / `%\_v4`).
     fn suffix(self) -> &'static str {
         match self {
             ExchangeFamily::V3 => "%\\_v3",
@@ -189,6 +189,39 @@ pub struct GraphEdition {
     pub v2v3_max_id: i64,
     pub v4_count: i64,
     pub v4_max_id: i64,
+}
+
+/// Which independent pool-id counter a [`DegenbotDb::fetch_pool_kind`]
+/// lookup addresses: the unified `pools.id` table for V2/V3/LFJ rows, or the
+/// polymorphic `managed_pools.id` counter for V4. The two counters can hold
+/// the same integer for different pools, so callers spell the space and a
+/// kind/space mismatch is a typed decode refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PoolRowId {
+    /// A `pools.id` row (V2/V3/LFJ subclass tables join `pool_id` to it).
+    Pools(i64),
+    /// A `managed_pools.id` row (the V4 `managed_pool_id` key).
+    Managed(i64),
+}
+
+impl PoolRowId {
+    fn pools_id(self, kind: &str) -> Result<i64, DbError> {
+        match self {
+            Self::Pools(id) => Ok(id),
+            Self::Managed(id) => Err(DbError::Decode(format!(
+                "pool kind {kind:?} addresses pools.id, not managed_pools.id {id}"
+            ))),
+        }
+    }
+
+    fn managed_pool_id(self, kind: &str) -> Result<i64, DbError> {
+        match self {
+            Self::Managed(id) => Ok(id),
+            Self::Pools(id) => Err(DbError::Decode(format!(
+                "pool kind {kind:?} addresses managed_pools.id, not pools.id {id}"
+            ))),
+        }
+    }
 }
 
 impl DegenbotDb {
@@ -490,24 +523,28 @@ impl DegenbotDb {
         }
     }
 
-    /// Join the per-DEX subclass row for a `kind` discriminator + `pool_id`.
+    /// Join the per-DEX subclass row for a `kind` discriminator + its typed
+    /// row id.
     ///
-    /// For V2/V3 families this selects from the subclass table named by
-    /// [`v2_v3_subclass_table`]; for V4 it selects from `uniswap_v4_pools`
-    /// via the `managed_pool_id` polymorphic key (which equals the V4
-    /// `managed_pools.id` — here we accept the same numeric id and join
-    /// `uniswap_v4_pools.managed_pool_id = ?`).
+    /// For V2/V3 families the id is `pools.id`; for V4 it is
+    /// `managed_pools.id` (the `uniswap_v4_pools.managed_pool_id`
+    /// polymorphic key). The two counters are independent, so the id's space
+    /// is carried in [`PoolRowId`] and a kind/space mismatch is refused
+    /// instead of querying another pool's row.
     ///
     /// # Errors
     ///
-    /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
+    /// Returns [`DbError::Sqlite`] on a query failure, [`DbError::Decode`] on
+    /// a malformed column, or [`DbError::Decode`] when the id space does not
+    /// match the kind.
     pub fn fetch_pool_kind(
         &self,
         kind: &str,
-        pool_id: i64,
+        row_id: PoolRowId,
     ) -> Result<Option<PoolKindRow>, DbError> {
         let conn = self.lock();
         if is_lfj_kind(kind) {
+            let pool_id = row_id.pools_id(kind)?;
             // A declared-but-unsupported LFJ binned pair (D8): typed so the
             // persisted identity is reachable; no tier admits it.
             let sql = format!(
@@ -522,6 +559,7 @@ impl DegenbotDb {
             }
             Ok(None)
         } else if let Some(sub) = v2_v3_subclass_table(kind) {
+            let pool_id = row_id.pools_id(kind)?;
             // V2/V3 subclass table joins on pool_id.
             if kind == "aerodrome_v2" {
                 // the only V2 subclass with a `stable` column
@@ -561,12 +599,13 @@ impl DegenbotDb {
             }
             Ok(None)
         } else if is_v4_kind(kind) {
+            let managed_pool_id = row_id.managed_pool_id(kind)?;
             let sql = format!(
                 "SELECT {} FROM uniswap_v4_pools WHERE managed_pool_id = ?1",
                 V4PoolRow::SELECT_V4
             );
             let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params![pool_id])?;
+            let mut rows = stmt.query(rusqlite::params![managed_pool_id])?;
             if let Some(row) = rows.next()? {
                 return Ok(Some(PoolKindRow::V4(V4PoolRow::from_row(row)?)));
             }

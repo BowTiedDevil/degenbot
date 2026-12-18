@@ -286,20 +286,20 @@ mod tests {
 
     #[test]
     fn every_state_answers_every_event() {
-        // Totality: attach/send/close are defined from all three phases and
-        // none of them panics or leaves an undefined arm.
         let (tx, _rx) = chan();
         let mut open = DeliveryChannel::<u32>::default();
         open.attach(tx).expect("a fresh channel attaches");
+        assert_eq!(open.send(0), SendOutcome::Delivered);
+        assert_eq!(open.close(), ChannelPhase::Closed);
 
         let mut closed = DeliveryChannel::<u32>::default();
-        let _ = closed.close();
+        assert_eq!(closed.close(), ChannelPhase::Closed);
+        assert_eq!(closed.send(0), SendOutcome::Closed);
+        assert_eq!(closed.close(), ChannelPhase::Closed);
 
         let mut detached = DeliveryChannel::<u32>::default();
-
-        for ch in [&mut detached, &mut open, &mut closed] {
-            let _ = ch.close();
-            let _ = ch.send(0);
-        }
+        assert_eq!(detached.send(0), SendOutcome::NotAttached);
+        assert_eq!(detached.close(), ChannelPhase::Closed);
+        assert_eq!(detached.send(0), SendOutcome::Closed);
     }
 }

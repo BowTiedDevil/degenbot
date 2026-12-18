@@ -188,32 +188,6 @@ impl SliceGate {
 }
 
 impl BlockPump {
-    // phasing-trigger POLICY: phase
-    // this method only when a single change must touch MORE THAN TWO of its five
-    // interleaved concerns in one PR (below the threshold the interleaving in a
-    // single-writer loop is measured-and-accepted, not a hazard). Line anchors are
-    // HEAD-of-this-commit (0bd2b8909 + this comment block):
-    //   (1) hotpath guards + timed-exit pruning (hotpath_guard / timed_exit_tick);
-    //   (2) allocator purge control (allocator_ctrl::on_header_observed, header
-    //       branch @1136; init_from_env_at_pump_start @527);
-    //   (3) WS-completeness cross-check (execute_tombstone's
-    //       CompletenessDecision Verify / BackfillOwned, behind
-    //       ws_completeness_enabled);
-    //   (4) posture telemetry on the executor seam (feed_executor_throttle_sample
-    //       header-cadence feed @1159);
-    //   (5) backfill/rewind re-anchoring (fsm.record_backfill @619 + the header
-    //       epoch anchors).
-    // Re-baseline: production body ~1400 lines (492..1891, up to
-    // boundary_drain_dispatch's docs); the original review's "1391+" came from a
-    // drifted revision — churn since is additive test mass, so the
-    // trailing-average shrink claim stays qualitative.
-    // PRESERVE under phasing: Arc<dyn StageHandlers> (the test surface) and the
-    // for_test knobs (set_quiesce_for_test / bot_arc_for_test / header-staleness /
-    // early-slice / log-silence, ~2400-2485), plus the FSM instance and its
-    // mutation points (fsm.set_quiesce_params @611, fsm.record_backfill @619).
-    // The future phaser must document the phase-state carrier decision (shared
-    // struct vs heavy parameter passing) with its change. Decision record:
-    // GLOSSARY.md "Block-pump dispatch seam" -> pump-driver phasing (DECIDED).
     /// Processes logs eagerly: each WS log is applied to engine state
     /// immediately and affected paths are solved right away, without
     /// waiting for a block header. Block headers provide metadata
@@ -221,13 +195,12 @@ impl BlockPump {
     ///
     /// # Panics
     ///
-    /// Hard-aborts the process (never unwinds a half-alive pump) on the fatal
-    /// failure buckets, on a live-websocket log drop
-    /// (`DEGENBOT_WS_COMPLETENESS`), or a dead or
-    /// stalled background drainer (a send into a closed channel, or
-    /// `NO_PROGRESS_STRIKE_LIMIT` consecutive no-progress pushes). Also shuts
-    /// down on a
-    /// late-forward log on a tombstoned block (unreliable WS, ADR-008 D3).
+    /// Panics on an internal stage-machine invariant violation: an unexpected
+    /// `StageDecision` arm this driver does not handle (`on_tick`'s
+    /// Recover|LogSilence, `on_header`'s Backfill|SetLastSolved|Notify, or
+    /// `on_stream_end`'s Publish|Stop) or a header Backfill without its upper
+    /// bound. An ended stream returns normally; a late-forward log on a
+    /// tombstoned block counts and continues.
     // `clippy::used_underscore_binding` expectation retired — it
     // was only fired by the removed `#[tracing::instrument]` expansion.
     #[expect(clippy::too_many_lines, clippy::cast_possible_truncation)]
@@ -250,13 +223,6 @@ impl BlockPump {
         let _exit_guard = PumpExitGuard {
             control: Arc::clone(&self.control),
         };
-        // DIAG newHeads-stall investigation: track header arrivals so the
-        // log shows, in production, whether `BlockHeader` events actually stop
-        // arriving (subscription silent) vs. arrive but the arm doesn't fire
-        // (pump not polling / bug). Remove once the freeze root cause is
-        // confirmed and fixed — the counters/interval now live behind the
-        // `PumpTelemetry` seam (`bot_core::pump_telemetry`).
-
         // hotpath drain-path tracer bullet (`src/profiling.rs`): hold a
         // profiling guard for the whole pump loop iff `DEGENBOT_HOTPATH=1`.
         // No-op (not even constructed) otherwise, and a no-op stub when the
@@ -933,131 +899,11 @@ impl BlockPump {
                     hash,
                     parent_hash,
                 })) => {
-                    // The
-                    // per-epoch beat — one entered root span per observed
-                    // header, carrying the EPOCH context (block + rewind
-                    // generation) every span in the epoch waterfall answers
-                    // to. Future solver/submission/stage spans fired within
-                    // this arm nest under it for free.
-                    let epoch_seq = fsm.rewind_seq();
-                    let new_block_span = tracing::info_span!(
-                        "degenbot.epoch.run",
-                        epoch.block = number,
-                        epoch.seq = epoch_seq,
-                        block.number = number,
-                        block.hash = tracing::field::Empty,
-                        chain.id = tracing::field::Empty,
-                        // pre-solve gap decomposition, recorded at the settle
-                        // point (declared Empty so `record` at settle actually
-                        // lands — undeclared fields are silently dropped by
-                        // the OTel pass-through)
-                        pregap.logs = tracing::field::Empty,
-                        header_to_first_log_us = tracing::field::Empty,
-                        log_burst_us = tracing::field::Empty,
-                        settle_wait_us = tracing::field::Empty,
-                        // Reorg breadcrumbs: when a reorg episode
-                        // opens or closes while THIS block window is current,
-                        // the block trace is silently interrupted — surface it
-                        // here so an operator reading the block trace sees the
-                        // interruption without opening the window root trace.
-                        reorg.entry_block = tracing::field::Empty,
-                        reorg.closed = tracing::field::Empty,
-                    );
-                    // // Detached-at-creation so each header
-                    // span is its own trace ROOT (the detach + its reasoning
-                    // live on the telemetry seam). Children (logs, solves,
-                    // dispatch) nest under it via the loop-context below; only
-                    // the parent linkage at creation changes.
-                    crate::telemetry::make_trace_root(&new_block_span);
-                    // this span becomes the loop's per-block context —
-                    // subsequent iterations (logs, settle decisions) nest under it
-                    // until the next header replaces it.
-                    // The span itself is kept unconditionally; only the parent
-                    // handle is validated, so a subscriber installed after this
-                    // header cannot turn the next `parent:` handoff into a
-                    // Registry::clone_span panic.
-                    block_parent = crate::telemetry::loop_parent(&new_block_span);
-                    block_span = Some(new_block_span.clone());
-                    // Pre-solve gap marks: this header is the clock anchor
-                    // for the new block's gap decomposition.
-                    let header_at = std::time::Instant::now();
-                    pregap = PreSolveGapTrack {
-                        header_at,
-                        first_log: None,
-                        last_log: None,
-                        logs: 0,
-                    };
-                    header_receipts.record(number, header_at);
-                    // restart the silence-gap tracker for the new
-                    // block window.
-                    last_relevant_log_at = None;
-                    block_max_gap_us = 0;
-                    // new block window — re-arm the early slice.
-                    slice_gate = slice_gate.reset();
-                    // a new epoch root — close any held stage interval
-                    // from the prior epoch (an all-quiet prior block never
-                    // reached a settle) so nothing dangles into the new one.
-                    stage_tel.new_epoch();
-                    // the epoch that just closed is fully accounted —
-                    // sample its log ledger into the per-block funnel gauges.
-                    let ledger = self.bot.dispatcher().snapshot_epoch_logs_and_reset();
-                    crate::instruments::record(crate::instruments::CensusEvent::EpochLogsClosed {
-                        seen: ledger.seen,
-                        received: ledger.received,
-                        applied: ledger.applied,
-                        ignored: ledger.undecoded + ledger.apply_missed,
-                        closing_block: number,
-                    });
-                    // Sync-only header-processing scope: this enter
-                    // guard dies before the first await below, so it can never
-                    // leak across a task migration. The backfill future below
-                    // carries the same span across ITS await via Instrument.
-                    {
-                        let _ctx = new_block_span.enter();
-                        // DIAG newHeads-liveness: HEADER count, gap, and 20s stall
-                        // warning → one call on the telemetry seam.
-                        telemetry.on_header(number);
-                        // block-cadence sample for the runtime
-                        // mimalloc purge-delay control (hysteresis-limited
-                        // option write; no-op unless allocator-ctrl + auto).
-                        crate::allocator_ctrl::on_header_observed();
-                        // Blocks-observed counter + the header→solved anchor.
-                        crate::instruments::record(crate::instruments::CensusEvent::HeaderAccepted);
-                        // follow-up: the kernel throttle counters
-                        // that identified the >10s solve p95 belong on the
-                        // dashboard, one sample per block cadence.
-                        if let Some(stats) = degenbot_core::cpu_budget::cgroup_throttle_delta() {
-                            crate::instruments::record(
-                                crate::instruments::CensusEvent::CgroupThrottleDelta {
-                                    events: stats.nr_throttled,
-                                    usecs: stats.throttled_usec,
-                                },
-                            );
-                            // The pump owns the header-cadence delta
-                            // (`LAST_HEADER_SAMPLE_MS`) and feeds this per-block
-                            // sample to the ONE process fleet posture owner
-                            // (`degenbot_workers::posture::process_owner()`).
-                            // Always fed.
-                            feed_executor_throttle_sample(
-                                wall_ms(),
-                                stats.nr_throttled,
-                                stats.throttled_usec,
-                            );
-                        }
-                        // ADR-041: the header→publish epoch-race anchor
-                        // (the dissolved DispatchOwner drainer's header→solved
-                        // anchor, re-stamped at the Published edge; single-writer
-                        // pump task). Wall clock — see `wall_ms`.
-                        self.header_ms
-                            .store(wall_ms(), std::sync::atomic::Ordering::Relaxed);
-                    }
-                    // ADR-028: THE header decision lives in the FSM. Feeding
-                    // the header (metadata + a wall-clock `now_ms` for the
-                    // watchdog anchors) emits, in order, the effects the driver
-                    // must execute (Backfill → SetLastSolved → Notify); the FSM
-                    // owns every cursor/metadata/anchor transition. The inline
-                    // `on_header` is the single authoritative header handler;
-                    // this loop keeps no header-state copy.
+                    // ADR-028: THE header decision lives in the FSM. The FSM
+                    // transition is asked FIRST so its acceptance verdict owns
+                    // every accepted-header side effect: a duplicate/stale
+                    // header is refused with NO span, ledger close, telemetry,
+                    // throttle sample, or clock poke below.
                     let metadata = BlockMetadata {
                         timestamp,
                         base_fee_per_gas,
@@ -1069,115 +915,236 @@ impl BlockPump {
                     // header that cannot state one (an unconfigured chain id,
                     // a zero hash) yields no anchor: the block still clocks and
                     // settles, and its work item states the coordinate alone.
-                    let anchor = match ChainAnchor::new(
-                        self.bot.chain_id(),
-                        number,
-                        hash,
-                        parent_hash,
-                    ) {
-                        Ok(anchor) => Some(anchor),
-                        Err(error) => {
+                    let anchor_result =
+                        ChainAnchor::new(self.bot.chain_id(), number, hash, parent_hash);
+                    let anchor = anchor_result.as_ref().ok().copied();
+                    let transition = fsm.on_header(number, metadata, anchor, now_ms());
+                    if transition.accepted() {
+                        if let Err(error) = &anchor_result {
                             op_error!(
                                 domain = pump,
                                 number,
                                 %error,
                                 "accepted header has no exact chain identity; no anchored work for this block"
                             );
-                            None
                         }
-                    };
-                    if let Some(anchor) = anchor.as_ref() {
-                        new_block_span.record("block.hash", tracing::field::display(anchor.hash()));
-                        new_block_span
-                            .record("chain.id", tracing::field::display(anchor.chain_id()));
-                    }
-                    // Whether this header was ACCEPTED (the FSM rejected a
-                    // duplicate/stale header with no decision at all). The
-                    // canonical-head poke below fires exactly once for every
-                    // accepted header, and never for a dropped one.
-                    let mut accepted = false;
-                    for decision in fsm.on_header(number, metadata, anchor, now_ms()) {
-                        match decision {
-                            StageDecision::Backfill { from, to } => {
-                                // Header-gap catch-up over `[from, to]`
-                                // (ephemeral, header-driven). The decision's
-                                // explicit range is authoritative — the FSM has
-                                // already advanced its own cursor past it, so a
-                                // `current_block + 1`-derived range would be
-                                // wrong here (the single-writer anchor is set
-                                // inside `on_header`).
-                                let to = to.unwrap_or_else(|| {
-                                    unreachable!("on_header backfill always carries an upper bound")
-                                });
-                                op_info!(
-                                    domain = pump,
-                                    from_block = from,
-                                    to_block = to,
-                                    "BlockPump: gap from block to block — backfilling"
+                        // The
+                        // per-epoch beat — one entered root span per observed
+                        // header, carrying the EPOCH context (block + rewind
+                        // generation) every span in the epoch waterfall answers
+                        // to. Future solver/submission/stage spans fired within
+                        // this arm nest under it for free.
+                        let epoch_seq = fsm.rewind_seq();
+                        let new_block_span = tracing::info_span!(
+                            "degenbot.epoch.run",
+                            epoch.block = number,
+                            epoch.seq = epoch_seq,
+                            block.number = number,
+                            block.hash = tracing::field::Empty,
+                            chain.id = tracing::field::Empty,
+                            // pre-solve gap decomposition, recorded at the settle
+                            // point (declared Empty so `record` at settle actually
+                            // lands — undeclared fields are silently dropped by
+                            // the OTel pass-through)
+                            pregap.logs = tracing::field::Empty,
+                            header_to_first_log_us = tracing::field::Empty,
+                            log_burst_us = tracing::field::Empty,
+                            settle_wait_us = tracing::field::Empty,
+                            // Reorg breadcrumbs: when a reorg episode
+                            // opens or closes while THIS block window is current,
+                            // the block trace is silently interrupted — surface it
+                            // here so an operator reading the block trace sees the
+                            // interruption without opening the window root trace.
+                            reorg.entry_block = tracing::field::Empty,
+                            reorg.closed = tracing::field::Empty,
+                        );
+                        // // Detached-at-creation so each header
+                        // span is its own trace ROOT (the detach + its reasoning
+                        // live on the telemetry seam). Children (logs, solves,
+                        // dispatch) nest under it via the loop-context below; only
+                        // the parent linkage at creation changes.
+                        crate::telemetry::make_trace_root(&new_block_span);
+                        // this span becomes the loop's per-block context —
+                        // subsequent iterations (logs, settle decisions) nest under it
+                        // until the next header replaces it.
+                        // The span itself is kept unconditionally; only the parent
+                        // handle is validated, so a subscriber installed after this
+                        // header cannot turn the next `parent:` handoff into a
+                        // Registry::clone_span panic.
+                        block_parent = crate::telemetry::loop_parent(&new_block_span);
+                        block_span = Some(new_block_span.clone());
+                        // Pre-solve gap marks: this header is the clock anchor
+                        // for the new block's gap decomposition.
+                        let header_at = std::time::Instant::now();
+                        pregap = PreSolveGapTrack {
+                            header_at,
+                            first_log: None,
+                            last_log: None,
+                            logs: 0,
+                        };
+                        header_receipts.record(number, header_at);
+                        // restart the silence-gap tracker for the new
+                        // block window.
+                        last_relevant_log_at = None;
+                        block_max_gap_us = 0;
+                        // new block window — re-arm the early slice.
+                        slice_gate = slice_gate.reset();
+                        // a new epoch root — close any held stage interval
+                        // from the prior epoch (an all-quiet prior block never
+                        // reached a settle) so nothing dangles into the new one.
+                        stage_tel.new_epoch();
+                        // the epoch that just closed is fully accounted —
+                        // sample its log ledger into the per-block funnel gauges.
+                        let ledger = self.bot.dispatcher().snapshot_epoch_logs_and_reset();
+                        crate::instruments::record(
+                            crate::instruments::CensusEvent::EpochLogsClosed {
+                                seen: ledger.seen,
+                                received: ledger.received,
+                                applied: ledger.applied,
+                                ignored: ledger.undecoded + ledger.apply_missed,
+                                closing_block: number,
+                            },
+                        );
+                        // Sync-only header-processing scope: this enter
+                        // guard dies before the first await below, so it can never
+                        // leak across a task migration. The backfill future below
+                        // carries the same span across ITS await via Instrument.
+                        {
+                            let _ctx = new_block_span.enter();
+                            // DIAG newHeads-liveness: HEADER count, gap, and 20s stall
+                            // warning → one call on the telemetry seam.
+                            telemetry.on_header(number);
+                            // block-cadence sample for the runtime
+                            // mimalloc purge-delay control (hysteresis-limited
+                            // option write; no-op unless allocator-ctrl + auto).
+                            crate::allocator_ctrl::on_header_observed();
+                            // Blocks-observed counter + the header→solved anchor.
+                            crate::instruments::record(
+                                crate::instruments::CensusEvent::HeaderAccepted,
+                            );
+                            // follow-up: the kernel throttle counters
+                            // that identified the >10s solve p95 belong on the
+                            // dashboard, one sample per block cadence.
+                            if let Some(stats) = degenbot_core::cpu_budget::cgroup_throttle_delta()
+                            {
+                                crate::instruments::record(
+                                    crate::instruments::CensusEvent::CgroupThrottleDelta {
+                                        events: stats.nr_throttled,
+                                        usecs: stats.throttled_usec,
+                                    },
                                 );
-                                if let Err(malformed) = self
-                                    .backfill_range(from, to, &mut fsm)
-                                    .instrument(new_block_span.clone())
-                                    .await
-                                {
-                                    op_error!(
+                                // The pump owns the header-cadence delta
+                                // (`LAST_HEADER_SAMPLE_MS`) and feeds this per-block
+                                // sample to the ONE process fleet posture owner
+                                // (`degenbot_workers::posture::process_owner()`).
+                                // Always fed.
+                                feed_executor_throttle_sample(
+                                    wall_ms(),
+                                    stats.nr_throttled,
+                                    stats.throttled_usec,
+                                );
+                            }
+                            // ADR-041: the header→publish epoch-race anchor
+                            // (the dissolved DispatchOwner drainer's header→solved
+                            // anchor, re-stamped at the Published edge; single-writer
+                            // pump task). Wall clock — see `wall_ms`.
+                            self.header_ms
+                                .store(wall_ms(), std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if let Some(anchor) = anchor.as_ref() {
+                            new_block_span
+                                .record("block.hash", tracing::field::display(anchor.hash()));
+                            new_block_span
+                                .record("chain.id", tracing::field::display(anchor.chain_id()));
+                        }
+                        // Whether this header produced a NEW epoch (Notify); the
+                        // canonical-head poke below fires exactly once for it.
+                        let mut new_epoch = false;
+                        for decision in transition {
+                            match decision {
+                                StageDecision::Backfill { from, to } => {
+                                    // Header-gap catch-up over `[from, to]`
+                                    // (ephemeral, header-driven). The decision's
+                                    // explicit range is authoritative — the FSM has
+                                    // already advanced its own cursor past it, so a
+                                    // `current_block + 1`-derived range would be
+                                    // wrong here (the single-writer anchor is set
+                                    // inside `on_header`).
+                                    let to = to.unwrap_or_else(|| {
+                                        unreachable!(
+                                            "on_header backfill always carries an upper bound"
+                                        )
+                                    });
+                                    op_info!(
                                         domain = pump,
-                                        %malformed,
-                                        "BlockPump: gap backfill refused a malformed log — range not applied"
+                                        from_block = from,
+                                        to_block = to,
+                                        "BlockPump: gap from block to block — backfilling"
                                     );
+                                    if let Err(refusal) = self
+                                        .backfill_range(from, to, &mut fsm)
+                                        .instrument(new_block_span.clone())
+                                        .await
+                                    {
+                                        op_error!(
+                                            domain = pump,
+                                            %refusal,
+                                            "BlockPump: gap backfill refused — range not applied"
+                                        );
+                                    }
+                                }
+                                StageDecision::SetLastSolved { block } => {
+                                    // the backfill/first header solved up
+                                    // to `block` already — mark it solved so the
+                                    // first `finalize_block` guard no-ops.
+                                    let _ctx = new_block_span.enter();
+                                    self.control.set_last_solved_block(Epoch::at(block));
+                                }
+                                StageDecision::Notify { block, metadata } => {
+                                    // Python's block fsm tracks `newHeads` — the
+                                    // block-clock pipe (delivery-to-Python at the
+                                    // async boundary; never queued behind solve work).
+                                    let _ctx = new_block_span.enter();
+                                    self.control.notify_block(block, &metadata);
+                                    new_epoch = true;
+                                }
+                                other => {
+                                    unreachable!(
+                                        "on_header only emits Backfill|SetLastSolved|Notify, got {other:?}"
+                                    )
                                 }
                             }
-                            StageDecision::SetLastSolved { block } => {
-                                // the backfill/first header solved up
-                                // to `block` already — mark it solved so the
-                                // first `finalize_block` guard no-ops.
-                                let _ctx = new_block_span.enter();
-                                self.control.set_last_solved_block(Epoch::at(block));
-                            }
-                            StageDecision::Notify { block, metadata } => {
-                                // Python's block fsm tracks `newHeads` — the
-                                // block-clock pipe (delivery-to-Python at the
-                                // async boundary; never queued behind solve work).
-                                let _ctx = new_block_span.enter();
-                                self.control.notify_block(block, &metadata);
-                                accepted = true;
-                            }
-                            other => {
-                                unreachable!(
-                                    "on_header only emits Backfill|SetLastSolved|Notify, got {other:?}"
-                                )
-                            }
                         }
-                    }
-                    // The canonical-head poke: the SAME accepted header as the
-                    // block clock above, fired AFTER it so storage work can
-                    // never delay the clock. It carries the identity the alloy
-                    // header already had (hash + parent hash), so no RPC is
-                    // spent re-deriving it; the chain id is the session's own.
-                    // An uninstalled sink — the shipped posture — makes this a
-                    // hard no-op. A header the session's chain cannot make an
-                    // exact anchor for (an unconfigured chain id) is an ingress
-                    // refusal: the sink is never poked with a partial identity,
-                    // and the block clock above is untouched either way.
-                    if accepted {
-                        if let Some(head) = anchor.as_ref() {
-                            self.control.on_canonical_head(head);
-                            // The exact identity the state view now names, so
-                            // solver work resolves its anchor from the view it
-                            // solved against instead of a reconstructed height
-                            // (ADR-105 D10). Streaming-confined: this is the
-                            // block's own apply window.
-                            self.bot
-                                .state_arc()
-                                .write_at(degenbot_substrate::state_lock::LockSite::Pump)
-                                .set_state_anchor(*head);
-                            // The session's ONE head source: the same accepted
-                            // header, published into the hub every strategy's
-                            // head subscription and the hosted head edge read.
-                            // Fired on this edge so a duplicate/stale header
-                            // publishes nothing, and with no RPC — the fields
-                            // ride the header the ingestion stream already held.
-                            self.publish_accepted_head(number, &metadata, head);
+                        // The canonical-head poke: the SAME accepted header as the
+                        // block clock above, fired AFTER it so storage work can
+                        // never delay the clock. It carries the identity the alloy
+                        // header already had (hash + parent hash), so no RPC is
+                        // spent re-deriving it; the chain id is the session's own.
+                        // An uninstalled sink — the shipped posture — makes this a
+                        // hard no-op. A header the session's chain cannot make an
+                        // exact anchor for (an unconfigured chain id) is an ingress
+                        // refusal: the sink is never poked with a partial identity,
+                        // and the block clock above is untouched either way.
+                        if new_epoch {
+                            if let Some(head) = anchor.as_ref() {
+                                self.control.on_canonical_head(head);
+                                // The exact identity the state view now names, so
+                                // solver work resolves its anchor from the view it
+                                // solved against instead of a reconstructed height
+                                // (ADR-105 D10). Streaming-confined: this is the
+                                // block's own apply window.
+                                self.bot
+                                    .state_arc()
+                                    .write_at(degenbot_substrate::state_lock::LockSite::Pump)
+                                    .set_state_anchor(*head);
+                                // The session's ONE head source: the same accepted
+                                // header, published into the hub every strategy's
+                                // head subscription and the hosted head edge read.
+                                // Fired on this edge so a duplicate/stale header
+                                // publishes nothing, and with no RPC — the fields
+                                // ride the header the ingestion stream already held.
+                                self.publish_accepted_head(number, &metadata, head);
+                            }
                         }
                     }
                     // The `PendingSuccessor` / `OpenNew` decisions carry no

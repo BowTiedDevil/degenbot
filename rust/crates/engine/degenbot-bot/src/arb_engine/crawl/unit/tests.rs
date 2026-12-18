@@ -211,7 +211,7 @@ impl DbConstruction for V4Db {
     async fn fetch_pool_kind(
         &self,
         _kind: &str,
-        _pool_id: i64,
+        _pool_id: degenbot_db::PoolRowId,
     ) -> Result<Option<PoolKindRow>, DbError> {
         Ok(None)
     }
@@ -679,31 +679,23 @@ fn assert_parity(case: &str, receipt: &CrawlReceipt) {
     );
 }
 
-/// The cases these tests exercise — every table row must appear here.
-const EXERCISED: [&str; 15] = [
-    "registered_cycle",
-    "duplicate_cycle",
-    "memoized_build_refusal",
-    "v4_encoder_limit_refusal",
-    "v4_encoder_limit_refusal_memoized",
-    "v4_hop_without_pool_id",
-    "pinned_direction_mismatch",
-    "policy_denied",
-    "policy_denied_memoized",
-    "unsupported_family_post_build",
-    "unsupported_family_memoized",
-    "unsupported_route_shape",
-    "unsupported_route_shape_memoized",
-    "register_fail",
-    "cap_stop",
-];
+/// Every case name the suite actually passes to `assert_parity`.
+fn asserted_cases_in_source() -> Vec<String> {
+    include_str!("tests.rs")
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("assert_parity(\""))
+        .filter_map(|rest| rest.split('"').next())
+        .map(str::to_owned)
+        .collect()
+}
 
 #[test]
 fn every_parity_row_is_exercised() {
     let mut table: Vec<String> = parity_cases().into_iter().map(|(case, ..)| case).collect();
     table.sort();
-    let mut exercised: Vec<String> = EXERCISED.iter().map(|case| (*case).to_owned()).collect();
+    let mut exercised: Vec<String> = asserted_cases_in_source();
     exercised.sort();
+    exercised.dedup();
     assert_eq!(
         table, exercised,
         "the parity table and the Rust scenarios must name the same cases"
@@ -1188,7 +1180,10 @@ fn hop_kinds_and_memo_identities_are_the_edge_values() {
     );
     assert_eq!(
         v4_hop().pre_build_identity(),
-        Some(PreBuildIdentity::V4(V4_POOL_ID))
+        Some(PreBuildIdentity::V4 {
+            pool_manager: V4_PM,
+            pool_id: V4_POOL_ID,
+        })
     );
     assert_eq!(
         DiscoveredHop::V4 {

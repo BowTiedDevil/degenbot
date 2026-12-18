@@ -1,10 +1,10 @@
 //! `PyO3` seam for the `degenbot-aave` forward backfill driver.
 //!
-//! Thin `#[pyfunction]` wrapper over [`degenbot_aave::run_aave_sync`]:
-//! open the write handle, then run the driver, which takes the market's own
-//! projection fence. Arg extraction → GIL release (`py.detach`) → driver call →
-//! result wrap. No business logic (three-layer architecture, ADR-005). The
-//! "Rust is the engine; Python is the cockpit" framing: Python threads the args
+//! Wraps [`degenbot_aave::run_aave_sync`]: opens the write handle, selects the
+//! checkpoint cadence, constructs the evidence limits, builds the live
+//! provider, and translates the engine's typed errors into the Python exception
+//! vocabulary (three-layer architecture, ADR-005). The "Rust is the engine;
+//! Python is the cockpit" framing: Python threads the args
 //! + a cancel handle; Rust owns the loop, the RPC fetches, the decode, the DB
 //! writes, + the per-chunk transaction, and emits its own throttled operator
 //! progress lines.
@@ -55,8 +55,9 @@ use crate::cancel::CancelHandle;
 /// Build the backfill run's return `dict` (matches the pool seam's
 /// `update_report_to_dict` idiom).
 ///
-/// Shape: `{"chain_id": int, "market_id": int, "from_block": int,
-/// "to_block": int, "chunks_committed": int, "total_events_applied": int}`.
+/// Shape: `{"chain_id": int, "market_id": int, "from_block": int | None,
+/// "to_block": int | None, "chunks_committed": int, "total_events_applied":
+/// int, "checkpoints": list}`.
 fn aave_report_to_dict(py: Python<'_>, r: &ContinuousSyncReport) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("chain_id", r.chain_id)?;
@@ -119,7 +120,8 @@ fn aave_report_to_dict(py: Python<'_>, r: &ContinuousSyncReport) -> PyResult<Py<
 /// # Returns
 ///
 /// A `dict` `{chain_id, market_id, from_block, to_block, chunks_committed,
-/// total_events_applied}`.
+/// total_events_applied, checkpoints}`; `from_block`/`to_block` may be
+/// `None`.
 ///
 /// # Raises
 ///
@@ -221,7 +223,7 @@ fn run_aave_update(
                         verify_all_at_completion,
                     },
                     progress,
-                    now_ms: acquisition_ms(),
+                    now_ms: acquisition_ms()?,
                 },
             )
             .map_err(sync_err_to_run)?;
@@ -235,8 +237,8 @@ fn run_aave_update(
     aave_report_to_dict(py, &report)
 }
 
-/// The block cadence a checkpoint is captured at: the engine's documented default,
-/// stated once for the seam that configures no cadence of its own.
+/// The block cadence this seam passes when the caller configures none
+/// (`degenbot-cli-core`'s console default is a separate constant).
 const DEFAULT_CHECKPOINT_CADENCE: u64 = 32;
 
 /// The run refusal as the seam's own error vocabulary: a run-unit refusal keeps
@@ -264,11 +266,44 @@ fn nonzero_interval(blocks: u64) -> PyResult<NonZeroU64> {
 }
 
 /// The run's acquisition time, in Unix milliseconds — the wall clock every
-/// later registry write is stated against.
-fn acquisition_ms() -> i64 {
-    degenbot_core::time::try_unix_ms().map_or(i64::MAX, |unix_ms| {
-        i64::try_from(unix_ms).unwrap_or(i64::MAX)
+/// later registry write is stated against. A clock failure or an epoch past
+/// `i64` refuses the run instead of stamping a fabricated far-future instant.
+fn acquisition_ms() -> Result<i64, RunError> {
+    let unix_ms = degenbot_core::time::try_unix_ms()
+        .map_err(|err| RunError::Runtime(std::io::Error::other(err)))?;
+    unix_ms_to_i64(unix_ms)
+}
+
+/// Convert epoch milliseconds into the run record's signed column domain.
+fn unix_ms_to_i64(unix_ms: u64) -> Result<i64, RunError> {
+    i64::try_from(unix_ms).map_err(|_| {
+        RunError::Runtime(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the wall clock {unix_ms} ms does not fit a signed 64-bit millisecond"),
+        ))
     })
+}
+
+/// Parse the `touched_users` kwarg into addresses, refusing a malformed entry
+/// instead of dropping it (a dropped entry silently verifies nobody, or widens
+/// an empty filter to the whole market).
+fn parse_touched_users(
+    touched_users: Option<Vec<String>>,
+) -> PyResult<Option<Vec<alloy::primitives::Address>>> {
+    match touched_users {
+        None => Ok(None),
+        Some(addrs) => addrs
+            .iter()
+            .map(|s| {
+                s.parse::<alloy::primitives::Address>().map_err(|error| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "touched_users entry {s:?} is not an address: {error}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+    }
 }
 
 /// Map a [`RunError`] to a Python exception. Mirrors the pool seam's
@@ -320,14 +355,12 @@ fn run_err_to_py(err: RunError) -> PyErr {
 /// - `database_path` — the `DegenbotDb` path (opened read-only).
 /// - `rpc_url` — the HTTP RPC endpoint.
 /// - `market_id` — the `aave_v3_markets.id` to verify.
-/// - `chain_id` — reserved for parity with `run_aave_update`; not used in
-///   the verify path (the writer-state already filtered to `market_id`).
+/// - `chain_id` — the chain the block header must agree with.
 /// - `block_number` — the block to verify against (`chunk_end` in the
 ///   per-chunk gate).
 /// - `touched_users` — `None` (default) verifies ALL positions;
-///   `["0x...", ...]` verifies only those users (the drive harness's
-///   per-chunk path passes the `touched_user_addresses` from
-///   `run_aave_update`'s progress dict for efficiency).
+///   `["0x...", ...]` verifies only those users (per-chunk verification is
+///   Rust-owned and passes `resolution.touched_user_addresses`).
 #[pyfunction]
 #[pyo3(signature = (database_path, rpc_url, market_id, chain_id, block_number, touched_users=None))]
 fn verify_touched_positions_on_chain(
@@ -335,13 +368,12 @@ fn verify_touched_positions_on_chain(
     database_path: &str,
     rpc_url: &str,
     market_id: i64,
-    #[expect(unused_variables)] chain_id: i64,
+    chain_id: i64,
     block_number: u64,
     touched_users: Option<Vec<String>>,
 ) -> PyResult<Vec<Py<PyDict>>> {
     let path = PathBuf::from(database_path);
-    let touched: Option<Vec<alloy::primitives::Address>> =
-        touched_users.map(|addrs| addrs.iter().filter_map(|s| s.parse().ok()).collect());
+    let touched = parse_touched_users(touched_users)?;
 
     let divergences = py
         .detach(move || {
@@ -357,6 +389,11 @@ fn verify_touched_positions_on_chain(
             // handle: it takes no chain read, and the door releases that
             // transaction before the provider is built, so no snapshot is
             // pinned across the header, batch, or code reads.
+            let chain = u64::try_from(chain_id).map_err(|_| {
+                RunError::Db(degenbot_db::DbError::Decode(format!(
+                    "chain id {chain_id} is not a chain identifier"
+                )))
+            })?;
             let (db, _state) = AaveUpdaterDb::open_read_only(&path)?;
             let positions = db.verification(|tx| {
                 load_verification_positions(tx, market_id, touched.as_deref())
@@ -368,6 +405,7 @@ fn verify_touched_positions_on_chain(
             .map_err(RunError::from)?;
             let truth = crate::provider_seam::drive(acquire_position_truth_at(
                 &provider,
+                chain,
                 block_number,
                 &positions,
             ))?;
@@ -444,8 +482,7 @@ fn verify_all_positions_on_chain(
     touched_users: Option<Vec<String>>,
 ) -> PyResult<Vec<Py<PyDict>>> {
     let path = PathBuf::from(database_path);
-    let touched: Option<Vec<alloy::primitives::Address>> =
-        touched_users.map(|addrs| addrs.iter().filter_map(|s| s.parse().ok()).collect());
+    let touched = parse_touched_users(touched_users)?;
 
     let divergences = py
         .detach(move || {
@@ -458,6 +495,11 @@ fn verify_all_positions_on_chain(
             // (positions, stkAAVE balance rows, GHO discount rows), released
             // before the acquisition, so the chain reads run with no connection
             // and no snapshot held.
+            let chain = u64::try_from(chain_id).map_err(|_| {
+                RunError::Db(degenbot_db::DbError::Decode(format!(
+                    "chain id {chain_id} is not a chain identifier"
+                )))
+            })?;
             let (db, _state) = AaveUpdaterDb::open_read_only(&path)?;
             let rows = db.verification(|tx| {
                 load_verification_truth_rows(tx, market_id, chain_id, touched.as_deref())
@@ -469,6 +511,7 @@ fn verify_all_positions_on_chain(
             .map_err(RunError::from)?;
             let truth = crate::provider_seam::drive(acquire_verification_truth_at(
                 &provider,
+                chain,
                 block_number,
                 &rows,
             ))?;
@@ -534,6 +577,34 @@ fn verify_all_positions_on_chain(
                 dict.set_item("block_number", block_number)?;
                 dict.set_item("expected", expected)?;
                 dict.set_item("actual", actual)?;
+            }
+            degenbot_aave::verify::VerificationDivergence::StkAaveTruthMissing {
+                user_id,
+                user_address,
+                token_address,
+                block_number,
+                expected,
+            } => {
+                dict.set_item("check", "stk_aave_truth_missing")?;
+                dict.set_item("user_id", user_id)?;
+                dict.set_item("user_address", format!("{user_address:?}"))?;
+                dict.set_item("token_address", format!("{token_address:?}"))?;
+                dict.set_item("block_number", block_number)?;
+                dict.set_item("expected", format!("{expected}"))?;
+            }
+            degenbot_aave::verify::VerificationDivergence::GhoDiscountTruthMissing {
+                user_id,
+                user_address,
+                token_address,
+                block_number,
+                expected,
+            } => {
+                dict.set_item("check", "gho_discount_truth_missing")?;
+                dict.set_item("user_id", user_id)?;
+                dict.set_item("user_address", format!("{user_address:?}"))?;
+                dict.set_item("token_address", format!("{token_address:?}"))?;
+                dict.set_item("block_number", block_number)?;
+                dict.set_item("expected", expected)?;
             }
         }
         out.push(dict.unbind());
@@ -656,7 +727,27 @@ pub mod aave {
     reason = "a fixture that misses its expected refusal must fail loudly"
 )]
 mod interval_tests {
-    use super::{nonzero_interval, NonZeroU64};
+    use super::{nonzero_interval, parse_touched_users, unix_ms_to_i64, NonZeroU64};
+
+    /// A malformed user address refuses the verification call instead of
+    /// being dropped (which would verify nobody, or widen to the whole market).
+    #[test]
+    fn a_malformed_touched_user_refuses_the_seam() {
+        let error = parse_touched_users(Some(vec!["not-an-address".to_string()]))
+            .expect_err("a malformed address refuses");
+        assert!(error.to_string().contains("touched_users"), "{error}");
+        assert_eq!(
+            parse_touched_users(None).expect("absent filter is valid"),
+            None
+        );
+    }
+
+    /// A wall-clock epoch past i64 refuses instead of pinning i64::MAX.
+    #[test]
+    fn an_out_of_range_epoch_refuses_instead_of_saturating() {
+        let error = unix_ms_to_i64(u64::MAX).expect_err("u64::MAX does not fit i64");
+        assert!(error.to_string().contains("wall clock"), "{error}");
+    }
 
     /// Zero is not a cadence: it would silently disable the market-wide gate for
     /// the whole run, so the seam refuses it instead of passing it through.
@@ -679,12 +770,11 @@ mod interval_tests {
 mod tests {
     use super::*;
 
-    /// with NO ambient tokio runtime, the aave verify seams must fail
-    /// with the typed no-ambient-runtime error INSTEAD of building + dropping
-    /// a per-call multi-thread runtime (default worker count = raw core
-    /// count — the dead tokio-rt-worker churn source). An empty in-memory DB +
-    /// an unroutable RPC keep the tests offline; the runtime-policy check
-    /// fires before any DB work.
+    /// With NO ambient tokio runtime, the aave verify seams must refuse with
+    /// the typed runtime-policy refusal instead of building + dropping a
+    /// per-call multi-thread runtime. The assertion is on the typed seam error
+    /// (the `RunError::Runtime` -> `ValueError` class and the policy prefix),
+    /// not on downstream wording.
     #[test]
     fn verify_touched_no_ambient_runtime_errors_instead_of_spawning() {
         assert!(
@@ -702,19 +792,16 @@ mod tests {
                 None,
             )
             .unwrap_err();
+            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
             let msg = err.to_string();
             assert!(
-                msg.contains("no ambient tokio runtime"),
-                "expected the typed no-ambient-runtime error, got: {msg}"
-            );
-            assert!(
-                !msg.contains("database error"),
-                "must fail on runtime policy before DB work, got: {msg}"
+                msg.starts_with("ValueError: runtime error: no ambient tokio runtime"),
+                "expected the typed runtime refusal, got: {msg}"
             );
         });
     }
 
-    /// full-verify sibling of the touched-positions no-ambient pin.
+    /// Full-verify sibling of the touched-positions no-ambient pin.
     #[test]
     fn verify_all_no_ambient_runtime_errors_instead_of_spawning() {
         assert!(
@@ -725,20 +812,17 @@ mod tests {
             let err =
                 verify_all_positions_on_chain(py, ":memory:", "http://127.0.0.1:1", 1, 1, 1, None)
                     .unwrap_err();
+            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
             let msg = err.to_string();
             assert!(
-                msg.contains("no ambient tokio runtime"),
-                "expected the typed no-ambient-runtime error, got: {msg}"
-            );
-            assert!(
-                !msg.contains("database error"),
-                "must fail on runtime policy before DB work, got: {msg}"
+                msg.starts_with("ValueError: runtime error: no ambient tokio runtime"),
+                "expected the typed runtime refusal, got: {msg}"
             );
         });
     }
 
-    /// `aave_report_to_dict` produces the six-key report dict the `.pyi`
-    /// contract promises (the `run_aave_update` return shape).
+    /// `aave_report_to_dict` produces the report dict the `.pyi` contract
+    /// promises, including the `checkpoints` list and nullable block bounds.
     #[test]
     fn aave_report_dict_shape() {
         Python::attach(|py| {
@@ -761,9 +845,11 @@ mod tests {
                 "to_block",
                 "chunks_committed",
                 "total_events_applied",
+                "checkpoints",
             ] {
                 assert!(bound.contains(k).unwrap(), "missing key {k}");
             }
+            assert_eq!(bound.len(), 7, "exactly the seven documented keys");
             assert_eq!(
                 bound
                     .get_item("market_id")
@@ -782,6 +868,45 @@ mod tests {
                     .unwrap(),
                 17
             );
+            assert_eq!(
+                bound
+                    .get_item("from_block")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<Option<u64>>()
+                    .unwrap(),
+                Some(10)
+            );
+            assert_eq!(
+                bound
+                    .get_item("to_block")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<Option<u64>>()
+                    .unwrap(),
+                Some(99)
+            );
+            let checkpoints: Vec<u64> = bound
+                .get_item("checkpoints")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(checkpoints.is_empty());
+
+            let open = ContinuousSyncReport {
+                from_block: None,
+                to_block: None,
+                ..r
+            };
+            let open_dict = aave_report_to_dict(py, &open).unwrap();
+            let open_bound = open_dict.bind(py);
+            assert!(open_bound
+                .get_item("from_block")
+                .unwrap()
+                .unwrap()
+                .is_none());
+            assert!(open_bound.get_item("to_block").unwrap().unwrap().is_none());
         });
     }
 }

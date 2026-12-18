@@ -130,8 +130,9 @@ impl Status {
     }
 }
 
-/// Which console surfaces an invocation asked for: `aave sync` alone declares
-/// `--silent`, and every other command runs with the whole set.
+/// Which console surfaces an invocation asked for: an invocation with
+/// `--silent` (`aave sync` and `aave update` declare it) keeps only its own
+/// report; every other invocation runs with the whole set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surfaces {
     /// The terminal bar, the redirected-chunk records, and the continuous

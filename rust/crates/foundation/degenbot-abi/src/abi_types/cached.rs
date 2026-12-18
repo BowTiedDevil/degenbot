@@ -1,56 +1,97 @@
 use crate::abi_types::type_::AbiType;
-use crate::abi_types::value::AbiValue;
+use crate::abi_types::value::{int_bounds_for_bits, max_uint_for_bits, AbiValue};
 use degenbot_core::errors::AbiDecodeError;
 use lru::LruCache;
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
 
 const CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).expect("10_000 is non-zero");
 
-/// Interns individual Solidity type strings ("uint256", "address", etc.).
-/// ~20 entries, fixed set, no eviction needed.
-pub(crate) static TYPE_STR_INTERNER: LazyLock<Mutex<std::collections::HashMap<String, Arc<str>>>> =
-    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
-
-fn intern_type_str(s: &str) -> Arc<str> {
-    let mut cache = TYPE_STR_INTERNER.lock();
-    if let Some(interned) = cache.get(s) {
-        return Arc::clone(interned);
-    }
-    let arc_str: Arc<str> = Arc::from(s);
-    cache.insert(s.to_string(), Arc::clone(&arc_str));
-    drop(cache);
-    arc_str
-}
-
 type TypeCacheKey = Arc<[Arc<str>]>;
 
-/// Keyed by interned type strings, so a hit clones an `Arc` rather than the
-/// `DynSolType` tree inside it.
-pub(crate) static TYPE_CACHE: LazyLock<Mutex<LruCache<TypeCacheKey, Arc<CachedAbiTypes>>>> =
-    LazyLock::new(|| Mutex::new(LruCache::new(CACHE_CAPACITY)));
-
+/// The phase of one type-signature entry in the intern/cache machine.
+///
+/// `Absent`: the signature's type strings are not interned yet.
+/// `Interned`: every type string is interned (so the key is stable), but no
+/// parsed value is published for the signature (first call, parse failure, or
+/// LRU eviction).
+/// `Published`: the interned key has an `Arc<CachedAbiTypes>` in the LRU.
 #[cfg(test)]
-pub fn cache_len() -> usize {
-    TYPE_CACHE.lock().len()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeCachePhase {
+    Absent,
+    Interned,
+    Published,
 }
 
-#[cfg(test)]
-pub fn cache_clear() {
-    TYPE_CACHE.lock().clear();
+/// The one owner of both intern/cache phases. Keeping the interner and the LRU
+/// entry table under one mutex removes the split-authority lock ordering and
+/// gives tests a private instance instead of a process-global cache plus a
+/// convention-guarded test mutex.
+struct TypeCache {
+    interned: HashMap<String, Arc<str>>,
+    entries: LruCache<TypeCacheKey, Arc<CachedAbiTypes>>,
 }
 
-/// Global mutex to serialize tests that depend on the shared type cache.
-/// Callers must hold the lock for the duration of cache assertions.
-#[cfg(test)]
-static CACHE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+impl TypeCache {
+    fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            interned: HashMap::new(),
+            entries: LruCache::new(capacity),
+        }
+    }
 
-#[cfg(test)]
-#[expect(clippy::missing_panics_doc, clippy::unwrap_used)]
-pub fn cache_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    CACHE_TEST_MUTEX.lock().unwrap()
+    /// Intern phase: return one stable `Arc<str>` per type name.
+    fn intern(&mut self, s: &str) -> Arc<str> {
+        if let Some(interned) = self.interned.get(s) {
+            return Arc::clone(interned);
+        }
+        let arc_str: Arc<str> = Arc::from(s);
+        self.interned.insert(s.to_string(), Arc::clone(&arc_str));
+        arc_str
+    }
+
+    fn key_for(&mut self, types: &[&str]) -> TypeCacheKey {
+        types.iter().map(|&s| self.intern(s)).collect()
+    }
+
+    #[cfg(test)]
+    fn phase_of(&self, types: &[&str]) -> TypeCachePhase {
+        if !types.iter().all(|s| self.interned.contains_key(*s)) {
+            return TypeCachePhase::Absent;
+        }
+        let published = self.entries.iter().any(|(key, _)| {
+            key.len() == types.len() && key.iter().zip(types).all(|(k, s)| &**k == *s)
+        });
+        if published {
+            TypeCachePhase::Published
+        } else {
+            TypeCachePhase::Interned
+        }
+    }
+
+    fn get(&mut self, types: &[&str]) -> Result<Arc<CachedAbiTypes>, AbiDecodeError> {
+        let key = self.key_for(types);
+        if let Some(cached) = self.entries.get(&key) {
+            return Ok(Arc::clone(cached));
+        }
+        let cached = Arc::new(CachedAbiTypes::new(types)?);
+        self.entries.put(key, Arc::clone(&cached));
+        Ok(cached)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
+
+/// The process-wide default cache (10,000-entry LRU). Keyed by interned type
+/// strings, so a hit clones an `Arc` rather than the `DynSolType` tree.
+static TYPE_CACHE: LazyLock<Mutex<TypeCache>> =
+    LazyLock::new(|| Mutex::new(TypeCache::new(CACHE_CAPACITY)));
 
 /// The single caching point the string-keyed encode and decode paths share, so a
 /// signature is parsed once per process, not once per call.
@@ -62,17 +103,7 @@ pub fn cache_test_lock() -> std::sync::MutexGuard<'static, ()> {
 ///
 /// Returns `AbiDecodeError` if any type string is invalid.
 pub fn get_cached_types(types: &[&str]) -> Result<Arc<CachedAbiTypes>, AbiDecodeError> {
-    let key: Arc<[Arc<str>]> = types.iter().map(|&s| intern_type_str(s)).collect();
-
-    let mut cache = TYPE_CACHE.lock();
-    if let Some(cached) = cache.get(&key) {
-        return Ok(Arc::clone(cached));
-    }
-
-    let cached = Arc::new(CachedAbiTypes::new(types)?);
-    cache.put(key, Arc::clone(&cached));
-    drop(cache);
-    Ok(cached)
+    TYPE_CACHE.lock().get(types)
 }
 
 /// Pre-parsed types for batch encode/decode.
@@ -129,9 +160,7 @@ impl CachedAbiTypes {
     /// Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn new(types: &[&str]) -> Result<Self, AbiDecodeError> {
-        if types.is_empty() {
-            return Err(AbiDecodeError::EmptyTypesList);
-        }
+        crate::empty_types::guard_empty_types(true, types.len())?;
 
         let mut parsed_types = Vec::with_capacity(types.len());
         let mut alloy_types = Vec::with_capacity(types.len());
@@ -147,14 +176,22 @@ impl CachedAbiTypes {
             type_strings.push(ty.to_string());
         }
 
-        let tuple_type = alloy::dyn_abi::DynSolType::Tuple(alloy_types.clone());
+        Ok(Self::from_parts(parsed_types, alloy_types, type_strings))
+    }
 
-        Ok(Self {
-            types: parsed_types,
+    /// Assemble the tuple shape both constructors share.
+    fn from_parts(
+        types: Vec<AbiType>,
+        alloy_types: Vec<alloy::dyn_abi::DynSolType>,
+        type_strings: Vec<String>,
+    ) -> Self {
+        let tuple_type = alloy::dyn_abi::DynSolType::Tuple(alloy_types.clone());
+        Self {
+            types,
             alloy_types,
             tuple_type,
             type_strings,
-        })
+        }
     }
 
     /// For callers that already hold parsed types (`FunctionSignature::inputs`);
@@ -164,26 +201,40 @@ impl CachedAbiTypes {
     ///
     /// Returns `AbiDecodeError` if conversion to alloy types fails.
     pub fn from_abi_types(types: &[AbiType]) -> Result<Arc<Self>, AbiDecodeError> {
-        if types.is_empty() {
-            return Err(AbiDecodeError::EmptyTypesList);
-        }
+        crate::empty_types::guard_empty_types(true, types.len())?;
 
         let mut alloy_types = Vec::with_capacity(types.len());
         let type_strings: Vec<String> = types.iter().map(ToString::to_string).collect();
 
         for ty in types {
-            let alloy_type = ty.to_alloy_type()?;
-            alloy_types.push(alloy_type);
+            alloy_types.push(ty.to_alloy_type()?);
         }
 
-        let tuple_type = alloy::dyn_abi::DynSolType::Tuple(alloy_types.clone());
-
-        Ok(Arc::new(Self {
-            types: types.to_vec(),
+        Ok(Arc::new(Self::from_parts(
+            types.to_vec(),
             alloy_types,
-            tuple_type,
             type_strings,
-        }))
+        )))
+    }
+
+    /// Validate value count and coerce every value against its declared type.
+    fn coerce_values(
+        &self,
+        values: &[AbiValue],
+    ) -> Result<Vec<alloy::dyn_abi::DynSolValue>, AbiDecodeError> {
+        if values.len() != self.types.len() {
+            return Err(AbiDecodeError::InvalidLength(format!(
+                "Type count {} does not match value count {}",
+                self.types.len(),
+                values.len()
+            )));
+        }
+
+        let mut alloy_values = Vec::with_capacity(self.types.len());
+        for (alloy_type, value) in self.alloy_types.iter().zip(values.iter()) {
+            alloy_values.push(value_to_alloy_for_type(value, alloy_type)?);
+        }
+        Ok(alloy_values)
     }
 
     /// Significantly faster than `decode_rust()` per value when many values share
@@ -247,20 +298,7 @@ impl CachedAbiTypes {
     /// Returns `AbiDecodeError` if encoding fails or value count doesn't match type count.
     #[inline]
     pub fn encode(&self, values: &[AbiValue]) -> Result<Vec<u8>, AbiDecodeError> {
-        if values.len() != self.types.len() {
-            return Err(AbiDecodeError::InvalidLength(format!(
-                "Type count {} does not match value count {}",
-                self.types.len(),
-                values.len()
-            )));
-        }
-
-        let mut alloy_values = Vec::with_capacity(self.types.len());
-        for (alloy_type, value) in self.alloy_types.iter().zip(values.iter()) {
-            let alloy_value = value_to_alloy_for_type(value, alloy_type)?;
-            alloy_values.push(alloy_value);
-        }
-
+        let alloy_values = self.coerce_values(values)?;
         let tuple_value = alloy::dyn_abi::DynSolValue::Tuple(alloy_values);
         Ok(tuple_value.abi_encode_params())
     }
@@ -274,20 +312,7 @@ impl CachedAbiTypes {
     /// Returns `AbiDecodeError` if a value doesn't match its type.
     #[inline]
     pub fn encode_packed(&self, values: &[AbiValue]) -> Result<Vec<u8>, AbiDecodeError> {
-        if values.len() != self.types.len() {
-            return Err(AbiDecodeError::InvalidLength(format!(
-                "Type count {} does not match value count {}",
-                self.types.len(),
-                values.len()
-            )));
-        }
-
-        let mut alloy_values = Vec::with_capacity(self.types.len());
-        for (alloy_type, value) in self.alloy_types.iter().zip(values.iter()) {
-            let alloy_value = value_to_alloy_for_type(value, alloy_type)?;
-            alloy_values.push(alloy_value);
-        }
-
+        let alloy_values = self.coerce_values(values)?;
         let tuple_value = alloy::dyn_abi::DynSolValue::Tuple(alloy_values);
         Ok(tuple_value.abi_encode_packed())
     }
@@ -325,7 +350,26 @@ impl CachedAbiTypes {
     }
 }
 
-/// The `int<bits>` target for a signed payload.
+/// The `uint<bits>` target for an unsigned payload; refuses values above the width.
+fn uint_value(
+    bits: usize,
+    n: alloy::primitives::U256,
+) -> Result<alloy::dyn_abi::DynSolValue, AbiDecodeError> {
+    if bits == 0 {
+        return Err(AbiDecodeError::UnsupportedType(
+            "uint requires a non-zero bit width, got 0".to_string(),
+        ));
+    }
+    let max = max_uint_for_bits(bits);
+    if n > max {
+        return Err(AbiDecodeError::UnsupportedType(format!(
+            "value {n} is out of range for uint{bits}: must be bounded between [0, {max}]"
+        )));
+    }
+    Ok(alloy::dyn_abi::DynSolValue::Uint(n, bits))
+}
+
+/// The `int<bits>` target for a signed payload; refuses values outside the width.
 fn signed_int_value(
     bits: usize,
     n: alloy::primitives::I256,
@@ -334,6 +378,12 @@ fn signed_int_value(
         return Err(AbiDecodeError::UnsupportedType(
             "int requires a non-zero bit width, got 0".to_string(),
         ));
+    }
+    let (min, max) = int_bounds_for_bits(bits);
+    if n < min || n > max {
+        return Err(AbiDecodeError::UnsupportedType(format!(
+            "value {n} is out of range for int{bits}: must be bounded between [{min}, {max}]"
+        )));
     }
     Ok(alloy::dyn_abi::DynSolValue::Int(n, bits))
 }
@@ -349,9 +399,9 @@ fn widened_int_value(
         ));
     }
     let signed = alloy::primitives::I256::try_from(n).map_err(|_| {
-        AbiDecodeError::UnsupportedType(format!("value {n} does not fit in int{bits}"))
+        AbiDecodeError::UnsupportedType(format!("value {n} is out of range for int{bits}"))
     })?;
-    Ok(alloy::dyn_abi::DynSolValue::Int(signed, bits))
+    signed_int_value(bits, signed)
 }
 
 /// Narrow a signed payload into a `uint<bits>` target, rejecting negatives.
@@ -365,9 +415,9 @@ fn narrowed_uint_value(
         )));
     }
     let unsigned = alloy::primitives::U256::try_from(n).map_err(|_| {
-        AbiDecodeError::UnsupportedType(format!("value {n} does not fit in uint{bits}"))
+        AbiDecodeError::UnsupportedType(format!("value {n} is out of range for uint{bits}"))
     })?;
-    Ok(alloy::dyn_abi::DynSolValue::Uint(unsigned, bits))
+    uint_value(bits, unsigned)
 }
 
 /// Coerce `value` into the shape `ty` expects before encoding.
@@ -413,14 +463,7 @@ pub fn value_to_alloy_for_type(
             ))
         }
 
-        (DynSolType::Uint(bits), AbiValue::Uint(n, _)) => {
-            if *bits == 0 {
-                return Err(AbiDecodeError::UnsupportedType(
-                    "uint requires a non-zero bit width, got 0".to_string(),
-                ));
-            }
-            Ok(alloy::dyn_abi::DynSolValue::Uint(*n, *bits))
-        }
+        (DynSolType::Uint(bits), AbiValue::Uint(n, _)) => uint_value(*bits, *n),
 
         (DynSolType::Int(bits), AbiValue::Int(n, _)) => signed_int_value(*bits, *n),
 
@@ -492,12 +535,60 @@ pub fn value_to_alloy_for_type(
 }
 
 #[cfg(test)]
-#[expect(clippy::panic, clippy::unwrap_used)]
+#[expect(
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test assertions fail loudly"
+)]
 mod tests {
 
     use super::*;
     use crate::abi_types::type_::BitWidth;
     use alloy::primitives::U256;
+
+    /// The intern/cache phase machine: Absent → Interned on a failed parse,
+    /// Published on success, and back to Interned when the LRU evicts the
+    /// parsed value while the interned strings survive.
+    #[test]
+    fn type_cache_phase_machine_transitions_on_parse_eviction_and_error() {
+        let mut cache = TypeCache::new(NonZeroUsize::new(2).expect("capacity"));
+        assert_eq!(cache.phase_of(&["address"]), TypeCachePhase::Absent);
+
+        let first = cache.get(&["address"]).expect("valid type parses");
+        assert_eq!(cache.phase_of(&["address"]), TypeCachePhase::Published);
+        assert_eq!(cache.len(), 1, "one cached signature");
+        assert!(Arc::ptr_eq(
+            &first,
+            &cache.get(&["address"]).expect("cache hit")
+        ));
+
+        let err = cache
+            .get(&["invalid_type"])
+            .expect_err("invalid type must fail");
+        assert!(matches!(err, AbiDecodeError::UnsupportedType(_)));
+        assert_eq!(
+            cache.phase_of(&["invalid_type"]),
+            TypeCachePhase::Interned,
+            "a parse failure leaves strings interned but publishes nothing"
+        );
+        assert_eq!(cache.len(), 1, "a failed parse adds no cache entry");
+
+        let _ = cache.get(&["uint256"]).expect("valid type parses");
+        let _ = cache.get(&["bool"]).expect("valid type parses");
+        assert_eq!(cache.len(), 2, "LRU capacity is enforced");
+        assert_eq!(
+            cache.phase_of(&["address"]),
+            TypeCachePhase::Interned,
+            "eviction drops the parsed entry but keeps the interned string"
+        );
+        let rehydrated = cache.get(&["address"]).expect("evicted entry reparses");
+        assert_eq!(cache.phase_of(&["address"]), TypeCachePhase::Published);
+        assert!(
+            !Arc::ptr_eq(&first, &rehydrated),
+            "the evicted value was reparsed, not served from a stale slot"
+        );
+    }
 
     #[test]
     fn test_cached_abi_types_new() {
@@ -631,9 +722,6 @@ mod tests {
         assert!(matches!(result, Err(AbiDecodeError::InvalidLength(_))));
     }
 
-    /// A zero bit width on the target dynamic type is a caller fault, and the
-    /// conversion refuses it: the value's own width is never substituted for
-    /// the requested one, in any build.
     #[test]
     fn test_uint_zero_bit_width_is_refused_not_repaired() {
         use alloy::dyn_abi::DynSolType;

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tracing::warn;
 
 use crate::dispatcher::ArenaToken;
-use crate::slot::PinKey;
+use crate::slot::PinClaim;
 
 /// One escalated work item: driven on the port's own capability lane, never
 /// on the caller's CPU seat.
@@ -202,9 +202,8 @@ impl EscalationPort for NoEscalationPort {
 /// worker-fleet.md §8: no worker crate ever depends on pyo3).
 static DEFAULT_ESCALATION_PORT: Mutex<Option<Arc<dyn EscalationPort>>> = Mutex::new(None);
 
-/// Register the default escalation port. Replacing an installed port is
-/// loud (the constructor-once discipline: first install wins unless the
-/// installer explicitly re-registers).
+/// Register the default escalation port. Every call installs `port`;
+/// replacing an already-installed port logs a warning and the new port wins.
 pub fn install_default_escalation_port(port: Arc<dyn EscalationPort>) {
     let mut guard = DEFAULT_ESCALATION_PORT
         .lock()
@@ -245,11 +244,11 @@ pub struct QuitSig;
 #[derive(Clone)]
 pub struct LaneCtx {
     // Debug is manual (the dyn port is not Debug)
-    /// The lane's pinned bin key: the pin IS the key, so the ctx names the
-    /// bin the unit is running for. `None` is the ABSENT pin (a pooled seat,
-    /// and any unit whose role carries no bin) — absence is a fact, not bin 0:
-    /// every Solver bin key and the merge key are real lanes.
-    pub pin: Option<PinKey>,
+    /// The lane's pin claim: the role and pin key the unit is running for
+    /// (role + key, or absent for a pooled seat). `None` is the ABSENT claim
+    /// (a pooled seat, and any unit whose role carries no bin) — absence is a
+    /// fact, not bin 0: every Solver bin key and the merge key are real lanes.
+    pub pin: Option<PinClaim>,
     /// The seat's warm arena token (`DETACHED` for pooled seats, which
     /// carry no warm arena).
     pub arena: ArenaToken,

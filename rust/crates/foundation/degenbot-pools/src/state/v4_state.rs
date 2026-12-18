@@ -1,8 +1,5 @@
 //! V4 concentrated-liquidity pool state — the single BotState-owned home for
-//! V4 pool data (ADR-003). Supersedes the engine-side `V4PoolState` that lived
-//! in `solvers/v4_block_engine.rs`; that engine's path/solve subsystem is
-//! deleted as orphan dead code (the unified `ArbitrageEngine` already handles V4
-//! paths via `HopType::V4` in its `register_path`/`solve_path`).
+//! V4 pool data (ADR-003).
 //!
 //! V4 shares identical concentrated liquidity math with V3 (same tick structure, same
 //! `sqrtPriceX96`, same liquidity tracking). The `build_int_v4_sequence`
@@ -11,7 +8,7 @@
 use hashbrown::{HashMap, HashSet};
 use std::sync::Arc;
 
-use alloy::primitives::{Address, I256, U160, U256};
+use alloy::primitives::{Address, I256, U256};
 
 use crate::families::concentrated_liquidity::state_journal;
 use crate::families::concentrated_liquidity::state_mutation;
@@ -23,16 +20,11 @@ use crate::state::int_v3_hop::IntV3TickRangeSequence;
 use crate::state::state_history::{
     JournalError, ReorgJournal, ReorgPoolState, ScalarPriors, V3BlockDelta,
 };
-use crate::state::tick_bitmap::gen_ticks_iter;
 use crate::state::v3_state::{
     PoolTickCoverage, RegistrationLifecycle, SimulateSwapError, V3SwapOutcome,
 };
 use crate::TickInfo;
 use degenbot_decoders::v4_swap_decoder::V4PoolId;
-use degenbot_math::concentrated_liquidity::swap_math::compute_swap_step_v4;
-use degenbot_math::concentrated_liquidity::tick_math::{
-    get_sqrt_ratio_at_tick_internal, get_tick_at_sqrt_ratio_internal,
-};
 
 // ---------------------------------------------------------------------------
 // Hook permissions — the ONE interpretation of a hook address's low 16 bits
@@ -287,17 +279,16 @@ pub struct RegisterV4PoolParams {
     pub pool_id: V4PoolId,
     pub pool_key: V4PoolKey,
     /// The `StateView` contract for the pool's tick-word reads (NOT the
-    /// `PoolManager`). `Address::ZERO` when the registering path does not
-    /// know one — such pools never build a chain read key.
+    /// `PoolManager`). A fixture with no deployment roster carries
+    /// `Address::ZERO`, which the identity records as `None` — never as a
+    /// chain read target.
     pub state_view: Address,
     /// The V4 pool's packed `slot0.protocolFee` (`uint24` — two 12-bit
     /// direction fees, `getZeroForOneFee | (getOneForZeroFee << 12)`).
     /// `PoolManager` `computeSwapStep` charges the COMBINED
     /// `calculateSwapFee(protocol_fee_dir, lp_fee)` pips, NOT `lp_fee` alone,
     /// so this MUST be threaded into the swap-step fee for byte-exact V4 hop
-    /// outputs (the `CurrencyNotSettled` root cause — see the `sim_v4_swap_step_rounding`
-    /// diagnosis, removed in the stale-docs cleanup `71ec78b2`). `0` for pools with
-    /// no protocol fee set (swap fee == LP fee).
+    /// outputs. `0` for pools with no protocol fee set (swap fee == LP fee).
     pub protocol_fee: u32,
     pub sqrt_price_x96: U256,
     pub liquidity: u128,
@@ -321,38 +312,6 @@ pub struct RegisterV4PoolParams {
     /// registration (Sparse pools only; `Tracked` pools ignore it, mirroring
     /// `mark_bitmap_words_known`'s no-op).
     pub known_bitmap_words: Vec<i32>,
-}
-
-impl Default for RegisterV4PoolParams {
-    /// The fixture/struct-update base: fixture geometry is Uniswap-shaped,
-    /// no `StateView` (the fixture pools never chain-read — their stored
-    /// source, when any, ignores the key). PRODUCTION registrations must
-    /// not rely on this — the door path resolves `state_view` from the
-    /// deployment roster and the read descriptors from the built identity.
-    fn default() -> Self {
-        Self {
-            pool_manager: Address::ZERO,
-            pool_id: [0u8; 32],
-            pool_key: V4PoolKey {
-                currency0: Address::ZERO,
-                currency1: Address::ZERO,
-                fee: 500,
-                tick_spacing: 10,
-                hooks: Address::ZERO,
-            },
-            state_view: Address::ZERO,
-            protocol_fee: 0,
-            sqrt_price_x96: U256::from(1u128) << 96,
-            liquidity: 0,
-            tick: 0,
-            tick_data: hashbrown::HashMap::new(),
-            update_block: 0,
-            tick_data_block: None,
-            coverage: PoolTickCoverage::Sparse,
-            fetcher: None,
-            known_bitmap_words: Vec::new(),
-        }
-    }
 }
 
 /// Typed rejection from [`crate::BotState::register_v4_pool`].
@@ -457,11 +416,10 @@ pub struct V4PoolIdentity {
     pub pool_id: V4PoolId,
     pub pool_key: V4PoolKey,
     /// The `StateView` contract exposing `getTickBitmap`/`getTickLiquidity`
-    /// (NOT the `PoolManager`) — the tick-word read target.
-    /// [`Address::ZERO`] when the registering path does not know one (the
-    /// raw registration with no `StateView` deployment); such pools never
-    /// build a chain read key (their stored source ignores the key).
-    pub state_view: Address,
+    /// (NOT the `PoolManager`) — the tick-word read target. `None` when the
+    /// registration carries no deployment roster entry; such a pool never
+    /// builds a chain read key (its stored source ignores the key).
+    pub state_view: Option<Address>,
 }
 
 /// V4 concentrated-liquidity pool state owned by [`crate::BotState`].
@@ -476,8 +434,9 @@ pub struct V4PoolState {
     pub sqrt_price_x96: U256,
     pub liquidity: u128,
     pub tick: i32,
-    /// The **price** clock — see [`V3PoolState::update_block`] (V4 twin, two-
-    /// ). Monotonic non-decreasing; a backward stamp outside a
+    /// The **price** clock — the block the slot0 scalars reflect; the V4 twin
+    /// of [`V3PoolState::update_block`] under the two-stamp rule (see
+    /// `tick_data_block`). Monotonic non-decreasing; a backward stamp outside a
     /// reorg panics.
     pub update_block: u64,
     /// The **liquidity** clock — see [`V3PoolState::tick_data_block`] (V4
@@ -500,8 +459,7 @@ pub struct V4PoolState {
     /// fees. Used by [`crate::state::v4_state::v4_simulate_swap`] +
     /// [`V4PoolState::build_int_v4_sequence`] to compute the effective
     /// `calculateSwapFee(protocol_fee_dir, lp_fee)` charged by V4's
-    /// `computeSwapStep`. The `CurrencyNotSettled` root cause (diagnosed in the
-    /// `sim_v4_swap_step_rounding` write-up, removed in the stale-docs cleanup `71ec78b2`).
+    /// `computeSwapStep`. `0` when no protocol fee is set.
     pub protocol_fee: u32,
 
     /// Initialized ticks: tick index → (`liquidity_gross`, `liquidity_net`).
@@ -593,20 +551,6 @@ impl V4PoolState {
         crate::sim::tick_fetch::word_of(tick, tick_spacing)
     }
 
-    /// The first boundary bitmap word of a liquidity event whose sparse region
-    /// this pool has not checked yet; `None` when every boundary word is known
-    /// or the pool is `Tracked` (V4 twin of
-    /// [`V3PoolState::unknown_boundary_word`]).
-    #[must_use]
-    pub fn unknown_boundary_word(
-        &self,
-        tick_lower: i32,
-        tick_upper: i32,
-        tick_spacing: i32,
-    ) -> Option<i32> {
-        state_seeding::unknown_boundary_word(self, tick_lower, tick_upper, tick_spacing)
-    }
-
     /// Seed `known_bitmap_words` from the current `tick_data` keys' word
     /// positions. Unlike V3, registration seeds for every coverage; the
     /// shared verb (`families/concentrated_liquidity/state_seeding.rs`)
@@ -674,7 +618,7 @@ impl V4PoolState {
             pool_manager: params.pool_manager,
             pool_id: params.pool_id,
             pool_key: params.pool_key,
-            state_view: params.state_view,
+            state_view: (!params.state_view.is_zero()).then_some(params.state_view),
         };
         // Seed the known-bitmap-word set from the tick_data keys for EVERY
         // coverage (mirrors `sync_tick_data_by_pool_id`). Seeding only for
@@ -873,6 +817,32 @@ impl state_walk::WalkHost for V4PoolState {
 // The five write verbs live once in the concentrated liquidity state module
 // (`families/concentrated_liquidity/state_mutation.rs`); this impl is the
 // family-specific field access those verbs go through.
+impl state_walk::SwapWalkHost for V4PoolState {
+    fn sqrt_price_x96(&self) -> U256 {
+        self.sqrt_price_x96
+    }
+
+    fn liquidity(&self) -> u128 {
+        self.liquidity
+    }
+
+    fn tick(&self) -> i32 {
+        self.tick
+    }
+
+    fn tick_data(&self) -> &HashMap<i32, TickInfo> {
+        &self.tick_data
+    }
+
+    fn coverage(&self) -> PoolTickCoverage {
+        self.coverage
+    }
+
+    fn known_bitmap_words(&self) -> &HashSet<i32> {
+        &self.known_bitmap_words
+    }
+}
+
 impl state_mutation::StateMutationHost for V4PoolState {
     fn initial_state_block(&self) -> u64 {
         self.initial_state_block
@@ -921,7 +891,6 @@ impl state_mutation::StateMutationHost for V4PoolState {
 /// [`SimulateSwapError::MissingTickWord(w)`] when `coverage == Sparse` and the
 /// walk entered an unfetched tick-bitmap word (caller fetches + retries).
 // Faithful port of V3/V4's `_calculate_swap`; mirroring `v3_simulate_swap`.
-#[expect(clippy::too_many_lines)]
 pub fn v4_simulate_swap(
     state: &V4PoolState,
     fee: u32,
@@ -930,29 +899,11 @@ pub fn v4_simulate_swap(
     amount_specified: I256,
     sqrt_price_limit: U256,
 ) -> Result<V3SwapOutcome, SimulateSwapError> {
-    if amount_specified.is_zero() {
-        return Err(SimulateSwapError::NotComputable); // AS: zero amount (V3 reverts)
-    }
-    // V4 sign convention: `amount_specified < 0` = exact INPUT, `> 0` = exact OUTPUT
-    // (opposite to V3). Matches Solidity V4 `Pool.sol:295`
-    // `bool exactInput = params.amountSpecified < 0;` and `compute_swap_step_v4`'s
-    // internal `amount_remaining < I256::ZERO` check. Verified against the
-    // integer-exact oracle suite in `degenbot_math::concentrated_liquidity::swap_math::tests`.
-    let exact_in = amount_specified.is_negative();
-
     // V4 `computeSwapStep` charges the COMBINED `swapFee =
     // calculateSwapFee(protocol_fee_dir, lp_fee)` — NOT `lp_fee` alone — when
-    // `slot0.protocolFee > 0`. PoolManager computes this in `Pool.swap` and
-    // passes it as the `fee` pips to `computeSwapStep`. Omitting it
-    // over-predicts the output → `CurrencyNotSettled` on multi-hop paths
-    // (the V4-only divergence pinned in the sim_v4_swap_step_rounding
-    // diagnosis, removed in the stale-docs cleanup `71ec78b2`). `fee` here is the
-    // pool's static LP fee (`PoolKey.fee`); the protocol fee is read from
-    // `state.protocol_fee`. `Pool.swap` sources that `lpFee` from `slot0.lpFee`
-    // (the hook's `beforeSwap` override when it returned one), a word
-    // `initialize` seeds from `key.fee` and only a dynamic-fee pool's hook may
-    // move — so on a STATIC pool the key fee threaded here IS the chain's figure
-    // (a dynamic-fee pool's charge is its recorded black-box measurement instead).
+    // `slot0.protocolFee > 0`. `fee` here is the pool's static LP fee
+    // (`PoolKey.fee`); the protocol fee is read from `state.protocol_fee`, so
+    // on a STATIC pool the key fee threaded here IS the chain's figure.
     let direction_protocol_fee = if zero_for_one {
         degenbot_math::concentrated_liquidity::swap_math::protocol_fee_zero_for_one(
             state.protocol_fee,
@@ -967,256 +918,30 @@ pub fn v4_simulate_swap(
         fee,
     )
     .map_err(|_| SimulateSwapError::NotComputable)?;
-    let fee_pips = U256::from(swap_fee);
-
-    let mut amount_specified_remaining = amount_specified;
-    let mut amount_calculated = I256::ZERO;
-    let mut sqrt_price_x96 = state.sqrt_price_x96;
-    let mut tick = state.tick;
-    let mut liquidity =
-        i128::try_from(state.liquidity).map_err(|_| SimulateSwapError::NotComputable)?;
-    // `tick_spacing` is the immutable-config parameter (threaded from identity).
-
-    // Sparse-map miss detection (V3/V4-shared; see `v3_simulate_swap`).
-    let sparse = state.coverage == PoolTickCoverage::Sparse;
-    if sparse
-        && !state
-            .known_bitmap_words
-            .contains(&V4PoolState::word_of(tick, tick_spacing))
-    {
-        return Err(SimulateSwapError::MissingTickWord(V4PoolState::word_of(
-            tick,
-            tick_spacing,
-        )));
-    }
-
-    let ticks = gen_ticks_iter(&state.tick_data, tick, tick_spacing, zero_for_one, 30_000)
-        .map_err(|_| SimulateSwapError::NotComputable)?;
-
-    for tick_along_path in ticks {
-        if amount_specified_remaining.is_zero() || sqrt_price_x96 == sqrt_price_limit {
-            break;
-        }
-
-        let mut tick_next = tick_along_path.tick;
-        let initialized = tick_along_path.is_initialized;
-
-        tick_next = if zero_for_one {
-            tick_next.max(-887_272)
-        } else {
-            tick_next.min(887_272)
-        };
-
-        let sqrt_price_next = U256::from(
-            get_sqrt_ratio_at_tick_internal(tick_next)
-                .map_err(|_| SimulateSwapError::NotComputable)?,
-        );
-
-        let sqrt_price_target = if (zero_for_one && sqrt_price_next < sqrt_price_limit)
-            || (!zero_for_one && sqrt_price_next > sqrt_price_limit)
-        {
-            sqrt_price_limit
-        } else {
-            sqrt_price_next
-        };
-
-        let sqrt_price_start = sqrt_price_x96;
-        let step = compute_swap_step_v4(
-            sqrt_price_x96,
-            sqrt_price_target,
-            liquidity,
-            amount_specified_remaining,
-            fee_pips,
-        )
-        .map_err(|_| SimulateSwapError::NotComputable)?;
-
-        sqrt_price_x96 = step.sqrt_price_next;
-
-        // V4 accounting — matches Uniswap V4 `Pool.sol::swap()` (lines 371-381):
-        //   exactInput  (amountSpecified < 0): remaining += (amountIn + feeAmount);
-        //                                      calculated += amountOut
-        //   exactOutput (amountSpecified > 0): remaining -= amountOut;
-        //                                      calculated -= (amountIn + feeAmount)
-        // The earlier code had both the flag polarity inverted (is_positive vs
-        // V4's is_negative) AND the quantities swapped between remaining/
-        // calculated — they partially cancelled, producing a ~1-wei over-count
-        // instead of total breakage. See
-        // https://github.com/Uniswap/v4-core/blob/v4.0.0/src/libraries/Pool.sol.
-        if exact_in {
-            let consumed = I256::try_from(step.amount_in.saturating_add(step.fee_amount))
-                .map_err(|_| SimulateSwapError::NotComputable)?;
-            amount_specified_remaining = amount_specified_remaining
-                .checked_add(consumed)
-                .ok_or(SimulateSwapError::NotComputable)?;
-            amount_calculated = amount_calculated
-                .checked_add(
-                    I256::try_from(step.amount_out)
-                        .map_err(|_| SimulateSwapError::NotComputable)?,
-                )
-                .ok_or(SimulateSwapError::NotComputable)?;
-        } else {
-            amount_specified_remaining = amount_specified_remaining
-                .checked_sub(
-                    I256::try_from(step.amount_out)
-                        .map_err(|_| SimulateSwapError::NotComputable)?,
-                )
-                .ok_or(SimulateSwapError::NotComputable)?;
-            let gross_input = I256::try_from(step.amount_in.saturating_add(step.fee_amount))
-                .map_err(|_| SimulateSwapError::NotComputable)?;
-            amount_calculated = amount_calculated
-                .checked_sub(gross_input)
-                .ok_or(SimulateSwapError::NotComputable)?;
-        }
-
-        if sqrt_price_x96 == sqrt_price_next {
-            // Gated sparse miss-detection — see `v3_simulate_swap`: only fire
-            // when the walk actually crosses into `tick_next`'s word, so an
-            // unreached proposed boundary does not false-trigger.
-            if sparse
-                && !state
-                    .known_bitmap_words
-                    .contains(&V4PoolState::word_of(tick_next, tick_spacing))
-            {
-                return Err(SimulateSwapError::MissingTickWord(V4PoolState::word_of(
-                    tick_next,
-                    tick_spacing,
-                )));
-            }
-            if initialized {
-                if let Some(info) = state.tick_data.get(&tick_next) {
-                    let liquidity_net = info.liquidity_net;
-                    let net = if zero_for_one {
-                        -liquidity_net
-                    } else {
-                        liquidity_net
-                    };
-                    liquidity = liquidity
-                        .checked_add(net)
-                        .ok_or(SimulateSwapError::NotComputable)?;
-                    if liquidity < 0 {
-                        return Err(SimulateSwapError::NotComputable); // LO: invariant violated
-                    }
-                }
-            }
-            tick = if zero_for_one {
-                tick_next - 1
-            } else {
-                tick_next
-            };
-        } else if sqrt_price_x96 != sqrt_price_start {
-            tick = get_tick_at_sqrt_ratio_internal(sqrt_price_x96.to::<U160>())
-                .map_err(|_| SimulateSwapError::NotComputable)?
-                .as_i32();
-            // An amount-capped step (the ELSE branch — the step
-            // moved the price but did not reach `sqrt_price_next`) can land
-            // inside an UNFETCHED word whose initialized ticks `gen_ticks`
-            // never proposed (they are absent from `tick_data`). The CROSS
-            // branch above guards its `tick_next`, but this branch derived
-            // `tick` from the price with no word-knownness check — so the walk
-            // could terminate having skipped that word's liquidity-nets,
-            // producing a short output (the V4 `test_cached_calculations`
-            // divergence on multi-word ofz swaps). Raise `MissingTickWord` so
-            // the fetch+retry loop backfills the word; on re-run `gen_ticks`
-            // proposes its ticks as `init=true` and they are crossed + applied
-            // like the dense path. Proven by the captured corpus fixture
-            // (`test_rust_v4_sparse_fetch_corpus_diverges_from_dense`).
-            if sparse
-                && !state
-                    .known_bitmap_words
-                    .contains(&V4PoolState::word_of(tick, tick_spacing))
-            {
-                return Err(SimulateSwapError::MissingTickWord(V4PoolState::word_of(
-                    tick,
-                    tick_spacing,
-                )));
-            }
-        }
-    }
-
-    let input_consumed = amount_specified
-        .checked_sub(amount_specified_remaining)
-        .ok_or(SimulateSwapError::NotComputable)?;
-
-    // Solidity V4 `Pool.swap()` final delta assembly:
-    //   if (zeroForOne != (amountSpecified < 0)) { (amount0, amount1) = (calculated,   consumed) }
-    //   else                                    { (amount0, amount1) = (consumed, calculated) }
-    let (amount0_signed, amount1_signed) = if zero_for_one == exact_in {
-        (input_consumed, amount_calculated)
-    } else {
-        (amount_calculated, input_consumed)
-    };
-
-    Ok(V3SwapOutcome {
-        amount0: amount0_signed.unsigned_abs(),
-        amount1: amount1_signed.unsigned_abs(),
-        sqrt_price_x96,
-        liquidity: u128::try_from(liquidity.max(0)).unwrap_or(0),
-        tick,
-        input_consumed: input_consumed.unsigned_abs(),
-    })
+    state_walk::simulate_concentrated_swap(
+        state,
+        tick_spacing,
+        zero_for_one,
+        amount_specified,
+        sqrt_price_limit,
+        U256::from(swap_fee),
+        state_walk::SwapConvention::V4,
+    )
 }
 
 // ===========================================================================
-// Tests for the relocated apply methods (ADR-014 D1 — concentrated liquidity half of Q1).
-// V4 shares identical concentrated liquidity math + the V3BlockDelta journal type with V3, so the
-// apply contract is the same shape (scalars-on-swap, tick-only-on-mint). These
-// exercise `V4PoolState::apply_swap` / `apply_liquidity_update` directly.
+// Tests for `V4PoolState::apply_swap` / `apply_liquidity_update` directly.
+// V4 shares the concentrated liquidity math and `V3BlockDelta` journal type
+// with V3, so the apply contract is the same shape (scalars-on-swap,
+// tick-only-on-mint).
 // ===========================================================================
-#[expect(unused_imports)]
 #[cfg(test)]
 mod apply_inherent_tests {
     use super::*;
+    use crate::families::concentrated_liquidity::state_fixture::ClStateFixture;
     use crate::families::concentrated_liquidity::state_mutation::ConcentratedLiquidityPoolMut;
-    use crate::state::state_history::{ReorgJournal, V3BlockDelta};
-    use crate::state::v3_state::PoolTickCoverage;
     use crate::TickInfo;
-    use alloy::primitives::{Address, I256, U128, U256};
-    use degenbot_math::concentrated_liquidity::tick_math::{MAX_SQRT_RATIO, MIN_SQRT_RATIO};
-    use hashbrown::{HashMap, HashSet};
-
-    /// Minimal V4 state at tick 0, 1:1 price, liquidity `liq`, with a
-    /// [-60, +60] position. The journal is fresh (depth 8); snapshot fields
-    /// are `None`. `tick_spacing` 60 (read off the constructed `pool_key`).
-    fn state_with_position(liq: u128) -> V4PoolState {
-        let sp_0 = U256::from(1u128) << 96;
-        let liq_u128 = U256::from(liq).to::<U128>();
-        let mut tick_data = HashMap::new();
-        tick_data.insert(
-            -60,
-            TickInfo {
-                liquidity_gross: liq_u128,
-                liquidity_net: i128::try_from(liq).unwrap_or(0),
-                block: 0,
-            },
-        );
-        tick_data.insert(
-            60,
-            TickInfo {
-                liquidity_gross: liq_u128,
-                liquidity_net: -i128::try_from(liq).unwrap_or(0),
-                block: 0,
-            },
-        );
-        V4PoolState {
-            sqrt_price_x96: sp_0,
-            liquidity: liq,
-            tick: 0,
-            update_block: 0,
-            tick_data_block: 0,
-            initial_state_block: 0,
-            state_nonce: 0,
-            registration_lifecycle: RegistrationLifecycle::default(),
-            protocol_fee: 0,
-            tick_data,
-            coverage: PoolTickCoverage::Tracked,
-            known_bitmap_words: HashSet::new(),
-            fetcher: None,
-            journal: ReorgJournal::<V3BlockDelta>::new(8),
-            snapshot_seed: None,
-            post_drain_snapshot: None,
-            cached_tick_ranges: parking_lot::Mutex::new(TickRangeCache::default()),
-        }
-    }
+    use alloy::primitives::{U128, U256};
 
     // --- swap_is_viable (directional viability, V4 twin of the archived
     // Python v3_liquidity_pool.py::swap_is_viable) ---
@@ -1224,7 +949,7 @@ mod apply_inherent_tests {
     #[test]
     fn apply_swap_updates_scalars_advances_block_and_journals_priors() {
         let liq = 1_000_000u128;
-        let mut state = state_with_position(liq);
+        let mut state = <V4PoolState as ClStateFixture>::with_position(liq);
 
         let new_tick_info = TickInfo {
             liquidity_gross: U256::from(500u64).to::<U128>(),
@@ -1236,7 +961,7 @@ mod apply_inherent_tests {
         let new_sqrt = U256::from(2u128) << 96;
         let before_len = state.journal.len();
 
-        state.apply_swap(new_sqrt, liq + 1, 1, 7, &tick_priors);
+        ConcentratedLiquidityPoolMut::apply_swap(&mut state, new_sqrt, liq + 1, 1, 7, &tick_priors);
 
         assert_eq!(state.sqrt_price_x96, new_sqrt);
         assert_eq!(state.liquidity, liq + 1);
@@ -1257,13 +982,6 @@ mod apply_inherent_tests {
             ));
         }
     }
-
-    // ------------------------------------------------------------------
-    // ReorgPoolState trait (ADR-016 D4 — concentrated liquidity family adopts the trait).
-    // `restore_before_block` returns `()`; the landed-at state lives in the
-    // struct's own fields (read-after-restore). `V3RestoreResult` stays
-    // internal to the impl and never escapes. Byte-identical to the V3 impl.
-    // ------------------------------------------------------------------
 }
 
 /// The dynamic-fee sentinel's value (upstream `LPFeeLibrary.DYNAMIC_FEE_FLAG`).
@@ -1278,6 +996,64 @@ mod dynamic_fee_flag_tests {
             "v4-core LPFeeLibrary.DYNAMIC_FEE_FLAG = 0x800000"
         );
         assert_eq!(V4_DYNAMIC_FEE_FLAG, 1 << 23, "0x800000 is bit 23");
+    }
+}
+
+/// A V4 registration's `StateView` is truthful: an absent deployment roster is
+/// `None` on the identity (never a zero-address chain read key), and a supplied
+/// roster address round-trips.
+#[cfg(test)]
+mod state_view_identity_tests {
+    #![expect(clippy::expect_used, reason = "test assertions fail loudly")]
+
+    use super::*;
+    use crate::sim::tick_fetch::TickWordKey;
+
+    fn params(state_view: Address) -> RegisterV4PoolParams {
+        RegisterV4PoolParams {
+            pool_manager: Address::repeat_byte(0x11),
+            pool_id: [0x22; 32],
+            pool_key: V4PoolKey {
+                currency0: Address::ZERO,
+                currency1: Address::repeat_byte(0x33),
+                fee: 3_000,
+                tick_spacing: 60,
+                hooks: Address::ZERO,
+            },
+            state_view,
+            protocol_fee: 0,
+            sqrt_price_x96: U256::from(1u128) << 96,
+            liquidity: 0,
+            tick: 0,
+            tick_data: hashbrown::HashMap::new(),
+            update_block: 1,
+            tick_data_block: None,
+            coverage: PoolTickCoverage::Sparse,
+            fetcher: None,
+            known_bitmap_words: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_absent_state_view_is_none_and_never_a_zero_chain_read_key() {
+        let (identity, _) = V4PoolState::from_params(params(Address::ZERO), 1);
+        assert_eq!(identity.state_view, None);
+        assert!(
+            TickWordKey::try_from(&identity).is_err(),
+            "a pool with no deployed StateView must not fabricate a zero-address read key"
+        );
+
+        let deployed = Address::repeat_byte(0x77);
+        let (identity, _) = V4PoolState::from_params(params(deployed), 1);
+        assert_eq!(identity.state_view, Some(deployed));
+        assert_eq!(
+            TickWordKey::try_from(&identity).expect("a deployed StateView names its read key"),
+            TickWordKey::V4 {
+                state_view: deployed,
+                pool_id: [0x22; 32],
+                tick_spacing: 60,
+            }
+        );
     }
 }
 
@@ -1447,6 +1223,8 @@ mod hook_permission_oracle {
         let hooks = address_carrying(0x00C4);
         let (identity, _state) = V4PoolState::from_params(
             RegisterV4PoolParams {
+                pool_manager: Address::ZERO,
+                pool_id: [0u8; 32],
                 pool_key: V4PoolKey {
                     currency0: Address::ZERO,
                     currency1: Address::repeat_byte(0x01),
@@ -1454,7 +1232,17 @@ mod hook_permission_oracle {
                     tick_spacing: 10,
                     hooks,
                 },
-                ..RegisterV4PoolParams::default()
+                state_view: Address::repeat_byte(0x99),
+                protocol_fee: 0,
+                sqrt_price_x96: U256::from(1u128) << 96,
+                liquidity: 0,
+                tick: 0,
+                tick_data: hashbrown::HashMap::new(),
+                update_block: 0,
+                tick_data_block: None,
+                coverage: PoolTickCoverage::Sparse,
+                fetcher: None,
+                known_bitmap_words: Vec::new(),
             },
             1,
         );

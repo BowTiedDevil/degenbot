@@ -34,7 +34,7 @@ pub enum Family {
     V3,
     V4,
     /// LFJ (Trader Joe) binned liquidity — declared in the taxonomy (ADR-059
-    /// E3) but without a graph pool kind, so [`Self::pool_kind`] returns
+    /// D8) but without a graph pool kind, so [`Self::pool_kind`] returns
     /// `None`. Its `pools.kind` discriminator is `lfj_binned`.
     Lfj,
 }
@@ -75,8 +75,9 @@ pub struct ChainIdentifiers {
     /// The CREATE2 factory (V2/V3).
     pub factory: Option<Address>,
     /// The CREATE2 init code hash (V2/V3). Absent for Aerodrome, whose address
-    /// derivation uses an implementation address this manifest does not yet
-    /// carry.
+    /// derivation uses an implementation address the manifest does not carry;
+    /// a consumer deriving CREATE2 addresses for Aerodrome cannot use this
+    /// manifest's identifiers.
     pub init_codehash: Option<B256>,
     /// The V4 pool-manager singleton address.
     pub manager: Option<Address>,

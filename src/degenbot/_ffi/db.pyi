@@ -3,12 +3,12 @@
 
 """
 The `degenbot._ffi.db` Python submodule (declarative `#[pymodule]`),
-registering 12 `db_*` pyfunctions (plus the gated
-`analyze_aave_user_position`) + 13 pyclasses. The `db_` prefix
-is retained on the submodule names (unlike the math submodules'
-unprefixed names) because (a) the blast radius is much larger (8 Rust
-files) and (b) `db_` functions as a functional namespace marker
-is clearer than bare `backup_database` on a `db` submodule.
+registering the `db_*` file-operation pyfunctions, the row/reader/snapshot
+and exchange-config pyclasses, and the gated `aave-updater` analysis seam.
+The `db_` prefix is retained on the submodule names (unlike the math
+submodules' unprefixed names) because (a) the blast radius spans this
+submodule's Rust files and (b) `db_` functions as a functional namespace
+marker is clearer than bare `backup_database` on a `db` submodule.
 
 `degenbot._ffi.db` IS the stable import path: a Python consumer names the
 submodule rather than a bare root symbol.
@@ -67,8 +67,8 @@ class CollateralPositionData:
     @property
     def price(self, /) -> Any:
         """
-        The oracle price (`None` when unavailable — the Rust core treats
-        `None` as price = 1).
+        The oracle price (`None` when unavailable); the core refuses an unpriced
+        leg with `UnpricedAsset` rather than pricing it at 1.
         """
     @property
     def scaled_balance(self, /) -> Any: ...
@@ -251,8 +251,7 @@ class DatabaseSnapshot:
 
         Keys: `tick_data` (`{tick: {"liquidity_gross": int, "liquidity_net":
         int}}`) and `update_block` (`int | None`, the block that pool's tick
-        data is exact at). No `tick_bitmap` key (the DB stores no per-word
-        bitmap).
+        data is exact at).
         """
     def get_pool_snapshot_v4(self, /, pool_manager: str, pool_id: Any) -> dict | None:
         """
@@ -280,8 +279,6 @@ class DebtPositionData:
     def price(self, /) -> Any: ...
     @property
     def scaled_balance(self, /) -> Any: ...
-    @property
-    def stable_debt(self, /) -> bool: ...
 
 @final
 class DiscoveryPoolRow:
@@ -586,10 +583,8 @@ class PoolManagerRow:
 @final
 class UserPositionSummary:
     """
-    A user's Aave V3 position summary (health factor, LTV, position lists).
-
-    Rust-backed mirror of the Python `UserPositionSummary` dataclass: the CLI
-    and the parity test read the same attribute names.
+    A user's Aave V3 position summary (health factor, LTV, position lists)
+    exposed to Python with the getter names the CLI and parity tests read.
     """
     @property
     def collateral_positions(self, /) -> list:
@@ -647,9 +642,8 @@ class UserPositionSummary:
     @property
     def total_collateral_value(self, /) -> Any:
         """
-        Total collateral value (price-adjusted, oracle base currency). A
-        Python `int` (the `U256` sum) — matches the Python runtime where the
-        `float`-typed field holds an `int`.
+        Total collateral value (price-adjusted, oracle base currency) as a
+        Python `int` (the `U256` sum).
         """
     @property
     def total_debt_value(self, /) -> Any:

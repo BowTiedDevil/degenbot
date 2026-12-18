@@ -1,6 +1,5 @@
 //! Fleet-hosted solve executor (ADR-042 F3): Solver-role hosting of the
-//! LPT solve bins — the fleet becomes the sole executor of solve bins under
-//! the `fleet.stance=Fleet` migration stance.
+//! LPT solve bins — the worker fleet is the sole executor of solve bins.
 //!
 //! Replaces the private `solve_executor` runtime fleet on this axis, with
 //! the degenbot-workers `FleetHost` FSM driving dispatch: per-bin worker
@@ -23,11 +22,12 @@ use crate::arb_engine::seat_host::{
 };
 use degenbot_core::op_error;
 use degenbot_workers::dispatcher::{
-    BootError, FleetBoot, FleetHost, Grant, GrantKind, SubmitError, SubmitReceipt, Unit,
+    queue_cap_for, BootError, FleetBoot, FleetHost, Grant, GrantKind, SubmitError, SubmitReceipt,
+    Unit,
 };
 use degenbot_workers::lane::{LaneCtx, QuitSig};
 use degenbot_workers::role::WorkerRole;
-use degenbot_workers::slot::PinKey;
+use degenbot_workers::slot::{PinClaim, PinKey};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
@@ -161,6 +161,16 @@ impl FleetSolveExecutor {
         #[cfg(all(test, feature = "executor-ab-probe"))]
         let binding = host.plan().binding;
         let solver_seats = host.budget().solver_pin_count;
+        let solver_slot_range = host.solver_slot_range();
+        // The seat<->slot bijection is established by the owner
+        // (`SeatTable`) from the boot-frozen Solver slot range; a mismatch
+        // aborts loudly instead of misrouting a grant positionally.
+        if solver_slot_range.len() != solver_seats {
+            abort_executor(
+                "solver seat construction",
+                "seat mailboxes must tile the SlotLayout solver range exactly",
+            );
+        }
         let (tx, rx) = mpsc::channel::<HostMsg>();
         // Per-seat mailboxes: a seat is a persistent keyed pin — one unit
         // at a time, warm arenas across cycles (worker-fleet.md §3.4).
@@ -171,27 +181,11 @@ impl FleetSolveExecutor {
             seat_senders.push(stx);
             seat_mailboxes.push(srx);
         }
-        // Seat<->slot bijection, explicit at build time: the pump's
-        // `seats.get(grant.slot)` is a POSITIONAL map — mailbox i serves
-        // the unit granted to the FleetHost slot `SlotLayout::solver
-        // .start + i` (degenbot-workers' boot-frozen table geometry; this
-        // crate cannot name the `pub(crate)` layout, so the invariant is
-        // pinned HERE, citing it). `SlotLayout::of` asserts the solver
-        // range to be exactly `budget.solver_pin_count` seats (pins ==
-        // bins) cut from index 0, so this vec is the identity map
-        // over the solver home range; any non-solver grant (sim/resolve/
-        // poolupd/merge seats have no mailbox) misses the `get` and aborts
-        // loudly below.
-        if seat_senders.len() != solver_seats {
-            // Loud CONSTRUCTION abort, not a Result path: a seat array that
-            // does not tile the SlotLayout solver range exactly would
-            // misroute bins positionally — the executor discipline
-            // aborts, never returns a degraded handle.
-            abort_executor(
-                "solver seat construction",
-                "seat mailboxes must tile the SlotLayout solver range exactly",
-            );
-        }
+        // Seat<->slot bijection, explicit at build time: `SeatTable` owns
+        // the mapping from the boot-frozen Solver slot range to mailboxes.
+        // Construction validates the range length against the seat count and
+        // every delivery resolves the granted slot through the table, so a
+        // non-solver grant misses it and aborts loudly.
         // The submit mirror lives with the host thread and
         // every executor handle shares the same cells.
         // No posture mirror — posture-invariant Solver admission
@@ -208,7 +202,7 @@ impl FleetSolveExecutor {
             let done = tx.clone();
             let spawned = std::thread::Builder::new()
                 .name(seat_name_pattern.replace("{n}", &seat.to_string()))
-                .spawn(move || seat_loop(u64::try_from(seat).unwrap_or(u64::MAX), srx, &done));
+                .spawn(move || seat_loop(srx, &done));
             if let Err(err) = spawned {
                 // A missing seat strands its pinned bins' results — loud.
                 abort_executor(&format!("{SOLVE_NOUN} seat spawn"), &format!("{err:?}"));
@@ -222,9 +216,9 @@ impl FleetSolveExecutor {
                 // arenas) stays HERE as the adapter; the dispatch loop is
                 // the ONE shared seat_host loop (ADR-079 D2) — the
                 // seat model is a sink behind it, never a second loop.
-                let sink = SolveSink {
-                    seats: &seat_senders,
-                };
+                let table = SeatTable::try_new(solver_slot_range, &seat_senders)
+                    .unwrap_or_else(|err| abort_executor("solver seat construction", &err));
+                let sink = SolveSink { seats: table };
                 host_loop(
                     rx,
                     host,
@@ -239,11 +233,10 @@ impl FleetSolveExecutor {
                         // SeatDone).
                         mirror: Some(host_queue_len.as_ref()),
                         discipline: &SolveDiscipline,
-                        // S2 scope cut: the solve host has no pyo3-owned intake
-                        // receipts, so it never enters Faulted (progress()
-                        // requires a fault watch); held solve work under a lane
-                        // death follows the pre-existing lane-death flows, not
-                        // this task's intake resolution path.
+                        // The solve host has no pyo3-owned intake receipts,
+                        // so it never enters Faulted (progress() requires a
+                        // fault watch); held solve work under a lane death
+                        // follows the lane-death flows instead.
                         fault: None,
                     },
                 );
@@ -301,10 +294,16 @@ impl FleetSolveExecutor {
             abort_executor("bin submission", &msg);
         }
         let key = SOLVE_BIN_KEY_BASE.saturating_add(u64::try_from(bin).unwrap_or(u64::MAX));
+        let claim = match PinClaim::new(WorkerRole::Solver, Some(key)) {
+            Ok(claim) => claim,
+            Err(error) => abort_executor(
+                "bin submission",
+                &format!("bin {bin} key {key} is not a legal Solver pin claim: {error}"),
+            ),
+        };
         let unit = Unit::new(
             self.unit_seq.fetch_add(1, Ordering::Relaxed),
-            WorkerRole::Solver,
-            Some(key),
+            claim,
             // The bin's per-path result sends feed the merge pipe.
             true,
             Box::new(work),
@@ -332,7 +331,7 @@ impl FleetSolveExecutor {
             // says (the "backlog mirror" comment no longer overstates;
             // the mechanism is kept).
             accepted_with_backlog: self.solver_queue_len.load(Ordering::Relaxed)
-                >= self.solver_seats.saturating_mul(2),
+                >= queue_cap_for(WorkerRole::Solver, self.solver_seats),
         })
     }
 }
@@ -343,12 +342,15 @@ impl FleetSolveExecutor {
     clippy::needless_pass_by_value,
     reason = "the seat's mailbox Receiver is owned by the seat thread — a borrow cannot cross the thread boundary"
 )]
-fn seat_loop(seat: u64, rx: mpsc::Receiver<SeatJob>, done: &mpsc::Sender<HostMsg>) {
+fn seat_loop(rx: mpsc::Receiver<SeatJob>, done: &mpsc::Sender<HostMsg>) {
     while let Ok(job) = rx.recv() {
         // A panicking bin closure must not kill the seat (its pinned bins
         // would strand): keep the seat alive, log loudly, report done.
         let SeatJob {
-            unit, work, ctx, ..
+            slot,
+            unit,
+            work,
+            ctx,
         } = job;
         // A keyed job ALWAYS rides its minted context (the sink's
         // constructor contract): a context-absent (pooled) job here is a
@@ -367,45 +369,77 @@ fn seat_loop(seat: u64, rx: mpsc::Receiver<SeatJob>, done: &mpsc::Sender<HostMsg
             // keyed model's former "bin job panicked" fork is dead.
             op_error!(
                 domain = solver,
-                seat,
+                seat = slot,
                 unit,
                 "{} {} unit panicked — the seat survives, the failure is loud",
                 SOLVE_ABORT_TAG,
                 SOLVE_NOUN
             );
         }
-        if done.send(HostMsg::SeatDone { seat }).is_err() {
+        if done.send(HostMsg::SeatDone { seat: slot }).is_err() {
             // The host is gone (executor dropped — tests): the seat retires.
             break;
         }
     }
 }
 
-/// The solve host's seat model: per-seat
-/// keyed mailboxes — a seat is a persistent pin (warm arenas), so a
-/// granted unit routes POSITIONALLY to the grant slot's mailbox:
-/// seat i <-> `SlotLayout::solver.start` + i).
+/// The Solver seat<->slot map: the owner of the bijection between a
+/// FleetHost grant slot and the mailbox of the seat that serves it.
+///
+/// Constructed from the boot-frozen Solver slot range, so the offset
+/// (`SlotLayout::solver.start`) is carried as data and the length is
+/// validated against the spawned mailbox count at construction.
+struct SeatTable<'a> {
+    start: usize,
+    mailboxes: &'a [mpsc::Sender<SeatJob>],
+}
+
+impl<'a> SeatTable<'a> {
+    fn try_new(
+        slot_range: std::ops::Range<usize>,
+        mailboxes: &'a [mpsc::Sender<SeatJob>],
+    ) -> Result<Self, String> {
+        if slot_range.len() != mailboxes.len() {
+            return Err(format!(
+                "seat mailboxes ({}) must tile the SlotLayout solver range {slot_range:?} exactly",
+                mailboxes.len()
+            ));
+        }
+        Ok(Self {
+            start: slot_range.start,
+            mailboxes,
+        })
+    }
+
+    fn seat_index(&self, slot: u64) -> Option<usize> {
+        let slot = usize::try_from(slot).ok()?;
+        let index = slot.checked_sub(self.start)?;
+        (index < self.mailboxes.len()).then_some(index)
+    }
+
+    fn mailbox_for(&self, slot: u64) -> Option<&mpsc::Sender<SeatJob>> {
+        self.seat_index(slot)
+            .and_then(|index| self.mailboxes.get(index))
+    }
+}
+
+/// The solve host's seat model: per-seat keyed mailboxes — a seat is a
+/// persistent pin (warm arenas), so a granted unit resolves its mailbox
+/// through the owner `SeatTable` (never a positional `seats.get`).
 struct SolveSink<'a> {
-    seats: &'a [mpsc::Sender<SeatJob>],
+    seats: SeatTable<'a>,
 }
 impl SeatSink for SolveSink<'_> {
     fn deliver(&self, host: &mut FleetHost, grant: Grant, unit: Unit) -> Result<(), SeatRefusal> {
-        // Positional seat map: seat i <-> FleetHost slot
-        // `SlotLayout::solver.start + i` — the solver home range is cut
-        // from index 0 at exactly this vec's length (pinned at the
-        // executor's construction), so the get is the identity map over
-        // the solver seats; any non-solver grant has no mailbox and is
-        // a loud abort, never a silent re-seat. (the explicit
-        // `GrantContract::SolverPins` kind check in the unified pump
-        // now fires BEFORE this get — this arm is the second, seat-map
-        // layer of the same loud contract.)
-        let Some(seat_tx) = self
-            .seats
-            .get(usize::try_from(grant.slot).unwrap_or(usize::MAX))
-        else {
+        // The owner `SeatTable` resolves the granted host slot to its
+        // mailbox (carrying the Solver range offset and length invariant).
+        // A foreign grant has no mailbox and is a loud abort, never a silent
+        // re-seat (the GrantContract kind check in the unified pump fires
+        // first; this is the seat-map layer of the same loud contract).
+        let Some(seat_tx) = self.seats.mailbox_for(grant.slot) else {
             abort_executor(
                 "dispatch grant",
-                "unknown seat (seat i <-> SlotLayout solver_range.start + i —                  a non-solver grant has no mailbox)",
+                "unknown seat (grant slot outside the Solver seat range — a non-solver grant has no mailbox)",
             );
         };
         // Mint the warm arena at the grant seam — the
@@ -418,17 +452,21 @@ impl SeatSink for SolveSink<'_> {
         // is REFUSED here (typed) before a seat is handed anything — 0 is the
         // merge pin key and every Solver bin key is a real lane, so a defaulted
         // 0 would run the unit on another bin's lane.
-        let Some(pin) = unit.key else {
+        let Some(pin) = unit.claim.pinned() else {
             return Err(SeatRefusal::KeylessUnit { unit: unit.id });
         };
         let arena = host.ensure_arena(grant.slot).unwrap_or_else(|| {
             abort_executor(
                 "arena mint at grant",
-                &format!("slot {} hosts no arena for bin key {pin}", grant.slot),
+                &format!(
+                    "slot {} hosts no arena for bin key {}",
+                    grant.slot,
+                    pin.key()
+                ),
             );
         });
         let ctx = LaneCtx {
-            pin: Some(pin),
+            pin: Some(unit.claim),
             arena,
             // The injected default escalation port (the
             // inline-sim runtime, registered at hook install) — lanes
@@ -552,8 +590,8 @@ mod tests {
     use super::super::lane_walk::solve_one_path;
     use super::WorkerRole;
     use super::{
-        validate_bin_index, FleetSolveExecutor, SeatJob, SeatRefusal, SeatSink, SolveSink,
-        SOLVE_BIN_KEY_BASE,
+        validate_bin_index, FleetSolveExecutor, SeatJob, SeatRefusal, SeatSink, SeatTable,
+        SolveSink, SOLVE_BIN_KEY_BASE,
     };
     use crate::arb_engine::executor::{
         lane_death_response, run_solve_lane, LaneFailure, LaneOutcome, SolveLane, SolveOutcome,
@@ -832,9 +870,15 @@ mod tests {
     fn a_keyless_solver_unit_is_refused_typed_and_never_seated() {
         let (tx, rx) = std::sync::mpsc::channel::<SeatJob>();
         let seats = vec![tx];
-        let sink = SolveSink { seats: &seats };
+        let sink = SolveSink {
+            seats: SeatTable::try_new(0..1, &seats).expect("one mailbox tiles the one-seat range"),
+        };
         let mut host = FleetHost::boot(hermetic_boot()).expect("fleet boot");
-        let unit = Unit::noop(7, WorkerRole::Solver, None);
+        let unit = Unit::noop(
+            7,
+            degenbot_workers::slot::PinClaim::new(WorkerRole::PoolStateUpdater, None)
+                .expect("pooled claim"),
+        );
         let grant = Grant {
             slot: 0,
             unit: 7,
@@ -882,8 +926,10 @@ mod tests {
         let observed = observed.lock().clone();
         let expected_key = SOLVE_BIN_KEY_BASE; // bin 0 → base + 0
         for ctx in &observed {
+            let pin = ctx.pin.expect("the ctx carries a pin claim");
+            assert_eq!(pin.role(), WorkerRole::Solver);
             assert_eq!(
-                ctx.pin,
+                pin.key(),
                 Some(expected_key),
                 "the ctx must carry the bin's pin key"
             );
@@ -1763,6 +1809,73 @@ mod tests {
         assert!(
             !pooled.admits(GrantKind::NewPinClaim),
             "a NewPinClaim grant is a broken sim-host contract"
+        );
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic,
+    reason = "the test fails loudly when the seat reports an unexpected message shape"
+)]
+mod seat_completion_slot_tests {
+    use super::{seat_loop, SeatTable};
+    use crate::arb_engine::seat_host::{HostMsg, SeatJob};
+    use degenbot_workers::lane::LaneCtx;
+
+    /// A keyed solver seat reports the GRANTED host slot from its job, never
+    /// its positional thread index: the slot-to-seat map may be offset and
+    /// the completion must apply T3/T6 to the slot the host actually granted.
+    #[test]
+    fn completion_reports_the_granted_host_slot_not_the_seat_index() {
+        let (job_tx, job_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = job_tx.send(SeatJob::keyed(
+            7,
+            11,
+            Box::new(|_ctx| {}),
+            LaneCtx::detached(),
+        ));
+        drop(job_tx);
+        // The seat has no positional identity beyond its job's granted slot.
+        seat_loop(job_rx, &done_tx);
+        let msgs: Vec<HostMsg> = done_rx.try_iter().collect();
+        assert_eq!(msgs.len(), 1, "one job, one completion report");
+        let reported_slot = match &msgs[0] {
+            HostMsg::SeatDone { seat } => Some(*seat),
+            _ => None,
+        };
+        assert_eq!(
+            reported_slot,
+            Some(7),
+            "completion must name the granted host slot, not seat index 0"
+        );
+    }
+
+    /// The seat table owns the slot-to-mailbox map: a non-zero Solver range
+    /// start is carried as data (offset), out-of-range slots resolve to None,
+    /// and a mailbox count that does not tile the range refuses construction.
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "the test asserts its fixture mailboxes tile the declared solver range"
+    )]
+    fn seat_table_maps_the_declared_solver_range_and_rejects_mismatch() {
+        let mut mailboxes = Vec::new();
+        for _ in 0..3 {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            mailboxes.push(tx);
+        }
+        let table = SeatTable::try_new(4..7, &mailboxes).expect("3 mailboxes tile 4..7");
+        assert_eq!(table.seat_index(4), Some(0));
+        assert_eq!(table.seat_index(5), Some(1));
+        assert_eq!(table.seat_index(6), Some(2));
+        assert_eq!(table.seat_index(3), None, "below the Solver range");
+        assert_eq!(table.seat_index(7), None, "past the Solver range");
+        assert_eq!(table.seat_index(u64::MAX), None);
+        assert!(
+            SeatTable::try_new(4..8, &mailboxes).is_err(),
+            "a range that does not tile the mailboxes refuses construction"
         );
     }
 }

@@ -23,7 +23,7 @@
 use alloy::primitives::{address, Address};
 use degenbot_db::read_session::{PoolChainScope, ReadError};
 use degenbot_db::{
-    DbError, DegenbotDb, ExchangeActivationSeed, ExchangeConfigWriter, ExchangeDeactivation,
+    DegenbotDb, ExchangeActivationSeed, ExchangeConfigWriter, ExchangeDeactivation,
     PoolManagerRegistration,
 };
 use degenbot_uniswap::deployments;
@@ -469,17 +469,11 @@ fn exchange_states(
     Ok(states)
 }
 
-/// A read-session refusal as the console's database failure.
-///
-/// The doors here read rows on the session's one connection and judge no
-/// policy, so the reachable refusal is the database one and it keeps its own
-/// payload; a session-only variant is carried as a decode of its message, so the
-/// arm keeps ONE failure class and the same exit code.
+/// A read-session refusal as the console's typed failure (the one mapping in
+/// `CliError`'s `From<ReadError>`): a coordination refusal keeps the
+/// substrate's class and other session faults stay distinct from a decode.
 fn session_failure(error: ReadError) -> CliError {
-    match error {
-        ReadError::Db(error) => CliError::from(error),
-        other => CliError::from(DbError::Decode(other.to_string())),
-    }
+    CliError::from(error)
 }
 
 /// Activate (get-or-create the row, flip active true, upsert the V4 manager).

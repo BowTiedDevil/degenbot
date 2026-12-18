@@ -5,8 +5,8 @@
 //! root door (`degenbot_pools::{WordFetchOutcome, fetch_and_merge,
 //! stage_word_fetch, install_staged_word}`); what these tests pin is what a
 //! registered pool adds on top — the stored read handle, the fingerprint-gated
-//! install under a released lock, and the bool contract the Python gate raises
-//! on.
+//! install under a released lock, and the typed fetch-context contract the
+//! Python gate raises on.
 
 use super::*;
 
@@ -127,20 +127,20 @@ fn tick_block(core: &BotState, pool_id: u64, tick: i32) -> Option<u64> {
 
 /// The pool's checked bitmap words, in a comparable order.
 fn known_words(core: &BotState, pool_id: u64) -> Vec<i32> {
-    let mut words: Vec<i32> = match core.pools.get(pool_id) {
-        Some(PoolEntry::V3(p)) => p.1.known_bitmap_words().iter().copied().collect(),
-        _ => Vec::new(),
+    let Some(PoolEntry::V3(p)) = core.pools.get(pool_id) else {
+        panic!("expected a registered V3 pool {pool_id}");
     };
+    let mut words: Vec<i32> = p.1.known_bitmap_words().iter().copied().collect();
     words.sort_unstable();
     words
 }
 
 /// The number of initialized tick rows in the pool's map.
 fn tick_count(core: &BotState, pool_id: u64) -> usize {
-    match core.pools.get(pool_id) {
-        Some(PoolEntry::V3(p)) => p.1.tick_data().len(),
-        _ => 0,
-    }
+    let Some(PoolEntry::V3(p)) = core.pools.get(pool_id) else {
+        panic!("expected a registered V3 pool {pool_id}");
+    };
+    p.1.tick_data().len()
 }
 
 // --- the staged fetch: lock-free read, fingerprint-gated install ---
@@ -156,7 +156,7 @@ fn staged_word_fetch_install_races_on_interleaved_pool_write() {
     // Stage under the (simulated) short write, then a pump event for the SAME
     // pool lands during the fetch window — the race shape.
     let staged = core
-        .stage_word_fetch_by_pool_id(pool_id, 0, 99, false)
+        .stage_word_fetch_by_pool_id(pool_id, 0, WordFetchContext::Companion(99))
         .expect("a sparse pool stores a fetcher");
     let _ = core.apply_liquidity_update_by_pool_id(pool_id, -60, 60, 1_000, 100);
     let fetched = staged.fetch().expect("empty-word fetch");
@@ -166,12 +166,11 @@ fn staged_word_fetch_install_races_on_interleaved_pool_write() {
         "an interleaved pool write must force a retry, never a clobbering overlay"
     );
 
-    // Retry shape: the stage re-derives the fetch context from the pool clock
-    // (the companion block passed here is deliberately bogus so a failed
-    // re-derivation is loud), and the stale tick-60 row the retry returns (block
-    // 99) must not regress the event-applied row (gross 1_000 @ block 100).
+    // Retry shape: the typed `PoolClock` context derives the block from the
+    // pool clock, and the stale tick-60 row the retry returns (block 99) must
+    // not regress the event-applied row (gross 1_000 @ block 100).
     let staged = core
-        .stage_word_fetch_by_pool_id(pool_id, 0, 9_999, true)
+        .stage_word_fetch_by_pool_id(pool_id, 0, WordFetchContext::PoolClock)
         .expect("a sparse pool stores a fetcher");
     assert_eq!(
         staged.block(),
@@ -195,15 +194,43 @@ fn staged_word_fetch_install_races_on_interleaved_pool_write() {
     );
 }
 
-// --- write-path sparse backfill: the pool-id bool contract ---
+/// The typed companion context is the block the fetch uses, never silently
+/// re-derived from the pool clock: only `PoolClock` names the clock shape.
+#[test]
+fn companion_context_keeps_its_block_beside_a_newer_pool_clock() {
+    let source = ScriptedSource::script(vec![Reply::Miss]);
+    let (mut core, pool_id) = sparse_v3_pool(Some(source));
+
+    core.apply_liquidity_update_by_pool_id(pool_id, -60, 60, 1_000, 100)
+        .expect("the sparse V3 pool exists");
+    let staged = core
+        .stage_word_fetch_by_pool_id(pool_id, 0, WordFetchContext::Companion(77))
+        .expect("a sparse pool stores a fetcher");
+    assert_eq!(
+        staged.block(),
+        77,
+        "Companion(77) carries its own block even when update_block is 100"
+    );
+    let clock = core
+        .stage_word_fetch_by_pool_id(pool_id, 0, WordFetchContext::PoolClock)
+        .expect("a sparse pool stores a fetcher");
+    assert_eq!(
+        clock.block(),
+        99,
+        "PoolClock is the only context that derives from update_block - 1"
+    );
+}
+
+// --- write-path sparse backfill: the typed WordFetchOutcome contract ---
 
 #[test]
-fn ensure_word_known_without_a_fetcher_reports_false() {
+fn ensure_word_known_without_a_fetcher_reports_no_source() {
     let (mut core, pool_id) = sparse_v3_pool(None);
 
-    assert!(
-        !core.ensure_word_known_by_pool_id(pool_id, 0, 99),
-        "no stored fetcher → false (the Python gate raises)"
+    assert_eq!(
+        core.ensure_word_known_by_pool_id(pool_id, 0, 99),
+        WordFetchOutcome::NoSource,
+        "no stored fetcher is a permanent NoSource, distinct from a fetch failure"
     );
 }
 
@@ -213,9 +240,10 @@ fn ensure_word_known_merges_the_word_and_marks_it_known() {
         vec![(60, 99)],
     )])));
 
-    assert!(
+    assert_eq!(
         core.ensure_word_known_by_pool_id(pool_id, 0, 99),
-        "a successful fetch reports true"
+        WordFetchOutcome::Merged,
+        "a successful fetch reports Merged"
     );
     assert!(
         tick_block(&core, pool_id, 60).is_some(),
@@ -228,12 +256,13 @@ fn ensure_word_known_merges_the_word_and_marks_it_known() {
 }
 
 #[test]
-fn ensure_word_known_reports_a_failed_fetch_as_false() {
+fn ensure_word_known_reports_a_failed_fetch_as_fetch_failed() {
     let (mut core, pool_id) = sparse_v3_pool(Some(ScriptedSource::script(vec![Reply::Fail])));
 
-    assert!(
-        !core.ensure_word_known_by_pool_id(pool_id, 0, 99),
-        "a fetch failure reports false (the Python gate raises, never applies)"
+    assert_eq!(
+        core.ensure_word_known_by_pool_id(pool_id, 0, 99),
+        WordFetchOutcome::FetchFailed,
+        "a transient fetch failure is FetchFailed, retryable and distinct from NoSource"
     );
     assert_eq!(
         (
@@ -249,8 +278,9 @@ fn ensure_word_known_reports_a_failed_fetch_as_false() {
 fn ensure_word_known_treats_a_checked_empty_word_as_known() {
     let (mut core, pool_id) = sparse_v3_pool(Some(ScriptedSource::script(vec![Reply::Miss])));
 
-    assert!(
+    assert_eq!(
         core.ensure_word_known_by_pool_id(pool_id, 3, 99),
+        WordFetchOutcome::KnownEmpty,
         "a checked-empty fetch is a success: the word is known"
     );
     assert_eq!(
@@ -288,11 +318,11 @@ fn swap_simulation_fills_missing_word_and_retries() {
                 "the fetched sparse swap must produce a non-zero amount"
             );
             // The walk may legitimately miss two adjacent words before finding
-            // liquidity; both fetches are recorded.
-            assert!(
-                payload.fetched_words.contains(&0),
-                "the fetch of word 0 is recorded, got {:?}",
-                payload.fetched_words
+            // liquidity; both fetches are recorded in fetch order.
+            assert_eq!(
+                payload.fetched_words,
+                vec![0, -1],
+                "both adjacent word fetches are recorded"
             );
             assert!(
                 payload.caveats.contains(Caveats::SPARSE_COVERAGE),

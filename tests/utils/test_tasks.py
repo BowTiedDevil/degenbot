@@ -34,6 +34,24 @@ async def test_observes_an_absorbed_cancellation() -> None:
     assert not task.cancelled()
 
 
+async def test_parent_cancellation_is_not_swallowed() -> None:
+    """Cancelling the awaiting parent while it reaps a child propagates."""
+    child = asyncio.create_task(asyncio.sleep(3600))
+    started = asyncio.Event()
+
+    async def parent() -> str:
+        started.set()
+        await cancel_and_reap(child)
+        return "returned"
+
+    parent_task = asyncio.create_task(parent())
+    await started.wait()
+    await asyncio.sleep(0)
+    parent_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await parent_task
+
+
 async def test_propagates_a_task_error() -> None:
     """A task error is never suppressed — only the reap's own cancellation."""
     boom = RuntimeError("loud abort")

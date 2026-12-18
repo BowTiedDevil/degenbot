@@ -185,8 +185,7 @@ fn probe_scratch() -> Evm2ScratchEvm<ProbeExt> {
     Evm2ScratchEvm::with_counter(ext, block_env(), counter)
 }
 
-/// The settled value of `key` at `address` in an outcome's journal words
-/// (the revm `outcome.state` lookup's evm2 form).
+/// The settled value of `key` at `address` in an outcome's journal words.
 fn slot_of(
     outcome: &degenbot_simulation::sim::evm2::frame_replay::Evm2ReplayOutcome,
     address: Address,
@@ -199,8 +198,7 @@ fn slot_of(
         .map(|(_, _, v)| *v)
 }
 
-/// The settled balance of `address` in an outcome (the revm `state.info`
-/// lookup's evm2 form).
+/// The settled balance of `address` in an outcome.
 fn balance_of(
     outcome: &degenbot_simulation::sim::evm2::frame_replay::Evm2ReplayOutcome,
     address: Address,
@@ -212,8 +210,7 @@ fn balance_of(
         .map(|(_, info)| info.balance)
 }
 
-/// The settled nonce of `address` in an outcome (the revm `state.info`
-/// lookup's evm2 form).
+/// The settled nonce of `address` in an outcome.
 fn nonce_of(
     outcome: &degenbot_simulation::sim::evm2::frame_replay::Evm2ReplayOutcome,
     address: Address,

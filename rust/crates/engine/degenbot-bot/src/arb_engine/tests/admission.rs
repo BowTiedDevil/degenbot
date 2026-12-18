@@ -267,6 +267,10 @@ fn admission_draw_zero_shed_preserves_pending_new_paths() {
             delta: &delta,
         })
         .expect("resolve hook is infallible");
+    // The cycle enqueues and returns; await the sidecar's terminal disposition
+    // fact for the eager path instead of polling on a wall-clock deadline.
+    let mut dispositions = engine.lock().cycle.detached_cycle.disposition_receiver();
+    let before = *dispositions.borrow();
     stages
         .on_solve(&Solve {
             ctx,
@@ -274,26 +278,15 @@ fn admission_draw_zero_shed_preserves_pending_new_paths() {
             lineage: crate::telemetry::BlockLineage::unattached(ctx.block()),
         })
         .expect("solve hook is infallible");
-    // the cycle enqueues and returns; wait for the sidecar merge.
-    // Widened ~15s: the sidecar merge shares solve seats with concurrently
-    // running tests; uncontended it lands in ms, but a loaded suite can
-    // delay seat acquisition past the old 2s valve.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        let merged = {
-            let guard = engine.lock();
-            crate::arb_engine::test_harness::pending_new_paths(&guard).is_empty()
-                && guard.cycle.results.contains_key(&pid)
-        };
-        if merged {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the next normal cycle must merge + clear the eager-registration pipe"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    degenbot_core::runtime::get_runtime().block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            dispositions.wait_for(|count| *count > before),
+        )
+        .await
+        .expect("the sidecar merged the eager path")
+        .expect("the disposition watch stays open");
+    });
     let guard = engine.lock();
     assert!(
         crate::arb_engine::test_harness::pending_new_paths(&guard).is_empty(),
@@ -372,6 +365,10 @@ fn admission_race_positive_draw_never_sheds() {
         .detached_cycle
         .shed_cycles
         .load(std::sync::atomic::Ordering::Relaxed);
+    // The dispatch enqueues and returns; await the sidecar's terminal
+    // disposition facts before reading the results/pending pipe.
+    let mut dispositions = engine.lock().cycle.detached_cycle.disposition_receiver();
+    let before = *dispositions.borrow();
     stages
         .on_solve(&Solve {
             ctx,
@@ -379,25 +376,15 @@ fn admission_race_positive_draw_never_sheds() {
             lineage: crate::telemetry::BlockLineage::unattached(ctx.block()),
         })
         .expect("solve hook is infallible");
-    // the dispatch enqueues and returns; the sidecar merges. Wait
-    // for the merge before reading the results/pending pipe.
-    // Widened ~15s for the same sidecar seat-contention reason.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        let merged = {
-            let guard = engine.lock();
-            path_ids.iter().all(|p| guard.cycle.results.contains_key(p))
-                && crate::arb_engine::test_harness::pending_new_paths(&guard).is_empty()
-        };
-        if merged {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the sidecar must merge the drawn keys after the detached enqueue"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    degenbot_core::runtime::get_runtime().block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            dispositions.wait_for(|count| *count >= before + path_ids.len() as u64),
+        )
+        .await
+        .expect("the sidecar merged the drawn paths")
+        .expect("the disposition watch stays open");
+    });
     let guard = engine.lock();
     assert_eq!(
         guard.cycle.cycle_arm(),
@@ -626,12 +613,9 @@ fn admission_off_keeps_take_all_and_never_sheds() {
     );
     assert!(delta.is_empty());
 }
-/// N1 (in-cycle duplicate policy, tightened): a duplicate
-/// (`solve_seq`, pid) arrival at the in-cycle drain must be REFUSED —
-/// counted and logged, never merged twice. Red at HEAD against the
-/// NEW policy (today the in-cycle drain logs-and-merges anyway —
-/// sD:2550 — because its local set is dropped with the cycle).
-// pins the tightened refuse-the-merge policy.
+/// A duplicate (`solve_seq`, pid) arrival at the in-cycle drain is refused:
+/// `drain_lane_outcomes` claims the pair in the outcome ledger, so a repeat
+/// arrival is counted and logged without merging twice.
 #[test]
 fn duplicate_lane_outcome_does_not_double_apply() {
     let (mut engine, pool_ids, path_ids) = detached_fixture(0);

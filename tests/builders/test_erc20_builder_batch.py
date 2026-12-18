@@ -43,17 +43,34 @@ def _abi_uint(value: int) -> str:
     return value.to_bytes(32, "big").hex()
 
 
+def _selector_key(address: str, signature: str) -> str:
+    """The offline call-map key `0x<addr>:0x<selector>`."""
+    addr = address.lower().removeprefix("0x")
+    return f"0x{addr}:0x{function_selector(signature).hex()}"
+
+
 def _metadata_calls(address: str, name: str, symbol: str, decimals: int) -> dict[str, str]:
     """The three canonical metadata reads keyed by `0x<addr>:0x<selector>`."""
-    addr = address.lower().removeprefix("0x")
     return {
-        f"0x{addr}:0x{function_selector('name()').hex()}": _abi_string(name),
-        f"0x{addr}:0x{function_selector('symbol()').hex()}": _abi_string(symbol),
-        f"0x{addr}:0x{function_selector('decimals()').hex()}": _abi_uint(decimals),
+        _selector_key(address, "name()"): _abi_string(name),
+        _selector_key(address, "symbol()"): _abi_string(symbol),
+        _selector_key(address, "decimals()"): _abi_uint(decimals),
     }
 
 
-def _offline(code: dict[str, str], calls: dict[str, str]) -> RustAlloyProvider:
+def _reverting_metadata_calls(address: str) -> dict[str, None]:
+    """Recorded reverts for a token's three metadata getters and fallback spellings."""
+    return {
+        _selector_key(address, "name()"): None,
+        _selector_key(address, "NAME()"): None,
+        _selector_key(address, "symbol()"): None,
+        _selector_key(address, "SYMBOL()"): None,
+        _selector_key(address, "decimals()"): None,
+        _selector_key(address, "DECIMALS()"): None,
+    }
+
+
+def _offline(code: dict[str, str], calls: dict[str, str | None]) -> RustAlloyProvider:
     return RustAlloyProvider.offline_from_json_string(
         json.dumps({
             "chain_id": 1,
@@ -100,7 +117,14 @@ def test_build_many_refuses_a_token_whose_decimals_read_fails() -> None:
     reader. The token is refused and never reaches the Rust registry of record.
     """
     py_bot = Bot(chain_id=1)
-    provider = _offline(code={TOKEN_A.lower(): "6080"}, calls={})
+    provider = _offline(
+        code={TOKEN_A.lower(): "6080"},
+        calls={
+            **_metadata_calls(TOKEN_A, "Alpha", "ALPHA", 18),
+            _selector_key(TOKEN_A, "decimals()"): None,
+            _selector_key(TOKEN_A, "DECIMALS()"): None,
+        },
+    )
     py_bot.attach_construction_io(provider, None)
     tokens = TokenRegistry(py_bot=py_bot)
     erc20 = Erc20Builder(default_chain_id=1, tokens=tokens, py_bot=py_bot)
@@ -120,7 +144,10 @@ def test_build_many_isolates_a_broken_token() -> None:
     py_bot = Bot(chain_id=1)
     provider = _offline(
         code={TOKEN_A.lower(): "6080"},
-        calls=_metadata_calls(TOKEN_A, "Alpha", "ALPHA", 18),
+        calls={
+            **_metadata_calls(TOKEN_A, "Alpha", "ALPHA", 18),
+            **_reverting_metadata_calls(TOKEN_B),
+        },
     )
     py_bot.attach_construction_io(provider, None)
     tokens = TokenRegistry(py_bot=py_bot)

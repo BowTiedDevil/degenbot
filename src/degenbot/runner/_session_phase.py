@@ -78,7 +78,7 @@ class SessionPhase(Enum):
         """
         next_phase = self._next("start")
         if next_phase is None:
-            msg = f"start() in phase {self.value!r} - session can only start from New"
+            msg = f"start() in phase {self.value!r} - session can only start from New or Started"
             raise PhaseError(msg)
         return next_phase
 

@@ -159,9 +159,16 @@ def test_explicit_base_index_needs_no_repository(tmp_path: Path) -> None:
 
 
 def test_committed_release_index_is_clean() -> None:
-    result = run_gate(ROOT, ROOT / INDEX)
+    result = run_gate(ROOT)
 
     assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_the_committed_index_cannot_serve_as_its_own_base() -> None:
+    result = run_gate(ROOT, ROOT / INDEX)
+
+    assert result.returncode == 2, result.stderr + result.stdout
+    assert "independent of HEAD" in result.stderr
 
 
 def test_unregenerated_file_edit_fails_drift_check(tmp_path: Path) -> None:
@@ -485,7 +492,9 @@ def test_codegen_flag_change_changes_the_build_key(tmp_path: Path) -> None:
     )
     assert first != second
     generate(tmp_path)
-    result = run_gate(tmp_path, tmp_path / INDEX)
+    base_index = tmp_path / "base-index.json"
+    base_index.write_bytes((tmp_path / INDEX).read_bytes())
+    result = run_gate(tmp_path, base_index)
 
     assert result.returncode == 0, result.stderr + result.stdout
 

@@ -1,16 +1,13 @@
 //! The per-stage stage-table telemetry seam (`StageTelemetry`) — ONE span per
 //! ADR-041 stage transition, parented per block epoch.
 //!
-//! Replaces the legacy `pump.block` / `pump.log_wait`
-//! waterfall shape (which attributed whole stretches of the per-block trace to
-//! opaque children) with the machine's stage cycle rendered directly:
+//! The machine's stage cycle renders directly:
 //!
-//! - `degenbot.epoch` — one trace ROOT per block epoch. This is the renamed
-//!   per-header beat span (was the `pump.block` beat), now carrying the epoch
+//! - `degenbot.epoch` — one trace ROOT per block epoch, carrying the epoch
 //!   context (`epoch.block` + `epoch.seq`) every span below answers to.
 //!   `seq` is the rewind generation: a reorg epoch reads as a fresh root with
-//!   a bumped `epoch.seq`, so Jaeger/Grafana tell the migration's regression
-//!   story per epoch, not just per block.
+//!   a bumped `epoch.seq`, so Jaeger/Grafana tell the reorg story per epoch,
+//!   not just per block.
 //! - `degenbot.stage.<stage>` — one span per stage transition, a child of the
 //!   current epoch root, with attrs `epoch.block`, `epoch.seq`,
 //!   `stage.from` → `stage.to`, and `queue.age_us` (how long the epoch sat in
@@ -31,8 +28,7 @@
 //! export test lives in this module (`stale_stage_span_exports_force_closed`),
 //! replacing the pump-level `log_wait_never_outlives_its_block_span` fixture.
 //!
-//! Metric series added for the Final-integration A/B (declared in
-//! `instruments.rs`):
+//! Metric series (declared in `instruments.rs`):
 //! - `degenbot.stage.publish_cycle` — first relevant log → publish (cycle duration).
 //! - `degenbot.stage.rewind` — Rewind frequency (one per `EnterReorg`).
 //! - `degenbot.stage.rewind_duration` — Rewind open → close.
@@ -336,10 +332,6 @@ impl StageTelemetry {
     }
 }
 
-/// Point stage span: created and dropped immediately — it carries the
-/// transition's epoch context, from/to, and queue age, but no future. The
-/// span NAME must be a `tracing` callsite literal, hence the macro (the
-/// queue age is recorded post-creation — an Empty-declared field records).
 impl Default for StageTelemetry {
     fn default() -> Self {
         Self::new()

@@ -3,7 +3,8 @@
 //! addresses as [`alloy::primitives::Address`]); a `from_row` impl per type
 //! builds the struct from a [`rusqlite::Row`].
 //!
-//! See `src/degenbot/database/models/*.py` for the canonical column shapes.
+//! The row structs and their `from_row` decoders are the canonical column
+//! shapes; [`crate::schema`] owns the DDL and table-name constants.
 
 pub mod aave;
 pub mod decode;

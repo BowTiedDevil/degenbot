@@ -8,6 +8,7 @@
 //! one home.
 
 use alloy::primitives::U256;
+use alloy::rpc::types::AccessList;
 
 use crate::{FailBuckets, SimFailure, SimResult};
 
@@ -76,6 +77,10 @@ pub struct DispatchOutcome {
     /// the snapshot captured at solve time (the solver computed against
     /// state the pump has since superseded — simulating would revert).
     pub stale_dropped: usize,
+    /// candidates dropped by the final [`MAX_SIMULATE_CONCURRENT`] cap after
+    /// reorder. Mirrors the other per-stage drop counters — a cap drop is a
+    /// record, never a silent disappearance.
+    pub cap_dropped: usize,
     /// The revert/no-profit/overflow bucket tally accumulated across the
     /// fan-out. The aggregation rendering (`format_failure_breakdown`) belongs
     /// to the driver; this exposes the typed buckets it renders.
@@ -96,4 +101,68 @@ impl DispatchOutcome {
     pub fn sim_ok_count(&self) -> usize {
         self.gas_profitable.len() + self.gas_unprofitable.len()
     }
+}
+
+/// The storage identities a candidate's post-execution access list names, as
+/// `<address>:<slot>` strings, ascending. Empty when the frame recorded none.
+#[must_use]
+pub fn read_set(access_list: Option<&AccessList>) -> String {
+    let mut reads: Vec<String> = access_list.map_or_default(|list| {
+        list.0
+            .iter()
+            .flat_map(|item| {
+                item.storage_keys
+                    .iter()
+                    .map(|slot| format!("{}:{}", item.address, slot))
+                    .collect::<Vec<String>>()
+            })
+            .collect()
+    });
+    reads.sort();
+    format!("[{}]", reads.join(","))
+}
+
+/// One candidate's verdict: the bucket that claimed it, or the priced figures
+/// that decided it — plus the post-execution access list the frame's own
+/// storage loads left behind. Two lanes agree only when every row matches.
+#[must_use]
+pub fn verdicts(outcome: &DispatchOutcome) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = outcome
+        .gas_profitable
+        .iter()
+        .map(|result| {
+            (
+                result.candidate_id.to_string(),
+                format!(
+                    "profitable gross={} net={} gas={} passed={} reads={}",
+                    result.gross_profit,
+                    result.net_profit,
+                    result.gas_used,
+                    result.passed,
+                    read_set(result.access_list.as_ref())
+                ),
+            )
+        })
+        .chain(outcome.gas_unprofitable.iter().map(|result| {
+            (
+                result.candidate_id.to_string(),
+                format!(
+                    "unprofitable gross={} net={} gas={} passed={} reads={}",
+                    result.gross_profit,
+                    result.net_profit,
+                    result.gas_used,
+                    result.passed,
+                    read_set(result.access_list.as_ref())
+                ),
+            )
+        }))
+        .chain(
+            outcome
+                .failures
+                .iter()
+                .map(|failure| (failure.candidate_id.to_string(), failure.bucket.clone())),
+        )
+        .collect();
+    rows.sort();
+    rows
 }

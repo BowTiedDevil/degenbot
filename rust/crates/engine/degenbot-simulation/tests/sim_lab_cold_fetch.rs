@@ -8,7 +8,7 @@
 //!
 //! The stack under test is the production layer order over a mock cold leaf:
 //! `CacheDB<WarmCodeCache<BotStateDb<MockCold>>>`. `WarmCodeCache` is the
-//! `CacheDB`-miss seam (the deleted revm call site), so the mock sees exactly
+//! `CacheDB`-miss seam, so the mock sees exactly
 //! the reads the RPC leaf would.
 //!
 //! Bucket routing (FAST vs SLOW) is a function of measured fetch latency,

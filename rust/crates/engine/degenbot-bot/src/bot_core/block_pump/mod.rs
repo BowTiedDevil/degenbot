@@ -69,7 +69,7 @@ use alloy::rpc::types::Log;
 // `build_backfill_filter` are imported by the test module below.
 use degenbot_eventhub::{Head, HeadMetadata, HeadSender};
 use degenbot_ingestion::{
-    IngestEvent as WsEvent, Watchdog, WsIngestor, BACKFILL_TIMEOUT_SECS,
+    exact_relevant_indices, IngestEvent as WsEvent, Watchdog, WsIngestor, BACKFILL_TIMEOUT_SECS,
     DEFAULT_BACKFILL_CHUNK_SIZE, RELEVANT_TOPICS,
 };
 use degenbot_workers::posture::ThrottleSample;
@@ -324,9 +324,6 @@ pub struct SubscribeState {
     /// The first block number observed during subscribe.
     /// Python uses this as the backfill target.
     pub first_block: u64,
-    /// Block timestamp from first observed block.
-    #[expect(dead_code)]
-    pub first_timestamp: u64,
     /// The merged stream of WS events (block headers + logs).
     /// `None` after `resume()` consumes it.
     pub combined_stream: Option<stream::BoxStream<'static, WsEvent>>,
@@ -372,11 +369,7 @@ pub(crate) fn ws_delivery_verdict(
     logs: &[alloy::rpc::types::Log],
     delivered: &std::collections::HashSet<u64>,
 ) -> WsDeliveryVerdict {
-    let onchain: std::collections::HashSet<u64> = logs
-        .iter()
-        .filter(|log| matches!(log.topic0(), Some(topic) if RELEVANT_TOPICS.contains(topic)))
-        .filter_map(|log| log.log_index)
-        .collect();
+    let onchain = exact_relevant_indices(logs);
     let mut missing: Vec<u64> = onchain
         .iter()
         .filter(|index| !delivered.contains(index))

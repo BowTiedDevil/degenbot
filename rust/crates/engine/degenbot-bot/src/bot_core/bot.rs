@@ -7,9 +7,7 @@
 //! `PyBot`/`ArbitrageEngine`, the `LogDispatcher` event bus, the construction-
 //! I/O handle — lives here as its own `pub(crate)`-deep module with its own
 //! test seam. The reachability path `degenbot_bot::bot_core::Bot` is preserved
-//! by `pub use bot::Bot;` in `mod.rs` (the 4 external reachers — `block_pump`,
-//! `degenbot-python/bot/mod.rs`, `degenbot-python/bot/pump.rs` — are
-//! byte-identical).
+//! by `pub use bot::Bot;` in `mod.rs`.
 //!
 //! The other ADR-006 D4 helper rows (`LogDispatcher`/`BlockPump`/
 //! `ReorgCoordinator`) already live as sibling
@@ -29,10 +27,9 @@ use degenbot_substrate::{log_dispatcher, BotState};
 
 /// The per-chain orchestrator: a thin facade over a shared
 /// [`BotState`] (the pure-data registries/swap math/reorg journal) plus the
-/// `chain_id` (ADR-006 D1) and, in later slices, the cohesive helpers
-/// (`LogDispatcher` / `BlockPump` / `ReorgCoordinator`) — the engine seam is
-/// the arb engine's `StageHandlers` surface (the former
-/// `SolveCoordinator` is dissolved).
+/// `chain_id` (ADR-006 D1). The cohesive helpers (`LogDispatcher` /
+/// `BlockPump` / `ReorgCoordinator`) live as sibling `bot_core/*.rs` modules;
+/// the engine seam is the arb engine's `StageHandlers` surface.
 ///
 /// `PyBot` owns a `Bot` outright (not behind a lock) and hands out clones of
 /// [`Bot::state_arc`] so `PyLiquidityPool` / `PyErc20Token` / `ArbitrageEngine`
@@ -80,10 +77,9 @@ impl From<degenbot_pools::JournalError> for JournalDiscardError {
 
 pub struct Bot {
     /// The chain this bot orchestrates (ADR-006 D1+D5: one `Bot` per chain).
-    /// Read by the standalone-Rust path; `PyBot` currently stubs `0` —
-    /// real wiring lands when ADR-006 D4 makes `chain_id` a Bot-level
-    /// construction-time invariant used for cross-chain validation (see
-    /// `docs/adr/ADR-006-bot-as-per-chain-orchestrator.md` §D4).
+    /// `PyBot::new(chain_id)` passes the caller's id through and the
+    /// standalone-Rust path calls `Bot::new(chain_id)` directly; `0` is the
+    /// default for the bare-fixture test path.
     chain_id: u64,
     /// The shared pure-data state. Handles clone this `Arc`.
     state: Arc<StateLock<BotState>>,
@@ -104,13 +100,11 @@ pub struct Bot {
     /// Shared with the drain seam (the coordinator consumes it at solve
     /// time) so exactly ONE dirty-tracking mechanism exists.
     delta: Arc<EpochDelta>,
-    /// The construction-I/O handle (architecture review 2025-07-18 / candidate 1).
-    /// `None` for a bare `Bot::new(chain_id)` (the test-fixture + standalone-
-    /// Rust-no-I/O path). The Python `Bot.__init__` path attaches one via
-    /// [`Bot::set_construction_io`] built from the extracted `AlloyProvider`
-    /// and an optional held `DegenbotDb`; the 7 generic RPC + 12 DB atomic
-    /// methods on `PyBotIo` delegate to this, the 27 choreography wrappers stay
-    /// on `PyBotIo` for now (deleted with the builder-choreography port).
+    /// The construction-I/O handle. `None` for a bare `Bot::new(chain_id)`
+    /// (the test-fixture + standalone-Rust-no-I/O path). The Python
+    /// `Bot.__init__` path attaches one via [`Bot::set_construction_io`] built
+    /// from the extracted `AlloyProvider` and an optional held `DegenbotDb`;
+    /// the standalone-Rust path builds and attaches directly.
     ///
     /// Interior-mutable (`RwLock`) so a `Bot` shared via `Arc` can have the
     /// handle attached post-construction (the `PyBot` path: `PyBot::new(chain_id)`
@@ -120,6 +114,13 @@ pub struct Bot {
 }
 
 impl Bot {
+    /// Immutable accessor for the per-Bot event bus (the pump wires its
+    /// per-pump completeness stance into the dispatcher's strict fault here).
+    #[must_use]
+    pub fn dispatcher(&self) -> &log_dispatcher::LogDispatcher {
+        &self.dispatcher
+    }
+
     /// Construct a new orchestrator for `chain_id` over a fresh `BotState` and
     /// the session's freshly minted object registry — the session ROOT, for a
     /// caller that owns the session rather than adopting one. A caller
@@ -131,13 +132,6 @@ impl Bot {
     /// bare-fixture test path. The construction-I/O handle is `None` until
     /// [`Bot::set_construction_io`] attaches one (the Python path does this at
     /// `Bot.__init__` time).
-    /// Immutable accessor for the per-Bot event bus (the pump wires its
-    /// per-pump completeness stance into the dispatcher's strict fault here).
-    #[must_use]
-    pub fn dispatcher(&self) -> &log_dispatcher::LogDispatcher {
-        &self.dispatcher
-    }
-
     #[must_use]
     pub fn new(chain_id: u64) -> Self {
         Self {
@@ -209,11 +203,8 @@ impl Bot {
         *self.construction_io.write() = Some(Arc::new(io));
     }
 
-    /// Hand out a clone of the construction-I/O handle, when attached. `PyBotIo`'s
-    /// 7 generic RPC + 12 DB atomic methods reach this to delegate through the
-    /// trait objects (`Arc<dyn DbConstruction + Send + Sync>` /
-    /// `Arc<dyn RpcConstruction + Send + Sync>`); the 27 choreography wrappers
-    /// stay on `PyBotIo` this slice. `None` for a bare bot with no I/O attached.
+    /// Hand out a clone of the construction-I/O handle, when attached. `None`
+    /// for a bare bot with no I/O attached.
     #[must_use]
     pub fn construction_io_arc(
         &self,
@@ -241,14 +232,12 @@ impl Bot {
         Arc::clone(&self.registry)
     }
 
-    /// The snapshot DB-read refusal (the historical rendering).
     fn snapshot_db_read_failed(err: &degenbot_db::error::DbError) -> RefusalKind {
         RefusalKind::snapshot_load_failed(SnapshotLoadReason::Db {
             detail: format!("snapshot DB read failed: {err}"),
         })
     }
 
-    /// The snapshot out-of-range refusal (the historical rendering).
     fn snapshot_out_of_range(detail: &str) -> RefusalKind {
         RefusalKind::snapshot_load_failed(SnapshotLoadReason::OutOfRange {
             detail: format!("snapshot liquidity value out of range: {detail}"),
@@ -437,11 +426,6 @@ impl Bot {
         self.delta.record_affected(hop, pool_id, block);
     }
 
-    // === Journal/state-read cluster (moved from the PyO3
-    // === shell): the shell keeps only arg parsing + PyErr mapping; the lock
-    // === discipline and the per-family guards live here so the
-    // === standalone-Rust path gets the same reads.
-
     /// Number of registered pools (the registry of record's live count).
     #[must_use]
     pub fn pool_count(&self) -> usize {
@@ -492,9 +476,7 @@ impl Bot {
     /// Number of deltas in the reorg journal for a V2 pool.
     ///
     /// `None` when this verb does not serve the id — unregistered, or not a V2
-    /// pool — which is a different fact from `Some(0)`, an EMPTY journal. The
-    /// two used to be one `0`, so a caller could not tell a pool it had no
-    /// journal for from a pool that had nothing journaled.
+    /// pool — which is a different fact from `Some(0)`, an EMPTY journal.
     #[must_use]
     pub fn v2_journal_len(&self, pool_id: u64) -> Option<usize> {
         let state = self
@@ -723,13 +705,6 @@ mod tests {
     use degenbot_core::fee::fee_ratio;
     use degenbot_pools::RegisterV2PoolParams;
 
-    /// The orchestrator carries `chain_id` (ADR-006 D1) and shares one
-    /// `BotState` across `state_arc()` clones — N handles reach one
-    /// Rust-owned state (the Polars three-layer invariant, preserved). This is
-    /// the lone `Bot`-facade test; `Bot` is a thin deep interface over
-    /// `BotState` (ADR-006 D4), so its behaviour is covered by the
-    /// `BotState`-side registration/apply/reorg tests + the `PyBot` integration
-    /// tests that construct `Bot::new` + read `state_arc()`.
     #[test]
     fn bot_facade_holds_chain_id_and_shares_bot_state() {
         // The orchestrator carries the chain id (D1).
@@ -874,10 +849,6 @@ mod tests {
         );
     }
 
-    // === Journal/state-read cluster moved onto the facade ===
-    // The PyO3 shell (`degenbot-python/bot/mod.rs`) keeps only arg parsing +
-    // error mapping; the logic these tests pin lives on `Bot`.
-
     /// A V2 registration fixture scoped to this cluster's tests.
     fn v2_fixture(address: Address) -> degenbot_pools::RegisterV2PoolParams {
         degenbot_pools::RegisterV2PoolParams {
@@ -945,10 +916,10 @@ mod tests {
         assert!(!bot.has_token(&Address::from([0x78u8; 20])));
     }
 
-    /// Journal-length reads carry the per-family contract: 0 for unregistered
-    /// ids and for the WRONG family (the guard the `PyO3` wrapper used to
-    /// inline), the live journal length for the right one. V2 registration
-    /// pushes a genesis delta; V3 registration pushes none.
+    /// Journal-length reads carry the per-family contract: `None` for
+    /// unregistered ids and for the WRONG family, `Some(n)` the live journal
+    /// length for the right one. V2 registration pushes a genesis delta; V3
+    /// registration pushes none.
     #[test]
     fn journal_len_reads_carry_the_family_guard() {
         let bot = super::Bot::new(5);

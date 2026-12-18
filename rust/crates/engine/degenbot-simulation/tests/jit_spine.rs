@@ -34,7 +34,6 @@ use alloy::primitives::{address, keccak256, Address, Bytes, TxKind, KECCAK256_EM
 use ::evm2_jit::evm2_evm::JitInterpreterRunner;
 use ::evm2_jit::runtime::{AotRequest, JitBackend, ProgramKind, RuntimeCacheKey, RuntimeConfig};
 
-use degenbot_executor::WarmupSlots;
 use degenbot_simulation::sim::evm2::aot_store::DurableArtifactStore;
 use degenbot_simulation::sim::evm2::build_block_evm2;
 use degenbot_simulation::sim::evm2::handle::EVM2_PRODUCTION_SPEC;
@@ -110,15 +109,11 @@ fn override_params() -> SimulationOverrideParams {
             address: EXECUTOR,
             runtime: Bytes::copy_from_slice(EXECUTOR_CODE),
         }),
-        settlement: Some(degenbot_simulation::SettlementWarmup {
-            weth_address: WETH,
-            pool_manager_address: Some(POOL_MANAGER),
-            slots: WarmupSlots {
-                weth_balance: U256::from(1),
-                erc6909_weth: U256::from(2),
-                erc6909_native: U256::from(3),
-            },
-        }),
+        settlement: Some(degenbot_simulation::SettlementWarmup::new(
+            WETH,
+            Some(POOL_MANAGER),
+            EXECUTOR,
+        )),
         ..Default::default()
     }
 }

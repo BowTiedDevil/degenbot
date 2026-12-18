@@ -8,17 +8,13 @@
 //! # Design
 //!
 //! The engine composes:
-//! - A [`BotState`] for V2 pool state and constant-product solving (ADR-003:
-//!   `BotState` is the single state owner; the engine is a consumer)
-//! - A [`BotState`](degenbot_substrate::BotState) for V2+V3 pool state (ADR-003:
-//!   `BotState` is the single state owner, peer to this engine)
 //! - A [`BotState`](degenbot_substrate::BotState) for all pool state (V2+V3+V4 —
 //!   ADR-003), the single Rust state owner peer to this engine
 //!
 //! V4 pools share identical concentrated-liquidity math with V3. The solver
 //! treats V3 and V4 hops identically — both produce `IntV3TickRangeSequence`.
 //!
-//! On [`ArbitrageEngine::process_block`]:
+//! Per-block work runs through the stage machine (`EngineStages`):
 //! 1. Decode Sync, V3 Swap, and V4 Swap events from logs
 //! 2. Route V2 Sync events to the V2 engine, V3 Swap events to the V3 engine,
 //!    V4 Swap events to the V4 engine
@@ -95,12 +91,8 @@ mod delivery_policy;
 // sidecar spawn — see the module's own doc header.
 pub(crate) mod detached_cycle;
 mod diagnostic;
-// The arb engine's StageHandlers implementation —
-// the ONE surface left between the machine driver and the engine. The
-// dissolved `engine_handle` (wrapper Mutex), `engine_subscriber` (liveness
-// adapter), and `epoch_delta_parity`/`test_oracle` (the parity
-// oracle, GONE now that `EpochDelta` is sole authority) are deleted —
-// hard cutover, Q6.
+// The arb engine's StageHandlers implementation — the ONE surface left
+// between the machine driver and the engine.
 mod engine_stages;
 // ADR-050: the public Rust driver seam above the one
 // stage seam. The engine type stays `pub(crate)`; this composes
@@ -160,14 +152,14 @@ mod seat_host;
 // seat-scoped (ADR-079 D1).
 mod fleet_boot;
 
-// the per-bin lane walk's home — `solve_one_path` (the per-path
-// solve + diagnostics body the Solver seats' bins execute) lives here; the
-// walk driver and Lane* policy types are later tasks' inhabitants.
+// the per-bin lane walk's home — `solve_one_path` (the per-path solve +
+// diagnostics body the Solver seats' bins execute), `drive_lane_walk`, and the
+// `Lane*` policy/walk types live here.
 mod lane_walk;
 
-// the solve cycle's single owner of per-path cost accounting (commit 2 of
-// PR C4): the pipeline instruments, the K-slowest retention, and the two
-// heavy-path capture hooks, behind one `record` call from the lane walk.
+// the solve cycle's single owner of per-path cost accounting: the pipeline
+// instruments, the K-slowest retention, and the two heavy-path capture hooks,
+// behind one `record` call from the lane walk.
 mod path_cost_ledger;
 // heavy-path capture diagnostics, extracted from the retired
 // grab file (import-only move; the module owns its honesty probe + test island).
@@ -215,8 +207,9 @@ pub use diagnostic::{
     compute_field_diffs, DiagnosticHop, DiagnosticPathState, DiagnosticPoolState, FieldDiff,
 };
 pub use driver::{
-    BackfillGap, ConnectRefusal, Connected, CrawlBoot, CrawlRefusal, DriverError,
-    EngineChannelHandles, EngineDriver, PhaseError, SubscribeRefusal, TeardownReport,
+    BackfillFailure, BackfillGap, ConnectRefusal, Connected, CrawlBoot, CrawlRefusal,
+    DriverAssemblyError, DriverError, EngineChannelHandles, EngineDriver, PhaseError,
+    SubscribeRefusal, TeardownReport,
 };
 pub use engine_stages::EngineStages;
 pub use fleet_status::{
@@ -230,8 +223,9 @@ pub use hooked_leg_requote::{
     HookedLegStage, LegQuoteRequest,
 };
 pub use inline_sim::{
-    AccessListRow, CapturedSwapRow, InlineRevertingFrame, InlineSimFailure, InlineSimRequest,
-    InlineSimulator, InlineSwapFamily, SimulatedPathResult,
+    AccessListRow, CapturedSwapRow, CapturedSwapScalars, CapturedSwapState, InlineRevertingFrame,
+    InlineSimFailure, InlineSimRefusal, InlineSimRequest, InlineSimulator, InlineSwapFamily,
+    SimulatedPathResult,
 };
 /// Path registration's rejection vocabulary — the typed refusal the drivers
 /// map onto their own error surfaces.
@@ -458,9 +452,27 @@ impl ArbitrageEngine {
         let retune = EngineRetune::from_config(cfg);
         // the engine OWNS its fleet boot — the stamp is
         // constructed from THIS cfg BEFORE the installer runs, so the
-        // construction hand-off carries the caller's value, identified.
-        let fleet_boot_stamp =
-            BootStamp::of(degenbot_workers::dispatcher::FleetBoot::from_config(cfg));
+        // construction hand-off carries the caller's value, identified. A
+        // failed quota detection stamps an UNHOSTABLE (0-core) boot so the
+        // fleet seam refuses instead of over-sizing from affinity.
+        let fleet_boot = match degenbot_workers::dispatcher::FleetBoot::from_config(cfg) {
+            Ok(boot) => boot,
+            Err(error) => {
+                degenbot_core::op_error!(
+                    domain = solver,
+                    %error,
+                    "fleet quota detection failed; constructing an unhostable fleet boot"
+                );
+                degenbot_workers::dispatcher::FleetBoot {
+                    quota_cpus: 0.0,
+                    profile: cfg.runtime.fleet_profile,
+                    overrides: degenbot_workers::budget::BudgetOverrides::from_config(cfg),
+                    posture: degenbot_workers::posture::PosturePolicy::from_config(&cfg.fleet),
+                    owner: None,
+                }
+            }
+        };
+        let fleet_boot_stamp = BootStamp::of(fleet_boot);
         // A divergent-cfg ride is REFUSED, never silently permitted: the refusal
         // is latched process-wide and the fleet executors answer every submitter
         // with the typed boot refusal. Construction itself stays total — the
@@ -482,8 +494,9 @@ impl ArbitrageEngine {
                 path_status: HashMap::new(),
                 hop_projection_cache: HopProjectionCache::new(),
                 hop_projection_count: 0,
-                concentrated_liquidity_projection_memo:
-                    degenbot_substrate::resolve::projection_memo_enabled(),
+                concentrated_liquidity_projection_memo: cfg
+                    .solve
+                    .concentrated_liquidity_projection_cache,
                 path_description_cache: parking_lot::Mutex::new(HashMap::new()),
                 resolved_update_snapshot: HashMap::new(),
                 cursor: BlockCursor::default(), // (0, None, 0, false) — the pre-cursor init, unchanged

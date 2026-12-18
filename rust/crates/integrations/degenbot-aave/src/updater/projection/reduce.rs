@@ -15,9 +15,9 @@ use degenbot_core::canonical_head::LogRef;
 use degenbot_db::ScaledTokenPosition;
 
 /// The generation gate every reduction passes: the delta may only be reduced
-/// under a generation the view is reading under (an unobserved entity is
-/// accepted and read as the caller's own observation, and a delta that is
-/// itself the activation installs the generation it names).
+/// under a generation the view is reading under (an unobserved entity and a
+/// differing observation are refusals; only a delta that is itself the
+/// activation may install the generation it names).
 fn checked_generation(
     view: &ProjectionView,
     generation: GenerationRef,
@@ -35,8 +35,9 @@ fn checked_subject(view: &ProjectionView, subject: PositionSubject) -> Result<()
 /// # Errors
 ///
 /// [`ProjectionError::UnresolvedPosition`] when the subject has no preceding
-/// state, and [`ProjectionError::StaleGeneration`] when the view reads another
-/// generation of the same entity.
+/// state, [`ProjectionError::StaleGeneration`] when the view reads another
+/// generation of the same entity, and [`ProjectionError::UnobservedGeneration`]
+/// when the view has observed none.
 pub(crate) fn reduce_scaled_balance(
     view: &ProjectionView,
     subject: PositionSubject,
@@ -63,7 +64,8 @@ pub(crate) fn reduce_scaled_balance(
 /// # Errors
 ///
 /// [`ProjectionError::UnresolvedPosition`] for either leg with no preceding
-/// state, and [`ProjectionError::StaleGeneration`] on a generation mismatch.
+/// state, [`ProjectionError::StaleGeneration`] on a generation mismatch, and
+/// [`ProjectionError::UnobservedGeneration`] when the view has observed none.
 pub(crate) fn reduce_scaled_transfer(
     view: &ProjectionView,
     from: PositionSubject,
@@ -95,8 +97,9 @@ pub(crate) fn reduce_scaled_transfer(
 /// # Errors
 ///
 /// [`ProjectionError::UnresolvedPosition`] when the debt position has no
-/// preceding state, and [`ProjectionError::StaleGeneration`] on a generation
-/// mismatch.
+/// preceding state, [`ProjectionError::StaleGeneration`] on a generation
+/// mismatch, and [`ProjectionError::UnobservedGeneration`] when the view has
+/// observed none.
 pub(crate) fn reduce_debt_reset(
     view: &ProjectionView,
     position_id: i64,
@@ -129,7 +132,8 @@ pub(crate) fn reduce_debt_reset(
 /// # Errors
 ///
 /// `ProjectionError::StaleGeneration` when the view reads another generation of
-/// the same entity and this delta is not its activation.
+/// the same entity and this delta is not its activation, and
+/// `ProjectionError::UnobservedGeneration` when the view has observed none.
 pub(crate) fn reduce_configuration(
     view: &ProjectionView,
     effect: ConfigurationEffect,
@@ -151,8 +155,9 @@ pub(crate) fn reduce_configuration(
 /// # Errors
 ///
 /// [`ProjectionError::UnresolvedPosition`] when the debt position has no
-/// preceding state, and [`ProjectionError::StaleGeneration`] on a generation
-/// mismatch.
+/// preceding state, [`ProjectionError::StaleGeneration`] on a generation
+/// mismatch, and [`ProjectionError::UnobservedGeneration`] when the view has
+/// observed none.
 pub(crate) fn reduce_gho_refresh(
     view: &ProjectionView,
     position_id: i64,

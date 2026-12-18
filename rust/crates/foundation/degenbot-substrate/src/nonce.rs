@@ -38,7 +38,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use alloy::primitives::B256;
+use alloy::primitives::{Address, B256};
 use parking_lot::Mutex;
 
 /// The name a strategy is registered under at the host, used as the ledger key.
@@ -104,6 +104,9 @@ pub enum DeclineKind {
     FeesDoNotDominate,
     /// No nonce remains at or above the confirmed chain nonce.
     Exhausted,
+    /// The lane is filed in a registry but no host has claimed an operator
+    /// account for it: a read handle only, never an issuing handle.
+    LaneAccountUnclaimed,
 }
 
 impl fmt::Display for DeclineKind {
@@ -117,6 +120,9 @@ impl fmt::Display for DeclineKind {
             Self::UnknownHold => "no delivery-unknown hold is outstanding for the strategy",
             Self::FeesDoNotDominate => "replacement fees do not dominate the held transaction",
             Self::Exhausted => "no nonce remains at or above the confirmed chain nonce",
+            Self::LaneAccountUnclaimed => {
+                "the lane is filed but no operator account has been claimed for it"
+            }
         };
         f.write_str(text)
     }
@@ -672,6 +678,10 @@ impl NonceState {
     /// chain has passed still declines at the next sign instead of silently
     /// becoming reusable.
     fn advance_to(&mut self, confirmed: u64) {
+        debug_assert!(
+            confirmed >= self.confirmed,
+            "advance_to is the monotonic arm; backwards heads reconcile via reconcile_head"
+        );
         self.confirmed = confirmed;
         self.land_below(confirmed);
     }
@@ -762,6 +772,15 @@ impl NonceState {
     }
 }
 
+/// A monitor's expiry verdict for one broadcast: the capability the
+/// authority accepts as proof that a broadcast's bytes may be freed. Only the
+/// monitor that watched the transaction through its expiry window mints one;
+/// a lane never gets a raw free-nonce call.
+pub trait BroadcastExpiryVerdict {
+    /// The nonce the monitor declared expired.
+    fn nonce(&self) -> u64;
+}
+
 /// The process-wide nonce ledger shared by every signed strategy: the sole
 /// writer of the occupancy map.
 #[derive(Debug, Default)]
@@ -796,11 +815,14 @@ impl NonceAuthority {
     /// pruned here, so a reservation the chain has passed still declines at the
     /// next sign instead of silently becoming reusable.
     ///
-    /// This is the monotonic path: it defines only the advancing case. A head
-    /// update that may move backward must go through
-    /// [`set_confirmed_reorg`](Self::set_confirmed_reorg).
+    /// Head updates are one reconciliation rule: a forward move confirms,
+    /// a backward move is a reorg rewind (reviving retained occupants and
+    /// advising rewound leases), so this entry point can never silently lower
+    /// the clock without the rewind effects. Delegates to
+    /// [`set_confirmed_reorg`](Self::set_confirmed_reorg) and discards the
+    /// advisories for callers that do not track leases.
     pub fn set_confirmed(&self, confirmed: u64) {
-        self.state.lock().advance_to(confirmed);
+        let _ = self.set_confirmed_reorg(confirmed);
     }
 
     /// Advance the confirmed chain nonce from an observed chain read, never
@@ -931,8 +953,9 @@ impl NonceAuthority {
 
     /// Every delivery-unknown hold, ascending by nonce.
     ///
-    /// The per-head sweep reads this: it is the only way a released slot is
-    /// ever freed, so the pass that owns the chain read owns the list.
+    /// The per-head sweep reads this to inspect the holds. Releasing a hold is
+    /// not this list's exclusive job: `release_strategy` frees a held slot, and
+    /// `lease_replace` re-leases the held nonce.
     #[must_use]
     pub fn holds(&self) -> Vec<DeliveryHold> {
         self.state
@@ -1011,25 +1034,31 @@ impl NonceAuthority {
         self.state.lock().release_all(strategy)
     }
 
-    /// Release one broadcast the strategy owns, returning the freed nonce.
+    /// Release one broadcast the strategy owns on a monitor's expiry verdict,
+    /// returning the freed nonce.
     ///
     /// This is the expiry escape hatch: a broadcast that never lands would
     /// otherwise stay outstanding forever, wedging the account's nonce prefix
     /// (no successor may consume an outstanding slot, and an account that
-    /// never advances has no head event to reconcile it away). The caller
-    /// asserts the transaction will never land; releasing a broadcast that is
-    /// still on the wire is the double-issuance hazard the authority otherwise
-    /// refuses, so this entry point exists only for a monitor's expiry verdict.
+    /// never advances has no head event to reconcile it away). The verdict
+    /// capability is the monitor's: a lane cannot free possibly-live bytes by
+    /// asserting a nonce dead on its own.
     ///
     /// Retained landed occupancy is untouched: a nonce that already confirmed
     /// is not a broadcast and declines here.
     ///
     /// # Errors
     ///
-    /// [`DeclineKind::UnknownBroadcast`] if `nonce` is not a broadcast owned
-    /// by `strategy`.
-    pub fn release_broadcast(&self, strategy: &StrategyId, nonce: u64) -> Result<u64, DeclineKind> {
-        self.state.lock().expire_broadcast(strategy, nonce)
+    /// [`DeclineKind::UnknownBroadcast`] if the verdict's nonce is not a
+    /// broadcast owned by `strategy`.
+    pub fn release_broadcast(
+        &self,
+        strategy: &StrategyId,
+        verdict: &impl BroadcastExpiryVerdict,
+    ) -> Result<u64, DeclineKind> {
+        self.state
+            .lock()
+            .expire_broadcast(strategy, verdict.nonce())
     }
 
     /// The strategy's outstanding lease, if it holds one.
@@ -1155,7 +1184,23 @@ impl NonceAuthority {
             ledger,
             strategy: strategy.into(),
             policy,
+            claim: Mutex::new(LaneClaim::Standalone),
         }
+    }
+}
+
+/// Whether a lane may issue a nonce. A standalone lane minted for a direct
+/// sign path issues on its own; a lane filed in a [`crate::lane_authority::LaneRegistry`]
+/// is read-only until a host claims an operator account for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaneClaim {
+    Standalone,
+    Registered(Option<Address>),
+}
+
+impl LaneClaim {
+    const fn issuing(self) -> bool {
+        matches!(self, Self::Standalone | Self::Registered(Some(_)))
     }
 }
 
@@ -1172,6 +1217,7 @@ pub struct NonceLane<L: NonceLedger> {
     ledger: Arc<L>,
     strategy: StrategyId,
     policy: LanePolicy,
+    claim: Mutex<LaneClaim>,
 }
 
 impl<L: NonceLedger> NonceLane<L> {
@@ -1206,6 +1252,35 @@ impl<L: NonceLedger> NonceLane<L> {
         self.policy.label()
     }
 
+    fn require_issuing(&self) -> Result<(), DeclineKind> {
+        if self.claim.lock().issuing() {
+            Ok(())
+        } else {
+            Err(DeclineKind::LaneAccountUnclaimed)
+        }
+    }
+
+    /// A registry filed this lane: it is a read handle until a host claims its
+    /// operator account. A standalone lane keeps its issuance capability.
+    pub(crate) fn file_in_registry(&self) {
+        let mut claim = self.claim.lock();
+        if matches!(*claim, LaneClaim::Standalone) {
+            *claim = LaneClaim::Registered(None);
+        }
+    }
+
+    /// A registry lookup claimed `account` for this lane.
+    pub(crate) fn claim_registry_account(&self, account: Address) -> Result<(), Address> {
+        let mut claim = self.claim.lock();
+        match *claim {
+            LaneClaim::Registered(Some(bound)) if bound != account => Err(bound),
+            LaneClaim::Standalone | LaneClaim::Registered(_) => {
+                *claim = LaneClaim::Registered(Some(account));
+                Ok(())
+            }
+        }
+    }
+
     /// Sign-time stamp: obtain the lowest-free nonce from the authority.
     ///
     /// The default v1 repackage policy runs here: when the authority declines
@@ -1225,6 +1300,7 @@ impl<L: NonceLedger> NonceLane<L> {
     ///
     /// The authority's [`DeclineKind`] once no stale lease can be relinquished.
     pub fn stamp(&self) -> Result<NonceLease, DeclineKind> {
+        self.require_issuing()?;
         let mut relinquished = false;
         loop {
             match self.authority.lease(&self.strategy) {
@@ -1288,16 +1364,23 @@ impl<L: NonceLedger> NonceLane<L> {
         self.authority.release_lease(lease)
     }
 
-    /// Release a broadcast the lane's strategy owns after a monitor declared
-    /// the transaction expired (it will never land). Frees the authority slot
-    /// so the account's nonce prefix cannot wedge on a dropped transaction.
+    /// Release a broadcast the lane's strategy owns on a monitor's expiry
+    /// verdict (it will never land). Frees the authority slot so the account's
+    /// nonce prefix cannot wedge on a dropped transaction. The lane must be an
+    /// issuing (claimed) handle, and only the monitor's verdict capability
+    /// names the expired nonce.
     ///
     /// # Errors
     ///
-    /// [`DeclineKind::UnknownBroadcast`] when the nonce is not a broadcast
-    /// owned by this lane's strategy.
-    pub fn release_broadcast(&self, nonce: u64) -> Result<u64, DeclineKind> {
-        self.authority.release_broadcast(&self.strategy, nonce)
+    /// [`DeclineKind::LaneAccountUnclaimed`] when this lane is a read handle,
+    /// [`DeclineKind::UnknownBroadcast`] when the verdict's nonce is not a
+    /// broadcast owned by this lane's strategy.
+    pub fn release_broadcast(
+        &self,
+        verdict: &impl BroadcastExpiryVerdict,
+    ) -> Result<u64, DeclineKind> {
+        self.require_issuing()?;
+        self.authority.release_broadcast(&self.strategy, verdict)
     }
 
     /// Park the lease as a delivery-unknown hold under this lane's window.
@@ -1351,6 +1434,7 @@ impl<L: NonceLedger> NonceLane<L> {
     /// nonce; [`DeclineKind::BelowChainNonce`] when the chain has already passed
     /// it; [`DeclineKind::FeesDoNotDominate`] when the fees miss the bump.
     pub fn replace(&self, fees: HeldFees) -> Result<NonceLease, DeclineKind> {
+        self.require_issuing()?;
         self.authority.lease_replace(&self.strategy, fees)
     }
 }
@@ -1368,6 +1452,14 @@ mod tests {
 
     fn sid(name: &str) -> StrategyId {
         StrategyId::new(name)
+    }
+
+    struct TestVerdict(u64);
+
+    impl BroadcastExpiryVerdict for TestVerdict {
+        fn nonce(&self) -> u64 {
+            self.0
+        }
     }
 
     #[test]
@@ -1561,7 +1653,10 @@ mod tests {
         authority.record_broadcast(&b).expect("broadcast b");
         assert_eq!(authority.outstanding_nonces(), vec![10, 11]);
 
-        assert_eq!(authority.release_broadcast(&sid("a"), 10), Ok(10));
+        assert_eq!(
+            authority.release_broadcast(&sid("a"), &TestVerdict(10)),
+            Ok(10)
+        );
         assert_eq!(
             authority.outstanding_nonces(),
             vec![11],
@@ -1575,10 +1670,29 @@ mod tests {
         let a = authority.lease(&sid("a")).expect("a");
         authority.record_broadcast(&a).expect("broadcast a");
         assert_eq!(
-            authority.release_broadcast(&sid("b"), a.nonce()),
+            authority.release_broadcast(&sid("b"), &TestVerdict(a.nonce())),
             Err(DeclineKind::UnknownBroadcast)
         );
         assert_eq!(authority.outstanding_nonces(), vec![10]);
+    }
+
+    /// The expiry verdict names the one nonce it observed; a verdict for a
+    /// different nonce cannot free this strategy's possibly-live broadcast.
+    #[test]
+    fn an_expiry_verdict_for_another_nonce_cannot_release_a_live_broadcast() {
+        let authority = NonceAuthority::new(10);
+        let lease = authority.lease(&sid("a")).expect("lease");
+        authority.record_broadcast(&lease).expect("broadcast");
+        assert_eq!(
+            authority.release_broadcast(&sid("a"), &TestVerdict(11)),
+            Err(DeclineKind::UnknownBroadcast)
+        );
+        assert_eq!(authority.outstanding_nonces(), vec![10]);
+        assert_eq!(
+            authority.release_broadcast(&sid("a"), &TestVerdict(10)),
+            Ok(10)
+        );
+        assert_eq!(authority.outstanding_nonces(), [] as [u64; 0]);
     }
 
     /// The expiry escape hatch: a broadcast the caller declares dead is freed,
@@ -1595,7 +1709,10 @@ mod tests {
             Err(DeclineKind::UnknownLease)
         );
 
-        assert_eq!(authority.release_broadcast(&sid("a"), 10), Ok(10));
+        assert_eq!(
+            authority.release_broadcast(&sid("a"), &TestVerdict(10)),
+            Ok(10)
+        );
         assert!(!authority.has_outstanding());
         assert_eq!(
             authority.lease(&sid("a")).expect("refill").nonce(),
@@ -1918,7 +2035,7 @@ mod tests {
         authority.record_broadcast(&lease).expect("broadcast");
         assert_eq!(authority.outstanding_nonces(), vec![50]);
 
-        assert_eq!(lane.release_broadcast(50), Ok(50));
+        assert_eq!(lane.release_broadcast(&TestVerdict(50)), Ok(50));
         assert_eq!(lane.stamp().expect("refill").nonce(), 50);
     }
 
@@ -2165,6 +2282,27 @@ mod tests {
     }
 
     #[test]
+    fn set_confirmed_rewind_reconciles_like_set_confirmed_reorg() {
+        let authority = NonceAuthority::new(0);
+        let lease = authority.lease(&sid("a")).expect("lease");
+        authority.record_broadcast(&lease).expect("broadcast");
+        authority.set_confirmed(1);
+        assert_eq!(
+            authority.occupant(0),
+            Some(NonceOccupant::Landed { strategy: sid("a") })
+        );
+        // A lower head through the single-entry alias must still perform the
+        // reorg revival, never silently lower the clock.
+        let _ = authority.set_confirmed(0);
+        assert_eq!(
+            authority.occupant(0),
+            Some(NonceOccupant::Broadcast { strategy: sid("a") }),
+            "a lowered head revives the retained landed occupant"
+        );
+        assert_eq!(authority.outstanding_nonces(), vec![0]);
+    }
+
+    #[test]
     fn a_lane_window_overrides_the_default_and_sets_the_expiry() {
         let authority = Arc::new(NonceAuthority::new(10));
         let patient = authority.mint_lane(
@@ -2343,7 +2481,13 @@ mod tests {
                         expected.sort_unstable();
                         prop_assert_eq!(freed, expected);
                     }
-                    Op::SetConfirmed(value) => {
+                    Op::SetConfirmed(delta) => {
+                        // The random op states a forward advance; a backwards
+                        // head is covered by the dedicated rewind test below.
+                        let value = authority
+                            .confirmed()
+                            .saturating_add(1)
+                            .saturating_add(delta);
                         authority.set_confirmed(value);
                         mirror.confirmed = value;
                         let landed: Vec<u64> = mirror

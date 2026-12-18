@@ -9,10 +9,7 @@
 use crate::prelude::*;
 use alloy::primitives::U256;
 use degenbot_math::solidly::SolidlyMathError;
-use pyo3::{
-    exceptions::{PyValueError, PyZeroDivisionError},
-    PyTypeInfo,
-};
+use pyo3::{exceptions::PyValueError, PyTypeInfo};
 
 type PyObject = pyo3::Py<pyo3::PyAny>;
 
@@ -56,10 +53,8 @@ fn u256_to_py_obj(py: Python<'_>, v: U256) -> PyResult<PyObject> {
 ///
 /// Each variant names a revert the deployed pair can raise:
 /// - `Overflow` (the contract's `require(x <= type(uint256).max)` guard on the
-///   widened multiply) surfaces as the `Not a valid uint256` revert string, in
-///   the same class as the `"Division by zero"` revert the stable path can hit
-///   (caught by Aerodrome callers and surfaced to user code as
-///   `EVMRevertError`).
+///   widened multiply) surfaces as a `ValueError` carrying the
+///   `"EVM Revert: Not a valid uint256"` revert string.
 /// - `InvalidTokenIn` surfaces as `ValueError` (the `DegenbotValueError`
 ///   parent class).
 /// - `DidNotConverge` (the Newton solve's `"Failed to converge on a value for
@@ -72,9 +67,7 @@ fn u256_to_py_obj(py: Python<'_>, v: U256) -> PyResult<PyObject> {
 ///   zero `amountOut` rather than silently returning a wrong input.
 fn solidly_err(e: SolidlyMathError) -> PyErr {
     match e {
-        SolidlyMathError::Overflow => {
-            PyZeroDivisionError::new_err("EVM Revert: Not a valid uint256")
-        }
+        SolidlyMathError::Overflow => PyValueError::new_err("EVM Revert: Not a valid uint256"),
         SolidlyMathError::InvalidTokenIn => PyValueError::new_err("Invalid token_in identifier"),
         SolidlyMathError::DidNotConverge => {
             PyValueError::new_err("EVM Revert: Failed to converge on a value for y")
@@ -100,7 +93,7 @@ pub fn calc_d(x0: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<PyObject>
 
 /// `calc_k` — the Solidly/Aerodrome invariant `k = a*b` over
 /// decimal-scaled reserves. Surfaces the deployed-contract's
-/// `InvalidUint256` revert as `ZeroDivisionError`-tagged `ValueError`.
+/// `InvalidUint256` revert as a `ValueError` carrying the revert string.
 ///
 /// # Errors
 ///
@@ -204,7 +197,7 @@ pub fn get_y_solidly(
 ///
 /// Raises the deployed contract's own reverts: `ValueError` when the Newton
 /// walk exhausts its 255-iteration cap ("Failed to converge on a value for y"),
-/// and `ZeroDivisionError` when the inner `calc_d` would divide by zero.
+/// or when the inner `calc_d` overflow guard refuses.
 #[pyfunction(signature = (x_0, xy, y))]
 pub fn camelot_get_y_camelot(
     x_0: &Bound<'_, PyAny>,
@@ -365,4 +358,27 @@ pub mod solidly_math {
         calc_exact_out_stable_solidly, calc_f, calc_k, camelot_f, camelot_get_y_camelot, camelot_k,
         get_y_solidly,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::solidly_err;
+    use degenbot_math::solidly::SolidlyMathError;
+    use pyo3::exceptions::{PyValueError, PyZeroDivisionError};
+    use pyo3::Python;
+
+    #[test]
+    fn solidly_overflow_surfaces_as_value_error_not_zero_division_error() {
+        Python::attach(|py| {
+            let err = solidly_err(SolidlyMathError::Overflow);
+            assert!(
+                err.is_instance_of::<PyValueError>(py),
+                "an overflow is a ValueError carrying the revert string"
+            );
+            assert!(
+                !err.is_instance_of::<PyZeroDivisionError>(py),
+                "an overflow is never a ZeroDivisionError"
+            );
+        });
+    }
 }

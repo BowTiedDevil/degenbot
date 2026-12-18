@@ -123,6 +123,12 @@ fn seed_position(db: &FixtureDb, debt_balance: &str) {
     )
     .expect("seed the collateral position");
     conn.execute(
+        "INSERT INTO aave_v3_user_collateral_configs (id, user_id, asset_id, enabled) \
+         VALUES (1, 1, 1, 1)",
+        [],
+    )
+    .expect("seed the user collateral config");
+    conn.execute(
         "INSERT INTO aave_v3_debt_positions (id, user_id, asset_id, balance) \
          VALUES (1, 1, 1, ?1)",
         params![debt_balance],

@@ -1,25 +1,24 @@
 //! INV-T2 probe: the settlement warmup fabricates the executor's WETH capital.
 //!
 //! One question: a PRODUCTION (deployed-executor) simulation declares a
-//! settlement warmup and no capital plan, and `apply_simulation_overrides`
-//! raises that warmup's `weth_balanceOf(executor)` slot to
-//! `eth_amount(EXECUTOR_FUND_ETH)` — 10 ETH — over whatever the chain holds
-//! there. Does a frame that spends that capital then succeed in sim where the
-//! chain refuses it?
+//! settlement warmup and no capital plan. INV-T2 found that
+//! `apply_simulation_overrides` raised that warmup's
+//! `weth_balanceOf(executor)` slot to `eth_amount(EXECUTOR_FUND_ETH)` —
+//! 10 ETH — over whatever the chain holds there, so a frame could spend capital
+//! the executor does not own. The SP-4 fix makes the warmup preserve the
+//! chain's value; this test pins that no fabricated capital is installed.
 //!
 //! # The two legs
 //!
-//! 1. [`the_settlement_warmup_writes_ten_eth_over_a_chain_word_below_it`] —
-//!    the seam alone, over an in-memory chain: the write lands, the chain word
-//!    it replaced is below 10 ETH, and the same chain with `settlement: None`
-//!    keeps its word. This is a CHARACTERIZATION of the shipped behavior, so it
-//!    is expected to go red when the root defect is fixed (the root fix is
-//!    SP-4 scope; this task is probe-only).
+//! 1. [`the_settlement_warmup_preserves_the_chain_executor_weth_balance`] —
+//!    the seam alone, over an in-memory chain: the chain word survives the
+//!    settlement declaration, the deployed code and nonce are preserved, and
+//!    `settlement: None` keeps the same word.
 //! 2. `deployed_executor_weth_frame_agrees_with_chain_only_without_the_settlement_warmup`
 //!    (`#[ignore]`d, live-RPC) — the same seam over the node's own state at a
 //!    pinned anchor, replaying a WETH9 frame AS the deployed executor and
 //!    holding its verdict against the node's `eth_call` of the same calldata at
-//!    the same anchor.
+//!    the same anchor; the settlement arm now agrees with the chain's refusal.
 //!
 //! # Running the live leg
 //!
@@ -51,7 +50,6 @@ use ::evm2::evm::{AccountInfo, CacheDB, Database, Db, DynDatabase, InMemoryDB};
 use ::evm2::{BaseEvmTypes, Evm, EvmFeatures, ExecutionConfig, Precompiles, Version};
 
 use degenbot_core::hex_utils::{decode_hex, parse_hex_quantity};
-use degenbot_executor::compute_simulation_warmup_slots;
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_simulation::sim::evm2::alloy_async_db::AlloyAsyncDb;
 use degenbot_simulation::sim::evm2::blocking_async_db::BlockingAsyncDb;
@@ -104,11 +102,7 @@ fn eth(n: u64) -> U256 {
 /// The settlement warmup the built-in deployment declares: keyed on the
 /// EXECUTOR in both deployment arms (see `CmdExecutorBinding::build_deployment`).
 fn executor_warmup() -> SettlementWarmup {
-    SettlementWarmup {
-        weth_address: WETH,
-        pool_manager_address: Some(POOL_MANAGER),
-        slots: compute_simulation_warmup_slots(EXECUTOR, WETH),
-    }
+    SettlementWarmup::new(WETH, Some(POOL_MANAGER), EXECUTOR)
 }
 
 /// The override params a PRODUCTION session composes: the chain's code at the
@@ -145,7 +139,7 @@ fn chain() -> InMemoryDB {
     );
     db.insert_account_storage(
         &WETH,
-        &executor_warmup().slots.weth_balance,
+        &executor_warmup().slots().weth_balance,
         &eth(CHAIN_WORD_ETH),
     );
     db
@@ -154,20 +148,19 @@ fn chain() -> InMemoryDB {
 /// The executor's WETH9 balance word as the EVM reads it — the cache's word when
 /// the overrides wrote one, the chain's otherwise.
 fn weth_word(db: &mut CacheDB<InMemoryDB>) -> U256 {
-    <CacheDB<InMemoryDB> as Database>::get_storage(db, &WETH, &executor_warmup().slots.weth_balance)
-        .expect("the WETH9 balance word reads")
+    <CacheDB<InMemoryDB> as Database>::get_storage(
+        db,
+        &WETH,
+        &executor_warmup().slots().weth_balance,
+    )
+    .expect("the WETH9 balance word reads")
 }
 
-/// CHARACTERIZATION of the shipped seam: a production settlement declaration
-/// overwrites the chain's executor WETH balance with 10 ETH, in the deployed
-/// arm, before any frame runs; `settlement: None` is the only arm that leaves
-/// the chain's own word.
-///
-/// Expected to go RED when the root defect is fixed (SP-4). It is deliberately
-/// not `#[ignore]`d: the shipped behavior must be stated by an executed test,
-/// so the fix cannot land silently.
+/// Regression (INV-T2): a production settlement declaration warms the
+/// executor's balance slots without changing the chain's executor WETH balance;
+/// the deployed arm's code and nonce survive, and `settlement: None` agrees.
 #[test]
-fn the_settlement_warmup_writes_ten_eth_over_a_chain_word_below_it() {
+fn the_settlement_warmup_preserves_the_chain_executor_weth_balance() {
     let mut db = CacheDB::new(chain());
     assert_eq!(
         weth_word(&mut db),
@@ -177,21 +170,20 @@ fn the_settlement_warmup_writes_ten_eth_over_a_chain_word_below_it() {
 
     apply_simulation_overrides(&mut db, &production_params(Some(executor_warmup())));
 
-    let fabricated = weth_word(&mut db);
+    let word = weth_word(&mut db);
     assert_eq!(
-        fabricated,
-        ten_eth(),
-        "the settlement warmup raises the executor's WETH9 balanceOf word to its \
-         operational 10 ETH over the chain's {CHAIN_WORD_ETH} ETH"
+        word,
+        eth(CHAIN_WORD_ETH),
+        "the settlement warmup leaves the chain's executor WETH balance intact"
     );
     assert_ne!(
-        fabricated,
-        eth(CHAIN_WORD_ETH),
-        "the applied word is the seam's, not the chain's"
+        word,
+        ten_eth(),
+        "the warmup does not mint the old operational 10 ETH stand-in"
     );
 
-    // The deployed arm still executes the chain's code: only the balance word
-    // was fabricated.
+    // The deployed arm still executes the chain's code: only the warmup slot
+    // was read and written back.
     let info = <CacheDB<InMemoryDB> as Database>::get_account(&mut db, &EXECUTOR)
         .expect("the deployed executor's account reads")
         .expect("the deployed executor exists on the chain");
@@ -332,7 +324,7 @@ type LiveDb<'a> = CacheDB<Db<BlockingAsyncDb<'a>>>;
 /// The executor's WETH9 balance word as the cache serves it (a node read until
 /// an override replaces it).
 fn live_word(db: &mut LiveDb<'_>) -> U256 {
-    <LiveDb<'_> as Database>::get_storage(db, &WETH, &executor_warmup().slots.weth_balance)
+    <LiveDb<'_> as Database>::get_storage(db, &WETH, &executor_warmup().slots().weth_balance)
         .expect("the WETH9 balance word reads at the pinned anchor")
 }
 
@@ -542,12 +534,10 @@ async fn deployed_executor_weth_frame_agrees_with_chain_only_without_the_settlem
     );
     assert_eq!(sim_withdraw_isolated.word_from_chain, chain_word);
 
-    // The seam's write, and only the seam's write: the no-write production
-    // capital posture does not explain it.
+    // The warmup preserves the chain's word in both settlement arms.
     assert_eq!(
-        sim_withdraw_warmup.word_in_sim,
-        ten_eth(),
-        "a production settlement declaration fabricates exactly 10 ETH of WETH"
+        sim_withdraw_warmup.word_in_sim, chain_word,
+        "the settlement warmup preserves the chain's executor WETH balance"
     );
     assert_eq!(
         sim_withdraw_isolated.word_in_sim, chain_word,
@@ -564,26 +554,22 @@ async fn deployed_executor_weth_frame_agrees_with_chain_only_without_the_settlem
         "the chain must REFUSE transferring {amount} wei the executor does not hold"
     );
 
-    // The fabrication changes the frame's outcome.
+    // Both settlement arms reproduce the chain's refusal: no fabricated
+    // capital remains to let the frame succeed.
     assert_eq!(
         sim_withdraw_warmup.verdict,
-        RunVerdict::Success,
-        "the sim SUCCEEDS on a withdrawal of {amount} wei the executor does not hold"
+        RunVerdict::Reverted,
+        "the settlement warmup reproduces the chain's refusal on a withdrawal of {amount} wei"
     );
     assert_eq!(
         sim_withdraw_isolated.verdict,
         RunVerdict::Reverted,
-        "with the settlement declaration removed the sim reproduces the chain's refusal"
+        "without the settlement declaration the sim reproduces the chain's refusal"
     );
     assert_eq!(
         sim_transfer_warmup.verdict,
-        RunVerdict::Success,
-        "the sim SUCCEEDS transferring {amount} wei the executor does not hold"
-    );
-    assert_eq!(
-        sim_transfer_warmup.output.as_ref(),
-        U256::from(1u8).to_be_bytes::<32>(),
-        "WETH9.transfer reports success for the fabricated balance"
+        RunVerdict::Reverted,
+        "the settlement warmup reproduces the chain's refusal on a transfer of {amount} wei"
     );
     assert_eq!(
         sim_transfer_isolated.verdict,

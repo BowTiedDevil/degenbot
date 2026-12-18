@@ -10,18 +10,9 @@
 //! because the scope's `BotState` IS the registry for its lifetime and only
 //! this value holds it.
 //!
-//! Register-with-explicit-state decision: [`BotState::register_v2_pool`] and
-//! [`BotState::register_v3_pool`] are already explicit-state admissions —
-//! the typed params + state carry the FULL state (reserves / slot0 /
-//! liquidity / tick map), the seed stamp rides the same payload, and
-//! neither writes outside its own instance nor wires event lifecycle (a
-//! registered pool only joins event machinery when the pump routes events
-//! into THAT `BotState` instance; this scope's instance is unreachable from
-//! there). Growing a second parallel admission path on `BotState` would
-//! drift from its spec-bound validation and genesis-journal discipline, so
-//! the workspace adds NO `BotState` API: [`Workspace::register_with_state`]
-//! stamps the planning `seed_block` over the state's `update_block` and
-//! calls the canonical registrations. Strategies needing admission shapes
+//! All admission goes through the canonical `BotState::register_*` calls (ADR-122):
+//! [`Workspace::register_with_state`] stamps the planning `seed_block` over the
+//! state's `update_block` and calls them; strategies needing admission shapes
 //! beyond [`ExplicitPoolState`]'s variants extend the enum, not `BotState`.
 //!
 //! Solve intake is the engine's own: [`Workspace::evaluate`] resolves hops
@@ -103,9 +94,8 @@ impl TickMapSource {
 /// strategy cannot fabricate a seed (nor claim Db/Chain provenance) by struct
 /// literal. The `db`/`chain` constructors are additionally crate-private
 /// because Db/Chain provenance carries invariant-bearing state precedence —
-/// only `bot_core` provisioning may claim it. `journal` is public: a replayed
-/// journal's post-state words are exact-replay truth, and the backrun journal
-/// admission path owns them.
+/// only `bot_core` provisioning may claim it. `journal` is test-only
+/// (`#[cfg(test)] pub(crate)`): exact-replay tests inside this crate mint it.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct TickMapSeed {
@@ -260,6 +250,36 @@ pub enum PlanningAdmissionError {
     V3(::degenbot_pools::RegisterV3PoolError),
     V4(::degenbot_pools::RegisterV4PoolError),
 }
+
+/// Why [`Workspace::stage_v2_reserves`] refused an overlay: the address was
+/// never admitted, or a reserve does not fit the on-chain `uint112` width.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageV2Error {
+    /// No V2/reserve-pair pool is admitted at this address.
+    AddressNotAdmitted(Address),
+    /// A reserve did not fit `uint112`.
+    ReserveWidth {
+        /// The refused side (`reserve0` / `reserve1`).
+        side: &'static str,
+        /// The value that did not fit.
+        value: u128,
+    },
+}
+
+impl std::fmt::Display for StageV2Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AddressNotAdmitted(address) => {
+                write!(f, "no admit V2 pool at {address}")
+            }
+            Self::ReserveWidth { side, value } => {
+                write!(f, "{side} {value} out of the uint112 range")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StageV2Error {}
 
 /// One declared hop: the family-tagged solver key of a cycle step. Cycle
 /// order = hop order; the family tag picks the projection, the pool id the
@@ -431,7 +451,7 @@ impl Workspace {
                     tick,
                     tick_data: seed.ticks,
                     update_block: seed_block,
-                    tick_data_block: None,
+                    tick_data_block: Some(seed.seed_block),
                     coverage: seed.coverage,
                     fetcher: None,
                     factory: Address::ZERO,
@@ -483,23 +503,31 @@ impl Workspace {
     /// Stage an explicit V2 state overlay onto an admitted pool (the target
     /// frame's post-swap reserves, or any replay/RPC proven state): the
     /// canonical live-path mutation, so journals and the state nonce behave
-    /// exactly as the engine's. No-op when the address was never admitted or
-    /// reserves exceed uint112 (lanes drop the frame silently; callers that
-    /// require the overlay check [`Workspace::v2_reserves`]).
+    /// exactly as the engine's.
+    ///
+    /// # Errors
+    /// [`StageV2Error`] when the address was never admitted or a reserve
+    /// exceeds `uint112` — a staging caller can no longer silently keep
+    /// solving against pre-swap reserves.
     pub fn stage_v2_reserves(
         &mut self,
         address: Address,
         reserve0: u128,
         reserve1: u128,
         block: u64,
-    ) {
-        let Ok(r0) = U112::try_from(reserve0) else {
-            return;
-        };
-        let Ok(r1) = U112::try_from(reserve1) else {
-            return;
-        };
-        let _ = self.state.apply_sync_by_address(address, r0, r1, block);
+    ) -> Result<(), StageV2Error> {
+        let r0 = U112::try_from(reserve0).map_err(|_| StageV2Error::ReserveWidth {
+            side: "reserve0",
+            value: reserve0,
+        })?;
+        let r1 = U112::try_from(reserve1).map_err(|_| StageV2Error::ReserveWidth {
+            side: "reserve1",
+            value: reserve1,
+        })?;
+        self.state
+            .apply_sync_by_address(address, r0, r1, block)
+            .ok_or(StageV2Error::AddressNotAdmitted(address))?;
+        Ok(())
     }
 
     /// The V2 reserves + update stamp the scope sees at `pool_id` — the
@@ -617,7 +645,12 @@ impl Workspace {
             })
             .collect();
         let mut resolved = ResolvedMixedPath::default();
-        let deficits = resolve_hops(&self.state, &refs, &mut resolved, &self.cache, None, true);
+        let deficits =
+            match resolve_hops(&self.state, &refs, &mut resolved, &self.cache, None, true) {
+                Ok(deficits) => deficits,
+                // Arity refusal: not a hop deficit list, but still an invalid path.
+                Err(_) => return EvalVerbose::Invalid(Vec::new()),
+            };
         if !deficits.is_empty() || !resolved.valid {
             return EvalVerbose::Invalid(
                 deficits
@@ -656,7 +689,7 @@ impl Default for Workspace {
     }
 }
 
-/// The ONE Aerodrome volatile fixture the INV 676HC6 probe edge shares.
+/// The ONE Aerodrome volatile fixture the identity probe edge shares.
 ///
 /// The edge has two sides describing the same pool: the substrate probe admits
 /// it through [`crate::PoolIngress::admit`], and the builder target in
@@ -853,6 +886,49 @@ mod tests {
         .expect("admits")
     }
 
+    /// A V3 admission keeps the tick map's own freshness stamp as the pool's
+    /// liquidity clock instead of falling back to the planning clock.
+    #[test]
+    fn v3_admission_preserves_seed_liquidity_clock() {
+        let mut w = Workspace::new();
+        let map_block = 5;
+        let planning_block = SEED;
+        let pool_id = w
+            .register_with_state(
+                PlanningPoolParams {
+                    address: P,
+                    token0: TOK,
+                    token1: WETH,
+                },
+                ExplicitPoolState::V3 {
+                    sqrt_price_x96: U256::from(1u128) << 96,
+                    liquidity: 1_000,
+                    tick: 0,
+                    fee: 3000,
+                    tick_spacing: 60,
+                    seed: TickMapSeed::journal(
+                        TickMapPoolIdentity::V3(P),
+                        hashbrown::HashMap::new(),
+                        PoolTickCoverage::Sparse,
+                        map_block,
+                    ),
+                    slot_layout: ConcentratedLiquiditySlotLayout::UniswapV3,
+                },
+                planning_block,
+            )
+            .expect("admits");
+        assert_eq!(
+            w.bot_state().pool_update_block(pool_id),
+            planning_block,
+            "scalar price clock is scope-stamped"
+        );
+        assert_eq!(
+            w.bot_state().pool_tick_data_block(pool_id),
+            map_block,
+            "liquidity clock keeps the tick seed's own block"
+        );
+    }
+
     /// The scope's V2 cycle for pools `p`, `q`: WETH -> TOK at P (zfo=false),
     /// TOK -> WETH at Q (zfo=true).
     fn golden_cycle(p: u64, q: u64) -> Vec<PlanningHop> {
@@ -876,7 +952,8 @@ mod tests {
         let (_, _, stamp) = w.v2_reserves(p_id).expect("P readable");
         assert_eq!(stamp, SEED, "the planning clock stamps admission");
 
-        w.stage_v2_reserves(P, 476_259, 1_050, 2);
+        w.stage_v2_reserves(P, 476_259, 1_050, 2)
+            .expect("stage valid reserves");
         let idx = w.declare(&golden_cycle(p_id, q_id));
         let res = w.evaluate(idx, U256::ZERO).expect("solvable");
         assert!(
@@ -898,7 +975,8 @@ mod tests {
         let mut w = Workspace::new();
         let p_id = admitted_v2(&mut w, P, 500_000, 1_000);
         let q_id = admitted_v2(&mut w, Q, 200_000, 900);
-        w.stage_v2_reserves(P, 476_259, 1_050, 2);
+        w.stage_v2_reserves(P, 476_259, 1_050, 2)
+            .expect("stage valid reserves");
         let idx = w.declare(&golden_cycle(p_id, q_id));
         assert!(w.evaluate(idx, U256::from(1_000_000u64)).is_none());
     }
@@ -991,7 +1069,8 @@ mod tests {
         let mut w = Workspace::new();
         let p_id = admitted_v2(&mut w, P, 500_000, 1_000);
         let q_id = admitted_v2(&mut w, Q, 200_000, 900);
-        w.stage_v2_reserves(P, 476_259, 1_050, 2);
+        w.stage_v2_reserves(P, 476_259, 1_050, 2)
+            .expect("stage valid reserves");
 
         let gated = w.declare(&golden_cycle(p_id, q_id));
         assert_eq!(
@@ -1020,8 +1099,12 @@ mod tests {
         assert_eq!(a_id, b_id, "each scope numbers its own registry from 0");
 
         // Divergent staging on the same address.
-        scope_a.stage_v2_reserves(P, 476_259, 1_050, 2);
-        scope_b.stage_v2_reserves(P, 4_000_000, 9_800, 2);
+        scope_a
+            .stage_v2_reserves(P, 476_259, 1_050, 2)
+            .expect("stage valid reserves");
+        scope_b
+            .stage_v2_reserves(P, 4_000_000, 9_800, 2)
+            .expect("stage valid reserves");
 
         let (a_r0, a_r1, _) = scope_a.v2_reserves(a_id).expect("A sees its own");
         let (b_r0, b_r1, _) = scope_b.v2_reserves(b_id).expect("B sees its own");
@@ -1088,7 +1171,8 @@ mod tests {
         {
             let mut w = Workspace::new();
             let p_id = admitted_v2(&mut w, P, 500_000, 1_000);
-            w.stage_v2_reserves(P, 476_259, 1_050, 2);
+            w.stage_v2_reserves(P, 476_259, 1_050, 2)
+                .expect("stage valid reserves");
             let q_id = admitted_v2(&mut w, Q, 200_000, 900);
             let idx = w.declare(&golden_cycle(p_id, q_id));
             let _ = w.evaluate(idx, U256::ZERO);
@@ -1183,6 +1267,23 @@ mod tests {
         assert_eq!(
             solved.hop_outputs,
             vec![U256::from(21_382u64), U256::from(477_596u64)]
+        );
+    }
+
+    #[test]
+    fn stage_v2_reserves_refuses_unadmitted_and_out_of_width_instead_of_dropping() {
+        let mut w = Workspace::new();
+        let address = Address::from([0x55u8; 20]);
+        assert_eq!(
+            w.stage_v2_reserves(address, 1, 1, 1),
+            Err(StageV2Error::AddressNotAdmitted(address))
+        );
+        assert_eq!(
+            w.stage_v2_reserves(address, u128::MAX, 1, 1),
+            Err(StageV2Error::ReserveWidth {
+                side: "reserve0",
+                value: u128::MAX
+            })
         );
     }
 }

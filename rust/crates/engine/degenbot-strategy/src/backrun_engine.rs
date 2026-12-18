@@ -40,9 +40,9 @@ impl BackrunSolver {
     }
 
     /// The already-registered workspace pool id for `address`, if this
-    /// frame's scope admitted it. Cycle sets overlap; a second cycle through
-    /// the same cold connector must reuse the admitted pool, not re-admit
-    /// it (`AlreadyRegistered` would otherwise drop the cycle).
+    /// frame's scope admitted it. A second cycle through the same cold
+    /// connector reuses the admitted pool instead of re-admitting it (which
+    /// would decline the cycle as `AlreadyRegistered`).
     #[must_use]
     pub fn registered_pool_id(&self, address: &Address) -> Option<u64> {
         self.ws.pool_id_by_address(address)
@@ -67,9 +67,6 @@ impl BackrunSolver {
         ingress.admit(&mut self.ws, admission, stance, head).await
     }
 
-    /// Declare a path from admitted pool ids + directions; returns its index.
-    /// Hops referencing unknown pools make the path invalid for this frame
-    /// (dropped loudly at resolve, not admitted lazily here).
     /// Declare a path from executable hop refs (the declare side of
     /// [`BackrunHopRef`] -- cycle order is hop order; the per-hop family
     /// carries the solver `HopType` so V2/V3 mixes resolve in one cycle).
@@ -86,6 +83,9 @@ impl BackrunSolver {
         self.ws.declare(&refs)
     }
 
+    /// Declare a path from admitted pool ids + directions; returns its index.
+    /// Hops referencing unknown pools make the path invalid for this frame
+    /// (dropped loudly at resolve, not admitted lazily here).
     #[must_use]
     pub fn declare(&mut self, hops: &[(u64, bool)]) -> usize {
         let refs: Vec<PlanningHop> = hops
@@ -212,9 +212,9 @@ impl LaneFamilyTag {
                 ConcentratedLiquidityVariant::UniswapV3 => Some(Self::V3),
                 ConcentratedLiquidityVariant::UniswapV4 => Some(Self::V4),
             },
-            // The lane vocabulary is V2/V3/V4-only; balance-vector and binned
-            // liquidity both LAG the taxonomy rather than a false claim (D8).
-            Identity::BalanceVector { .. } | Identity::BinnedLiquidity { .. } => None,
+            // The lane vocabulary is V2/V3/V4-only; balance-vector liquidity
+            // LAGs the taxonomy rather than a false claim (D8).
+            Identity::BalanceVector { .. } => None,
         }
     }
 }
@@ -312,6 +312,9 @@ mod tests {
                     address: address_,
                     token0: TOK,
                     token1: WETH,
+                    variant: degenbot_pools::DexVariant::UniswapV2,
+                    factory: alloy::primitives::Address::ZERO,
+                    stable_swap: false,
                 },
                 state: degenbot_substrate::pool_ingress::V2State {
                     reserve0: r0,
@@ -380,7 +383,6 @@ mod tests {
         s.declare(&[PlanningHop::v2(p_id, p_zfo), PlanningHop::v2(q_id, q_zfo)])
     }
 
-    /// The golden 2-hop frame (values hand-derived):
     /// Golden frame values (hand-derived): staged reserves `(476_259, 1_050)`
     /// after the target swaps 50 WETH into the pair; connector live reserves
     /// `(200_000, 900)`. Optimal integer 2-hop: input ~123 WETH, profit 56 wei
@@ -390,7 +392,8 @@ mod tests {
         let p_id = admitted_v2(&mut s, P, 500_000, 1_000);
         let q_id = admitted_v2(&mut s, Q, 200_000, 900);
         // The target's exact effect: 50 WETH in on P.
-        s.stage_v2_reserves(P, 476_259, 1_050, 2);
+        s.stage_v2_reserves(P, 476_259, 1_050, 2)
+            .expect("stage valid reserves");
         // Cycle: WETH -> TOK at staged P (token1->token0, zfo=false),
         // TOK -> WETH at Q (token0->token1, zfo=true).
         let idx = declared_cycle(&mut s, p_id, q_id, false, true);
@@ -428,7 +431,8 @@ mod tests {
     fn equal_price_connector_yields_no_profit() {
         let mut s = Workspace::new();
         let p_id = admitted_v2(&mut s, P, 500_000, 1_000);
-        s.stage_v2_reserves(P, 476_259, 1_050, 2);
+        s.stage_v2_reserves(P, 476_259, 1_050, 2)
+            .expect("stage valid reserves");
         // Q priced identically to staged P: no arbitrage room (fees drain).
         let q_id = admitted_v2(&mut s, Q, 476_259, 1_050);
         let idx = declared_cycle(&mut s, p_id, q_id, false, true);
@@ -850,8 +854,7 @@ mod taxonomy_tests {
     use degenbot_pathfinding::PoolKind;
     use degenbot_pools::solve::HopType;
     use degenbot_pools::{
-        BalanceVectorVariant, BinnedLiquidityVariant, ConcentratedLiquidityVariant, Identity,
-        ReservePairVariant,
+        BalanceVectorVariant, ConcentratedLiquidityVariant, Identity, ReservePairVariant,
     };
 
     fn v2_fees() -> V2Fees {
@@ -939,14 +942,6 @@ mod taxonomy_tests {
         assert_eq!(
             LaneFamilyTag::from_identity(&balance_vector(BalanceVectorVariant::BalancerStable)),
             None
-        );
-        assert_eq!(
-            LaneFamilyTag::from_identity(&Identity::BinnedLiquidity {
-                variant: BinnedLiquidityVariant::Lfj,
-                dex: None,
-            }),
-            None,
-            "the lane vocabulary is V2/V3/V4-only: binned liquidity must lag",
         );
     }
 }

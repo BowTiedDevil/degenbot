@@ -515,6 +515,9 @@ def _metapool_build_cassette_json() -> str:
         _call_key(TRIPOOL, "coins(uint256)", 0): _word_address(DAI),
         _call_key(TRIPOOL, "coins(uint256)", 1): _word_address(USDC),
         _call_key(TRIPOOL, "coins(uint256)", 2): _word_address(USDT),
+        # Enumeration reads one past the last coin: the zero terminator proves
+        # the end of the list rather than an unreadable RPC answer.
+        _call_key(TRIPOOL, "coins(uint256)", 3): _word_address(ZERO),
         _call_key(TRIPOOL, "balances(uint256)", 0): _word_uint(1_000_000_000_000_000_000_000),
         _call_key(TRIPOOL, "balances(uint256)", 1): _word_uint(2_000_000_000_000),
         _call_key(TRIPOOL, "balances(uint256)", 2): _word_uint(3_000_000_000_000),

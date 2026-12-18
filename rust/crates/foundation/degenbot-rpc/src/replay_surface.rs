@@ -292,8 +292,18 @@ mod tests {
 
     /// The workspace nests every crate manifest four levels under the
     /// repository root.
+    /// Walk up from this crate to the repository root by its markers, so a
+    /// moved crate fails loudly instead of resolving a different existing tree.
     fn repo_root() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..")
+        let mut dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        loop {
+            if dir.join("justfile").is_file() && dir.join("rust/Cargo.toml").is_file() {
+                return dir.to_path_buf();
+            }
+            dir = dir
+                .parent()
+                .expect("a repository root above CARGO_MANIFEST_DIR");
+        }
     }
 
     fn committed_surface() -> ReplaySurface {

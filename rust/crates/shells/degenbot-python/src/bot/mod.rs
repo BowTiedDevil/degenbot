@@ -197,6 +197,17 @@ pub struct PyBot {
     flights: build_flights::PythonBuildFlights,
 }
 
+/// The Python host-lock boundary for the core build-and-register doors: the whole
+/// build scope the door runs (construction I/O, runtime `block_on`, and the
+/// `BotState` guard) runs with the GIL released through `py.detach`.
+struct PythonBuildScope<'py>(pyo3::Python<'py>);
+
+impl degenbot_bot::bot_core::BuildDoorScope for PythonBuildScope<'_> {
+    fn detached<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R {
+        self.0.detach(work)
+    }
+}
+
 /// Crate-internal Rust surface on `PyBot` (not Python-visible).
 impl PyBot {
     /// Hand out a clone of the shared `Arc<Bot>` so the engine wrapper drives
@@ -386,9 +397,10 @@ impl PyBot {
     }
 
     /// The ONE translation: the family-tagged construction request -> the core
-    /// door's request. `pair_echo` is the seam's echo convention — the pair-keyed
-    /// families echo their identity pair, the multi-token ones echo empty token
-    /// strings (their list rides the handle).
+    /// door's request. `pair_echo` is the seam's echo convention — the generic
+    /// constant-product, concentrated-liquidity, and managed-V4 families echo
+    /// their identity pair; AerodromeV2 and the multi-token families echo empty
+    /// token strings (their identity rides factory/coin list or the handle).
     fn translate_construction_request<'a>(
         request: &PyPoolConstructionRequest,
         family: RequestFamily,
@@ -1105,9 +1117,6 @@ impl PyBot {
 /// spelling classifies as unknown and SKIPS the guard: a
 /// canonical/unrecognized spelling is the registry census's business, never a
 /// seam mismatch to raise on.
-/// The variant vocabulary's entries, named once: the construction and echo arms
-/// below select on a name, and the exported table is assembled from the same
-/// names, so no arm re-spells a variant.
 ///
 /// The first entry is the canonical identity's own spelling: the vocabulary's
 /// sentinel for the no-variant identity, naming the kind `derive_kind` renders
@@ -1840,9 +1849,7 @@ impl PyBot {
         // constituent, a gyro/quant-amm shape. There is no shape to build, so
         // the refusal rides the ledger's spec taxonomy under the identity's
         // own name. Routing it through any other family's builder instead
-        // reports that builder's failure for a pool the family never owned
-        // (the measured mislabel was the Curve arm's "curve required read
-        // reverted").
+        // reports that builder's failure for a pool the family never owned.
         if matches!(family, RequestFamily::Unmodeled) {
             return Err(map_refusal(RefusalKind::unbuilt_spec_refusal(
                 SpecRefusal::BalancerUnmodeledFamily,
@@ -2426,7 +2433,7 @@ impl PyBot {
     /// pump events always land on top of the seed and are never overwritten.
     ///
     /// `tick_data` is ``{tick: (liquidity_gross, liquidity_net, block)}``
-    /// (symmetric with ``PyLiquidityPool.tick_data_snapshot``).
+    /// (symmetric with ``PyLiquidityPool.concentrated_liquidity()``).
     /// `coverage` is ``"tracked"`` (complete DB snapshot) or ``"sparse"``
     /// (RPC-fetched active word only / no snapshot).
     ///
@@ -2468,7 +2475,6 @@ impl PyBot {
         let t1 = parse_address(token1)?;
         let fac = parse_address(factory)?;
         let spx = crate::conversion::alloy::extract_python_u256(sqrt_price_x96)?;
-        // liquidity is uint128 — extracted as U256 then narrowed.
         let liq = crate::conversion::alloy::extract_python_u256(liquidity)?.to::<u128>();
 
         // The seed boundary owns the wire shape; `None` means no seed.
@@ -2889,14 +2895,11 @@ impl PyBot {
     ) -> PyResult<u64> {
         let addr = parse_address(address)?;
         let registry = parse_address_list(registry_addresses)?;
-        // The fetch/detect/register choreography is core-owned
-        // ([`Bot::build_and_register_curve_pool`]); the GIL is released
-        // across the whole scope.
-        py.detach(|| {
-            self.bot
-                .build_and_register_curve_pool(addr, &registry, block)
-        })
-        .map_err(|kind| map_build_refusal("build_curve_pool", kind))
+        // The fetch/detect/register choreography and its GIL-release boundary
+        // are both core-owned ([`Bot::build_and_register_curve_pool`]).
+        self.bot
+            .build_and_register_curve_pool(&PythonBuildScope(py), addr, &registry, block)
+            .map_err(|kind| map_build_refusal("build_curve_pool", kind))
     }
 
     /// Register a Balancer V2 weighted pool.
@@ -3250,14 +3253,11 @@ impl PyBot {
         block: Option<u64>,
     ) -> PyResult<PyErc20Token> {
         let addr = parse_erc20_token_address(address)?;
-        // The metadata resolution and token registration are core-owned
-        // ([`Bot::build_and_register_erc20_token`]); the GIL is released
-        // across the whole scope.
-        let _registered = py
-            .detach(|| {
-                self.bot
-                    .build_and_register_erc20_token(chain_id, addr, block)
-            })
+        // The metadata resolution, token registration, and GIL-release boundary
+        // are all core-owned ([`Bot::build_and_register_erc20_token`]).
+        let _registered = self
+            .bot
+            .build_and_register_erc20_token(&PythonBuildScope(py), chain_id, addr, block)
             .map_err(|kind| map_build_refusal("build_erc20_token", kind))?;
         Ok(PyErc20Token::new(self.bot.state_arc(), addr))
     }
@@ -3396,10 +3396,12 @@ impl PyBot {
             .into_iter()
             .map(|raw| parse_erc20_token_address(&raw))
             .collect::<PyResult<Vec<Address>>>()?;
-        let results = py.detach(|| {
-            self.bot
-                .build_and_register_erc20_tokens(chain_id, &parsed, block)
-        });
+        let results = self.bot.build_and_register_erc20_tokens(
+            &PythonBuildScope(py),
+            chain_id,
+            &parsed,
+            block,
+        );
         let list = PyList::empty(py);
         for (address, result) in parsed.iter().zip(results) {
             match result {
@@ -3659,7 +3661,7 @@ pub(crate) fn extract_u256_list(
 
 #[cfg(test)]
 mod tests {
-    #![expect(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
+    #![expect(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     /// The registry's family vocabulary binds onto the request vocabulary
@@ -4219,12 +4221,9 @@ mod tests {
 
     /// The parity fixture DB (shared with `degenbot-bot`'s
     /// `load_snapshot_from_db_populates_store_and_seed_block` test).
-    fn parity_fixture() -> Option<std::path::PathBuf> {
+    fn parity_fixture() -> std::path::PathBuf {
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../foundation/degenbot-db/tests/fixtures/parity.db");
-        if !source.exists() {
-            return None;
-        }
         // A held read takes the database's shared maintenance participation,
         // which creates a lock file beside the file, so the frozen fixture is
         // copied rather than opened.
@@ -4232,8 +4231,8 @@ mod tests {
             "degenbot-python-held-read-seed-{}.db",
             std::process::id()
         ));
-        std::fs::copy(&source, &copy).expect("copy the parity fixture");
-        Some(copy)
+        std::fs::copy(&source, &copy).expect("the committed parity fixture is a build input");
+        copy
     }
 
     /// A fresh `PyBot` has `db_handle() == None` (cold-start path — no
@@ -4395,85 +4394,82 @@ mod tests {
         });
     }
 
-    /// snapshot via `load_snapshot_from_db`, then `assemble_v3_tick_map(addr)`
-    /// must return the seeded ticks with coverage `"tracked"`.
-    #[test]
-    fn assemble_v3_tick_map_returns_tracked_after_snapshot_load() {
-        use alloy::primitives::{address, aliases::U128, Address, U256};
+    /// Seed a temp DB with one exchange, one V3 pool, its tick liquidity, and a
+    /// ready sync cursor so snapshot-load + `assemble_v3_tick_map` tests share
+    /// one fixture.
+    fn seeded_v3_snapshot_db(label: &str) -> std::path::PathBuf {
+        use alloy::primitives::{address, aliases::U128, Address};
         use degenbot_db::discovery::V3PoolRowInput;
         use degenbot_db::ApplyLiquidityAtTick;
         use hashbrown::HashMap;
 
-        // Create a temp-file path for the test DB (unique via PID + counter).
-        let temp_path = std::env::temp_dir().join(format!(
-            "degenbot_assemble_test_{}_{:x}.db",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        // (Scope-guarded cleanup below; assert at end.)
-
-        // 1. Open writable, seed exchange + V3 pool + init-map + liquidity-pos.
-        {
-            let (db, _state) = degenbot_db::fixture::FixtureDb::open_for_writes(&temp_path)
-                .expect("open_for_writes on temp");
-            let factory = address!("0x1F98431c8aD98523631AE4a59f267346ea31F984");
-            db.upsert_exchange(1, "uniswap_v3", factory, None).unwrap();
-            let pool_address = Address::from([0xaa; 20]);
-            db.upsert_v3_pools(
-                1,
-                "uniswap_v3",
-                1,
-                1_000_000,
-                &[V3PoolRowInput {
-                    address: pool_address,
-                    token0_address: Address::from([0x11; 20]),
-                    token1_address: Address::from([0x22; 20]),
-                    fee: 0,
-                    tick_spacing: 10,
-                }],
+        let temp_path = position_db_path(label);
+        let (db, _state) = degenbot_db::fixture::FixtureDb::open_for_writes(&temp_path)
+            .expect("open_for_writes on temp");
+        let factory = address!("0x1F98431c8aD98523631AE4a59f267346ea31F984");
+        db.upsert_exchange(1, "uniswap_v3", factory, None).unwrap();
+        let pool_address = Address::from([0xaa; 20]);
+        db.upsert_v3_pools(
+            1,
+            "uniswap_v3",
+            1,
+            1_000_000,
+            &[V3PoolRowInput {
+                address: pool_address,
+                token0_address: Address::from([0x11; 20]),
+                token1_address: Address::from([0x22; 20]),
+                fee: 0,
+                tick_spacing: 10,
+            }],
+        )
+        .unwrap();
+        let pool_id: i64 = db
+            .lock()
+            .query_row(
+                "SELECT id FROM pools WHERE address = ?1 LIMIT 1",
+                [&pool_address.to_checksum(None)],
+                |r| r.get(0),
             )
             .unwrap();
-            let pool_id: i64 = db
-                .lock()
-                .query_row(
-                    "SELECT id FROM pools WHERE address = ?1 LIMIT 1",
-                    [&pool_address.to_checksum(None)],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let mut tick_data: HashMap<i32, ApplyLiquidityAtTick> = HashMap::new();
-            tick_data.insert(
-                10,
-                ApplyLiquidityAtTick {
-                    liquidity_gross: U128::from(1_000_000u64),
-                    liquidity_net: 500i128,
-                    block: 0,
-                },
-            );
-            db.upsert_v3_liquidity_positions(pool_id, &tick_data)
-                .unwrap();
-            let exchange_id: i64 = db
-                .lock()
-                .query_row(
-                    "SELECT id FROM exchanges WHERE name = 'uniswap_v3' LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let hash = format!("0x{}", "11".repeat(32));
-            db.lock()
-                .execute_batch(&format!(
-                    "INSERT INTO pool_sync_cursors \
-                     (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
-                      synced_through_block, synced_through_hash) \
-                     VALUES ('pool', {pool_id}, {exchange_id}, 'ready', 100, '{hash}', 100, '{hash}')"
-                ))
-                .unwrap();
-        }
-        // The writable connection is dropped here; the file persists.
+        let mut tick_data: HashMap<i32, ApplyLiquidityAtTick> = HashMap::new();
+        tick_data.insert(
+            10,
+            ApplyLiquidityAtTick {
+                liquidity_gross: U128::from(1_000_000u64),
+                liquidity_net: 500i128,
+                block: 0,
+            },
+        );
+        db.upsert_v3_liquidity_positions(pool_id, &tick_data)
+            .unwrap();
+        let exchange_id: i64 = db
+            .lock()
+            .query_row(
+                "SELECT id FROM exchanges WHERE name = 'uniswap_v3' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let hash = format!("0x{}", "11".repeat(32));
+        db.lock()
+            .execute_batch(&format!(
+                "INSERT INTO pool_sync_cursors \
+                 (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+                  synced_through_block, synced_through_hash) \
+                 VALUES ('pool', {pool_id}, {exchange_id}, 'ready', 100, '{hash}', 100, '{hash}'); \
+                 UPDATE uniswap_v3_pools SET liquidity_update_block = 100 WHERE pool_id = {pool_id}"
+            ))
+            .unwrap();
+        temp_path
+    }
+
+    /// snapshot via `load_snapshot_from_db`, then `assemble_v3_tick_map(addr)`
+    /// must return the seeded ticks with coverage `"tracked"`.
+    #[test]
+    fn assemble_v3_tick_map_returns_tracked_after_snapshot_load() {
+        use alloy::primitives::{Address, U256};
+
+        let temp_path = seeded_v3_snapshot_db("assemble");
 
         // 2. Construct PyBot + load the snapshot from the temp file.
         pyo3::Python::attach(|py| {
@@ -4529,76 +4525,9 @@ mod tests {
     #[expect(clippy::too_many_lines)]
     #[test]
     fn assemble_v3_tick_map_chain_truth_gate() {
-        use alloy::primitives::{address, aliases::U128, Address, U256};
-        use degenbot_db::discovery::V3PoolRowInput;
-        use degenbot_db::ApplyLiquidityAtTick;
-        use hashbrown::HashMap;
+        use alloy::primitives::{Address, U256};
 
-        let temp_path = std::env::temp_dir().join(format!(
-            "degenbot_assemble_inconsistent_{}_{:x}.db",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        {
-            let (db, _state) = degenbot_db::fixture::FixtureDb::open_for_writes(&temp_path)
-                .expect("open_for_writes on temp");
-            let factory = address!("0x1F98431c8aD98523631AE4a59f267346ea31F984");
-            db.upsert_exchange(1, "uniswap_v3", factory, None).unwrap();
-            let pool_address = Address::from([0xaa; 20]);
-            db.upsert_v3_pools(
-                1,
-                "uniswap_v3",
-                1,
-                1_000_000,
-                &[V3PoolRowInput {
-                    address: pool_address,
-                    token0_address: Address::from([0x11; 20]),
-                    token1_address: Address::from([0x22; 20]),
-                    fee: 0,
-                    tick_spacing: 10,
-                }],
-            )
-            .unwrap();
-            let pool_id: i64 = db
-                .lock()
-                .query_row(
-                    "SELECT id FROM pools WHERE address = ?1 LIMIT 1",
-                    [&pool_address.to_checksum(None)],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let mut tick_data: HashMap<i32, ApplyLiquidityAtTick> = HashMap::new();
-            tick_data.insert(
-                10,
-                ApplyLiquidityAtTick {
-                    liquidity_gross: U128::from(1_000_000u64),
-                    liquidity_net: 500i128,
-                    block: 0,
-                },
-            );
-            db.upsert_v3_liquidity_positions(pool_id, &tick_data)
-                .unwrap();
-            let exchange_id: i64 = db
-                .lock()
-                .query_row(
-                    "SELECT id FROM exchanges WHERE name = 'uniswap_v3' LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let hash = format!("0x{}", "11".repeat(32));
-            db.lock()
-                .execute_batch(&format!(
-                    "INSERT INTO pool_sync_cursors \
-                     (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
-                      synced_through_block, synced_through_hash) \
-                     VALUES ('pool', {pool_id}, {exchange_id}, 'ready', 100, '{hash}', 100, '{hash}')"
-                ))
-                .unwrap();
-        }
+        let temp_path = seeded_v3_snapshot_db("assemble_inconsistent");
         pyo3::Python::attach(|py| {
             let py_bot = PyBot::new(1);
             py_bot
@@ -4702,13 +4631,9 @@ mod tests {
 
     /// A successful `load_snapshot_from_db` arms `db_handle()` with a tracked
     /// holder of the frozen cut.
-    /// Skipped if the parity fixture isn't reachable from this crate layout.
     #[test]
     fn snapshot_load_success_arms_db_handle() {
-        let Some(fixture) = parity_fixture() else {
-            eprintln!("skipping: parity fixture not reachable");
-            return;
-        };
+        let fixture = parity_fixture();
         pyo3::Python::attach(|py| {
             let py_bot = PyBot::new(8453);
             let path_str = fixture.to_string_lossy().to_string();
@@ -4828,6 +4753,8 @@ mod tests {
                   isolation_mode_debt) VALUES (1, 1, '{user}', 0, 0, '0'); \
                  INSERT INTO aave_v3_collateral_positions (id, user_id, asset_id, balance) \
                  VALUES (1, 1, 1, '1000000000000000000000'); \
+                 INSERT INTO aave_v3_user_collateral_configs (id, user_id, asset_id, enabled) \
+                 VALUES (1, 1, 1, 1); \
                  INSERT INTO aave_v3_debt_positions (id, user_id, asset_id, balance) \
                  VALUES (1, 1, 1, '1000000000000000000000');"
             ))
@@ -5322,21 +5249,20 @@ mod tests {
             );
             // The message alone (the exception's `str`), so the assertions below
             // pin the text an operator reads rather than `PyErr`'s rendering.
-            err.value(py)
-                .str()
-                .map_or_else(|_| err.to_string(), |message| message.to_string())
+            refusal_message(py, &err)
         })
     }
 
-    /// The rendering a refusal must carry: the path the boot asked for, then
-    /// the database's own reason. The expected reason comes from the same open
-    /// the boot performs, so the test pins the contract (path + source) rather
-    /// than a `SQLite` message vintage.
+    /// The rendering a refusal must carry: the boot's own mapping of the open
+    /// error, so the test pins the contract rather than a copied template.
     fn expected_refusal(db_path: &std::path::Path) -> String {
-        let err = degenbot_db::fixture::FixtureDb::open_for_writes(db_path)
-            .err()
-            .expect("the test's path must not open as a database");
-        format!("cannot open database at {}: {err}", db_path.display())
+        pyo3::Python::attach(|py| {
+            let err = degenbot_db::fixture::FixtureDb::open_for_writes(db_path)
+                .err()
+                .expect("the test's path must not open as a database");
+            let refusal = crate::db::db_open_err_to_py(db_path, &err);
+            refusal_message(py, &refusal)
+        })
     }
 
     /// The read a booted session's DB half answers, through the trait object

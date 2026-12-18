@@ -1,0 +1,24 @@
+# The valuation-path zone for scripts/hooks/valuation_masked_fallback_gate.py.
+#
+# One row per module or tree that turns read answers into money: Curve dy input
+# resolution, Aave position valuation and its fixed-point math, price-oracle
+# reads, and the walk drain's emitted measurements. A module here may not spell
+# unwrap_or / unwrap_or_else / unwrap_or_default at all, and a saturating
+# operation carries one reason line at the site
+# (// valuation-saturating: <why saturation is the intended bound>).
+#
+# Format, one row per line, TAB-separated:
+#
+#   <repo-relative path>	<file|tree>	<why this path is a valuation boundary>
+#
+# A row whose justification is missing fails the load, an entry that names
+# nothing in the tree fails the run, and tests/test_valuation_masked_fallback_gate.py
+# pins that the defect-history paths cannot be quietly dropped.
+
+rust/crates/foundation/degenbot-pools/src/sim/curve_dy_io.rs	file	Curve solve input resolution: provider timestamps, rate multipliers, and fee parameters feed the stable-swap invariant a quote is priced by, so a failed provider read must refuse rather than default.
+rust/crates/integrations/degenbot-aave/src/analysis.rs	file	Aave position valuation: collateral and debt balances, oracle prices, liquidation thresholds, LTV, and health factor arithmetic decide whether an account is liquidatable, so every absent price or overflowing product must refuse.
+rust/crates/integrations/degenbot-aave/src/wad_ray_math.rs	file	Aave fixed-point balance valuation: ray and wad products scale collateral and debt balances, so overflow and division by zero must travel as typed errors.
+rust/crates/integrations/degenbot-aave/src/percentage_math.rs	file	Aave percentage valuation: percentage products and discounts scale debt and collateral balances, so overflow and division by zero must travel as typed errors.
+rust/crates/integrations/degenbot-aave/src/positions.rs	file	Aave position valuation seam: the observer joins the analysis with the market oracle price map and classifies a missing price as a refusal rather than a unit price.
+rust/crates/integrations/degenbot-price/src	tree	Price-oracle reads: Chainlink and Aave oracle answers are the base-currency prices every position and pool valuation multiplies by, so a failed or stale read must not become a default.
+rust/crates/engine/degenbot-bot/src/arb_engine/walk_telemetry.rs	file	Walk drain measurements: the emitted timestamp and block fields are the telemetry record of a solved epoch, so a clock failure stays absent rather than becoming the Unix epoch.

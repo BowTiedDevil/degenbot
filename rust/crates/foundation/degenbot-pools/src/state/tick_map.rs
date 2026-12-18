@@ -57,15 +57,11 @@ pub trait TickMap {
     /// `liquidity_net`). The actual verification content.
     fn tick_data(&self) -> &HashMap<i32, TickInfo>;
 
-    // --- TEMP DEBUG accessors (verify-mismatch diagnostics) ---
+    // Verify-mismatch diagnostics consumed by the liquidity verifier.
     /// Last block that mutated this pool's tick state (snapshot seed otherwise).
-    fn dbg_update_block(&self) -> u64 {
-        0
-    }
+    fn dbg_update_block(&self) -> u64;
     /// Number of journaled delta entries (≈ events applied since genesis).
-    fn dbg_journal_len(&self) -> usize {
-        0
-    }
+    fn dbg_journal_len(&self) -> usize;
 }
 
 /// Mutable view of a concentrated liquidity pool's tick bookkeeping map. Extends [`TickMap`] with
@@ -125,6 +121,14 @@ impl TickMap for (V4PoolIdentity, V4PoolState) {
     fn tick_data(&self) -> &HashMap<i32, TickInfo> {
         &self.1.tick_data
     }
+
+    fn dbg_update_block(&self) -> u64 {
+        self.1.update_block
+    }
+
+    fn dbg_journal_len(&self) -> usize {
+        self.1.journal.len()
+    }
 }
 
 #[cfg(test)]
@@ -145,7 +149,5 @@ mod tests {
         // mutable (tick/tick_data) off the same registry slot.
         assert_impls_tickmap::<(V3PoolIdentity, V3PoolState)>();
         assert_impls_tickmap::<(V4PoolIdentity, V4PoolState)>();
-        // TickMapMut is unused post-split (the apply path writes through the
-        // pool-entry match, not the trait).
     }
 }

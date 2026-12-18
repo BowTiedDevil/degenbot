@@ -1,14 +1,9 @@
-//! The single authoritative routing table for decoded concentrated liquidity pool events.
+//! The single authoritative routing table for decoded concentrated liquidity
+//! pool events (ADR-038).
 //!
-//! Root cause: a decoded event's fate was decided in three
-//! places with divergent partial policies (`LogDispatcher::dispatch`'s
-//! APPLY-MISS funnel, `process_backfill_logs`, and the inline quarantine/
-//! unregistered arms inside the `apply_*` methods). Each site knew a subset
-//! of the policy; the funnel's "unregistered ⇒ no-op" inference silently
-//! dropped live liquidity events that the buffering machinery was built to
-//! stage. This module collapses that knowledge into ONE exhaustive match
-//! keyed on `(phase, pool presence, event kind)` — adding a variant to any
-//! axis is a compile error here, which is the entire point.
+//! This module collapses event-fate policy into ONE exhaustive match keyed on
+//! `(phase, pool presence, event kind)` — adding a variant to any axis is a
+//! compile error here, which is the entire point.
 //!
 //! Callers (dispatcher, backfill applier) become transport: decode → ask the
 //! table → execute the returned [`RouteAction`]. No caller may pre-judge an
@@ -78,9 +73,9 @@ pub enum EventKind {
 }
 
 /// Which physical buffer receives a staged event. The dual-buffer split is
-/// load-bearing: backfill drains fully at registration while the pump buffer
-/// drains only up to the tombstone cutoff plus a `set_live` tail flush
-/// .
+/// load-bearing: backfill drains fully at registration, while the pump buffer
+/// drains the portion up to the tombstone cutoff and flushes its whole tail at
+/// `set_*_pool_live`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BufferKind {
     /// Never-expired snapshot-gap buffer; drained by `apply_backfill_buffer_*`
@@ -115,17 +110,20 @@ pub enum ApplyOutcome {
     Buffered(BufferKind),
     /// Deliberately dropped (reason names the trust assumption).
     NoOp(NoOpReason),
-    /// Refused, not dropped: the strict sparse-word gate
+    /// Refused by the live dispatch caller: the strict sparse-word gate
     /// (`pump.strict_sparse_apply`) will not apply a tick mutation over a
     /// bitmap word this pool has not checked — the event's boundary tick would
     /// journal priors for a region whose other initialized ticks are absent.
     ///
-    /// The caller backfills `word` through the pool's stored tick-data fetcher
-    /// (staged fetch, no state lock held) and re-routes the SAME event, which
-    /// is what [`crate::sparse_apply_gate`] does for the live dispatch path. A
-    /// word that cannot be backfilled (no stored fetcher, or a failed fetch)
-    /// leaves this refusal standing: the event is never applied over the
-    /// unknown region, and the refusal is a named outcome rather than a drop.
+    /// The live dispatch caller
+    /// ([`crate::sparse_apply_gate::route_with_word_fetch`]) backfills `word`
+    /// through the pool's stored tick-data fetcher (staged fetch, no state lock
+    /// held) and re-routes the SAME event. A word that cannot be backfilled (no
+    /// stored fetcher, or a failed fetch) leaves this refusal standing: the
+    /// event is never applied over the unknown region. The backfill applier
+    /// (`BotState::process_backfill_logs`) does not backfill: it logs a warning,
+    /// applies nothing, and lets the chunk expire its buffers, so for that
+    /// caller the refusal is a drop.
     MissingTickWord {
         /// The pool whose tick map was not mutated.
         pool_id: u64,
@@ -244,26 +242,107 @@ pub fn pin_provenance_verdict(
 mod tests {
     use super::*;
 
-    /// Exhaustiveness is compile-time enforced, but this walks every cell of
-    /// the 2×3×2 table anyway so a future refactor can't quietly narrow the
-    /// domain (e.g., swap an axis for an Option and lose a row).
+    /// Every cell of the 2×3×2 table is pinned to its expected verdict, so a
+    /// routing row that changes behavior fails here instead of passing as a
+    /// mere no-panic call.
     #[test]
     fn route_table_covers_every_cell() {
-        let phases = [Phase::Backfill, Phase::Live];
-        let presences = [
-            PoolPresence::Unregistered,
-            PoolPresence::Quarantined,
-            PoolPresence::Live,
+        use BufferKind::{Backfill, Pump};
+        use NoOpReason::ScalarReseedAtRegistration;
+        use RouteAction::{ApplyDirect, Buffer, Drop};
+        let expected = [
+            (
+                (
+                    Phase::Backfill,
+                    PoolPresence::Unregistered,
+                    EventKind::ScalarRefresh,
+                ),
+                Drop(ScalarReseedAtRegistration),
+            ),
+            (
+                (
+                    Phase::Backfill,
+                    PoolPresence::Unregistered,
+                    EventKind::TickMutation,
+                ),
+                Buffer(Backfill),
+            ),
+            (
+                (
+                    Phase::Backfill,
+                    PoolPresence::Quarantined,
+                    EventKind::ScalarRefresh,
+                ),
+                Buffer(Pump),
+            ),
+            (
+                (
+                    Phase::Backfill,
+                    PoolPresence::Quarantined,
+                    EventKind::TickMutation,
+                ),
+                Buffer(Backfill),
+            ),
+            (
+                (
+                    Phase::Backfill,
+                    PoolPresence::Live,
+                    EventKind::ScalarRefresh,
+                ),
+                ApplyDirect,
+            ),
+            (
+                (Phase::Backfill, PoolPresence::Live, EventKind::TickMutation),
+                ApplyDirect,
+            ),
+            (
+                (
+                    Phase::Live,
+                    PoolPresence::Unregistered,
+                    EventKind::ScalarRefresh,
+                ),
+                Drop(ScalarReseedAtRegistration),
+            ),
+            (
+                (
+                    Phase::Live,
+                    PoolPresence::Unregistered,
+                    EventKind::TickMutation,
+                ),
+                Buffer(Pump),
+            ),
+            (
+                (
+                    Phase::Live,
+                    PoolPresence::Quarantined,
+                    EventKind::ScalarRefresh,
+                ),
+                Buffer(Pump),
+            ),
+            (
+                (
+                    Phase::Live,
+                    PoolPresence::Quarantined,
+                    EventKind::TickMutation,
+                ),
+                Buffer(Pump),
+            ),
+            (
+                (Phase::Live, PoolPresence::Live, EventKind::ScalarRefresh),
+                ApplyDirect,
+            ),
+            (
+                (Phase::Live, PoolPresence::Live, EventKind::TickMutation),
+                ApplyDirect,
+            ),
         ];
-        let kinds = [EventKind::ScalarRefresh, EventKind::TickMutation];
-        for &p in &phases {
-            for &presence in &presences {
-                for &k in &kinds {
-                    // Merely calling asserts no panic path; the match arms are
-                    // the real contract.
-                    let _ = route_action(p, presence, k);
-                }
-            }
+        assert_eq!(expected.len(), 12, "2 phases × 3 presences × 2 kinds");
+        for ((phase, presence, kind), verdict) in expected {
+            assert_eq!(
+                route_action(phase, presence, kind),
+                verdict,
+                "routing row {phase:?}/{presence:?}/{kind:?}"
+            );
         }
     }
 

@@ -125,58 +125,136 @@ fn empty_inputs() -> CoreInputs {
     }
 }
 
+/// Required snapshot fields the calculator cannot invent a default for.
+/// Each setter marks its bit; a snapshot missing one refuses at calculate_dy.
+const REQUIRED_PRECISION: u32 = 1 << 0;
+const REQUIRED_FEE_DENOMINATOR: u32 = 1 << 1;
+const REQUIRED_FEE: u32 = 1 << 2;
+const REQUIRED_N_COINS: u32 = 1 << 3;
+const REQUIRED_BALANCES: u32 = 1 << 4;
+const REQUIRED_RATE_MULTIPLIERS: u32 = 1 << 5;
+const REQUIRED_PRECISION_MULTIPLIERS: u32 = 1 << 6;
+const REQUIRED_RESOLVED_RATES: u32 = 1 << 7;
+const REQUIRED_XP: u32 = 1 << 8;
+const REQUIRED_AMP: u32 = 1 << 9;
+const REQUIRED_D_VARIANT: u32 = 1 << 10;
+const REQUIRED_Y_VARIANT: u32 = 1 << 11;
+const REQUIRED_A_PRECISION: u32 = 1 << 12;
+const REQUIRED_SWAP_STYLE: u32 = 1 << 13;
+const REQUIRED_METAPOOL: u32 = 1 << 14;
+const REQUIRED_METAPOOL_RATE_STYLE: u32 = 1 << 15;
+const REQUIRED_METAPOOL_UNDERLYING_STYLE: u32 = 1 << 16;
+const REQUIRED_FIELDS: [(u32, &str); 17] = [
+    (REQUIRED_PRECISION, "precision"),
+    (REQUIRED_FEE_DENOMINATOR, "fee_denominator"),
+    (REQUIRED_FEE, "fee"),
+    (REQUIRED_N_COINS, "n_coins"),
+    (REQUIRED_BALANCES, "balances"),
+    (REQUIRED_RATE_MULTIPLIERS, "rate_multipliers"),
+    (REQUIRED_PRECISION_MULTIPLIERS, "precision_multipliers"),
+    (REQUIRED_RESOLVED_RATES, "resolved_rates"),
+    (REQUIRED_XP, "xp"),
+    (REQUIRED_AMP, "amp"),
+    (REQUIRED_D_VARIANT, "d_variant"),
+    (REQUIRED_Y_VARIANT, "y_variant"),
+    (REQUIRED_A_PRECISION, "a_precision"),
+    (REQUIRED_SWAP_STYLE, "swap_style"),
+    (REQUIRED_METAPOOL, "metapool"),
+    (REQUIRED_METAPOOL_RATE_STYLE, "metapool_rate_style"),
+    (
+        REQUIRED_METAPOOL_UNDERLYING_STYLE,
+        "metapool_underlying_style",
+    ),
+];
+
 /// A mutable builder for the pure [`CoreInputs`] snapshot the calculator reads.
 ///
 /// The Python companion fills each field via setters (named after the
 /// `DyCalculationInputs` dataclass), then passes it to `calculate_dy` /
-/// `calculate_dy_underlying`.
+/// `calculate_dy_underlying`. The builder tracks which required fields were
+/// set so an incomplete snapshot is refused instead of computing with zeros.
 #[pyclass(module = "degenbot._ffi.curve_dy")]
 pub struct DyCalculationInputs {
     inner: CoreInputs,
+    fields_set: u32,
+}
+
+impl DyCalculationInputs {
+    fn mark(&mut self, field: u32) {
+        self.fields_set |= field;
+    }
+
+    /// Refuse a snapshot that never received every required field.
+    ///
+    /// # Errors
+    ///
+    /// `ValueError` naming the missing fields.
+    fn validate(&self) -> PyResult<()> {
+        let missing: Vec<&str> = REQUIRED_FIELDS
+            .iter()
+            .filter(|(bit, _)| self.fields_set & bit == 0)
+            .map(|(_, name)| *name)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(PyValueError::new_err(format!(
+            "incomplete DyCalculationInputs: missing {}",
+            missing.join(", ")
+        )))
+    }
 }
 
 #[pymethods]
 impl DyCalculationInputs {
-    /// Create an empty snapshot; the companion sets every field it needs.
+    /// Create an empty snapshot; the companion sets every required field.
     #[new]
     fn py_new() -> Self {
         Self {
             inner: empty_inputs(),
+            fields_set: 0,
         }
     }
 
     #[setter]
     fn set_precision(&mut self, v: &Bound<'_, PyAny>) -> PyResult<()> {
         self.inner.precision = extract_u256(v)?;
+        self.mark(REQUIRED_PRECISION);
         Ok(())
     }
     #[setter]
     fn set_fee_denominator(&mut self, v: &Bound<'_, PyAny>) -> PyResult<()> {
         self.inner.fee_denominator = extract_u256(v)?;
+        self.mark(REQUIRED_FEE_DENOMINATOR);
         Ok(())
     }
     #[setter]
     fn set_fee(&mut self, v: &Bound<'_, PyAny>) -> PyResult<()> {
         self.inner.fee = extract_u256(v)?;
+        self.mark(REQUIRED_FEE);
         Ok(())
     }
     #[setter]
     fn set_n_coins(&mut self, v: usize) {
         self.inner.n_coins = v;
+        self.mark(REQUIRED_N_COINS);
     }
     #[setter]
     fn set_balances(&mut self, v: &Bound<'_, PyAny>) -> PyResult<()> {
         self.inner.balances = extract_u256_vec(v)?;
+        self.mark(REQUIRED_BALANCES);
         Ok(())
     }
     #[setter]
     fn set_rate_multipliers(&mut self, v: &Bound<'_, PyAny>) -> PyResult<()> {
         self.inner.rate_multipliers = extract_u256_vec(v)?;
+        self.mark(REQUIRED_RATE_MULTIPLIERS);
         Ok(())
     }
     #[setter]
     fn set_precision_multipliers(&mut self, v: &Bound<'_, PyAny>) -> PyResult<()> {
         self.inner.precision_multipliers = extract_u256_vec(v)?;
+        self.mark(REQUIRED_PRECISION_MULTIPLIERS);
         Ok(())
     }
     #[setter]
@@ -209,11 +287,13 @@ impl DyCalculationInputs {
     #[setter]
     fn set_resolved_rates(&mut self, v: &Bound<'_, PyAny>) -> PyResult<()> {
         self.inner.resolved_rates = extract_u256_vec(v)?;
+        self.mark(REQUIRED_RESOLVED_RATES);
         Ok(())
     }
     #[setter]
     fn set_xp(&mut self, v: &Bound<'_, PyAny>) -> PyResult<()> {
         self.inner.xp = extract_u256_vec(v)?;
+        self.mark(REQUIRED_XP);
         Ok(())
     }
     #[setter]
@@ -227,38 +307,45 @@ impl DyCalculationInputs {
     #[setter]
     fn set_amp(&mut self, v: &Bound<'_, PyAny>) -> PyResult<()> {
         self.inner.amp = extract_u256(v)?;
+        self.mark(REQUIRED_AMP);
         Ok(())
     }
     #[setter]
     fn set_d_variant(&mut self, v: u8) -> PyResult<()> {
         self.inner.d_variant =
             style_axis(v, "d_variant", degenbot_math::curve::DVariant::try_from_u8)?;
+        self.mark(REQUIRED_D_VARIANT);
         Ok(())
     }
     #[setter]
     fn set_y_variant(&mut self, v: u8) -> PyResult<()> {
         self.inner.y_variant =
             style_axis(v, "y_variant", degenbot_math::curve::YVariant::try_from_u8)?;
+        self.mark(REQUIRED_Y_VARIANT);
         Ok(())
     }
     #[setter]
     fn set_a_precision(&mut self, v: &Bound<'_, PyAny>) -> PyResult<()> {
         self.inner.a_precision = extract_u256(v)?;
+        self.mark(REQUIRED_A_PRECISION);
         Ok(())
     }
     #[setter]
     fn set_swap_style(&mut self, v: u8) -> PyResult<()> {
         self.inner.swap_style = style_axis(v, "swap_style", SwapStyle::try_from_u8)?;
+        self.mark(REQUIRED_SWAP_STYLE);
         Ok(())
     }
     #[setter]
     fn set_metapool(&mut self, v: bool) {
         self.inner.metapool = v;
+        self.mark(REQUIRED_METAPOOL);
     }
     #[setter]
     fn set_metapool_rate_style(&mut self, v: u8) -> PyResult<()> {
         self.inner.metapool_rate_style =
             style_axis(v, "metapool_rate_style", MetapoolRateStyle::try_from_u8)?;
+        self.mark(REQUIRED_METAPOOL_RATE_STYLE);
         Ok(())
     }
     #[setter]
@@ -268,6 +355,7 @@ impl DyCalculationInputs {
             "metapool_underlying_style",
             MetapoolUnderlyingStyle::try_from_u8,
         )?;
+        self.mark(REQUIRED_METAPOOL_UNDERLYING_STYLE);
         Ok(())
     }
     #[setter]
@@ -312,32 +400,40 @@ struct PyBasePoolPort {
     obj: Py<PyAny>,
 }
 
-/// Map any Python-side failure into a recoverable base-pool error.
-fn base_err() -> CurveSwapError {
-    CurveSwapError::BasePool(Box::new(CurveSwapError::NotMetapool))
+/// Map a Python-side failure into a recoverable base-pool error carrying the
+/// Python error's own message, rather than fabricating a protocol verdict.
+fn base_err(context: &str, error: &impl std::fmt::Display) -> CurveSwapError {
+    CurveSwapError::BasePoolDelegate(format!("python base pool {context}: {error}"))
 }
 
 impl CoreBasePort for PyBasePoolPort {
-    fn token_count(&self) -> usize {
+    fn token_count(&self) -> Result<usize, CurveSwapError> {
         Python::attach(|py| {
-            self.obj.getattr(py, "tokens").ok().map_or(0, |t| {
-                if let Ok(l) = t.extract::<Bound<'_, PyList>>(py) {
-                    l.len()
-                } else {
-                    t.extract::<Bound<'_, pyo3::types::PyTuple>>(py)
-                        .map_or(0, |tp| tp.len())
-                }
-            })
+            let tokens = self
+                .obj
+                .getattr(py, "tokens")
+                .map_err(|error| base_err("tokens", &error))?;
+            if let Ok(list) = tokens.extract::<Bound<'_, PyList>>(py) {
+                return Ok(list.len());
+            }
+            if let Ok(tuple) = tokens.extract::<Bound<'_, pyo3::types::PyTuple>>(py) {
+                return Ok(tuple.len());
+            }
+            Err(CurveSwapError::BasePoolDelegate(
+                "python base pool tokens is neither a list nor a tuple".to_string(),
+            ))
         })
     }
 
-    fn fee(&self) -> U256 {
+    fn fee(&self) -> Result<U256, CurveSwapError> {
         Python::attach(|py| {
-            self.obj
+            let value = self
+                .obj
                 .getattr(py, "fee")
-                .ok()
-                .and_then(|v| v.extract::<u128>(py).ok())
-                .map_or(U256::ZERO, U256::from)
+                .map_err(|error| base_err("fee", &error))?
+                .extract::<u128>(py)
+                .map_err(|error| base_err("fee", &error))?;
+            Ok(U256::from(value))
         })
     }
 
@@ -345,45 +441,55 @@ impl CoreBasePort for PyBasePoolPort {
         Python::attach(|py| {
             let amount_pys: PyResult<Vec<PyObject>> =
                 amounts.iter().map(|v| u256_to_py_obj(py, *v)).collect();
-            let amount_pys = amount_pys.map_err(|_| base_err())?;
-            let amounts_list = PyList::new(py, amount_pys).map_err(|_| base_err())?;
+            let amount_pys = amount_pys.map_err(|error| base_err("calc_token_amount", &error))?;
+            let amounts_list = PyList::new(py, amount_pys)
+                .map_err(|error| base_err("calc_token_amount", &error))?;
             let kwargs = PyDict::new(py);
             kwargs
                 .set_item("amounts", &amounts_list)
-                .map_err(|_| base_err())?;
-            kwargs.set_item("deposit", true).map_err(|_| base_err())?;
+                .map_err(|error| base_err("calc_token_amount", &error))?;
+            kwargs
+                .set_item("deposit", true)
+                .map_err(|error| base_err("calc_token_amount", &error))?;
             kwargs
                 .set_item("block_identifier", block)
-                .map_err(|_| base_err())?;
+                .map_err(|error| base_err("calc_token_amount", &error))?;
             let res = self
                 .obj
                 .call_method(py, "calc_token_amount", (), Some(&kwargs))
-                .map_err(|_| base_err())?;
+                .map_err(|error| base_err("calc_token_amount", &error))?;
             let bound = res
                 .extract::<Bound<'_, PyAny>>(py)
-                .map_err(|_| base_err())?;
-            extract_u256(&bound).map_err(|_| base_err())
+                .map_err(|error| base_err("calc_token_amount", &error))?;
+            extract_u256(&bound).map_err(|error| base_err("calc_token_amount", &error))
         })
     }
 
     fn get_dy(&self, i: usize, j: usize, dx: U256, block: u64) -> Result<U256, CurveSwapError> {
         Python::attach(|py| {
             let kwargs = PyDict::new(py);
-            kwargs.set_item("i", i).map_err(|_| base_err())?;
-            kwargs.set_item("j", j).map_err(|_| base_err())?;
-            let dx_py = alloy_py::u256_to_py(py, &dx).map_err(|_| base_err())?;
-            kwargs.set_item("dx", &dx_py).map_err(|_| base_err())?;
+            kwargs
+                .set_item("i", i)
+                .map_err(|error| base_err("get_dy", &error))?;
+            kwargs
+                .set_item("j", j)
+                .map_err(|error| base_err("get_dy", &error))?;
+            let dx_py =
+                alloy_py::u256_to_py(py, &dx).map_err(|error| base_err("get_dy", &error))?;
+            kwargs
+                .set_item("dx", &dx_py)
+                .map_err(|error| base_err("get_dy", &error))?;
             kwargs
                 .set_item("block_identifier", block)
-                .map_err(|_| base_err())?;
+                .map_err(|error| base_err("get_dy", &error))?;
             let res = self
                 .obj
                 .call_method(py, "get_dy", (), Some(&kwargs))
-                .map_err(|_| base_err())?;
+                .map_err(|error| base_err("get_dy", &error))?;
             let bound = res
                 .extract::<Bound<'_, PyAny>>(py)
-                .map_err(|_| base_err())?;
-            extract_u256(&bound).map_err(|_| base_err())
+                .map_err(|error| base_err("get_dy", &error))?;
+            extract_u256(&bound).map_err(|error| base_err("get_dy", &error))
         })
     }
 
@@ -395,24 +501,29 @@ impl CoreBasePort for PyBasePoolPort {
     ) -> Result<U256, CurveSwapError> {
         Python::attach(|py| {
             let kwargs = PyDict::new(py);
-            let amt_py = alloy_py::u256_to_py(py, &token_amount).map_err(|_| base_err())?;
+            let amt_py = alloy_py::u256_to_py(py, &token_amount)
+                .map_err(|error| base_err("calc_withdraw_one_coin", &error))?;
             kwargs
                 .set_item("_token_amount", &amt_py)
-                .map_err(|_| base_err())?;
-            kwargs.set_item("i", i).map_err(|_| base_err())?;
+                .map_err(|error| base_err("calc_withdraw_one_coin", &error))?;
+            kwargs
+                .set_item("i", i)
+                .map_err(|error| base_err("calc_withdraw_one_coin", &error))?;
             kwargs
                 .set_item("block_identifier", block)
-                .map_err(|_| base_err())?;
+                .map_err(|error| base_err("calc_withdraw_one_coin", &error))?;
             let res = self
                 .obj
                 .call_method(py, "calc_withdraw_one_coin", (), Some(&kwargs))
-                .map_err(|_| base_err())?;
+                .map_err(|error| base_err("calc_withdraw_one_coin", &error))?;
             // The Python method returns a tuple; take element 0.
             let tuple = res
                 .extract::<Bound<'_, pyo3::types::PyTuple>>(py)
-                .map_err(|_| base_err())?;
-            let bound = tuple.get_item(0).map_err(|_| base_err())?;
-            extract_u256(&bound).map_err(|_| base_err())
+                .map_err(|error| base_err("calc_withdraw_one_coin", &error))?;
+            let bound = tuple
+                .get_item(0)
+                .map_err(|error| base_err("calc_withdraw_one_coin", &error))?;
+            extract_u256(&bound).map_err(|error| base_err("calc_withdraw_one_coin", &error))
         })
     }
 }
@@ -431,7 +542,9 @@ fn calculate_dy(
     inputs: &Bound<'_, DyCalculationInputs>,
 ) -> PyResult<PyObject> {
     let py = dx.py();
-    let inner = &inputs.borrow().inner;
+    let borrowed = inputs.borrow();
+    borrowed.validate()?;
+    let inner = &borrowed.inner;
     let result = core_calculate_dy(i, j, extract_u256(dx)?, inner).map_err(curve_swap_err)?;
     u256_to_py_obj(py, result)
 }
@@ -453,13 +566,35 @@ fn calculate_dy_underlying(
     base: &Bound<'_, PyAny>,
 ) -> PyResult<PyObject> {
     let py = dx.py();
-    let inner = &inputs.borrow().inner;
+    let borrowed = inputs.borrow();
+    borrowed.validate()?;
+    let inner = &borrowed.inner;
     let port = PyBasePoolPort {
         obj: base.clone().unbind(),
     };
     let result = core_calculate_dy_underlying(i, j, extract_u256(dx)?, inner, &port)
         .map_err(curve_swap_err)?;
     u256_to_py_obj(py, result)
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "test assertions fail loudly")]
+mod tests {
+    use super::*;
+
+    /// A builder that never received its required fields is refused by name,
+    /// never computed with the zeroed snapshot.
+    #[test]
+    fn an_incomplete_builder_snapshot_refuses_with_the_missing_fields() {
+        let inputs = DyCalculationInputs::py_new();
+        let error = inputs
+            .validate()
+            .expect_err("an empty snapshot is incomplete");
+        let message = error.to_string();
+        assert!(message.contains("precision"), "{message}");
+        assert!(message.contains("balances"), "{message}");
+        assert!(message.contains("swap_style"), "{message}");
+    }
 }
 
 /// The `degenbot._ffi.curve_dy` Python submodule (declarative

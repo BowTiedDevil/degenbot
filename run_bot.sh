@@ -45,15 +45,14 @@ mkdir -p "$LOGDIR"
 # ADR-042 fleet unconditionally. DEGENBOT_FLEET is not a config key —
 # exporting it fails the config load loudly; do NOT set it here.
 #
-# Conservative (HARD/LOUD) defaults live in the CODE, not here. Every
-# invocation — run_bot.sh, a hand-run, a CI/harness — gets loud failure
-# by default; there is no liberal default posture. Flags that follow
-# are all default-ON in code via `bot_env_flag_default_on` (opt OUT with =0):
-#   DEGENBOT_DUMP_CALL_TRACE     (full EVM call trace on sim failure)
-#   DEGENBOT_SIM_EXIT_ON_FAIL  (stop on first sim failure) - see below: this
-#     script DEFAULTS it to 0; failing sims are identified via OTel traces.
-#   DEGENBOT_WS_COMPLETENESS    (per-block eth_getLogs vs WS delivery cross-
-#     check; default-ON, so a live WS log drop aborts loudly)
+# The typed config schema owns operator defaults. DEGENBOT_WS_COMPLETENESS
+# (`pump.ws_completeness`) is default-ON (true): per-block eth_getLogs vs WS
+# delivery cross-check, so a live WS log drop aborts loudly; opt OUT with =0.
+# DEGENBOT_SIM_EXIT_ON_FAIL (`simulation.sim_exit_on_fail`) is default-OFF
+# (false) and this script also defaults it to 0 — failing sims are identified
+# via OTel traces; override to 1 for fail-fast. DEGENBOT_DUMP_CALL_TRACE is
+# retired: the loader warns and never honors it; use `degenbot=trace` in
+# RUST_LOG for call traces.
 # The verify-dbg / V2-calc / reverted-swap diagnostics are always-on DEBUG
 # events on the sim/state OTel domains, gated only by the sink filter.
 # High-noise per-event traces (WS delivery, drain, apply-route, swap-apply,
@@ -101,11 +100,10 @@ export DEGENBOT_OTEL="${DEGENBOT_OTEL:-1}"
 # legacy option-A FFI pipeline.
 export DEGENBOT_SOLVE_INLINE_SIM="${DEGENBOT_SOLVE_INLINE_SIM:-1}"
 export DEGENBOT_SIM_EXIT_ON_FAIL="${DEGENBOT_SIM_EXIT_ON_FAIL:-0}"
-# Publish-debounce window (ms), last dirty log -> settle decision. A/B'd on
-# 2026-09-04 (telemetry-latency-playbook S7): bursts complete in 1.3-27.5 ms
-# while the 50 ms code default settled full-length on ~every block — a fixed
-# settle tax. 15 ms cuts ~33 ms/block with no extra solve cycles observed.
-# Code default stays 50 ms; invalid/zero env values fall back to 50 ms.
+# Fixed-mode publish-debounce window (ms) (`pump.pump_debounce_ms`). The
+# default `pump.quiesce_mode` is `adaptive`, an EWMA trailing-quiesce
+# estimator bounded by quiesce_floor_ms/quiesce_ceil_ms; this window is read
+# only in `fixed` mode. Zero is refused when the configuration loads.
 export DEGENBOT_PUMP_DEBOUNCE_MS="${DEGENBOT_PUMP_DEBOUNCE_MS:-15}"
 # Registration crawl hosting: the crawl is FLEET-HOSTED ONLY. DEGENBOT_FLEET
 # / fleet.stance in a config FAIL the config load loudly if
@@ -117,7 +115,7 @@ export DEGENBOT_PUMP_DEBOUNCE_MS="${DEGENBOT_PUMP_DEBOUNCE_MS:-15}"
 # Typed-config parity: every DEGENBOT_* env above still works
 # (12-factor parity) but each key also has a typed TOML path — these exports
 # map to telemetry.otel, solve.solve_inline_sim, simulation.sim_exit_on_fail,
-# trace.ws_trace, and pump.pump_debounce_ms in config.toml; the full key
+# pump.ws_completeness, and pump.pump_debounce_ms in config.toml; the full key
 # table lives in docs/rust-config-keys.md. Observability: the pump/queue
 # surface (spans degenbot.pump.block / pump.log_wait /
 # pump.apply_stream, series degenbot_drain_queue_depth) is succeeded by the
@@ -338,15 +336,23 @@ printf "[runner] bot exited rc=%s %s\n" "$rc" "$(date -Is)" >>"$log"
 # os.environ), and this surfaces such a stomp immediately instead of as a
 # connection-refused chain-ID failure (2026-09-10 incident).
 resolve_rpc_line() {
-    uv run python -c 'from degenbot.config import resolve_rpc_uris as _r; _h, _w = _r(1); print(f"[runner] resolved rpc http={_h} ws={_w}")' 2>/dev/null || true
+    uv run python -c 'from degenbot.config import resolve_rpc_uris as _r; _h, _w = _r(1); print(f"[runner] resolved rpc http={_h} ws={_w}")'
 }
 
 # Log the resolved cascade line (console + log), remembering the ws URI.
+# A resolver failure refuses the launch instead of collapsing into the same
+# empty RESOLVED_WS that means "no ws endpoint declared".
 RESOLVED_WS=""
 log_resolved_rpcs() {
     local line
-    line="$(resolve_rpc_line)"
-    [ -n "$line" ] || return 0
+    if ! line="$(resolve_rpc_line 2>>"$LOG")"; then
+        echo "[runner] error: RPC resolution failed — launch refused (see $LOG)" | tee -a "$LOG" >&2
+        return 1
+    fi
+    if [ -z "$line" ]; then
+        echo "[runner] error: RPC resolver produced no resolved line — launch refused" | tee -a "$LOG" >&2
+        return 1
+    fi
     printf '%s\n' "$line" | tee -a "$LOG" >&2
     RESOLVED_WS="${line##*ws=}"
 }
@@ -395,7 +401,7 @@ start() {
     : > "$LOG"
     : > "$PIDFILE"
     ensure_rust_binary || return 1
-    log_resolved_rpcs
+    log_resolved_rpcs || return 1
     arm_smoke_rpc
     # setsid: new session + no controlling terminal, so the launching shell can
     # exit without the pump dying (SIGHUP) and the tool shell's return isn't
@@ -409,19 +415,31 @@ start() {
     # caller outlives the launcher, so a supervisor still holding the caller's
     # stdout would keep a capturing caller (subprocess.run(capture_output=True),
     # as the bankroll runner does) blocked until the bot itself exited.
-    local wrapper_pid _i
+    local wrapper_pid _i bot_pid
     setsid bash -c "$DETACH_WRAPPER" runner "$LOG" "$PIDFILE" "${BOT_CMD[@]}" \
         < /dev/null >>"$LOG" 2>&1 &
     wrapper_pid=$!
-    # The supervisor writes the driver pid as soon as it forks it; fall back to
-    # the supervisor pid if that never happened (driver failed to fork).
+    # The supervisor writes the driver pid as soon as it forks it. If it never
+    # does, the driver did not start: fail the launch rather than recording the
+    # supervisor as the bot.
     for _i in 1 2 3 4 5 6 7 8 9 10; do
         [ -s "$PIDFILE" ] && break
         sleep 0.1
     done
-    [ -s "$PIDFILE" ] || echo "$wrapper_pid" > "$PIDFILE"
+    if [ ! -s "$PIDFILE" ]; then
+        echo "[runner] error: driver did not report a pid within 1s — launch failed (see $LOG)" | tee -a "$LOG" >&2
+        kill "$wrapper_pid" 2>/dev/null
+        rm -f "$PIDFILE"
+        return 1
+    fi
+    bot_pid="$(cat "$PIDFILE")"
+    if ! kill -0 "$bot_pid" 2>/dev/null; then
+        echo "[runner] error: driver pid $bot_pid exited immediately — launch failed (see $LOG)" | tee -a "$LOG" >&2
+        rm -f "$PIDFILE"
+        return 1
+    fi
     # Runner diagnostics go to the log too, so the whole launch is in one place.
-    echo "[runner] started bot pid $(cat "$PIDFILE") $(date -Is)" | tee -a "$LOG" >&2
+    echo "[runner] started bot pid $bot_pid $(date -Is)" | tee -a "$LOG" >&2
 }
 
 stop() {
@@ -471,7 +489,7 @@ foreground() {
     : > "$PIDFILE"
     ensure_rust_binary || return 1
     echo "[runner] starting bot $(date -Is)" | tee -a "$LOG" >&2
-    log_resolved_rpcs
+    log_resolved_rpcs || return 1
     arm_smoke_rpc
     # Bot output goes to the log by direct fd redirection — authoritative and
     # immune to a closing console (no `tee` pipeline to SIGPIPE and drop the
@@ -512,7 +530,10 @@ print_cmd() {
     echo "[runner] export DEGENBOT_SIM_EXIT_ON_FAIL=$DEGENBOT_SIM_EXIT_ON_FAIL"
     echo "[runner] export DEGENBOT_PUMP_DEBOUNCE_MS=$DEGENBOT_PUMP_DEBOUNCE_MS"
     if [ "$DRIVER" = rust ]; then
-        line="$(resolve_rpc_line)"
+        if ! line="$(resolve_rpc_line 2>&1)"; then
+            echo "[runner] error: RPC resolution failed: $line" >&2
+            return 1
+        fi
         ws="${line##*ws=}"
         if [ -n "$ws" ]; then
             echo "[runner] export SMOKE_RPC_URL=$ws"

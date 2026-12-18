@@ -125,7 +125,7 @@ pub struct SimulationDeployment {
     target: Address,
     gas_limit: u64,
     code: Option<DeclaredCode>,
-    settlement: Option<SettlementWarmup>,
+    settlement: Option<PinnedSettlementWarmup>,
     capital: ProbeCapital,
     capital_layouts: CapitalLayouts,
     fee_sizing: FeeSizing,
@@ -151,6 +151,78 @@ pub enum FeeSizing {
     /// (`crate::simulator::price_gross`). Opted into by the built-in
     /// `cmd_executor` binding; a foreign deployment never inherits it.
     MarketAware,
+}
+
+/// Why a deployment could not be composed from its declared facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeploymentCompositionError {
+    /// The settlement warmup's subject account is not the deployment's
+    /// execution target: warming slots keyed on another account leaves the
+    /// target's slots cold and silently distorts the profitability verdict.
+    WarmupSubjectMismatch {
+        /// The deployment's execution target.
+        target: Address,
+        /// The account the warmup's slots were derived for.
+        subject: Address,
+    },
+}
+
+impl std::fmt::Display for DeploymentCompositionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WarmupSubjectMismatch { target, subject } => write!(
+                f,
+                "settlement warmup subject {subject} is not the deployment target {target}: \
+                 the warmup slots would leave the target's account cold"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DeploymentCompositionError {}
+
+/// A settlement warmup pinned to the deployment target it was declared for.
+///
+/// [`SimulationDeployment::new`] accepts only this type, so the warmup subject
+/// and the deployment's execution target cannot disagree: the only constructor
+/// refuses a mismatch with
+/// [`DeploymentCompositionError::WarmupSubjectMismatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedSettlementWarmup {
+    warmup: SettlementWarmup,
+    target: Address,
+}
+
+impl PinnedSettlementWarmup {
+    /// Pin `warmup` to `target`, refusing a warmup whose subject is another
+    /// account.
+    ///
+    /// # Errors
+    ///
+    /// [`DeploymentCompositionError::WarmupSubjectMismatch`] when
+    /// [`SettlementWarmup::subject`] is not `target`.
+    pub fn for_target(
+        warmup: SettlementWarmup,
+        target: Address,
+    ) -> Result<Self, DeploymentCompositionError> {
+        let subject = warmup.subject();
+        if subject != target {
+            return Err(DeploymentCompositionError::WarmupSubjectMismatch { target, subject });
+        }
+        Ok(Self { warmup, target })
+    }
+
+    /// The pinned warmup.
+    #[must_use]
+    pub const fn warmup(&self) -> SettlementWarmup {
+        self.warmup
+    }
+
+    /// The deployment target the warmup is pinned to.
+    #[must_use]
+    pub const fn target(&self) -> Address {
+        self.target
+    }
 }
 
 impl std::fmt::Debug for SimulationDeployment {
@@ -186,8 +258,9 @@ impl SimulationDeployment {
     /// session-global executor.
     ///
     /// `code` is the deployment's declared development override (see the module
-    /// doc); `settlement` is what the deployment declares for WETH/PoolManager
-    /// warmup — `None` for a contract with neither identity.
+    /// doc); `settlement` is the deployment's WETH/PoolManager warmup pinned to
+    /// its [`Self::target`] through [`PinnedSettlementWarmup`] — `None` for a
+    /// contract with neither identity.
     ///
     /// The fee sizing starts at [`FeeSizing::AdapterOwned`]: the adapter's own
     /// `ExecutionResult` is the result until the deployment opts into
@@ -200,7 +273,7 @@ impl SimulationDeployment {
         target: Address,
         gas_limit: u64,
         code: Option<DeclaredCode>,
-        settlement: Option<SettlementWarmup>,
+        settlement: Option<PinnedSettlementWarmup>,
     ) -> Self {
         Self {
             deployment_id,
@@ -398,19 +471,21 @@ impl SimulationDeployment {
 
     /// The settlement warmup this deployment declares, if any.
     ///
-    /// The built-in binding keys the slots it carries on this deployment's
-    /// [`Self::target`] (the executor) in both deployment arms; nothing in the
-    /// type enforces that subject. Whatever account they name, they stay a
-    /// settlement-warmup fact rather than a capital target: the capital plan
-    /// ([`Self::with_capital`]) names its own target and never inherits this
-    /// one.
+    /// The slots it carries are keyed on this deployment's [`Self::target`]
+    /// (the executor) by construction ([`PinnedSettlementWarmup`]) in both
+    /// deployment arms. They stay a settlement-warmup fact rather than a
+    /// capital target: the capital plan ([`Self::with_capital`]) names its own
+    /// target and never inherits this one.
     ///
     /// `None` is a complete answer: a foreign contract with no WETH or
     /// PoolManager identity declares none, and the fetch/prewarm lanes derive
     /// only the words its paths name.
     #[must_use]
     pub const fn settlement(&self) -> Option<SettlementWarmup> {
-        self.settlement
+        match self.settlement {
+            Some(pinned) => Some(pinned.warmup()),
+            None => None,
+        }
     }
 
     /// Project the engine's state-override parameters for a fan-out over `paths`.
@@ -444,7 +519,7 @@ impl SimulationDeployment {
         Ok(SimulationOverrideParams {
             owner: self.owner,
             code: self.code.clone(),
-            settlement: self.settlement,
+            settlement: self.settlement(),
             capital: self.capital_plan(paths)?,
         })
     }
@@ -629,5 +704,93 @@ impl DeploymentRegistry {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used)] // test fixtures assert their own composition
+mod tests {
+    use super::*;
+    use alloy::primitives::Address;
+    use degenbot_execution::{
+        ComposeError, ComposerInputs, ExecutionAdapter, PathInfo, ProbeSpecs, TransactionRequest,
+    };
+    use degenbot_simulation::SettlementWarmup;
+
+    struct DecliningAdapter;
+
+    impl ExecutionAdapter for DecliningAdapter {
+        fn encode(
+            &self,
+            _path: &PathInfo,
+            _inputs: &ComposerInputs<'_>,
+        ) -> Result<TransactionRequest, ComposeError> {
+            Err(ComposeError::unsupported(
+                "the fixture deployment composes nothing",
+            ))
+        }
+
+        fn probe_spec(&self) -> &ProbeSpecs {
+            static NO_PROBES: ProbeSpecs = Vec::new();
+            &NO_PROBES
+        }
+    }
+
+    fn deployment_with(settlement: Option<PinnedSettlementWarmup>) -> SimulationDeployment {
+        SimulationDeployment::new(
+            DeploymentId::new(1),
+            Arc::new(DecliningAdapter),
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            1_000_000,
+            None,
+            settlement,
+        )
+    }
+
+    /// A warmup whose subject is not the deployment's target is refused with
+    /// the typed composition error instead of silently simulating with cold
+    /// slots; the matching subject is accepted and keeps its derived slots.
+    #[test]
+    fn a_settlement_warmup_from_another_subject_is_refused() {
+        let target = Address::repeat_byte(0x22);
+        let other = Address::repeat_byte(0x33);
+        let weth = Address::repeat_byte(0x44);
+        let warmup = SettlementWarmup::new(weth, None, other);
+        assert_eq!(warmup.subject(), other);
+        assert_eq!(
+            warmup.slots(),
+            degenbot_executor::compute_simulation_warmup_slots(other, weth),
+            "the constructor derives the slots from the warmup's own subject"
+        );
+        assert_ne!(
+            warmup.slots(),
+            degenbot_executor::compute_simulation_warmup_slots(target, weth),
+            "the fixture's two accounts produce distinct slots"
+        );
+
+        assert_eq!(
+            PinnedSettlementWarmup::for_target(warmup, target).err(),
+            Some(DeploymentCompositionError::WarmupSubjectMismatch {
+                target,
+                subject: other,
+            }),
+            "a warmup keyed on another account is refused"
+        );
+
+        let pinned =
+            PinnedSettlementWarmup::for_target(SettlementWarmup::new(weth, None, target), target)
+                .expect("the matching subject pins");
+        assert_eq!(pinned.target(), target);
+        let deployment = deployment_with(Some(pinned));
+        assert_eq!(deployment.target(), target);
+        assert_eq!(
+            deployment
+                .settlement()
+                .map(|settlement| settlement.subject()),
+            Some(target),
+            "the composed deployment carries the target's own warmup"
+        );
+        assert!(deployment_with(None).settlement().is_none());
     }
 }

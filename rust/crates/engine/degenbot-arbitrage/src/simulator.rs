@@ -31,8 +31,7 @@
 //! returns the `SimResult` shape the dispatch leaf consumes. Measured latency
 //! profile (cold 8374 µs / 9 RPCs; warm 442 µs / 0 RPC; 18.9× speedup vs cold;
 //! standing record: ADR-019) + the
-//! `ResultAndState.state` access-list emission API. (The detailing spike doc was
-//! removed in the stale-docs cleanup `71ec78b2`.)
+//! `ResultAndState.state` access-list emission API.
 //!
 //! The built-in deployment declares no probe reads: its contract reports
 //! `ExecutionReceipt { gross_profit, bribe_paid }` from `execute(bytes,uint256)`,
@@ -140,9 +139,6 @@ pub const fn execute_gas_limit_from(cfg: &::degenbot_config::BotConfig) -> u64 {
         _ => INITIAL_EXECUTE_GAS,
     }
 }
-
-// Production builds `config` through the axis-aware `config_for_options`
-// (physical mode by default, ERC6909 mode under `capture = ProfitCapture::Erc6909`).
 
 /// The int128 range bounds (ports `INT128_MIN`/`INT128_MAX` from
 /// `degenbot.arbitrage.encoding`, L19–L20).
@@ -344,9 +340,9 @@ pub struct SimFailure {
     /// The solver's per-hop outputs (`path.hop_outputs`). The EXPECTED amount
     /// the solver said each hop would produce; the ACTUAL amount lives on each
     /// `captured_swaps` entry's `amount0`/`amount1` — the gap between them is
-    /// the new `SolverCalc` classification basis (replaces the deleted
-    /// `recompute.matches_solver`). Empty for orchestration-only buckets where
-    /// no hop ran (the int128-overflow guard, the encode-failed guard).
+    /// the new `SolverCalc` classification basis. Empty for orchestration-only
+    /// buckets where no hop ran (the int128-overflow guard, the encode-failed
+    /// guard).
     ///
     /// `None` when the record had no request beside it: absence, never an
     /// empty list that reads as "the solver expected no output".
@@ -378,9 +374,10 @@ pub struct SimFailure {
 /// during call [3]. Replaces the top-level-only `fail_index` + revert-bubble
 /// data with the frame that actually reverted (or halted).
 ///
-/// For a `Halt` (e.g. `0xfe` INVALID, OOG), `revert_data` is empty + `label`
-/// is `classify_revert` on empty bytes (the `"empty"` bucket) — parity with
-/// the pre-inspector behavior, now attributed to the halting frame's target.
+/// For a `Halt` (e.g. `0xfe` INVALID, OOG), `revert_data` is empty and
+/// `label` is the halt's own bucket `halt:<reason>` — a data-less revert is
+/// `"empty"`, so halt causes stay distinguishable in the bucket census.
+///
 ///
 /// Both production constructors decode [`RevertingFrame::pool_id`] from the
 /// frame's captured calldata — the traced frame's `CallFrame::data`, or the
@@ -409,9 +406,10 @@ pub struct RevertingFrame {
     /// The `classify_revert` label run on `revert_data`.
     pub label: String,
     /// Whether the frame is a clean `REVERT` or a hard `HALT` (OOG, `0xfe`
-    /// invalid opcode, call-too-deep …). A `Halt` carries no revert data, so it
-    /// lands in the `"empty"` bucket — this discriminant + `gas_used` let the
-    /// operator tell an OOG/invalid from a clean `require` failure.
+    /// invalid opcode, call-too-deep …). A `Halt` carries no revert data, so its
+    /// label names the halt reason (`halt:<reason>`) rather than sharing the
+    /// `"empty"` bucket with a data-less revert; `gas_used` still confirms an
+    /// OOG against the frame's `gas_limit`.
     pub outcome_kind: &'static str,
     /// Gas spent by the failing frame (useful to confirm an OOG: compares
     /// against the frame's `gas_limit`).
@@ -489,10 +487,9 @@ impl NoProfitShape {
 
 /// A revert-bucket tally accumulator: one increment per bucket hit, so the
 /// driver can render the reason breakdown from typed counts.
-/// The bucket strings are the `classify_revert` labels + a handful of
-/// orchestration-only buckets (`int128-overflow`, `rpc-failed`,
-/// `balance-decode`, `no-profit`, `encode-failed`, `blocked-path`,
-/// `capital-plan-refused`).
+/// The bucket strings are the `classify_revert` labels plus the
+/// orchestration-only labels this crate mints (the bucket constants and
+/// [`NoProfitShape::bucket`]).
 ///
 /// In addition to the per-bucket count, this struct carries the per-path
 /// [`SimFailure`] records (one per `tally`/`record` site) so the dispatch
@@ -531,6 +528,23 @@ pub const INSOLVENT_ZERO_CAPITAL_BUCKET: &str = "insolvent-zero-capital";
 /// conversion cannot drop a refusal it has no other record for.
 pub const CAPITAL_PLAN_REFUSED_BUCKET: &str = "capital-plan-refused";
 
+/// The bucket label of a **shape refusal**: the candidate's step rows and hop
+/// descriptors disagree, so the seam cannot index one against the other and
+/// nothing reached the EVM. Recorded so the candidate stays visible in the
+/// failure breakdown instead of disappearing into `fail_count`.
+pub const STEPS_HOPS_MISMATCH_BUCKET: &str = "steps-hops-mismatch";
+
+/// The bucket label of a **capture refusal**: the capture named a failing step
+/// index it holds no reading for, so the failure could not be attributed and
+/// nothing was classified or recorded as a revert. Recorded as an evidence
+/// refusal so the candidate stays visible in the breakdown.
+pub const CAPTURE_STEP_MISSING_BUCKET: &str = "capture-step-missing";
+
+/// The bucket label of a **halt** whose stop code the seam capture did not
+/// carry (no call trace was collected): distinct from `"empty"`, which is a
+/// data-less `REVERT`. A traced halt names its stop code as `halt:<reason>`.
+pub const HALT_BUCKET: &str = "halt";
+
 impl FailBuckets {
     /// Construct an empty tally.
     #[must_use]
@@ -547,10 +561,8 @@ impl FailBuckets {
     /// [`SimFailure`] detail so the dispatch outcome can surface per-candidate
     /// attribution (`path_id` + `fail_index` + `revert_data`).
     ///
-    /// `tally` sites that should also be surfaced as a `[sim-fail]` detail call
-    /// this instead of `tally` directly (most do — the exception is the
-    /// hop-output length mismatch guard, which is a pre-sim skip, not a
-    /// sim-failed bucket, and stays `tally`-less).
+    /// Every `tally` site that should also be surfaced as a `[sim-fail]` detail
+    /// calls this instead of `tally` directly; no refusal is left tally-less.
     pub fn record(
         &mut self,
         candidate_id: CandidateId,
@@ -1052,15 +1064,13 @@ impl SimulatePath {
 // sequence: the bundle is the consumer whose journal must accumulate ACROSS
 // calls, which is what `Evm2SimSession::run_sequence` is for.
 
-// ── The evm2 twin (ADR-089, hard-swap wiring) ────────────────────────────
+// ── The evm2 seam (ADR-089) ──────────────────────────────────────────────
 //
-// `simulate_path_on_evm` is the production seam: the SAME
-// policy (encoders, bucket taxonomy, profit/priority-fee math) driven
-// through `Evm2SimSession`'s journaled sequence. Engine substitutions
-// only: envelopes for `TxEnv`s, the ambient composite inspector for the
-// per-step tuple + handles, and the sequence-returned capture for the
-// handle drains. This twin retires the revm seam at the hard cutover —
-// no genericization layer.
+// `simulate_path_on_evm` is the production seam: the policy (encoders, bucket
+// taxonomy, profit/priority-fee math) driven through `Evm2SimSession`'s
+// journaled sequence. Engine substitutions only: envelopes for `TxEnv`s, the
+// ambient composite inspector for the per-step tuple + handles, and the
+// sequence-returned capture for the handle drains.
 
 /// On close, records the `simulate.*` span fields when the
 /// per-candidate sim span closes. Default verdict is `not_profitable`
@@ -1131,15 +1141,16 @@ impl Drop for SimSpanVerdict {
     }
 }
 
-/// The evm2 in-process entry point (mirrors `simulate_in_process_with_db`):
-/// overrides already applied by the caller over the evm2 `CacheDB`; the
-/// EVM built with the engine's per-block policy; the production seam
-/// in [`simulate_path_on_evm`].
+/// Run one candidate path in-process against a caller-supplied evm2 `CacheDB`.
+///
+/// The overrides are already applied in the `CacheDB`; this builds the block
+/// EVM with the engine's per-block policy, opens an evm2 session, and drives
+/// the production seam in [`simulate_path_on_evm`].
 ///
 /// # Errors
 ///
-/// Same contract as the revm entry (`Ok(None)` for non-profitable /
-/// reverted outcomes; `Err` only on an unrecoverable engine refusal).
+/// `Ok(None)` for non-profitable / reverted outcomes; `Err` only on an
+/// unrecoverable engine refusal.
 pub fn simulate_in_process_with_db<Db>(
     ctx: &SimulateContext<'_>,
     cache_db: ::evm2::evm::CacheDB<Db>,
@@ -1166,12 +1177,13 @@ where
     simulate_path_on_evm(&mut session, ctx, path, fail_buckets)
 }
 
-/// The evm2 variant of [`simulate_path_on_evm`] (see the twin note above).
-/// The policy is verbatim the revm seam's; only the engine surface differs.
+/// Run one candidate path through a journaled sequence on an existing evm2
+/// session.
 ///
 /// # Errors
 ///
-/// Same contract as the revm seam.
+/// `Ok(None)` for non-profitable / reverted outcomes; `Err` only on an
+/// unrecoverable engine refusal.
 pub fn simulate_path_on_evm(
     session: &mut degenbot_simulation::sim::evm2::session::Evm2SimSession<'_, '_>,
     ctx: &SimulateContext<'_>,
@@ -1203,7 +1215,8 @@ pub fn simulate_path_on_evm(
 ///
 /// # Errors
 ///
-/// Same contract as the revm seam.
+/// `Ok(None)` for non-profitable / reverted outcomes; `Err` only on an
+/// unrecoverable engine refusal.
 pub fn simulate_path_on_evm_prepared(
     session: &mut degenbot_simulation::sim::evm2::session::Evm2SimSession<'_, '_>,
     ctx: &SimulateContext<'_>,
@@ -1222,11 +1235,13 @@ pub fn simulate_path_on_evm_prepared(
     simulate_path_on_evm_in_span_prepared(session, ctx, path, prepared, fail_buckets, &span, fanout)
 }
 
-/// The caller-held-span form (mirrors `simulate_path_on_evm_in_span`).
+/// Run one candidate path on an existing evm2 session under the caller's
+/// tracing span, emitting the fan-out trace row and span verdict fields.
 ///
 /// # Errors
 ///
-/// Same contract as the revm seam.
+/// `Ok(None)` for non-profitable / reverted outcomes; `Err` only on an
+/// unrecoverable engine refusal.
 pub fn simulate_path_on_evm_in_span(
     session: &mut degenbot_simulation::sim::evm2::session::Evm2SimSession<'_, '_>,
     ctx: &SimulateContext<'_>,
@@ -1351,8 +1366,18 @@ fn simulate_path_on_evm_seam(
         started: std::time::Instant::now(),
         profit: None,
     };
-    // C3 — int128 check (verbatim the revm seam's guard).
+    // C3 — int128 check. The shape guard
+    // records the refusal under its own orchestration bucket so a broken
+    // invariant cannot disappear into the unexplained `fail_count` remainder.
     if path.steps.len() != path.path_info.hops.len() {
+        fail_buckets.record(
+            path.candidate_id,
+            STEPS_HOPS_MISMATCH_BUCKET,
+            None,
+            alloy::primitives::Bytes::new(),
+            path.optimal_input,
+            path.expected_outputs_vec(),
+        );
         return Ok(None);
     }
     for (i, hop) in path.path_info.hops.iter().enumerate() {
@@ -1383,7 +1408,7 @@ fn simulate_path_on_evm_seam(
     if ::degenbot_config::holder::config().aave.bridge_probe {
         if let Some(settlement) = ctx.deployment.settlement() {
             if let Some(desc) =
-                scan_for_v4_v2_boundary_bridge(&path.path_info.hops, settlement.weth_address)
+                scan_for_v4_v2_boundary_bridge(&path.path_info.hops, settlement.weth_address())
             {
                 op_info!(domain = sim, path_id = path.candidate_id.path_id(),
                     desc = %desc,
@@ -1692,12 +1717,19 @@ fn frame_pool_id(calldata: &[u8]) -> Option<B256> {
 /// the frame that actually reverted (or halted), including the V4 pool its
 /// captured calldata names.
 fn traced_revert_frame(frame: &degenbot_simulation::CallFrame) -> RevertingFrame {
-    let revert_data = match &frame.outcome {
-        degenbot_simulation::FrameOutcome::Revert { data, .. } => data.clone(),
-        degenbot_simulation::FrameOutcome::Success { .. }
-        | degenbot_simulation::FrameOutcome::Halt { .. } => alloy::primitives::Bytes::new(),
+    let (revert_data, label) = match &frame.outcome {
+        degenbot_simulation::FrameOutcome::Revert { data, .. } => (
+            data.clone(),
+            degenbot_decoders::revert::classify_revert(data),
+        ),
+        degenbot_simulation::FrameOutcome::Halt { reason, .. } => {
+            (alloy::primitives::Bytes::new(), format!("halt:{reason}"))
+        }
+        degenbot_simulation::FrameOutcome::Success { .. } => (
+            alloy::primitives::Bytes::new(),
+            degenbot_decoders::revert::classify_revert(&[]),
+        ),
     };
-    let label = degenbot_decoders::revert::classify_revert(&revert_data);
     RevertingFrame {
         depth: frame.depth,
         target: frame.target,
@@ -1747,9 +1779,9 @@ fn synthesized_step_frame(
     }
 }
 
-/// The compact per-frame summary of a captured call trace — one line per frame
-/// in call order (`d<depth>:<target>:0x<selector>:<outcome>=g<gas>`), the shape
-/// the `[sim-diag]` render reads.
+/// The compact per-frame summary of a captured call trace — one line per
+/// captured frame (`d<depth>:<target>:0x<selector>:<outcome>=g<gas>`), the
+/// shape the `[sim-diag]` render reads.
 fn trace_lines(trace: &degenbot_simulation::CallTrace) -> Vec<String> {
     use degenbot_simulation::FrameOutcome as Outcome;
 
@@ -1808,10 +1840,22 @@ fn record_failed_step(
     fail_idx: usize,
 ) {
     let Some(step) = capture.step(fail_idx) else {
+        fail_buckets.record_evidence_refused(
+            path.candidate_id,
+            CAPTURE_STEP_MISSING_BUCKET,
+            Some(fail_idx),
+            capture,
+            path.optimal_input,
+            path.expected_outputs_vec(),
+        );
         return;
     };
     let revert_data = step.output.clone();
-    let bucket = degenbot_decoders::revert::classify_revert(&revert_data);
+    let bucket = if matches!(step.verdict, degenbot_simulation::sim::RunVerdict::Halted) {
+        String::from(HALT_BUCKET)
+    } else {
+        degenbot_decoders::revert::classify_revert(&revert_data)
+    };
 
     log_reverted_swaps_vs_hop_outputs(
         path.candidate_id.path_id(),
@@ -1852,12 +1896,7 @@ fn record_failed_step(
     // the seam capture, the opportunity's transaction is the sole `Inspect` step
     // in this sequence, and a reverting transaction's logs die with the revert.
     // A production revert record therefore always carries an empty committed set,
-    // no reverted-frame set, and no hook count — guarding these two arguments
-    // would need a production capture mode that classifies frames. Recorded as
-    // the gap-register entry "seam capture cannot observe reverted frames"
-    // (deferred structural fix; alternative rejected: dropping the capture
-    // argument would strip real Inspector-mode reverted-frame data to make a
-    // production test easier).
+    // no reverted-frame set, and no hook count.
     let frame = synthesized_step_frame(
         probes,
         observation,
@@ -1904,22 +1943,15 @@ fn record_no_profit(
 // (the EVM pops the inner swaps from the journal), but the inspector preserves
 // them in `reverted_swaps`. Comparing each reverted swap's ACTUAL output to
 // `hop_outputs[i]` pinpoints which hop diverged — the decisive
-// state-divergence-vs-composer-bug test for `CurrencyNotSettled`. Conservative
-// default ON (a single atomic load per failed path); set `=0` to disable.
+// state-divergence-vs-composer-bug test for `CurrencyNotSettled`.
 
 /// The `[sim-revert-swap]` log prefix — verbatim so log greps return here.
 const SIM_REVERT_SWAP_LOG_PREFIX: &str = "[sim-revert-swap]";
 
-/// For a reverted path, log each reverted-frame swap's ACTUAL output vs the
-/// solver's predicted `hop_outputs[i]` (by emission order). A mismatch on
-/// hop 0 (the V4 swap) means the V4 swap diverged (solver calc or engine
-/// state); a match on hop 0 but mismatch on hop 1 means V3 hop B diverged;
-/// all-match-but-still-`CurrencyNotSettled` points at the composer/encoding.
-/// Conservative default ON (`the reverted-swap diagnostic`); `=0` to disable.
 /// One captured reverted swap attributed to its path hop. Built by
 /// [`match_reverted_swaps_to_hops`] so the log layer formats instead of
 /// re-deriving (and so the attribution is unit-tested independently of the
-/// env-gated log path).
+/// log path).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RevertedSwapMatch {
     /// Path hop index this captured swap was attributed to. `None` when the
@@ -2025,8 +2057,6 @@ fn match_reverted_swaps_to_hops(
 }
 
 /// `true` iff `hop`'s emitter address equals the captured swap's emitter.
-/// Separate from [`hop_emitter`] so the matcher allocates no `Address` copies
-/// in the hot inner loop (the comparison is by value on `hop_*_address`).
 fn hop_emitter_match(hop: &HopInfo, swap: &CapturedSwap) -> bool {
     match hop {
         HopInfo::V2(h) => h.pool_address == swap.emitter,
@@ -2046,6 +2076,11 @@ fn hop_pool_id(hops: &[HopInfo], i: usize) -> Option<String> {
     }
 }
 
+/// For a reverted path, log each reverted-frame swap's ACTUAL output vs the
+/// solver's predicted `hop_outputs[i]` (by emission order). A mismatch on
+/// hop 0 (the V4 swap) means the V4 swap diverged (solver calc or engine
+/// state); a match on hop 0 but mismatch on hop 1 means V3 hop B diverged;
+/// all-match-but-still-`CurrencyNotSettled` points at the composer/encoding.
 fn log_reverted_swaps_vs_hop_outputs(
     path_id: u64,
     reverted_swaps: &[CapturedSwap],
@@ -2097,12 +2132,11 @@ fn log_reverted_swaps_vs_hop_outputs(
 #[cfg(test)]
 mod tests {
 
-    // Test-only span capture (same process-global seam
-    // as the degenbot-submission span tests - one global per test binary;
-    // the crate has no other global subscriber installs).
+    // Test-only span capture installed as a thread-local scoped subscriber so
+    // concurrent tests in this binary cannot observe each other's spans.
     mod span_capture {
         use std::collections::{BTreeMap, HashMap};
-        use std::sync::{Arc, Mutex, OnceLock};
+        use std::sync::{Arc, Mutex};
         use tracing::field::Visit;
         use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
@@ -2182,17 +2216,11 @@ mod tests {
             }
         }
 
-        /// The shared capture, installed as the process-global subscriber on
-        /// first use (once per test binary; a second install is a no-op and
-        /// the shared `Arc` keeps capturing regardless).
-        #[must_use]
-        pub fn global() -> Arc<SpanCapture> {
-            static CAP: OnceLock<Arc<SpanCapture>> = OnceLock::new();
-            let cap = CAP.get_or_init(|| Arc::new(SpanCapture::default())).clone();
-            let _ = tracing::subscriber::set_global_default(
-                tracing_subscriber::registry().with(CaptureLayer(cap.clone())),
-            );
-            cap
+        /// Run `f` with a fresh capture subscriber scoped to this thread.
+        pub fn install_scoped<R>(f: impl FnOnce(&Arc<SpanCapture>) -> R) -> R {
+            let cap = Arc::new(SpanCapture::default());
+            let subscriber = tracing_subscriber::registry().with(CaptureLayer(cap.clone()));
+            tracing::subscriber::with_default(subscriber, || f(&cap))
         }
     }
     use super::*;
@@ -2205,7 +2233,17 @@ mod tests {
 
     #[test]
     fn execute_gas_limit_falls_back_to_eip7825_default() {
-        assert_eq!(super::execute_gas_limit(), INITIAL_EXECUTE_GAS);
+        let mut cfg = ::degenbot_config::BotConfig::default();
+        cfg.simulation.sim_execute_gas = None;
+        assert_eq!(execute_gas_limit_from(&cfg), INITIAL_EXECUTE_GAS);
+        cfg.simulation.sim_execute_gas = Some(0);
+        assert_eq!(
+            execute_gas_limit_from(&cfg),
+            INITIAL_EXECUTE_GAS,
+            "a zero gas target is the schema's fallback sentinel, not a limit"
+        );
+        cfg.simulation.sim_execute_gas = Some(12_345_678);
+        assert_eq!(execute_gas_limit_from(&cfg), 12_345_678);
         assert_eq!(INITIAL_EXECUTE_GAS, 16_777_216);
     }
 
@@ -2239,18 +2277,18 @@ mod tests {
 
     #[test]
     fn priority_fee_target_truncates_toward_zero() {
-        // gross=1000 wei, gas=100, base=0, age=0.
-        // target = int((1000/1.25 - 0)/100) = int(800/100) = int(8.0) = 8.
+        // gross=1010 wei, gas=100, base=0, age=0.
+        // target = int((1010/1.25 - 0)/100) = int(8.08) = 8.
         // age_factor = 1/(1+0) = 1.0. priority_fee = int(8*1.0) = 8.
-        // bounds: p10=p50=0 → min = 0+1 = 1, max = 0+1 = 1. clamp(8, 1, 1) = 1.
+        // bounds: p10=0, p50=1_000_000 → min = 1, max = 1_000_001. clamp(8) = 8.
         let fees = BlockPriorityFees {
             block: 100,
             p10: U256::ZERO,
-            p50: U256::ZERO,
+            p50: U256::from(1_000_000u128),
         };
         assert_eq!(
-            compute_priority_fee(U256::from(1_000u128), 100, 0, 100, 100, Some(&fees)),
-            1
+            compute_priority_fee(U256::from(1_010u128), 100, 0, 100, 100, Some(&fees)),
+            8
         );
     }
 
@@ -2293,33 +2331,43 @@ mod tests {
 
     #[test]
     fn priority_fee_uses_p10_plus_one_floor() {
-        // gross=1e6, gas=100, base=0, age=0.
-        // target = int(1e6/1.25/100) = int(8000.0) = 8000.
-        // priority_fee = 8000 (age 0). bounds: p10=99, p50=199.
-        //   min = max(99+1, 1) = 100. max = max(199+1, 100) = 200.
-        // clamp(8000, 100, 200) = 200.
+        // gross=1000 wei, gas=100, base=0, age=0.
+        // target = int(1000/1.25/100) = int(8.0) = 8.
+        // bounds: p10=99, p50=199 → min = max(99+1, 1) = 100,
+        // max = max(199+1, 100) = 200. clamp(8, 100, 200) = 100.
         let fees = BlockPriorityFees {
             block: 100,
             p10: U256::from(99u128),
             p50: U256::from(199u128),
         };
         assert_eq!(
-            compute_priority_fee(U256::from(1_000_000u128), 100, 0, 100, 100, Some(&fees)),
-            200
+            compute_priority_fee(U256::from(1_000u128), 100, 0, 100, 100, Some(&fees)),
+            100
         );
     }
 
     #[test]
     fn priority_fee_applies_age_decay() {
-        // gross=1e9, gas=1000, base=0, solve=100, current=104 → age=4.
-        // target = int(1e9/1.25/1000) = int(800_000.0) = 800_000.
-        // age_factor = 1/(1+0.25*4) = 1/2 = 0.5. priority_fee = int(400_000.0) = 400_000.
-        // bounds: p10=0, p50=0 → min = 0+1 = 1, max = 0+1 = 1. clamp(400_000, 1, 1) = 1.
+        // gross=1e9, gas=1000, base=0. target = 800_000.
+        // age_factor = 1/(1+0.25*age): age 0 → 800_000, age 4 → 400_000.
+        // bounds: p10=0, p50=1_000_000 → min = 1, max = 1_000_001, so the
+        // fee survives unclamped.
         let fees = BlockPriorityFees {
             block: 100,
             p10: U256::ZERO,
-            p50: U256::ZERO,
+            p50: U256::from(1_000_000u128),
         };
+        assert_eq!(
+            compute_priority_fee(
+                U256::from(1_000_000_000u128),
+                1000,
+                0,
+                100,
+                100,
+                Some(&fees)
+            ),
+            800_000
+        );
         assert_eq!(
             compute_priority_fee(
                 U256::from(1_000_000_000u128),
@@ -2329,7 +2377,7 @@ mod tests {
                 104,
                 Some(&fees)
             ),
-            1
+            400_000
         );
     }
 
@@ -2503,19 +2551,12 @@ mod tests {
 
     /// The seam characterization gate: the smoke fixtures through the
     /// engine's production sim seam — fixed outcomes, bucket tallies, and
-    /// deep revert attribution (ADR-089 cutover: the cross-engine parity
-    /// form retired with the revm seam).
+    /// deep revert attribution (ADR-089).
     #[test]
     fn simulate_in_process_revert_fixtures_characterize_the_seam() {
         for (path_id, bytecode, bucket, label, revert_data) in [
-            // The INVALID-executor fixture: Halt, no data, "empty" bucket.
-            (
-                7u64,
-                Bytes::from_static(&[0xfe]),
-                "empty",
-                "empty",
-                &b""[..],
-            ),
+            // The INVALID-executor fixture: Halt, no data, its own halt bucket.
+            (7u64, Bytes::from_static(&[0xfe]), "halt", "halt", &b""[..]),
             // The REVERT-with-data fixture: the 4-byte selector.
             (
                 42u64,
@@ -2628,6 +2669,45 @@ mod tests {
             frame.pool_id,
             Some(v4_swap_pool_id()),
             "the calldata's `PoolKey` names the pool"
+        );
+    }
+
+    /// A halted frame names its own stop code in the bucket label instead of
+    /// sharing a data-less revert's `"empty"` bucket; the two stay distinct in
+    /// the failure census.
+    #[test]
+    fn a_halted_frame_is_attributed_to_its_own_bucket() {
+        let halted = degenbot_simulation::CallFrame {
+            depth: 2,
+            caller: SMOKE_EXECUTOR,
+            target: SMOKE_PM,
+            selector: [0x11, 0x22, 0x33, 0x44],
+            gas_limit: 50_000,
+            data: Bytes::new(),
+            outcome: degenbot_simulation::FrameOutcome::Halt {
+                gas_used: 50_000,
+                reason: degenbot_simulation::sim::capture::HaltReason::new(
+                    ::evm2::interpreter::InstrStop::OutOfGas,
+                ),
+            },
+        };
+        let halted_frame = traced_revert_frame(&halted);
+        assert_eq!(halted_frame.outcome_kind, "halt");
+        assert_eq!(halted_frame.label, "halt:OutOfGas");
+        assert!(halted_frame.revert_data.is_empty());
+
+        let empty_revert = degenbot_simulation::CallFrame {
+            outcome: degenbot_simulation::FrameOutcome::Revert {
+                gas_used: 12,
+                data: Bytes::new(),
+            },
+            ..halted
+        };
+        let revert_frame = traced_revert_frame(&empty_revert);
+        assert_eq!(revert_frame.label, "empty");
+        assert_ne!(
+            halted_frame.label, revert_frame.label,
+            "a halt and a data-less revert belong to different failure buckets"
         );
     }
 
@@ -3463,15 +3543,6 @@ mod tests {
         assert!(m.matched);
     }
 
-    #[test]
-    fn conservative_flag_default_on_and_parse() {
-        // The falsey/parse contract lives in degenbot_config::parse_bool_flag.
-        assert!(!::degenbot_config::parse_bool_flag("0").unwrap());
-        assert!(::degenbot_config::parse_bool_flag("1").unwrap());
-        assert!(::degenbot_config::parse_bool_flag("yes").unwrap());
-        assert!(::degenbot_config::parse_bool_flag("").is_err());
-    }
-
     /// The end-to-end clamp attestation: the concentrated-liquidity-hop clamp
     /// (`consumed_inputs`) reaches EXECUTABLE BYTES through the built-in
     /// deployment's Encode part — the only producer of the executor command
@@ -3588,52 +3659,102 @@ mod tests {
         );
     }
 
+    /// A candidate whose step rows and hop descriptors disagree is refused
+    /// under its own orchestration bucket: the failure breakdown names it
+    /// instead of letting it vanish into the `fail_count` remainder.
+    #[test]
+    fn steps_hops_length_mismatch_records_an_orchestration_bucket() {
+        let asserter = Asserter::new();
+        let provider = smoke_provider(&asserter);
+        let deployment = smoke_deployment(Bytes::new());
+        let ctx = smoke_ctx(&provider, &deployment);
+        let cache_db = smoke_cache_db(&ctx);
+        let mut path = smoke_v2_path(77);
+        path.steps = Box::new([]);
+        let mut buckets = FailBuckets::new();
+
+        let result = simulate_in_process_with_db(&ctx, cache_db, &path, &mut buckets).unwrap();
+        assert!(result.is_none(), "a broken shape has no simulation result");
+        assert_eq!(buckets.get(STEPS_HOPS_MISMATCH_BUCKET), 1);
+        let failures = buckets.failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].candidate_id.path_id(), 77);
+        assert_eq!(failures[0].bucket, STEPS_HOPS_MISMATCH_BUCKET);
+        assert!(failures[0].fail_index.is_none());
+    }
+
+    /// A capture that names a failing step index it holds no reading for is
+    /// recorded as an evidence refusal: the taxonomy does not silently drop
+    /// the candidate.
+    #[test]
+    fn a_missing_capture_step_records_an_evidence_refusal() {
+        let path = smoke_v2_path(78);
+        let observation = ExecutionObservation::new(
+            TransactionRequest::call(SMOKE_EXECUTOR, vec![0x11u8; 4]),
+            degenbot_execution::ExecutionStatus::Revert,
+            0,
+            0,
+        );
+        let capture = SimulationCapture::default();
+        let mut buckets = FailBuckets::new();
+
+        record_failed_step(&path, &mut buckets, &[], &observation, &capture, 3);
+
+        assert_eq!(buckets.get(CAPTURE_STEP_MISSING_BUCKET), 1);
+        let failures = buckets.failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].candidate_id.path_id(), 78);
+        assert_eq!(failures[0].bucket, CAPTURE_STEP_MISSING_BUCKET);
+        assert_eq!(failures[0].fail_index, Some(3));
+    }
+
     /// The `degenbot.bundle.simulate` span is recorded
     /// per candidate at the shared sim seam, with the terminal verdict.
     /// Reuses the reverting-path smoke fixture (exec() call [3] reverts ->
     /// `Ok(None)` -> `not_profitable`).
     #[test]
     fn simulate_span_records_verdict_for_reverting_path() {
-        const UNIQUE_PATH_ID: u64 = 991_234;
-        let cap = span_capture::global();
-        let asserter = Asserter::new();
-        let provider = smoke_provider(&asserter);
-        let deployment = smoke_deployment(Bytes::from_static(&[0xfe])); // INVALID
-        let ctx = smoke_ctx(&provider, &deployment);
-        let mut cache_db = ::evm2::evm::InMemoryDB::default();
-        degenbot_simulation::sim::evm2::state_override::apply_simulation_overrides(
-            &mut cache_db,
-            &deployment
-                .override_params(&[smoke_v2_path(UNIQUE_PATH_ID)])
-                .expect("the smoke deployment composes no probe capital"),
-        );
-        let mut buckets = FailBuckets::new();
+        span_capture::install_scoped(|cap| {
+            const UNIQUE_PATH_ID: u64 = 991_234;
+            let asserter = Asserter::new();
+            let provider = smoke_provider(&asserter);
+            let deployment = smoke_deployment(Bytes::from_static(&[0xfe])); // INVALID
+            let ctx = smoke_ctx(&provider, &deployment);
+            let mut cache_db = ::evm2::evm::InMemoryDB::default();
+            degenbot_simulation::sim::evm2::state_override::apply_simulation_overrides(
+                &mut cache_db,
+                &deployment
+                    .override_params(&[smoke_v2_path(UNIQUE_PATH_ID)])
+                    .expect("the smoke deployment composes no probe capital"),
+            );
+            let mut buckets = FailBuckets::new();
 
-        let path = smoke_v2_path(UNIQUE_PATH_ID);
-        let result = simulate_in_process_with_db(&ctx, cache_db, &path, &mut buckets).unwrap();
-        assert!(result.is_none(), "reverting execute returns None");
+            let path = smoke_v2_path(UNIQUE_PATH_ID);
+            let result = simulate_in_process_with_db(&ctx, cache_db, &path, &mut buckets).unwrap();
+            assert!(result.is_none(), "reverting execute returns None");
 
-        let mine: Vec<_> = cap
-            .snapshot()
-            .into_iter()
-            .filter(|(name, fields)| {
-                name == "degenbot.bundle.simulate"
-                    && fields.get("path_id").map(String::as_str)
-                        == Some(UNIQUE_PATH_ID.to_string().as_str())
-            })
-            .collect();
-        assert_eq!(
-            mine.len(),
-            1,
-            "one simulate span for the candidate; all: {:?}",
-            cap.snapshot()
-        );
-        assert_eq!(
-            mine[0].1.get("simulate.verdict").map(String::as_str),
-            Some("not_profitable"),
-            "reverted path is not_profitable; fields: {:?}",
-            mine[0].1
-        );
+            let mine: Vec<_> = cap
+                .snapshot()
+                .into_iter()
+                .filter(|(name, fields)| {
+                    name == "degenbot.bundle.simulate"
+                        && fields.get("path_id").map(String::as_str)
+                            == Some(UNIQUE_PATH_ID.to_string().as_str())
+                })
+                .collect();
+            assert_eq!(
+                mine.len(),
+                1,
+                "one simulate span for the candidate; all: {:?}",
+                cap.snapshot()
+            );
+            assert_eq!(
+                mine[0].1.get("simulate.verdict").map(String::as_str),
+                Some("not_profitable"),
+                "reverted path is not_profitable; fields: {:?}",
+                mine[0].1
+            );
+        });
     }
 
     /// The worker-inline arm hands the
@@ -3643,75 +3764,78 @@ mod tests {
     /// under `degenbot.simulate.inline`.
     #[test]
     fn caller_held_sim_span_is_reused_not_duplicated() {
-        const UNIQUE_PATH_ID: u64 = 991_235;
-        let cap = span_capture::global();
-        let asserter = Asserter::new();
-        let provider = smoke_provider(&asserter);
-        let deployment = smoke_deployment(Bytes::from_static(&[0xfe])); // INVALID
-        let ctx = smoke_ctx(&provider, &deployment);
-        let mut cache_db = ::evm2::evm::InMemoryDB::default();
-        degenbot_simulation::sim::evm2::state_override::apply_simulation_overrides(
-            &mut cache_db,
-            &deployment
-                .override_params(&[smoke_v2_path(UNIQUE_PATH_ID)])
-                .expect("the smoke deployment composes no probe capital"),
-        );
-        let mut buckets = FailBuckets::new();
+        span_capture::install_scoped(|cap| {
+            const UNIQUE_PATH_ID: u64 = 991_235;
+            let asserter = Asserter::new();
+            let provider = smoke_provider(&asserter);
+            let deployment = smoke_deployment(Bytes::from_static(&[0xfe])); // INVALID
+            let ctx = smoke_ctx(&provider, &deployment);
+            let mut cache_db = ::evm2::evm::InMemoryDB::default();
+            degenbot_simulation::sim::evm2::state_override::apply_simulation_overrides(
+                &mut cache_db,
+                &deployment
+                    .override_params(&[smoke_v2_path(UNIQUE_PATH_ID)])
+                    .expect("the smoke deployment composes no probe capital"),
+            );
+            let mut buckets = FailBuckets::new();
 
-        let path = smoke_v2_path(UNIQUE_PATH_ID);
-        // The caller (worker arm analog) holds a span of the seam name with
-        // the declared `simulate.*` fields, exactly as solver_dispatch's
-        // worker arms open before the runtime hop.
-        let caller = tracing::info_span!(
-            "degenbot.bundle.simulate",
-            path_id = UNIQUE_PATH_ID,
-            sim.path = "worker_inline",
-            simulate.verdict = tracing::field::Empty,
-            simulate.expected_profit = tracing::field::Empty,
-            simulate.error_reason = tracing::field::Empty,
-        );
-        let _enter = caller.enter();
+            let path = smoke_v2_path(UNIQUE_PATH_ID);
+            // The caller (worker arm analog) holds a span of the seam name with
+            // the declared `simulate.*` fields, exactly as solver_dispatch's
+            // worker arms open before the runtime hop.
+            let caller = tracing::info_span!(
+                "degenbot.bundle.simulate",
+                path_id = UNIQUE_PATH_ID,
+                sim.path = "worker_inline",
+                simulate.verdict = tracing::field::Empty,
+                simulate.expected_profit = tracing::field::Empty,
+                simulate.error_reason = tracing::field::Empty,
+            );
+            let _enter = caller.enter();
 
-        // Build the EVM exactly as `simulate_in_process_with_db` does so the
-        // seam is reached directly under the caller-held span.
-        let mut evm = degenbot_simulation::sim::evm2::build_block_evm2(
-            ::evm2::evm::Db::new(cache_db),
-            ctx.block.base_fee_next,
-            ctx.block.current_block,
-            ctx.block.block_timestamp,
-        );
-        let mut session = degenbot_simulation::sim::evm2::session::Evm2SimSession::with_block_env(
-            &mut evm,
-            degenbot_simulation::sim::evm2::handle_block_env(
+            // Build the EVM exactly as `simulate_in_process_with_db` does so the
+            // seam is reached directly under the caller-held span.
+            let mut evm = degenbot_simulation::sim::evm2::build_block_evm2(
+                ::evm2::evm::Db::new(cache_db),
                 ctx.block.base_fee_next,
                 ctx.block.current_block,
                 ctx.block.block_timestamp,
-            ),
-        );
-        let result =
-            simulate_path_on_evm_in_span(&mut session, &ctx, &path, &mut buckets, &caller).unwrap();
-        assert!(result.is_none(), "reverting execute returns None");
+            );
+            let mut session =
+                degenbot_simulation::sim::evm2::session::Evm2SimSession::with_block_env(
+                    &mut evm,
+                    degenbot_simulation::sim::evm2::handle_block_env(
+                        ctx.block.base_fee_next,
+                        ctx.block.current_block,
+                        ctx.block.block_timestamp,
+                    ),
+                );
+            let result =
+                simulate_path_on_evm_in_span(&mut session, &ctx, &path, &mut buckets, &caller)
+                    .unwrap();
+            assert!(result.is_none(), "reverting execute returns None");
 
-        let mine: Vec<_> = cap
-            .snapshot()
-            .into_iter()
-            .filter(|(name, fields)| {
-                name == "degenbot.bundle.simulate"
-                    && fields.get("path_id").map(String::as_str)
-                        == Some(UNIQUE_PATH_ID.to_string().as_str())
-            })
-            .collect();
-        assert_eq!(
-            mine.len(),
-            1,
-            "caller-held sim span is reused, not duplicated; all: {:?}",
-            cap.snapshot()
-        );
-        assert_eq!(
-            mine[0].1.get("simulate.verdict").map(String::as_str),
-            Some("not_profitable"),
-            "verdict lands on the caller-held span; fields: {:?}",
-            mine[0].1
-        );
+            let mine: Vec<_> = cap
+                .snapshot()
+                .into_iter()
+                .filter(|(name, fields)| {
+                    name == "degenbot.bundle.simulate"
+                        && fields.get("path_id").map(String::as_str)
+                            == Some(UNIQUE_PATH_ID.to_string().as_str())
+                })
+                .collect();
+            assert_eq!(
+                mine.len(),
+                1,
+                "caller-held sim span is reused, not duplicated; all: {:?}",
+                cap.snapshot()
+            );
+            assert_eq!(
+                mine[0].1.get("simulate.verdict").map(String::as_str),
+                Some("not_profitable"),
+                "verdict lands on the caller-held span; fields: {:?}",
+                mine[0].1
+            );
+        });
     }
 }

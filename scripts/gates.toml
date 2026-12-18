@@ -86,15 +86,18 @@ stage = "pre-commit"
 entry = "just lint-comment-hygiene"
 scope = "staged"
 docs = "1. Comment hygiene"
-data = []
+data = ["scripts/hooks/comment-hygiene-ratchet.txt"]
 probe = [
   "tests/test_comment_hygiene_gate.py::test_a_synthetic_citation_fails_the_gate",
   "tests/test_comment_hygiene_gate.py::test_every_retained_shape_fires_on_its_own_red_source",
+  "tests/test_comment_hygiene_gate.py::test_a_recorded_review_class_hit_passes_and_a_fresh_one_fails",
+  "tests/test_comment_hygiene_gate.py::test_the_ratchet_fails_a_second_copy_of_a_recorded_line",
+  "tests/test_comment_hygiene_gate.py::test_a_missing_ratchet_baseline_refuses",
   "tests/test_comment_hygiene_gate.py::test_the_scan_scope_is_the_index_not_the_working_tree",
   "tests/test_comment_hygiene_gate.py::test_the_trigger_covers_every_scanned_file_class",
   "tests/test_comment_hygiene_gate.py::test_the_committed_tree_is_clean",
 ]
-files = '\.py$|\.rs$|\.pyi$|\.toml$|\.yml$|\.yaml$|\.sh$|\.sol$|(^|/)justfile$'
+files = '\.py$|\.rs$|\.pyi$|\.toml$|\.yml$|\.yaml$|\.sh$|\.sol$|(^|/)justfile$|^scripts/hooks/comment-hygiene-ratchet\.txt$'
 pass_filenames = false
 ci_job = "policy-gates"
 ci_entry = "just lint-comment-hygiene"
@@ -264,6 +267,30 @@ files = '\.rs$|^scripts/hooks/fact_minting_fallback_gate\.py$|^scripts/hooks/fac
 pass_filenames = false
 ci_job = "python"
 ci_probe = "tests/test_fact_minting_fallback_gate.py::test_the_committed_tree_is_clean"
+
+[[gate]]
+id = "valuation-masked-default"
+name = "Valuation masked default"
+stage = "pre-commit"
+entry = "scripts/hooks/valuation_masked_fallback_gate.py"
+scope = "tree"
+docs = "11. The valuation masked default"
+data = ["scripts/hooks/valuation-paths.txt"]
+probe = [
+  "tests/test_valuation_masked_fallback_gate.py::test_a_fallback_in_a_valuation_path_fails_the_gate",
+  "tests/test_valuation_masked_fallback_gate.py::test_a_clean_valuation_path_passes",
+  "tests/test_valuation_masked_fallback_gate.py::test_a_site_outside_the_paths_is_unrestricted",
+  "tests/test_valuation_masked_fallback_gate.py::test_saturating_without_a_reason_fails_the_gate",
+  "tests/test_valuation_masked_fallback_gate.py::test_an_annotated_saturating_operation_passes",
+  "tests/test_valuation_masked_fallback_gate.py::test_a_marker_does_not_excuse_a_fallback",
+  "tests/test_valuation_masked_fallback_gate.py::test_a_stale_marker_fails",
+  "tests/test_valuation_masked_fallback_gate.py::test_the_paths_still_hold_every_defect_history_module",
+  "tests/test_valuation_masked_fallback_gate.py::test_the_committed_tree_is_clean",
+]
+files = '\.rs$|^scripts/hooks/valuation_masked_fallback_gate\.py$|^scripts/hooks/valuation-paths\.txt$|^tests/test_valuation_masked_fallback_gate\.py$'
+pass_filenames = false
+ci_job = "python"
+ci_probe = "tests/test_valuation_masked_fallback_gate.py::test_the_committed_tree_is_clean"
 
 # --- commit-msg --------------------------------------------------------------
 

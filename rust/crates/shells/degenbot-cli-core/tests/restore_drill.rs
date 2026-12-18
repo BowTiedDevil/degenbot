@@ -1,4 +1,4 @@
-//! End-to-end CLI restore/recovery drills (H6D3PR) over the public
+//! End-to-end CLI restore/recovery drills over the public
 //! `degenbot-cli-core` command surface and `degenbot_db::restore` core.
 //!
 //! The drills start only from documented operator artifacts: a verified backup

@@ -31,7 +31,7 @@ pub type Result<T> = std::result::Result<T, BalancerMathError>;
 /// this value.
 const AMP_PRECISION: U256 = U256::from_limbs([1_000, 0, 0, 0]);
 
-// `_calculate_invariant` (monorepo V1) — always-roundDown D_P accumulation.
+/// `_calculate_invariant` (monorepo V1) — always-roundDown D_P accumulation.
 ///
 /// # Errors
 ///
@@ -122,7 +122,7 @@ pub fn calculate_invariant(amp: U256, balances: &[U256]) -> Result<U256> {
     Err(BalancerMathError::StableInvariantDidntConverge)
 }
 
-// `_calculate_invariant_deployed` — round_up-parameter P_D accumulation.
+/// `_calculate_invariant_deployed` — round_up-parameter P_D accumulation.
 ///
 /// # Errors
 ///
@@ -222,6 +222,12 @@ pub fn calculate_invariant_deployed(amp: U256, balances: &[U256], round_up: bool
 /// balance, computes the projected output balance (via Newton to invert the
 /// invariant), and returns the difference (with a `-1` to compensate for the
 /// round-up of `_get_token_balance_given_invariant_and_all_other_balances`).
+///
+/// # Errors
+///
+/// Returns [`BalancerMathError::SubOverflow`] when the projected output
+/// balance is not below the current balance (the deployed contract's
+/// subtraction underflow class), never a clamped zero quote.
 pub fn calc_out_given_in(
     amp: U256,
     balances: &[U256],
@@ -240,12 +246,13 @@ pub fn calc_out_given_in(
         invariant,
         token_index_out,
     )?;
-    // Restore (no checked arithmetic needed since we just added).
     // Compute the output with the deployed contract's `-1` compensation.
     let balance_out = balances[token_index_out];
     if final_balance_out >= balance_out {
-        // Shouldn't happen outside of rounding errors; clamp to 0 to avoid underflow.
-        return Ok(U256::ZERO);
+        // The deployed contract reverts when the projected output balance is
+        // not strictly below the current balance; a zero quote here would be
+        // read as a tradeable price instead of the revert class.
+        return Err(BalancerMathError::SubOverflow);
     }
     Ok(balance_out - final_balance_out - U256::from(1u64))
 }
@@ -273,7 +280,6 @@ pub fn calc_in_given_out(
         invariant,
         token_index_in,
     )?;
-    // Restore.
     // Add the `+1` compensation for the round-up of
     // `_get_token_balance_given_invariant_and_all_other_balances`.
     Ok(final_balance_in - balances[token_index_in] + U256::from(1u64))
@@ -284,8 +290,6 @@ pub fn calc_in_given_out(
 /// Newton-Raphson iteration to find a single token's balance given the
 /// invariant and all OTHER token balances. Rounds up overall (mirrors the
 /// deployed contract, which the ±1 in the swap callers compensates for).
-///
-/// # Panics
 ///
 /// # Errors
 ///
@@ -426,6 +430,18 @@ fn math_div(a: U256, b: U256, round_up: bool) -> Result<U256> {
 mod tests {
     use super::*;
     use crate::balancer::ONE;
+
+    #[test]
+    fn calc_out_given_in_zero_input_reverts_instead_of_zero_quote() {
+        let amp = U256::from(2_000u64);
+        let balances = [ONE * U256::from(1_000u64), ONE * U256::from(1_000u64)];
+        let invariant = calculate_invariant_deployed(amp, &balances, false).expect("converges");
+        assert_eq!(
+            calc_out_given_in(amp, &balances, 0, 1, U256::ZERO, invariant),
+            Err(BalancerMathError::SubOverflow),
+            "a projected output balance that is not below the current balance must refuse, not quote zero"
+        );
+    }
 
     #[test]
     fn div_by_zero_returns_err() {

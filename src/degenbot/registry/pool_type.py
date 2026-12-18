@@ -207,12 +207,33 @@ class PoolTypeRegistry:
     address on the given chain.
     """
 
-    def __init__(self) -> None:
-        """Initialize the instance."""
+    def __init__(self, *, load_shipped_deployments: bool = False) -> None:
+        """Initialize the instance.
+
+        Args:
+            load_shipped_deployments: When true, the singleton lazily loads the
+                shipped deployment records on first use (the registry owns the
+                population, so a direct submodule import cannot leave it empty).
+
+        """
         self._entries: dict[tuple[int, str], _RegistryEntry] = {}
         self._kind_index: dict[str, PoolTypeDescriptor] = {}
         self._default_v2_class: type[ConstantProductPool] | None = None
         self._default_v3_class: type[ConcentratedLiquidityPool] | None = None
+        self._load_shipped_deployments = load_shipped_deployments
+        self._shipped_deployments_loaded = not load_shipped_deployments
+
+    def _ensure_shipped_deployments(self) -> None:
+        """Populate the singleton from the shipped deployments on first use."""
+        if self._shipped_deployments_loaded:
+            return
+        self._shipped_deployments_loaded = True
+        from degenbot.registry.deployment_loader import (  # ruff: ignore[import-outside-top-level]
+            load_deployments,
+            register_from_deployments,
+        )
+
+        register_from_deployments(load_deployments(), self)
 
     # --- Registration ---
 
@@ -231,6 +252,7 @@ class PoolTypeRegistry:
             ValueError: If the factory is already registered for the given chain.
 
         """
+        self._ensure_shipped_deployments()
         pool_class = registration.pool_class
         chain_id = registration.chain_id
         factory_address = registration.factory_address
@@ -290,16 +312,15 @@ class PoolTypeRegistry:
             KeyError: If no registration exists for the given key.
 
         """
+        self._ensure_shipped_deployments()
         key = (chain_id, factory_address)
         removed = self._entries.pop(key, None)
         if removed is None:
             msg = f"No registration for factory {factory_address} on chain {chain_id}."
             raise KeyError(msg)
-        # Remove the kind index entry only if it still points at the
-        # removed factory. Other deployments may share the same kind.
+        # The kind index is last-wins: rebuild this kind's entry from the
+        # remaining entries with the same kind, or drop it if none remain.
         if self._kind_index.get(removed.kind) is not None:
-            # Rebuild the kind index entry from remaining entries with the
-            # same kind, or drop it if none remain.
             same_kind = [e for e in self._entries.values() if e.kind == removed.kind]
             if same_kind:
                 last = same_kind[-1]
@@ -329,6 +350,7 @@ class PoolTypeRegistry:
             True if a registration exists, False otherwise.
 
         """
+        self._ensure_shipped_deployments()
         return (chain_id, factory_address) in self._entries
 
     def get_class(
@@ -338,12 +360,13 @@ class PoolTypeRegistry:
     ) -> type[AbstractLiquidityPool] | None:
         """Get the pool class for (chain_id, factory).
 
-        Returns None if no specific registration exists and no default is set.
+        Returns None if no specific registration exists.
 
         Returns:
             The pool class, or None if not found.
 
         """
+        self._ensure_shipped_deployments()
         entry = self._entries.get((chain_id, factory_address))
         if entry is not None:
             return entry.pool_class
@@ -360,6 +383,7 @@ class PoolTypeRegistry:
             The V2 pool class, or None if not found.
 
         """
+        self._ensure_shipped_deployments()
         entry = self._entries.get((chain_id, factory_address))
         if entry is not None:
             # Entry's pool class satisfies ConstantProductPool structurally
@@ -381,6 +405,7 @@ class PoolTypeRegistry:
             The V3 pool class, or None if not found.
 
         """
+        self._ensure_shipped_deployments()
         entry = self._entries.get((chain_id, factory_address))
         if entry is not None:
             # Entry's pool class satisfies ConcentratedLiquidityPool structurally
@@ -398,6 +423,7 @@ class PoolTypeRegistry:
             The descriptor, or None if not found.
 
         """
+        self._ensure_shipped_deployments()
         entry = self._entries.get((chain_id, factory_address))
         if entry is None:
             return None
@@ -418,6 +444,7 @@ class PoolTypeRegistry:
             The DexIdentity preset, or None if not found / not set.
 
         """
+        self._ensure_shipped_deployments()
         entry = self._entries.get((chain_id, factory_address))
         if entry is None:
             return None
@@ -430,6 +457,7 @@ class PoolTypeRegistry:
             The deployment data, or None if not found.
 
         """
+        self._ensure_shipped_deployments()
         entry = self._entries.get((chain_id, factory_address))
         if entry is None:
             return None
@@ -446,6 +474,7 @@ class PoolTypeRegistry:
             The descriptor, or None if not found.
 
         """
+        self._ensure_shipped_deployments()
         return self._kind_index.get(kind)
 
     # --- Introspection ---
@@ -458,6 +487,7 @@ class PoolTypeRegistry:
         tuple[type[AbstractLiquidityPool], PoolTypeDescriptor, PoolDeploymentData],
     ]:
         """A copy of all registrations."""
+        self._ensure_shipped_deployments()
         return {
             key: (entry.pool_class, entry.descriptor, entry.deployment)
             for key, entry in self._entries.items()
@@ -486,4 +516,4 @@ class _RegistryEntry:
 
 
 # Module-level singleton
-pool_type_registry = PoolTypeRegistry()
+pool_type_registry = PoolTypeRegistry(load_shipped_deployments=True)

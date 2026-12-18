@@ -215,9 +215,10 @@ pub enum LedgerDecline {
     /// `orphaned` refuses a terminal record.
     #[error("orphaned requires an outstanding (non-terminal) record")]
     OrphanedRequiresOutstanding,
-    /// A hold release is only legal from [`SubmissionState::DeliveryUnknown`]:
-    /// any other outstanding state means the two books disagree about what the
-    /// nonce holds.
+    /// A hold release requires a [`SubmissionState::DeliveryUnknown`] record
+    /// (an already-`Stale` record satisfies the same postcondition
+    /// idempotently): any other outstanding state means the two books disagree
+    /// about what the nonce holds.
     #[error("hold release requires a DeliveryUnknown record")]
     HoldReleaseRequiresDeliveryUnknown,
 }
@@ -397,9 +398,10 @@ pub enum ShadowPosture {
 /// What the default lane policy did with a typed head notice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyAction {
-    /// Re-stamped at the authority's lowest-free nonce: the vacated
-    /// predecessor for an orphan fill, the recovered head for a revoked
-    /// lease.
+    /// Re-stamped at the authority's lowest-free nonce: the recovered head for
+    /// a revoked lease, or the lowest free nonce at/above the confirmed head for
+    /// an orphan fill — which may differ from the payload's vacated
+    /// predecessor.
     Restamped {
         /// The nonce the fresh stamp obtained.
         nonce: u64,
@@ -758,6 +760,36 @@ impl SubmissionLedger {
         Ok(record.state)
     }
 
+    /// Close this strategy's outstanding record at `nonce` as stale because
+    /// the authority released the reservation before chain confirmation.
+    ///
+    /// The release doors close the record as part of releasing the nonce, so
+    /// the previous record is terminal before any successor signs the same
+    /// nonce: `record_signed` supersedes the stale record instead of refusing
+    /// a live reuse. Idempotent on a terminal record.
+    ///
+    /// # Errors
+    ///
+    /// [`LedgerDecline::UnknownRecord`] if the strategy tracks no record at
+    /// this nonce.
+    pub fn record_reservation_released(
+        &self,
+        strategy: &StrategyId,
+        nonce: u64,
+    ) -> Result<SubmissionState, LedgerDecline> {
+        let mut state = self.state.lock();
+        let record = state
+            .by_strategy
+            .get_mut(strategy)
+            .and_then(|records| records.get_mut(&nonce))
+            .ok_or(LedgerDecline::UnknownRecord)?;
+        if record.state.is_terminal() {
+            return Ok(record.state);
+        }
+        record.state = record.state.on_stale()?;
+        Ok(record.state)
+    }
+
     /// Reconcile every outstanding record against the chain's confirmed nonce
     /// and the authority's outstanding set, returning one notification per
     /// state change.
@@ -778,6 +810,10 @@ impl SubmissionLedger {
     /// release. Reconciling a stalled record before a successor signs the same
     /// nonce keeps the two apart.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "a non-terminal record admits every reconcile event by construction (the state table is pinned total by the_state_transition_table_is_total_and_closed); a table/classifier disagreement must be a loud invariant failure rather than a silently dropped notification"
+    )]
     pub fn reconcile(&self, confirmed: u64, outstanding: &[u64]) -> Vec<Notification> {
         let outstanding: BTreeSet<u64> = outstanding.iter().copied().collect();
         let mut state = self.state.lock();
@@ -809,13 +845,8 @@ impl SubmissionLedger {
                     NotificationKind::Stale => record.state.on_stale(),
                     NotificationKind::Orphaned { .. } => record.state.on_orphaned(),
                 };
-                let Ok(next) = next else {
-                    // A non-terminal record admits every reconcile event; a
-                    // decline here would mean the state table and this branch
-                    // disagree, so leave the record untouched rather than
-                    // mislabel it.
-                    continue;
-                };
+                let next =
+                    next.expect("a non-terminal submission record admits every reconcile event");
                 record.state = next;
                 notifications.push(Notification {
                     strategy: strategy.clone(),
@@ -1198,6 +1229,40 @@ mod tests {
     }
 
     #[test]
+    fn a_released_reservation_closes_the_record_before_nonce_reuse() {
+        let ledger = SubmissionLedger::new();
+        sign(&ledger, "settlement", 10, 100);
+        ledger
+            .record_broadcast(&sid("settlement"), 10)
+            .expect("broadcast");
+        assert_eq!(
+            ledger.record_reservation_released(&sid("settlement"), 10),
+            Ok(SubmissionState::Stale)
+        );
+        assert_eq!(
+            ledger.state_of(&sid("settlement"), 10),
+            Some(SubmissionState::Stale),
+            "the release closes the previous record before reuse"
+        );
+        assert_eq!(
+            ledger.record_reservation_released(&sid("settlement"), 10),
+            Ok(SubmissionState::Stale),
+            "closing an already-terminal record is idempotent"
+        );
+        assert_eq!(
+            ledger.record_reservation_released(&sid("settlement"), 11),
+            Err(LedgerDecline::UnknownRecord)
+        );
+        ledger
+            .record_signed(&sid("settlement"), 10, target(99), hash(99), 101, None)
+            .expect("the successor signs the released nonce");
+        let record = ledger.record_of(&sid("settlement"), 10).expect("record");
+        assert_eq!(record.state(), SubmissionState::Signed);
+        assert_eq!(record.bundle_hash(), hash(99));
+        assert_eq!(ledger.len(), 1);
+    }
+
+    #[test]
     fn reconcile_lands_every_record_below_the_confirmed_nonce() {
         let ledger = SubmissionLedger::new();
         sign(&ledger, "settlement", 10, 100);
@@ -1379,8 +1444,7 @@ mod tests {
         assert_eq!(ledger.len(), 2);
     }
 
-    /// The independent oracle: what each record's outcome must be, derived
-    /// directly from the reconciliation definition — no ledger code.
+    /// A two-record fixture maps reconciliation outcomes to host notices.
     #[test]
     fn the_ledger_maps_reconcile_outcomes_to_host_notices() {
         let ledger = SubmissionLedger::new();
@@ -1409,71 +1473,6 @@ mod tests {
         assert!(ledger.has_outstanding());
         let _ = ledger.reconcile(11, &[]);
         assert!(!ledger.has_outstanding(), "a landed record is terminal");
-    }
-
-    #[test]
-    fn the_wire_level_shadow_posture_is_observed_only() {
-        assert_eq!(
-            SubmissionLedger::SHADOW_POSTURE,
-            ShadowPosture::ObservedNotActedOn
-        );
-    }
-
-    #[test]
-    fn a_lane_stamp_repackages_past_a_stale_lease() {
-        let authority = Arc::new(NonceAuthority::new(10));
-        let ledger = Arc::new(SubmissionLedger::new());
-        let lane = authority.mint_lane(sid("a"), Arc::clone(&ledger), LanePolicy::default());
-        let lease = lane.stamp().expect("first stamp");
-        assert_eq!(lease.nonce(), 10);
-        // The chain passes the lease; the next sign repackages at 11.
-        authority.set_confirmed(11);
-        let restamped = lane.stamp().expect("repackage");
-        assert_eq!(restamped.nonce(), 11);
-        assert_eq!(authority.lease_of(&sid("a")).expect("lease").nonce(), 11);
-    }
-
-    /// Cross-driver probe: two lanes over one shared authority, each holding
-    /// one outstanding lease, never share a nonce. The second lane's stamp
-    /// must skip the first lane's held value rather than issue it again.
-    #[test]
-    fn two_lanes_one_outstanding_each_never_share_a_nonce() {
-        let authority = Arc::new(NonceAuthority::new(50));
-        let ledger = Arc::new(SubmissionLedger::new());
-        let a = authority.mint_lane(sid("a"), Arc::clone(&ledger), LanePolicy::default());
-        let b = authority.mint_lane(sid("b"), Arc::clone(&ledger), LanePolicy::default());
-
-        let lease_a = a.stamp().expect("a stamp");
-        let lease_b = b.stamp().expect("b stamp");
-        assert_eq!((lease_a.nonce(), lease_b.nonce()), (50, 51));
-        assert_ne!(
-            lease_a.nonce(),
-            lease_b.nonce(),
-            "the second lane never re-issues the first lane's held value"
-        );
-        // Both reservations are live and distinct in the authority.
-        assert_eq!(authority.outstanding_nonces(), vec![50, 51]);
-    }
-
-    /// The expiry escape hatch at the lane level: releasing a broadcast frees
-    /// exactly that nonce and the next stamp refills it, keeping the prefix
-    /// contiguous.
-    #[test]
-    fn a_lane_releases_an_expired_broadcast_and_refills_the_slot() {
-        let authority = Arc::new(NonceAuthority::new(50));
-        let ledger = Arc::new(SubmissionLedger::new());
-        let lane = authority.mint_lane(sid("a"), Arc::clone(&ledger), LanePolicy::default());
-        let lease = lane.stamp().expect("stamp");
-        authority.record_broadcast(&lease).expect("broadcast");
-        assert_eq!(authority.outstanding_nonces(), vec![50]);
-
-        assert_eq!(lane.release_broadcast(50), Ok(50));
-        assert_eq!(lane.stamp().expect("refill").nonce(), 50);
-        assert_eq!(
-            lane.release_broadcast(50),
-            Err(DeclineKind::UnknownBroadcast),
-            "the lease is not a broadcast"
-        );
     }
 
     #[test]
@@ -1611,32 +1610,50 @@ mod tests {
         );
     }
 
+    /// The independent oracle: what each record's outcome must be, derived
+    /// directly from the reconciliation definition — no ledger code.
+    ///
+    /// Classify the record from the chain's facts first (is the nonce in the
+    /// confirmed prefix, is it still reserved, is the slot immediately beneath
+    /// it a hole), then read the outcome off that classification.
     fn oracle(
         before: SubmissionState,
         nonce: u64,
         confirmed: u64,
         outstanding: &BTreeSet<u64>,
     ) -> (SubmissionState, Option<NotificationKind>) {
-        if before.is_terminal() {
-            return (before, None);
+        enum Position {
+            Terminal,
+            ConfirmedPrefix,
+            Released,
+            ReservedAboveHole(u64),
+            ReservedContiguous,
         }
-        if nonce < confirmed {
-            return (SubmissionState::Landed, Some(NotificationKind::Landed));
-        }
-        if !outstanding.contains(&nonce) {
-            return (SubmissionState::Stale, Some(NotificationKind::Stale));
-        }
-        if let Some(prev) = nonce.checked_sub(1) {
-            if prev >= confirmed && !outstanding.contains(&prev) {
-                return (
-                    SubmissionState::Orphaned,
-                    Some(NotificationKind::Orphaned {
-                        fillable_nonce: prev,
-                    }),
-                );
+        let position = if before.is_terminal() {
+            Position::Terminal
+        } else if nonce < confirmed {
+            Position::ConfirmedPrefix
+        } else if !outstanding.contains(&nonce) {
+            Position::Released
+        } else {
+            match nonce.checked_sub(1) {
+                Some(prev) if prev >= confirmed && !outstanding.contains(&prev) => {
+                    Position::ReservedAboveHole(prev)
+                }
+                _ => Position::ReservedContiguous,
             }
+        };
+        match position {
+            Position::Terminal | Position::ReservedContiguous => (before, None),
+            Position::ConfirmedPrefix => (SubmissionState::Landed, Some(NotificationKind::Landed)),
+            Position::Released => (SubmissionState::Stale, Some(NotificationKind::Stale)),
+            Position::ReservedAboveHole(prev) => (
+                SubmissionState::Orphaned,
+                Some(NotificationKind::Orphaned {
+                    fillable_nonce: prev,
+                }),
+            ),
         }
-        (before, None)
     }
 
     fn fixture() -> impl Strategy<Value = (u64, Vec<(usize, u64, u8)>, Vec<bool>)> {

@@ -5,6 +5,7 @@
 use std::num::NonZeroU32;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use alloy::network::Ethereum;
 use alloy::providers::{Provider, ProviderBuilder};
@@ -31,12 +32,9 @@ use crate::retry_policy::{configured_retry_budget, rpc_retry_policy};
 /// while the pump is not draining the stream, so a slow consumer can never lag
 /// the node's log stream out of existence.
 pub const SUBSCRIPTION_CHANNEL_SIZE: usize = 1_000_000;
-/// Detect an IPC path explicitly. A string is an IPC path if it
-/// starts with `ipc://`, is an absolute Unix path (starts with `/`), or is a
-/// Windows named pipe (starts with `\\`). A bare `host:port` (a typo missing
-/// the `http://` scheme) is NOT an IPC path — it falls through to the
-/// unsupported-scheme error so the typo surfaces immediately instead of
-/// silently routing to a nonexistent IPC file.
+/// Detect an IPC path explicitly: starts with `ipc://`, is an absolute Unix
+/// path (`/`), or is a Windows named pipe (`\\`). A bare `host:port` is not an
+/// IPC path; it falls through to the unsupported-scheme error.
 #[must_use]
 pub fn is_ipc_path(rpc_url: &str) -> bool {
     rpc_url.starts_with("ipc://") || rpc_url.starts_with('/') || rpc_url.starts_with("\\\\")
@@ -137,8 +135,10 @@ impl AlloyProvider {
     /// - WS/WSS URLs use WebSocket transport
     /// - File paths (starting with / or \\) use IPC transport
     ///
-    /// All connections use `ProviderBuilder::default()` (no fillers) with response
-    /// caching enabled (100 entries). No transport-level rate limiting is applied.
+    /// All connections use `ProviderBuilder::default()` (no fillers) with
+    /// response caching enabled (100 entries). An HTTP connection applies an
+    /// explicit rate limit when given, otherwise the typed config's
+    /// `nodes.rate_limit_*` for the endpoint.
     ///
     /// # Errors
     ///
@@ -226,6 +226,25 @@ impl AlloyProvider {
         max_retries: u32,
         rate_limit: Option<(u32, NonZeroU32)>,
     ) -> ProviderResult<Self> {
+        Self::build_provider_with_policy(
+            rpc_url,
+            max_retries,
+            rate_limit,
+            configured_retry_budget(),
+        )
+        .await
+    }
+
+    /// Build one provider carrying an explicit retry-budget snapshot. The
+    /// public constructors pass `configured_retry_budget()`; tests drive this
+    /// seam with their own value instead of mutating the process-global config
+    /// holder.
+    pub(crate) async fn build_provider_with_policy(
+        rpc_url: &str,
+        max_retries: u32,
+        rate_limit: Option<(u32, NonZeroU32)>,
+        retry_budget: Option<Duration>,
+    ) -> ProviderResult<Self> {
         // A caller-declared limit wins; otherwise the typed config's
         // `nodes.rate_limit_*` applies.
         let rate_limit = rate_limit.or_else(|| configured_rate_limit(rpc_url));
@@ -243,12 +262,12 @@ impl AlloyProvider {
                 let client = if let Some((rps, burst)) = rate_limit {
                     let throttle = ThrottleLayer::new_with_burst(rps, burst);
                     ClientBuilder::default()
-                        .layer(RoundTripCountLayer)
+                        .layer(RoundTripCountLayer::default())
                         .layer(throttle)
                         .http(url)
                 } else {
                     ClientBuilder::default()
-                        .layer(RoundTripCountLayer)
+                        .layer(RoundTripCountLayer::default())
                         .http(url)
                 };
 
@@ -263,31 +282,8 @@ impl AlloyProvider {
                 // used for BOTH subscriptions (`newHeads`/logs — tiny messages)
                 // AND batch `eth_getLogs` (the snapshot→WS backfill issues a
                 // 6-topic OR filter over up to 2000 blocks → ~100k logs, ~90 MB
-                // well over both default caps).
-                //
-                // Failure mode WITHOUT the raise (reproducible with
-                // `ws_getlogs_large_filter_diagnostic` + tracing):
-                // tungstenite correctly returns `Error::Capacity(MessageTooLong)`
-                // when the oversized response arrives, but `alloy-pubsub`'s
-                // `WsBackend` converts that to `TransportErrorKind::backend_gone()`
-                // (a *retryable* error) at the backend→service boundary — losing
-                // the Capacity specificity. The pubsub service then enters an
-                // INFINITE reconnect→redispatch loop: `reconnect()` succeeds on
-                // the first attempt (the WS handshake is fine; only the response
-                // is too big), `max_retries` is never consumed, and the pending
-                // in-flight `eth_getLogs` is re-dispatched each cycle
-                // (`service.rs: Reissuing pending requests count=1`). The
-                // caller's `get_logs` future never resolves — small concurrent
-                // calls (`get_block_number`) keep succeeding on the same
-                // provider, so the transport isn't stalled, just the one
-                // oversized request. This is the "overly-broad catch": the
-                // `is_non_retryable()` gate treats every backend death as
-                // retryable, so a structurally-oversized request hangs forever.
-                //
-                // Raising the caps removes the trigger entirely; this matches
-                // HTTP transport behaviour (no body cap) and the degenbot
-                // threat model (the RPC endpoint is the user's own node, not
-                // an untrusted server that would DoS via oversized messages).
+                // well over both default caps). The endpoint is the operator's
+                // own node, so the transport applies no body cap (ADR-123).
                 let ws_connect = WsConnect::new(rpc_url.to_string()).with_config(
                     WebSocketConfig::default()
                         .max_message_size(None)
@@ -296,11 +292,10 @@ impl AlloyProvider {
                 let provider = connect_ws_with_retries(ws_connect, max_retries).await?;
                 provider
             } else if is_ipc_path(rpc_url) {
-                // Explicit IPC path detection — require `ipc://`, an
-                // absolute Unix path (`/`), or a Windows named pipe (`\\`). A
-                // bare `localhost:8545` (a typo missing `http://`) is NO longer
-                // silently routed to IPC; it falls through to the
-                // unsupported-scheme error below with a clear message.
+                // Explicit IPC path detection — require `ipc://`, an absolute
+                // Unix path (`/`), or a Windows named pipe (`\\`). A bare
+                // `localhost:8545` is not an IPC path; it falls through to the
+                // unsupported-scheme error below.
                 let ipc_path = rpc_url.strip_prefix("ipc://").unwrap_or(rpc_url);
                 let ipc_connect: IpcConnect<String> = IpcConnect::new(ipc_path.to_string());
                 // WS/IPC connect is no longer eagerly fatal. HTTP
@@ -333,122 +328,76 @@ impl AlloyProvider {
             rpc_url: rpc_url.to_string(),
             max_attempts: max_retries.saturating_add(1),
             call_timeout: DEFAULT_CALL_TIMEOUT,
-            retry_budget: configured_retry_budget(),
+            retry_budget,
             verified_chain_id: Arc::new(OnceLock::new()),
+            chain_id_cache: Arc::new(OnceLock::new()),
             bal_raw_unsupported: Arc::new(AtomicBool::new(false)),
         })
     }
 }
-// ── URL scheme detection ────────────────────────────────────────────
-
-#[test]
-fn test_url_scheme_detection() {
-    // HTTP variants
-    assert!("http://localhost:8545".starts_with("http://"));
-    assert!("https://mainnet.infura.io".starts_with("https://"));
-
-    // WebSocket variants
-    assert!("ws://localhost:8546".starts_with("ws://"));
-    assert!("wss://mainnet.infura.io/ws".starts_with("wss://"));
-
-    // IPC paths (no ://)
-    assert!(!"/tmp/anvil.ipc".contains("://"));
-    assert!(!"\\\\.\\pipe\\anvil".contains("://"));
-
-    // Unsupported schemes
-    assert!("ftp://example.com".starts_with("ftp://"));
-}
-
-#[test]
-fn test_unsupported_scheme_extraction() {
-    let url = "ftp://example.com";
-    let scheme = url.split("://").next().unwrap_or(url);
-    assert_eq!(scheme, "ftp");
-}
-
-// ── LogFetcher validation ──────────────────────────────────────────
-
-// ── IPC path detection + idempotent retry allowlist ─────────
-
-#[test]
-fn test_is_ipc_path_detects_unix_and_windows_and_scheme() {
-    // Unix absolute path
-    assert!(is_ipc_path("/tmp/anvil.ipc"));
-    assert!(is_ipc_path("/var/run/geth.ipc"));
-    // Windows named pipe (backslash-backslash)
-    assert!(is_ipc_path("\\\\.\\pipe\\geth.ipc"));
-    // Explicit ipc:// scheme
-    assert!(is_ipc_path("ipc:///tmp/anvil.ipc"));
-}
-
-#[test]
-fn test_is_ipc_path_rejects_bare_hostport_typo() {
-    // A bare `localhost:8545` (missing the http:// scheme) is
-    // NO longer silently routed to IPC. It must be rejected so the typo
-    // surfaces in the unsupported-scheme error.
-    assert!(!is_ipc_path("localhost:8545"));
-    assert!(!is_ipc_path("127.0.0.1:8545"));
-    assert!(!is_ipc_path("example.com:8545"));
-    // Unrecognized schemes are not IPC paths either.
-    assert!(!is_ipc_path("ftp://something"));
-    assert!(!is_ipc_path("ldap://something"));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    // ── URL scheme detection ────────────────────────────────────────────
-
-    #[test]
-    fn test_url_scheme_detection() {
-        // HTTP variants
-        assert!("http://localhost:8545".starts_with("http://"));
-        assert!("https://mainnet.infura.io".starts_with("https://"));
-
-        // WebSocket variants
-        assert!("ws://localhost:8546".starts_with("ws://"));
-        assert!("wss://mainnet.infura.io/ws".starts_with("wss://"));
-
-        // IPC paths (no ://)
-        assert!(!"/tmp/anvil.ipc".contains("://"));
-        assert!(!"\\\\.\\pipe\\anvil".contains("://"));
-
-        // Unsupported schemes
-        assert!("ftp://example.com".starts_with("ftp://"));
-    }
-
-    #[test]
-    fn test_unsupported_scheme_extraction() {
-        let url = "ftp://example.com";
-        let scheme = url.split("://").next().unwrap_or(url);
-        assert_eq!(scheme, "ftp");
-    }
-
-    // ── LogFetcher validation ──────────────────────────────────────────
-
-    // ── IPC path detection + idempotent retry allowlist ─────────
 
     #[test]
     fn test_is_ipc_path_detects_unix_and_windows_and_scheme() {
-        // Unix absolute path
         assert!(is_ipc_path("/tmp/anvil.ipc"));
         assert!(is_ipc_path("/var/run/geth.ipc"));
-        // Windows named pipe (backslash-backslash)
         assert!(is_ipc_path("\\\\.\\pipe\\geth.ipc"));
-        // Explicit ipc:// scheme
         assert!(is_ipc_path("ipc:///tmp/anvil.ipc"));
     }
 
     #[test]
     fn test_is_ipc_path_rejects_bare_hostport_typo() {
-        // A bare `localhost:8545` (missing the http:// scheme) is
-        // NO longer silently routed to IPC. It must be rejected so the typo
-        // surfaces in the unsupported-scheme error.
         assert!(!is_ipc_path("localhost:8545"));
         assert!(!is_ipc_path("127.0.0.1:8545"));
         assert!(!is_ipc_path("example.com:8545"));
-        // Unrecognized schemes are not IPC paths either.
         assert!(!is_ipc_path("ftp://something"));
         assert!(!is_ipc_path("ldap://something"));
+    }
+
+    #[tokio::test]
+    async fn unsupported_scheme_is_refused_by_the_builder() {
+        let error = AlloyProvider::build_provider_with_policy("ftp://example.com", 1, None, None)
+            .await
+            .err();
+        assert!(
+            matches!(
+                &error,
+                Some(ProviderError::ConnectionFailed { message })
+                    if message.contains("Unsupported transport scheme: ftp")
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bare_host_port_is_refused_as_unsupported_scheme_not_ipc() {
+        let error = AlloyProvider::build_provider_with_policy("localhost:8545", 1, None, None)
+            .await
+            .err();
+        assert!(
+            matches!(
+                &error,
+                Some(ProviderError::ConnectionFailed { message })
+                    if message.contains("Unsupported transport scheme: localhost:8545")
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_http_url_is_dispatched_to_the_http_arm() {
+        let error = AlloyProvider::build_provider_with_policy("http://[", 1, None, None)
+            .await
+            .err();
+        assert!(
+            matches!(
+                &error,
+                Some(ProviderError::ConnectionFailed { message })
+                    if message.contains("Invalid RPC URL")
+            ),
+            "unexpected error: {error:?}"
+        );
     }
 }

@@ -26,6 +26,7 @@ use degenbot::{
     EngineSession, FacetBoot, FacetLoop, HostedArmBoot, HostedArmFeed, HostedBoot,
     SessionConstruction,
 };
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Both per-ecosystem compositions ride one `StrategyHost`: each is
@@ -130,7 +131,7 @@ fn probe_construction() -> SessionConstruction {
         registry: Arc::new(RouteRegistry::new(V2ConnectorIndex::default())),
         nonce: Arc::new(NonceAuthority::new(1)),
         reconciler: None,
-        state_root: None,
+        state_root: Some(PathBuf::from("/test-fixture/state")),
     }
 }
 

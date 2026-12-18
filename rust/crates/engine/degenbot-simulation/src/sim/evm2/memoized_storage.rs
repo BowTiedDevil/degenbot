@@ -20,11 +20,12 @@
 //!
 //! # The anchoring contract
 //!
-//! The memo answers with values read at its own anchor, so the caller must hand
-//! the layer the memo minted for the block its reads pin. A memo from another
-//! block is a wrong price, never a stale-but-harmless one — that is the whole
-//! reason [`StorageMemoCache`](crate::sim::StorageMemoCache) retires a memo when
-//! the anchor moves, and why this layer never mints one itself.
+//! The memo answers with values read at its own anchor, and
+//! [`MemoizedStorage::new`] takes the anchor the wrapped reads pin and refuses a
+//! memo minted for any other anchor with [`StorageMemoAnchorMismatch`]. A memo
+//! from another block is a wrong price, never a stale-but-harmless one — that is
+//! why [`StorageMemoCache`](crate::sim::StorageMemoCache) retires a memo when the
+//! anchor moves, and why this layer never mints one itself.
 //!
 //! # What it deliberately does not do
 //!
@@ -40,7 +41,21 @@ use ::evm2::bytecode::Bytecode;
 use ::evm2::evm::{AccountInfo, Database};
 use ::evm2::interpreter::Word;
 
-use crate::sim::StorageMemo;
+use crate::sim::{ReadAnchor, StorageMemo};
+
+/// A memo whose anchor does not match the reads the wrapping layer pins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StorageMemoAnchorMismatch {
+    /// The memo was minted for another block (or another hash at the same
+    /// height) than the reads being wrapped.
+    #[error("storage memo is anchored at {memo:?}, but the wrapped reads pin {expected:?}")]
+    AnchorMismatch {
+        /// The anchor the wrapped reads pin.
+        expected: ReadAnchor,
+        /// The anchor the memo was minted for.
+        memo: ReadAnchor,
+    },
+}
 
 /// A `Database` that answers storage from an anchor memo before the cold
 /// fallback (see the module docs).
@@ -49,13 +64,41 @@ pub struct MemoizedStorage<Db> {
     inner: Db,
     /// The memo minted for the block every read is pinned to.
     memo: Arc<StorageMemo>,
+    /// The anchor the wrapped reads pin; must equal [`StorageMemo::anchor`].
+    anchor: ReadAnchor,
 }
 
 impl<Db> MemoizedStorage<Db> {
-    /// Wrap `inner` with `memo` — the memo of the anchor `inner`'s reads pin.
+    /// Wrap `inner` with `memo` for reads pinned at `anchor`.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageMemoAnchorMismatch::AnchorMismatch`] when `memo` was minted for
+    /// another anchor: a memo from another block is a wrong price, never a
+    /// stale-but-harmless one.
+    pub fn new(
+        inner: Db,
+        memo: Arc<StorageMemo>,
+        anchor: ReadAnchor,
+    ) -> Result<Self, StorageMemoAnchorMismatch> {
+        let memo_anchor = memo.anchor();
+        if memo_anchor != anchor {
+            return Err(StorageMemoAnchorMismatch::AnchorMismatch {
+                expected: anchor,
+                memo: memo_anchor,
+            });
+        }
+        Ok(Self {
+            inner,
+            memo,
+            anchor,
+        })
+    }
+
+    /// The anchor this layer's reads and memo are pinned to.
     #[must_use]
-    pub fn new(inner: Db, memo: Arc<StorageMemo>) -> Self {
-        Self { inner, memo }
+    pub const fn anchor(&self) -> ReadAnchor {
+        self.anchor
     }
 }
 
@@ -100,10 +143,11 @@ mod tests {
     use ::evm2::evm::{AccountInfo, Database};
     use ::evm2::interpreter::Word;
 
-    use super::MemoizedStorage;
-    use crate::sim::StorageMemo;
+    use super::{MemoizedStorage, StorageMemoAnchorMismatch};
+    use crate::sim::{ReadAnchor, StorageMemo};
 
     const POOL: Address = Address::new([0xaa; 20]);
+    const ANCHOR: ReadAnchor = ReadAnchor::identified(100, B256::new([0xaa; 32]));
 
     /// A counting fallback serving scripted storage words.
     #[derive(Default)]
@@ -138,8 +182,10 @@ mod tests {
     /// is served from the memo, so a re-quote at one anchor pays its slots once.
     #[test]
     fn a_repeated_read_is_served_from_the_anchor_memo() {
-        let memo = Arc::new(StorageMemo::new());
-        let mut db = MemoizedStorage::new(CountingDb::default(), Arc::clone(&memo));
+        let memo = Arc::new(StorageMemo::new(ANCHOR));
+        let mut db = MemoizedStorage::new(CountingDb::default(), Arc::clone(&memo), ANCHOR)
+            .expect("the memo matches the read anchor");
+        assert_eq!(db.anchor(), ANCHOR);
         let slot = Word::from(7u64);
 
         assert_eq!(
@@ -163,9 +209,10 @@ mod tests {
     /// without any fallback read, and distinct slots are memoized separately.
     #[test]
     fn a_seeded_word_short_circuits_and_slots_are_independent() {
-        let memo = Arc::new(StorageMemo::new());
+        let memo = Arc::new(StorageMemo::new(ANCHOR));
         memo.seed(POOL, Word::from(1u64), U256::from(100u64));
-        let mut db = MemoizedStorage::new(CountingDb::default(), Arc::clone(&memo));
+        let mut db = MemoizedStorage::new(CountingDb::default(), Arc::clone(&memo), ANCHOR)
+            .expect("the memo matches the read anchor");
 
         assert_eq!(
             db.get_storage(&POOL, &Word::from(1u64)).expect("read"),
@@ -186,10 +233,48 @@ mod tests {
     /// cross-block, and this layer caches nothing but storage.
     #[test]
     fn accounts_and_code_forward_untouched() {
-        let memo = Arc::new(StorageMemo::new());
-        let mut db = MemoizedStorage::new(CountingDb::default(), memo);
+        let memo = Arc::new(StorageMemo::new(ANCHOR));
+        let mut db = MemoizedStorage::new(CountingDb::default(), memo, ANCHOR)
+            .expect("the memo matches the read anchor");
         let info = db.get_account(&POOL).expect("read").expect("present");
         assert!(info.code.is_some());
         let _ = db.get_code_by_hash(&B256::ZERO).expect("read");
+    }
+
+    /// A memo from another block (or another hash at the same height) is
+    /// refused at construction, so cross-block reuse cannot happen silently.
+    #[test]
+    fn a_memo_from_another_anchor_is_refused() {
+        let memo = Arc::new(StorageMemo::new(ANCHOR));
+
+        let other_block = ReadAnchor::identified(101, B256::new([0xaa; 32]));
+        assert_eq!(
+            MemoizedStorage::new(CountingDb::default(), Arc::clone(&memo), other_block).err(),
+            Some(StorageMemoAnchorMismatch::AnchorMismatch {
+                expected: other_block,
+                memo: ANCHOR,
+            }),
+            "a memo from another block is refused"
+        );
+
+        let other_hash = ReadAnchor::identified(100, B256::new([0xbb; 32]));
+        assert_eq!(
+            MemoizedStorage::new(CountingDb::default(), Arc::clone(&memo), other_hash).err(),
+            Some(StorageMemoAnchorMismatch::AnchorMismatch {
+                expected: other_hash,
+                memo: ANCHOR,
+            }),
+            "a same-height reorg's memo is refused too"
+        );
+
+        let unresolved = ReadAnchor::unresolved(100);
+        assert_eq!(
+            MemoizedStorage::new(CountingDb::default(), memo, unresolved).err(),
+            Some(StorageMemoAnchorMismatch::AnchorMismatch {
+                expected: unresolved,
+                memo: ANCHOR,
+            }),
+            "an unidentified anchor cannot silently inherit a hashed memo"
+        );
     }
 }

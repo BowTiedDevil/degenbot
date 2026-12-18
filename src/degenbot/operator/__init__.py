@@ -10,7 +10,6 @@ bounded on-demand discovery — without touching its process. The host runs an
 from degenbot.operator.operator_channel import (
     OperatorHandler,
     OperatorServer,
-    StepSpec,
     capital_from_wire,
     send_command,
     step_from_wire,
@@ -19,7 +18,6 @@ from degenbot.operator.operator_channel import (
 __all__ = [
     "OperatorHandler",
     "OperatorServer",
-    "StepSpec",
     "capital_from_wire",
     "send_command",
     "step_from_wire",

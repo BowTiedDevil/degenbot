@@ -224,6 +224,46 @@ async def test_a_live_crawl_prints_one_anchor_per_thousand(render_lines) -> None
 
 
 @pytest.mark.asyncio
+async def test_an_anchor_fires_when_a_drained_count_jumps_past_the_boundary(render_lines) -> None:
+    """A drained fold that jumped past 1000 (e.g. 998 -> 1001) still prints the
+    1000-boundary anchor once instead of skipping it on exact equality."""
+    session = _ScriptedCrawl(
+        [_registered(1001), _registered(1002)],
+        {
+            "path_count": 1001,
+            "skip_count": 0,
+            "token_filter_count": 0,
+            "engine_reject_count": 0,
+            "dup_count": 0,
+            "register_fail_count": 0,
+        },
+    )
+    await _consume(session, progress_interval_s=30.0)
+
+    anchors = _anchor_lines(render_lines())
+    assert len(anchors) == 1, "the crossed 1000-boundary prints exactly once"
+    assert "1001 paths registered" in anchors[0]
+
+
+@pytest.mark.asyncio
+async def test_register_fail_announce_budget_is_local_to_the_consumer(render_lines) -> None:
+    """The five-warning budget is counted from receipts, not the engine fold.
+
+    A session whose summary lags the receipt stream (register_fail_count stays
+    zero) still announces at most five failures, so a lagging fold can never
+    turn the bound into an unbounded log.
+    """
+    receipts = [_kinded("register-fail", tag=f"fail-{index}") for index in range(8)]
+    session = _ScriptedCrawl(receipts, {"register_fail_count": 0})
+
+    await _consume(session, progress_interval_s=30.0)
+
+    warnings = [line for line in render_lines() if "Path registration failed" in line]
+    assert len(warnings) == 5, "the consumer announces exactly its five-failure budget"
+    assert warnings[-1].endswith("fail-4")
+
+
+@pytest.mark.asyncio
 async def test_an_unknown_receipt_kind_refuses_loudly(render_lines) -> None:
     """A receipt kind the driver does not know is loud, never a silent drop.
 

@@ -4,11 +4,10 @@
 //! moves. The submit ordering itself (the relay fan-out, the bundle target,
 //! the dispatch) lives in the frame module.
 //!
-//! A failed read prices NOTHING: a transport refusal or an absent block
-//! propagates through the driver's error channel, so no read failure prices a
-//! bid or moves the wallet cost. The one value the policy invents is the
-//! explicit legacy next base fee, and only a block the chain proves
-//! pre-EIP-1559 prices at it.
+//! A failed read prices NOTHING: a transport refusal, an absent block, or a
+//! header that omits `baseFeePerGas` propagates through the driver's error
+//! channel, so no read failure or partial header prices a bid or moves the
+//! wallet cost. No fee is invented.
 //!
 //! One fact, one writer: every price this module derives is a
 //! [`PricedHead`], and the bid's `base_fee_next` is that value — there is no
@@ -24,10 +23,9 @@ use degenbot_rpc::provider::AlloyProvider;
 
 use super::driver_boot::BackrunBootError;
 
-/// The next base fee the pricing policy applies to a block the chain proves
-/// pre-EIP-1559: a successfully-read block carrying no base fee, since a
-/// post-London header always carries one. This is the price of that proven
-/// state, never a fallback for a read that failed.
+/// Offline-fixture next base fee used by backrun test harnesses. The LIVE
+/// policy never uses it: an absent `baseFeePerGas` refuses instead.
+#[cfg(test)]
 pub(super) const LEGACY_NEXT_BASE_FEE_WEI: u128 = 30_000_000_000;
 
 /// What one base-fee read proved about the block it read. The three states
@@ -38,8 +36,9 @@ pub(super) const LEGACY_NEXT_BASE_FEE_WEI: u128 = 30_000_000_000;
 pub(super) enum BaseFeeAnswer {
     /// The block carries this EIP-1559 base fee (wei per gas).
     Fee(u128),
-    /// The block carries no base fee, which proves it pre-EIP-1559: the
-    /// explicit [`LEGACY_NEXT_BASE_FEE_WEI`] policy prices it.
+    /// The header carries no base fee. On a live policy read this is
+    /// UNPRICEABLE (a partial or pre-London header cannot prove a 30-gwei
+    /// policy), so pricing refuses rather than inventing a fee.
     MissingBaseFee,
     /// The node has no block at the read number.
     MissingBlock,
@@ -159,7 +158,9 @@ pub(super) async fn priced_head_at<R: BlockFeeReader + ?Sized>(
     };
     let base_fee_next = match answer {
         BaseFeeAnswer::Fee(base_fee) => base_fee * 12 / 10,
-        BaseFeeAnswer::MissingBaseFee => LEGACY_NEXT_BASE_FEE_WEI,
+        BaseFeeAnswer::MissingBaseFee => {
+            return Err(BackrunBootError::WalletGasPriceMissingBaseFee(head));
+        }
         BaseFeeAnswer::MissingBlock => {
             return Err(BackrunBootError::WalletGasPriceMissingBlock(head));
         }

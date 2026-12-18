@@ -7,5 +7,6 @@
 
 pub mod abi_types;
 pub mod decoder;
+pub mod empty_types;
 pub mod encoder;
 pub mod signature_parser;

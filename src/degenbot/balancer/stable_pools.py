@@ -12,6 +12,7 @@ from degenbot.balancer.pool_quoter import BalancerStableSwapQuoter, answer
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.erc20 import Erc20Token
 from degenbot.exceptions import DegenbotValueError
+from degenbot.exceptions.pool import ExternalUpdateError
 from degenbot.types.abstract import AbstractLiquidityPool
 
 from .types import (
@@ -279,10 +280,10 @@ class BalancerV2StablePool(AbstractLiquidityPool):
         """State.
 
         Built from one atomic Rust snapshot
-        (``snapshot_balancer_stable()`` — ``(balances, block)``) so callers
+        (``balance_vector()`` — ``(balances, update_block)``) so callers
         see a coherent tuple (no torn read mid-``external_update``). Mirrors
-        V3/V4's ``snapshot_v3()`` / Curve's ``snapshot_curve()`` /
-        Weighted's ``snapshot_balancer_weighted()`` contract.
+        V3/V4's ``concentrated_liquidity()`` / Curve's ``balance_vector()`` /
+        Weighted's ``balance_vector()`` contract.
 
         Raises:
             DegenbotValueError: If the Rust snapshot is absent (the pool is
@@ -467,20 +468,26 @@ class BalancerV2StablePool(AbstractLiquidityPool):
         """Apply an external state update with new balances.
 
         Delegates to the Rust core
-        (``Pool.apply_balancer_stable_balance_update``) which
-        journals the prior balances (genesis-anchor V2-style discipline) and
-        lands the new balances + ``update_block`` atomically. The
-        ``_state_lock`` + double-check-after-acquire
-        pattern is gone — Rust's internal write lock handles atomicity; the
-        registration-state precondition is enforced by the Rust core's
-        silent-no-op-on-older-block contract.
+        (``Pool.apply_balances``) which journals the prior balances
+        (genesis-anchor V2-style discipline) and lands the new balances +
+        ``update_block`` atomically. The Rust core stores ``amp`` immutably, so
+        an update that changes it is refused before any state is applied.
 
         Raises:
+            ExternalUpdateError: If the update carries an ``amp`` that differs
+                from the pool's registered amplification coefficient.
             DegenbotValueError: If the Rust core rejects the update (the pool
                 is not registered as a Balancer stable pool — unreachable for
                 a companion built over a registered handle).
 
         """
+        if update.amp is not None and update.amp != self.amp:
+            msg = (
+                f"Balancer stable pool {self.address} cannot apply amp "
+                f"{update.amp}: the registered amp is {self.amp} and amp "
+                "ramping is not supported by the current core"
+            )
+            raise ExternalUpdateError(message=msg)
         if self.state.block is not None and update.block_number < self.state.block:
             return
         applied = self._py_pool.apply_balances(

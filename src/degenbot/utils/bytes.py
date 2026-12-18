@@ -1,7 +1,7 @@
 """Plain-bytes hex utilities.
 
-Carries the conversion matrix that the old 1.3-era hex-bytes wrapper provided, as plain ``bytes``
-utilities. Golden-vector parity with the upstream behavior is pinned in
+Provides the conversion matrix for hex strings and ``bytes``-like values.
+Golden-vector parity with the upstream semantics is pinned in
 ``tests/utils/test_bytes_utils.py``.
 """
 
@@ -30,28 +30,25 @@ def to_0x_hex(data: bytes | bytearray | str) -> str:
     """
     if isinstance(data, str):
         data = to_bytes(data)
-    return "0x" + bytes(data).hex()  # empty bytes -> "0x" (upstream rule)
+    return "0x" + bytes(data).hex()
 
 
 def to_bytes(data: BytesLikeSource) -> bytes:
-    r"""Decode a value to ``bytes`` following the old wrapper's matrix.
+    r"""Decode a value to ``bytes`` following the conversion matrix.
 
-    Conversion matrix (old wrapper ``to_bytes``, preserved byte-for-byte):
+    Conversion matrix:
 
     - ``bytes`` -- returned as-is (no copy);
     - ``bytearray`` -- converted to ``bytes`` (copied);
     - ``memoryview`` -- converted (``.tobytes()``);
     - ``bool`` -- checked before ``int``: ``False`` -> ``b"\x00"``,
       ``True`` -> ``b"\x01"``;
-    - ``int`` -- ``to_bytes((data.bit_length() + 7) // 8, "big")`` (the
-      ``0`` edge -- one zero byte -- comes from ``bit_length``, and 256 uses
-      2 bytes);
-    - ``str`` -- ``bytes.fromhex(s)`` after skipping an optional ``0x``
-      prefix, with odd-length hex left-padded (upstream rule); ASCII non-hex
-      chars raise ``binascii.Error`` (a ``ValueError`` subclass) and
-      non-ASCII characters propagate the ``UnicodeEncodeError`` (upstream's
-      ``except`` clause catches ``UnicodeDecodeError``, which
-      ``.encode()`` never raises);
+    - ``int`` -- big-endian ``to_bytes((data.bit_length() + 7) // 8 or 1, "big")``
+      (the ``or 1`` gives ``0`` its single zero byte; 256 uses 2 bytes);
+    - ``str`` -- optional ``0x``/``0X`` prefix skipped, odd-length hex
+      left-padded with ``0``, then ``binascii.unhexlify(s.encode("ascii"))``;
+      ASCII non-hex chars raise ``binascii.Error`` (a ``ValueError`` subclass)
+      and non-ASCII characters propagate the ``UnicodeEncodeError``;
     - any other input -- :class:`TypeError` (kept for values reaching this
       function through untyped / dynamic callers).
 

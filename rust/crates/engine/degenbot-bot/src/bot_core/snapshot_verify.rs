@@ -6,11 +6,7 @@
 //!   on-chain RPC reads + `PyResult`) and delegates to this module, mapping
 //!   its [`RefusalKind`] refusals to the typed Python exceptions.
 //!
-//! ## ADR-006 D4 relocation (this module's home)
-//! These helpers were trapped in `solvers/arb_engine` for historical
-//! ADR-005 reasons. D4 moves them onto the Bot / chain-pump layer — i.e.
-//! `bot_core` — so the verify orchestrator is reachable from `PyBot` without
-//! routing through the solver.
+//! The pure orchestrator is tokio-free, PyO3-free, and driven by [`VerifyRpc`].
 
 use hashbrown::HashMap;
 
@@ -21,11 +17,6 @@ use degenbot_pools::TickInfo;
 use degenbot_pools::V3PoolState;
 use degenbot_pools::V4PoolState;
 
-/// Error from `Bot::load_snapshot_from_db` / non-DB snapshot-load paths — the
-/// DB read failure or the per-pool hex/tick decode failure. The refusal is
-/// [`RefusalKind::SnapshotLoadFailed`] at the snapshot phase, carrying the
-/// [`SnapshotLoadReason`] its consumer renders.
-///
 /// The verify pipeline's refusals are [`RefusalKind::VerifyFailed`] (with the
 /// fatal-vs-transient classification riding `fatal` and the source on
 /// [`VerifyOrigin`]) and [`RefusalKind::VerifyNotConfigured`]. The
@@ -48,8 +39,8 @@ use degenbot_pools::V4PoolState;
 #[cfg_attr(not(test), expect(dead_code))]
 pub trait VerifyRpc {
     /// Is on-chain verification configured (`rpc_url` set)? When `false`, the
-    /// orchestrator skips both phases — the pure control-flow equivalent of
-    /// the legacy `rpc_url: None` early return.
+    /// orchestrator refuses with [`RefusalKind::VerifyNotConfigured`] instead of
+    /// skipping verification.
     fn enabled(&self) -> bool;
 
     /// Snapshot phase — verify a V3 pool's raw tick data (pre-buffer) against
@@ -145,11 +136,10 @@ pub struct VerificationPhases<Snapshot, Backfill> {
 ///
 /// # Errors
 ///
-/// Returns `Ok(())` when `VerifyRpc::enabled` is `false` or both phases pass.
+/// Returns `Ok(())` when both phases pass; refuses with
+/// [`RefusalKind::VerifyNotConfigured`] when `VerifyRpc::enabled` is `false`.
 /// Propagates the [`RefusalKind`] from `verify_snapshot` / `verify_backfill`
-/// (a snapshot mismatch short-circuits before the backfill phase runs), or
-/// [`RefusalKind::VerifyNotConfigured`] when verification is opted into but
-/// never configured.
+/// (a snapshot mismatch short-circuits before the backfill phase runs).
 #[cfg_attr(not(test), expect(dead_code))]
 pub fn run_concentrated_liquidity_verification<R, Snapshot, Backfill>(
     rpc: &R,

@@ -11,18 +11,9 @@
 //! registers. Callers never read a tick word themselves, and the
 //! family × origin verb matrix does not exist.
 //!
-//! Before this module the tree carried four V3 tick-map staging
-//! implementations with two precedence semantics: the settlement registration
-//! arms (`tick_assembly` / `pool_builder`) staged `Db → Chain`, while the
-//! backrun cold-hop ladder and the touched-anchor window merge staged
-//! Chain-only with a current-word ± 1 clamp. A wide/full-range depositor
-//! (the live feed's dominant anchor family) then entered the frame sandbox
-//! with an empty or one-sided map, and every anchored chain rejected
-//! `sequence_unavailable` — the pool entered state through a different module
-//! than the one whose data the resolver needed.
-//!
 //! This facade composes the existing internals behind one `Db → Chain`
-//! interface: the Db arm is `TickMapDb::fetch_liquidity_map` converted by
+//! interface (ADR-124 records why the precedence has one home): the Db arm is
+//! `TickMapDb::fetch_liquidity_map` converted by
 //! [`tick_assembly::liquidity_map_to_tick_info`], the Chain arm is
 //! `tick_assembly`'s sparse single-word bootstrap. Callers never read tick
 //! words; the chain-truth gate is the policy-sampled on-chain verifier.
@@ -40,10 +31,9 @@
 //!
 //! # Error posture
 //!
-//! Db and Chain read failures propagate loudly (the `tick_assembly` Decision
-//! 8 (A) posture): a transient Db error must not silently degrade to a
-//! solver-unsafe sparse state. [`IngressDecline`] carries the refused arm so
-//! the per-hop JSONL trace can name the stage.
+//! Db and Chain read failures propagate loudly: a transient Db error must not
+//! silently degrade to a solver-unsafe sparse state. [`IngressDecline`] carries
+//! the refused arm so the per-hop JSONL trace can name the stage.
 
 use std::sync::Arc;
 
@@ -61,9 +51,10 @@ use degenbot_pools::TickInfo;
 use degenbot_pools::{TickWordKey, TickWordSource};
 use degenbot_rpc::abi::{ContractRead, IUniswapV3Pool, Slot0Prefix};
 use degenbot_rpc::liquidity_verifier::{
-    verify_liquidity_map, LiquidityMap as RpcLiquidityMap, LiquidityMapTarget,
+    bitmap_word_domain, verify_liquidity_map, LiquidityMap as RpcLiquidityMap, LiquidityMapTarget,
 };
 use degenbot_rpc::provider::AlloyProvider;
+use degenbot_uniswap::dex_identity::DexVariant;
 use hashbrown::HashMap;
 use parking_lot::Mutex;
 
@@ -83,11 +74,14 @@ pub use crate::planning::{TickMapPoolIdentity, TickMapSeed, TickMapSource};
 /// the two-stamp liquidity clock still run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerifyLevel {
-    /// Chain-sample-verify every admission (new-lane development stance).
+    /// Chain-sample-verify every Tracked-map admission (new-lane development
+    /// stance). A Tracked map staged without an attached verifier declines
+    /// (`IngressDecline::VerifierUnconfigured`) rather than claiming a pass.
     Strict,
     /// Verify the first admission per pool per process, then memoize the
     /// result (the pump's verified-once discipline inherited by the per-frame
-    /// stance). Production default.
+    /// stance). Production default. On an RPC-less ingress with no verifier
+    /// attached, sampling is skipped.
     #[default]
     Bootstrap,
     /// No chain-sample verification; the operator has declared confidence.
@@ -228,6 +222,12 @@ pub enum IngressDecline {
     /// The admission needed a chain scalar read and the ingress holds no
     /// provider (a joinless boot cannot admit at head).
     ChainUnconfigured,
+    /// The admission needed a chain-sample verification but the ingress holds
+    /// no verifier (a `Strict` Tracked admission cannot claim a pass).
+    VerifierUnconfigured,
+    /// A Sparse staged map carried no ticks at all — a pool the solver must
+    /// route through cannot be admitted over an empty map.
+    SparseTickMapEmpty,
     /// The Chain-arm tick-map bootstrap failed (transport/revert or a
     /// malformed return).
     TickMapFetch(String),
@@ -258,6 +258,8 @@ impl IngressDecline {
             Self::Slot0Fetch(_) => "admit-slot0-fetch",
             Self::Slot0Width => "admit-slot0-width",
             Self::ChainUnconfigured => "admit-chain-unconfigured",
+            Self::VerifierUnconfigured => "admit-verify-unconfigured",
+            Self::SparseTickMapEmpty => "admit-sparse-empty",
             Self::TickMapFetch(_) => "admit-tick-map-fetch",
             Self::Db(_) => "admit-db",
             Self::Fee(_) => "admit-fee",
@@ -280,6 +282,10 @@ impl IngressDecline {
             | Self::Verify(d) => d.clone(),
             Self::Slot0Width => "slot0/liquidity value out of type range".into(),
             Self::ChainUnconfigured => "no chain provider attached to the ingress".into(),
+            Self::VerifierUnconfigured => "no chain-sample verifier attached to the ingress".into(),
+            Self::SparseTickMapEmpty => {
+                "staged Sparse tick map has no ticks; refusing an unroutable map".into()
+            }
             Self::ReserveWidth { side, value } => {
                 format!("{side} {value} out of the uint112 range")
             }
@@ -299,11 +305,21 @@ impl From<TickMapAssemblyError> for IngressDecline {
 }
 
 /// A V2 pair's admission identity.
+///
+/// The DEX identity fields are the admitting caller's resolved truth, carried
+/// verbatim into registration. The ingress never supplies a default variant,
+/// factory, or stable flag for a pair it did not identify.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct V2Identity {
     pub address: Address,
     pub token0: Address,
     pub token1: Address,
+    /// The DEX+variant the caller resolved for this pair.
+    pub variant: DexVariant,
+    /// The factory the caller resolved for this pair.
+    pub factory: Address,
+    /// The Solidly/Camelot stable-invariant flag the caller resolved.
+    pub stable_swap: bool,
 }
 
 /// A V2 pair's pricing state: the reserves the caller read plus the discovered
@@ -466,19 +482,18 @@ pub struct PoolIngress {
     /// Bootstrap memoization is process-scoped but never suppresses a later
     /// admission whose seed block requires a fresh sample.
     verified: Mutex<HashMap<TickMapPoolIdentity, u64>>,
-    /// The chain-sample verifier. Absent means the Chain arm is unconfigured
-    /// and sampling is skipped (an RPC-less Db-only ingress cannot verify).
+    /// The chain-sample verifier. Absent means no chain sample can run: a
+    /// `Strict` admission of a Tracked map declines, while `Bootstrap` and
+    /// `Off` skip sampling (an RPC-less Db-only ingress carries no verifier).
     verifier: Option<Arc<dyn TickMapSampleVerifier>>,
     /// The backfill witness sink (the strategy's JSONL capture).
     witness: Option<Arc<dyn IngressWitness>>,
 }
 
-/// The planning state one V2 admission carries.
-///
-/// The connector edge carries no DEX identity (its `V2Identity` is address +
-/// token pair), so the scope's identity is the V2-neutral one this path has
-/// always registered with: the silent `DexVariant` default, spelled.
+/// The planning state one V2 admission carries — the caller's resolved DEX
+/// identity and the pair's reserves/fees, carried verbatim.
 fn v2_explicit_state(
+    identity: &V2Identity,
     fees: degenbot_core::fee::V2Fees,
     reserve0: U112,
     reserve1: U112,
@@ -488,9 +503,9 @@ fn v2_explicit_state(
         reserve1,
         fee_token0: fees.token0.retained_fraction(),
         fee_token1: fees.token1.retained_fraction(),
-        variant: degenbot_uniswap::dex_identity::DexVariant::UniswapV2,
-        factory: alloy::primitives::Address::ZERO,
-        stable_swap: false,
+        variant: identity.variant,
+        factory: identity.factory,
+        stable_swap: identity.stable_swap,
     }
 }
 
@@ -701,7 +716,7 @@ impl PoolIngress {
                         token0: identity.token0,
                         token1: identity.token1,
                     },
-                    v2_explicit_state(fees, reserve0, reserve1),
+                    v2_explicit_state(&identity, fees, reserve0, reserve1),
                     head,
                 )
                 .map_err(|error| IngressDecline::Register(format!("{error:?}")))
@@ -733,6 +748,7 @@ impl PoolIngress {
                 if let AdmissionOrigin::Replay { overlay } = origin {
                     merge_replay_overlay(&mut seed, overlay, identity.tick_spacing, "V3")?;
                 }
+                Self::ensure_routable_sparse_seed(&seed)?;
                 self.verify_staged(
                     TickMapPoolIdentity::V3(identity.address),
                     identity.tick_spacing,
@@ -758,6 +774,7 @@ impl PoolIngress {
                 if let AdmissionOrigin::Replay { overlay } = origin {
                     merge_replay_overlay(&mut seed, overlay, identity.tick_spacing, "V4")?;
                 }
+                Self::ensure_routable_sparse_seed(&seed)?;
                 self.verify_staged(
                     TickMapPoolIdentity::V4 {
                         manager: identity.manager,
@@ -771,6 +788,16 @@ impl PoolIngress {
                 Self::register_v4(ws, identity, state, seed, head)
             }
         }
+    }
+
+    /// Refuse a Sparse staged map with no ticks: an empty sparse map is not
+    /// a valid solver route (the hop would fail later as a resolve deficit).
+    /// Tracked-empty maps are legitimate and unaffected.
+    fn ensure_routable_sparse_seed(seed: &TickMapSeed) -> Result<(), IngressDecline> {
+        if seed.coverage == degenbot_pools::PoolTickCoverage::Sparse && seed.ticks.is_empty() {
+            return Err(IngressDecline::SparseTickMapEmpty);
+        }
+        Ok(())
     }
 
     /// Read a V3 pool's `slot0` + `liquidity` at head through the chain
@@ -829,6 +856,10 @@ impl PoolIngress {
     /// Integrity already ran inside staging (the Tracked self-contradiction
     /// abort is upstream of this method and unconditional); this is the chain
     /// SAMPLE only.
+    ///
+    /// Sparse maps are never sampled. A `Strict` sample of a Tracked map with
+    /// no attached verifier declines; `Bootstrap` and `Off` skip sampling on
+    /// a verifier-less (RPC-less Db-only) ingress.
     async fn verify_staged(
         &self,
         identity: TickMapPoolIdentity,
@@ -839,9 +870,6 @@ impl PoolIngress {
         if stance == VerifyLevel::Off {
             return Ok(());
         }
-        let Some(verifier) = self.verifier.as_ref() else {
-            return Ok(());
-        };
         if seed.coverage != degenbot_pools::PoolTickCoverage::Tracked {
             return Ok(());
         }
@@ -850,6 +878,12 @@ impl PoolIngress {
         {
             return Ok(());
         }
+        let Some(verifier) = self.verifier.as_ref() else {
+            if stance == VerifyLevel::Strict {
+                return Err(IngressDecline::VerifierUnconfigured);
+            }
+            return Ok(());
+        };
         let target = match identity {
             TickMapPoolIdentity::V3(address) => TickMapSampleTarget::V3(address),
             TickMapPoolIdentity::V4 { manager, pool_id } => {
@@ -886,7 +920,11 @@ impl PoolIngress {
                 pool_id: identity.pool_id.0,
                 fee: identity.fee,
                 tick_spacing: identity.tick_spacing,
-                state_view: identity.state_view.unwrap_or(Address::ZERO),
+                state_view: identity.state_view.ok_or_else(|| {
+                    IngressDecline::Register(
+                        "the V4 deployment roster names no StateView for this manager".to_string(),
+                    )
+                })?,
                 hooks: identity.hooks,
                 protocol_fee: 0,
                 sqrt_price_x96: state.sqrt_price_x96,
@@ -901,9 +939,9 @@ impl PoolIngress {
 
     /// The per-block-memoized Db staging: fetch the pool's map + liquidity
     /// stamp, close the Db→head window by applying decoded Mint/Burn events,
-    /// and hand the map to the shared Tracked intake. A Db miss is `None` (the
-    /// Chain arm stages instead); a map with no stamp is staged verbatim,
-    /// since its currency cannot be judged.
+    /// and return the staged Db map to `resolve_tick_map_arm`. A Db miss is
+    /// `None` (the Chain arm stages instead); a map with no stamp is staged
+    /// verbatim, since its currency cannot be judged.
     ///
     /// # Errors
     ///
@@ -1023,23 +1061,27 @@ fn merge_replay_overlay(
     Ok(())
 }
 
-/// Derive the tick-bitmap words the chain-sample verifier reads from the seed's
-/// LOCAL tick rows: every initialized tick sets its bit in its word. This is the
-/// derive-at-call-site posture the live pool verifier already runs with
-/// (`bot_core::liquidity_verifier::map_from_ticks`); the persisted word map is
-/// no longer read, so the verifier can only discover on-chain-only ticks inside
-/// words the local rows already imply.
+/// Build the tick-bitmap words the chain-sample verifier compares: the whole
+/// spacing-bounded word domain, seeded with every local tick's bit. Supplying
+/// the full domain means the verifier reads every word, so an on-chain-only
+/// tick in a word no local row implies still surfaces as a divergence instead
+/// of hiding behind a local-row-derived bitmap projection.
 fn derive_verifier_bitmaps(
     ticks: &HashMap<i32, TickInfo>,
     tick_spacing: i32,
 ) -> HashMap<i32, U256> {
     let mut bitmaps: HashMap<i32, U256> = HashMap::new();
-    if (1..=32_767).contains(&tick_spacing) {
-        for &tick in ticks.keys() {
-            let compressed = tick.div_euclid(tick_spacing);
-            let word = compressed >> 8;
-            let bit = compressed.rem_euclid(256) as u32;
-            let entry = bitmaps.entry(word).or_insert(U256::ZERO);
+    let Ok((lowest, highest)) = bitmap_word_domain(tick_spacing) else {
+        return bitmaps;
+    };
+    for word in lowest..=highest {
+        bitmaps.insert(word, U256::ZERO);
+    }
+    for &tick in ticks.keys() {
+        let compressed = tick.div_euclid(tick_spacing);
+        let word = compressed >> 8;
+        let bit = compressed.rem_euclid(256) as u32;
+        if let Some(entry) = bitmaps.get_mut(&word) {
             *entry |= U256::from(1u8) << bit;
         }
     }
@@ -1123,9 +1165,8 @@ mod tests {
     use degenbot_db::{ApplyLiquidityAtTick, ExchangeFamily};
     use degenbot_pools::PoolTickCoverage;
     use degenbot_pools::{
-        pack_v2_reserves_word, AerodromeV2PoolIdentity, FetchedTickWord,
-        RegisterAerodromeV2PoolParams, TickWordFetchError, TickWordKey, TickWordSource,
-        V2PoolIdentity,
+        AerodromeV2PoolIdentity, FetchedTickWord, RegisterAerodromeV2PoolParams,
+        TickWordFetchError, TickWordKey, TickWordSource, V2PoolIdentity,
     };
 
     use crate::planning::aerodrome_volatile_fixture;
@@ -1217,7 +1258,7 @@ mod tests {
     }
 
     /// A consistent map: one initialized tick at `spacing`, in word 0.
-    fn map_with_tick(tick: i32, _spacing: i32) -> LiquidityMap {
+    fn map_with_tick(tick: i32) -> LiquidityMap {
         let mut tick_data = HashMap::new();
         tick_data.insert(
             tick,
@@ -1243,8 +1284,7 @@ mod tests {
         DbArm::new(db, unused_source())
     }
 
-    fn ingress_with(db: Option<Arc<dyn TickMapDb>>, fetches: &Arc<AtomicUsize>) -> PoolIngress {
-        let _ = fetches;
+    fn ingress_with(db: Option<Arc<dyn TickMapDb>>) -> PoolIngress {
         PoolIngress::new(db.map(arm), None)
     }
 
@@ -1252,13 +1292,13 @@ mod tests {
     fn db_arm_wins_and_stages_the_complete_map() {
         let fetches = Arc::new(AtomicUsize::new(0));
         let mut maps = HashMap::new();
-        maps.insert(POOL, map_with_tick(120, 60));
+        maps.insert(POOL, map_with_tick(120));
         let db = Arc::new(FakeDb {
             maps,
             fetches: Arc::clone(&fetches),
             update_blocks: HashMap::new(),
         });
-        let ingress = ingress_with(Some(db), &fetches);
+        let ingress = ingress_with(Some(db));
         let seed = ingress.stage_v3_tick_map(POOL, 0, 60, 100).expect("stages");
         assert_eq!(seed.source, TickMapSource::Db);
         assert_eq!(seed.coverage, PoolTickCoverage::Tracked);
@@ -1270,13 +1310,13 @@ mod tests {
     fn db_reads_memoize_per_block() {
         let fetches = Arc::new(AtomicUsize::new(0));
         let mut maps = HashMap::new();
-        maps.insert(POOL, map_with_tick(120, 60));
+        maps.insert(POOL, map_with_tick(120));
         let db = Arc::new(FakeDb {
             maps,
             fetches: Arc::clone(&fetches),
             update_blocks: HashMap::new(),
         });
-        let ingress = ingress_with(Some(db), &fetches);
+        let ingress = ingress_with(Some(db));
         ingress.stage_v3_tick_map(POOL, 0, 60, 100).unwrap();
         ingress.stage_v3_tick_map(POOL, 0, 60, 100).unwrap();
         assert_eq!(
@@ -1296,7 +1336,7 @@ mod tests {
             fetches: Arc::clone(&fetches),
             update_blocks: HashMap::new(),
         });
-        let ingress = ingress_with(Some(db), &fetches);
+        let ingress = ingress_with(Some(db));
         let seed = ingress.stage_v3_tick_map(POOL, 0, 60, 100).expect("stages");
         assert_eq!(seed.source, TickMapSource::Chain);
         assert_eq!(seed.coverage, PoolTickCoverage::Sparse);
@@ -1363,6 +1403,10 @@ mod tests {
         assert_eq!(
             IngressDecline::ChainUnconfigured.stage(),
             "admit-chain-unconfigured"
+        );
+        assert_eq!(
+            IngressDecline::VerifierUnconfigured.stage(),
+            "admit-verify-unconfigured"
         );
         assert_eq!(
             IngressDecline::TickMapFetch("revert".into()).stage(),
@@ -1473,7 +1517,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // INV 676HC6 probe - the V2 admission's identity stamp.
+    // Identity-stamp probe for the V2 admission.
     //
     // The V2 solve lane also admits Aerodrome VOLATILE pairs (the reserve-pair
     // family's second species), but `PoolAdmission::V2`'s `V2Identity` carries
@@ -1699,11 +1743,11 @@ mod tests {
         );
     }
 
-    /// CHARACTERIZATION (green): pins the identity the V2 admission REGISTERS
-    /// today for the shared Aerodrome volatile fixture, and the storage-view
-    /// layout that follows from it.
+    /// Regression (INV-T3): the V2 admission carries the caller-resolved
+    /// Aerodrome volatile identity into registration and serves no canonical
+    /// Uniswap V2 slot-8 layout for it.
     #[tokio::test]
-    async fn probe_aerodrome_volatile_v2_admission_identity_current_behavior() {
+    async fn aerodrome_volatile_v2_admission_carries_the_true_identity() {
         assert_fixture_is_the_shipped_clone();
         let chain = observe_identity_chain().await;
         print_identity_chain(&chain);
@@ -1715,57 +1759,37 @@ mod tests {
             "the admitted entry names the fixture's own pool and token pair"
         );
         assert_eq!(
-            chain.registered.0,
-            DexVariant::UniswapV2,
-            "the silent DexVariant default is what a V2 admission registers"
+            chain.registered.0, fixture.variant,
+            "the registered identity carries the fixture's variant"
         );
         assert_eq!(
-            chain.registered.1,
-            Address::ZERO,
-            "no factory rides the stamp"
-        );
-        assert!(!chain.registered.2, "stable_swap is always false here");
-        assert!(
-            !chain.has_aerodrome_identity,
-            "the entry is PoolEntry::V2, never PoolEntry::AerodromeV2"
+            chain.registered.1, fixture.factory,
+            "the registered identity carries the fixture's factory"
         );
         assert_eq!(
-            chain.slot,
-            Some(TrackedSlotKind::V2Reserves),
-            "the admitted address is served the canonical V2 reserves word at slot 8"
+            chain.registered.2, fixture.stable,
+            "the registered identity carries the fixture's stable flag"
         );
-        assert_eq!(
-            chain.word,
-            Some(pack_v2_reserves_word(fixture.reserve0, fixture.reserve1)),
-            "the served word is the Uniswap V2 reserves packing"
-        );
-
         assert_eq!(
             fixture.variant,
             DexVariant::AerodromeV2Volatile,
             "the fixture's pair is volatile"
         );
-        assert!(!fixture.stable, "a volatile pair is not stable");
+        assert_eq!(
+            chain.slot, None,
+            "no canonical V2 slot-8 layout is served for an Aerodrome pair"
+        );
+        assert_eq!(chain.word, None, "no V2 reserves word is fabricated");
         assert_eq!(
             chain.pinned_slot, None,
             "under the fixture identity the state owner serves no slot-8 layout"
         );
-
-        assert_ne!(
-            chain.registered.0, fixture.variant,
-            "the variant divergence this probe documents"
-        );
-        assert_ne!(
-            chain.registered.1, fixture.factory,
-            "the factory divergence this probe documents"
-        );
     }
 
-    /// INVARIANT (expected RED until the root fix lands): the shared Aerodrome
-    /// volatile fixture admitted through the V2 lane carries the fixture's own
-    /// identity and is not served the Uniswap V2 slot-8 layout.
+    /// INVARIANT: the shared Aerodrome volatile fixture admitted through the V2
+    /// lane carries the fixture's own identity and is not served the Uniswap V2
+    /// slot-8 layout.
     #[tokio::test]
-    #[ignore = "INV 676HC6 invariant probe, expected RED: the V2 admission registers UniswapV2/Address::ZERO instead of the fixture's Aerodrome identity"]
     async fn probe_aerodrome_volatile_v2_admission_identity_invariant() {
         assert_fixture_is_the_shipped_clone();
         let chain = observe_identity_chain().await;
@@ -1832,6 +1856,9 @@ mod tests {
                 address,
                 token0: fixture.token0,
                 token1: fixture.token1,
+                variant: fixture.variant,
+                factory: fixture.factory,
+                stable_swap: fixture.stable,
             },
             state: V2State {
                 reserve0,
@@ -1960,7 +1987,7 @@ mod tests {
             }
         }
         let mut maps = HashMap::new();
-        maps.insert(POOL, map_with_tick(120, 60));
+        maps.insert(POOL, map_with_tick(120));
         let db = Arc::new(FakeDb {
             maps,
             fetches: Arc::new(AtomicUsize::new(0)),
@@ -2000,6 +2027,11 @@ mod tests {
             bitmaps.get(&-1),
             Some(&(U256::from(1u8) << 255usize)),
             "negative compressed ticks use the signed word and non-negative bit"
+        );
+        assert_eq!(
+            bitmaps.get(&7),
+            Some(&U256::ZERO),
+            "a word with no local row is still supplied so the verifier reads it"
         );
         assert_eq!(spacing, 60);
         assert_eq!(block, 100);
@@ -2133,6 +2165,66 @@ mod tests {
         );
     }
 
+    /// Strict demands a chain sample of a Tracked map: an ingress built without
+    /// a verifier must decline rather than answer the missing sample as a pass.
+    #[tokio::test]
+    async fn strict_without_verifier_declines_tracked_admission() {
+        let (db, _) = empty_db();
+        let ingress = PoolIngress::new(Some(db), None);
+        let mut ws = a_new_workspace();
+        let err = ingress
+            .admit(&mut ws, v3_carried(POOL), VerifyLevel::Strict, 100)
+            .await
+            .expect_err("Strict must decline when no verifier is attached");
+        assert_eq!(err, IngressDecline::VerifierUnconfigured);
+        assert_eq!(err.stage(), "admit-verify-unconfigured");
+        assert_eq!(
+            ws.pool_id_by_address(&POOL),
+            None,
+            "a refused sample never registers the pool"
+        );
+
+        let v4 = v4_ingress(Some(tracked_v4_map()), 202);
+        let err = v4
+            .admit(
+                &mut Workspace::new(),
+                v4_admission(AdmissionOrigin::Explicit),
+                VerifyLevel::Strict,
+                202,
+            )
+            .await
+            .expect_err("Strict V4 must decline when no verifier is attached");
+        assert_eq!(err, IngressDecline::VerifierUnconfigured);
+    }
+
+    /// Bootstrap's first-admission sample is skipped on a verifier-less
+    /// (Db-only) ingress; the stance stays the production RPC-less default.
+    #[tokio::test]
+    async fn bootstrap_without_verifier_admits_unsampled() {
+        let (db, _) = empty_db();
+        let ingress = PoolIngress::new(Some(db), None);
+        let mut ws = a_new_workspace();
+        let id = ingress
+            .admit(&mut ws, v3_carried(POOL), VerifyLevel::Bootstrap, 100)
+            .await
+            .expect("Bootstrap admits a Db-only ingress without a verifier");
+        assert_eq!(ws.pool_id_by_address(&POOL), Some(id));
+    }
+
+    /// Off documents that no chain sample is taken, so a missing verifier is
+    /// not a refusal.
+    #[tokio::test]
+    async fn off_without_verifier_admits_unsampled() {
+        let (db, _) = empty_db();
+        let ingress = PoolIngress::new(Some(db), None);
+        let mut ws = a_new_workspace();
+        let id = ingress
+            .admit(&mut ws, v3_carried(POOL), VerifyLevel::Off, 100)
+            .await
+            .expect("Off admits without a verifier");
+        assert_eq!(ws.pool_id_by_address(&POOL), Some(id));
+    }
+
     #[tokio::test]
     async fn internal_inconsistency_is_no_longer_an_intake_gate() {
         // The snapshot-internal bit<->row tautology is retired: an internally
@@ -2141,7 +2233,16 @@ mod tests {
         // is the on-chain verifier ([`VerifyLevel`] sample), not this path.
         let fetches = Arc::new(AtomicUsize::new(0));
         let mut maps = HashMap::new();
-        maps.insert(POOL, map_with_tick(120, 60));
+        // Genuinely inconsistent row: liquidity_net exceeds liquidity_gross.
+        let mut tick_data = HashMap::new();
+        tick_data.insert(
+            120,
+            LiquidityAtTick {
+                liquidity_gross: U256::from(100u64),
+                liquidity_net: 500,
+            },
+        );
+        maps.insert(POOL, LiquidityMap { tick_data });
         let db = Arc::new(FakeDb {
             maps,
             fetches: Arc::clone(&fetches),
@@ -2230,7 +2331,7 @@ mod tests {
     fn staged_db_with_window(update_block: i64) -> (Arc<FakeDb>, Arc<AtomicUsize>) {
         let fetches = Arc::new(AtomicUsize::new(0));
         let mut maps = HashMap::new();
-        maps.insert(POOL, map_with_tick(120, 60));
+        maps.insert(POOL, map_with_tick(120));
         let mut update_blocks = HashMap::new();
         update_blocks.insert(POOL, update_block);
         let db = Arc::new(FakeDb {
@@ -2712,7 +2813,7 @@ mod tests {
             calls: Arc::clone(&sparse_calls),
             fail: true,
         }));
-        sparse
+        let err = sparse
             .admit(
                 &mut Workspace::new(),
                 v4_admission(AdmissionOrigin::Explicit),
@@ -2720,7 +2821,8 @@ mod tests {
                 202,
             )
             .await
-            .unwrap();
+            .expect_err("an empty Sparse map is refused at admission");
+        assert_eq!(err, IngressDecline::SparseTickMapEmpty);
         assert_eq!(sparse_calls.load(Ordering::SeqCst), 0);
     }
 

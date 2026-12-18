@@ -8,9 +8,10 @@
 //! # Layout
 //!
 //! - [`PyArbEngine`] (the `#[pyclass]`) is declared here; its
-//!   `#[pymethods]` surface is split across [`register`], [`snapshot`],
-//!   [`verify`], [`solve`], [`result_channel`] (`PyO3` permits multiple
-//!   `#[pymethods] impl PyArbEngine` blocks). [`errors`] holds the
+//!   `#[pymethods]` surface is split across [`register`], [`verify`],
+//!   [`solve`], [`result_channel`] (`PyO3` permits multiple
+//!   `#[pymethods] impl PyArbEngine` blocks), while the snapshot-seed surface
+//!   lives on this `super` slice. [`errors`] holds the
 //!   `#[create_exception]` types.
 
 mod crawl;

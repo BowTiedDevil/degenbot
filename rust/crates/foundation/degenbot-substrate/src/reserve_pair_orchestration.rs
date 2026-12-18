@@ -105,20 +105,15 @@ impl BotState {
         self.apply_sync_by_pool_id(pool_id, reserve0, reserve1, block_number)
     }
 
-    /// Apply a V2 `Sync` by `pool_id` — the `PyLiquidityPool.sync_reserves`
-    /// backing. Returns the affected `pool_id`, or `None` if not registered /
-    /// not a V2 pool (no-op). Journals the prior reserves then lands the new.
-    #[must_use]
     /// Apply a reserve-pair `Sync` event keyed by the handle's `pool_id`,
-    /// dispatching through `ReservePairPoolState::apply_sync` (ADR-017 D3 —
-    /// replaces the two per-family `apply_v2_sync_by_pool_id` /
-    /// `apply_aerodrome_sync_by_pool_id` dispatchers, whose bodies were
-    /// byte-identical modulo the variant name). Covers both V2 and Aerodrome
-    /// pools (Solidly mirrors v2-core's `Sync(uint112, uint112)`).
+    /// dispatching through `ReservePairPoolState::apply_sync` (ADR-017 D3).
+    /// Covers both V2 and Aerodrome pools (Solidly mirrors v2-core's
+    /// `Sync(uint112, uint112)`).
     ///
     /// Returns `Some(pool_id)` if the pool is a reserve-pair family
-    /// (V2 / `AerodromeV2`); `None` otherwise (silent no-op — a concentrated liquidity / Curve /
-    /// Balancer `pool_id` yields `None`).
+    /// (V2 / `AerodromeV2`); `None` otherwise (silent no-op — a concentrated
+    /// liquidity / Curve / Balancer `pool_id` yields `None`).
+    #[must_use]
     pub fn apply_sync_by_pool_id(
         &mut self,
         pool_id: u64,
@@ -193,10 +188,10 @@ impl BotState {
             .count()
     }
 
-    /// The registered reserve pair's `(reserve0, reserve1, update_block)`
-    /// snapshot — the reserves reader the V2 solve lane and the reorg
-    /// coordinator reconcile against (the returned tuple is the
-    /// reserve-pair slice's values).
+    /// The registered V2 pair's `(reserve0, reserve1, update_block)` snapshot
+    /// — the reserves reader for the V2 solve lane and reorg coordinator.
+    /// `None` for an unregistered pool or a non-`V2` entry (an `AerodromeV2`
+    /// pool must project through its own `AerodromeV2PoolState` slice).
     #[must_use]
     pub fn pool_reserves(&self, pool_id: u64) -> Option<(U256, U256, u64)> {
         let state = self.pool_slice::<V2PoolState>(pool_id)?;

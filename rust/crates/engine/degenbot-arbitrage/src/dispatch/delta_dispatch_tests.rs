@@ -4,7 +4,11 @@ use crate::deployment::SimulationDeployment;
 use alloy::primitives::{Bytes, B256};
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_simulation::probe_support::scripted_head::anchored;
-use degenbot_simulation::sim::evm2::delta_snapshot::{BalHeadDriver, HeadOutcome, HeadReadiness};
+use degenbot_simulation::sim::evm2::bal_prefetch::BalSkip;
+use degenbot_simulation::sim::evm2::delta_snapshot::{
+    BalHeadDriver, HeadCold, HeadOutcome, HeadReadiness,
+};
+use degenbot_simulation::sim::evm2::read_hub::CarryRefusal;
 use degenbot_simulation::sim::evm2::warm_code_cache::{
     select_dispatch_storage, DeltaDispatchConfig, DispatchStorageSelection, FanOutStorage,
     StorageSelectionOutcome, WarmCodeCacheInner,
@@ -14,7 +18,9 @@ use std::future::Future;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use super::probe::{provider, runtime, settle_head, BalMode, DeltaRecorder, BLOCK};
+use super::probe::{
+    provider, runtime, settle_head, BalMode, DeltaRecorder, SessionFilters, BLOCK, UNREADABLE_BAL,
+};
 
 fn empty_cache() -> Arc<RwLock<WarmCodeCacheInner>> {
     WarmCodeCacheInner::shared_default()
@@ -108,6 +114,18 @@ fn join_bounded<T: Send + 'static>(handle: std::thread::JoinHandle<T>) -> T {
     handle.join().expect("fan-out thread")
 }
 
+/// Bounded join for every test thread handle: no test waits on an unbounded
+/// `.join()`.
+trait JoinBounded<T> {
+    fn join_bounded(self) -> T;
+}
+
+impl<T: Send + 'static> JoinBounded<T> for std::thread::JoinHandle<T> {
+    fn join_bounded(self) -> T {
+        join_bounded(self)
+    }
+}
+
 /// The read identity is the work item's solve anchor, never the consumer's
 /// execution clock: two interleaved batches executed at one clock block but
 /// solved at different blocks read at their OWN blocks, and a same-height
@@ -190,8 +208,7 @@ fn dispatch_never_prepares_a_bal_and_a_never_delivered_head_takes_the_legacy_lan
             (selection, rec.wire())
         })
     })
-    .join()
-    .expect("selection thread");
+    .join_bounded();
 
     assert!(!selection.is_delta(), "an undelivered head serves nothing");
     assert_eq!(selection.outcome.reason(), Some("undelivered"));
@@ -316,10 +333,12 @@ fn an_in_flight_head_resolves_delta_and_the_fan_out_pays_no_prefetch_batch() {
                 super::tests::candidate(70, 1_000_000_000_000_000_000u128, 1_000),
                 super::tests::candidate(71, 1_000_000_000_000_000_000u128, 1_000),
             ];
-            let suppression = Arc::new(Mutex::new(PathSuppression::new()));
-            let divergence = Arc::new(Mutex::new(crate::PoolDivergence::new()));
-            let fot = Arc::new(Mutex::new(crate::FeeOnTransferRegistry::new()));
-            let bot_state = Arc::new(StateLock::new(BotState::new()));
+            let SessionFilters {
+                suppression,
+                divergence,
+                fot,
+                bot_state,
+            } = SessionFilters::fresh();
             let based_on = degenbot_core::canonical_head::ChainAnchor::new(1, BLOCK, child, root)
                 .expect("the scripted head names its whole identity");
             let outcome = dispatch_test_leaf(
@@ -439,7 +458,7 @@ fn an_explicit_failure_waits_once_then_the_legacy_prefetch_lane_works() {
                 // fetch is gated: one wait, one real terminal, one
                 // fallback.
                 rec.defer_bal();
-                rec.set_bal_payload(vec![0xff, 0x00]);
+                rec.set_bal_payload(UNREADABLE_BAL.to_vec());
                 let ticket = driver.deliver(anchored(ReadAnchor::identified(BLOCK, child), root));
                 let head = Arc::clone(&driver);
                 let prepared = tokio::spawn(async move { head.advance(ticket, &[]).await });
@@ -465,10 +484,12 @@ fn an_explicit_failure_waits_once_then_the_legacy_prefetch_lane_works() {
                     super::tests::candidate(70, 1_000_000_000_000_000_000u128, 1_000),
                     super::tests::candidate(71, 1_000_000_000_000_000_000u128, 1_000),
                 ];
-                let suppression = Arc::new(Mutex::new(PathSuppression::new()));
-                let divergence = Arc::new(Mutex::new(crate::PoolDivergence::new()));
-                let fot = Arc::new(Mutex::new(crate::FeeOnTransferRegistry::new()));
-                let bot_state = Arc::new(StateLock::new(BotState::new()));
+                let SessionFilters {
+                    suppression,
+                    divergence,
+                    fot,
+                    bot_state,
+                } = SessionFilters::fresh();
                 let fetches_before = rec.bal_requests();
                 let batches_before = rec.storage_batches();
                 let outcome = dispatch_test_leaf(
@@ -676,10 +697,12 @@ fn an_abandoned_preparation_takes_the_fan_out_to_the_legacy_lane_with_the_abando
                 super::tests::candidate(70, 1_000_000_000_000_000_000u128, 1_000),
                 super::tests::candidate(71, 1_000_000_000_000_000_000u128, 1_000),
             ];
-            let suppression = Arc::new(Mutex::new(PathSuppression::new()));
-            let divergence = Arc::new(Mutex::new(crate::PoolDivergence::new()));
-            let fot = Arc::new(Mutex::new(crate::FeeOnTransferRegistry::new()));
-            let bot_state = Arc::new(StateLock::new(BotState::new()));
+            let SessionFilters {
+                suppression,
+                divergence,
+                fot,
+                bot_state,
+            } = SessionFilters::fresh();
             let fetches_before = rec.bal_requests();
             let batches_before = rec.storage_batches();
             let outcome = dispatch_test_leaf(
@@ -806,8 +829,7 @@ fn the_opt_in_off_makes_no_bal_request_and_keeps_the_prefetch_lane() {
             (selection,)
         })
     })
-    .join()
-    .expect("selection thread");
+    .join_bounded();
 
     assert_eq!(selection.outcome, StorageSelectionOutcome::Disabled);
     assert!(!selection.is_delta(), "OFF reads through the legacy memo");
@@ -878,8 +900,7 @@ fn dispatch_selects_delta_when_the_head_settled_ready_and_pays_no_prefetch_batch
                 )
             })
         })
-        .join()
-        .expect("selection thread");
+        .join_bounded();
 
     assert_eq!(selection.outcome, StorageSelectionOutcome::Ready);
     assert!(
@@ -957,8 +978,7 @@ fn a_lagging_fan_out_anchor_reads_the_previous_generation_and_a_two_block_lag_do
             (lagging, two_below)
         })
     })
-    .join()
-    .expect("selection thread");
+    .join_bounded();
 
     assert_eq!(
         lagging.outcome,
@@ -1008,8 +1028,7 @@ fn a_lineage_refused_head_takes_the_legacy_path_with_its_reason() {
             .await
         })
     })
-    .join()
-    .expect("selection thread");
+    .join_bounded();
 
     assert!(
         !selection.is_delta(),
@@ -1072,8 +1091,7 @@ fn a_ready_head_answers_the_fanout_and_repeats_without_new_bal_work() {
                 )
             })
         })
-        .join()
-        .expect("selection thread");
+        .join_bounded();
 
     assert_eq!(settled.outcome, StorageSelectionOutcome::Ready);
     assert_eq!(
@@ -1135,8 +1153,7 @@ fn an_unsupported_bal_endpoint_takes_the_legacy_path_with_its_reason() {
             (selection, rec.bal_requests(), rec.wire())
         })
     })
-    .join()
-    .expect("selection thread");
+    .join_bounded();
 
     assert!(
         !selection.is_delta(),
@@ -1222,8 +1239,7 @@ fn a_same_height_reorg_selects_the_replacement_branch() {
             (held, after, rec.bal_requests())
         })
     })
-    .join()
-    .expect("selection thread");
+    .join_bounded();
 
     assert_eq!(
         held.anchor(),
@@ -1269,10 +1285,12 @@ fn the_storage_selection_changes_the_reads_and_never_the_verdict() {
                     super::tests::candidate(70, 1_000_000_000_000_000_000u128, 1_000),
                     super::tests::candidate(71, 1_000_000_000_000_000_000u128, 1_000),
                 ];
-                let suppression = Arc::new(Mutex::new(PathSuppression::new()));
-                let divergence = Arc::new(Mutex::new(crate::PoolDivergence::new()));
-                let fot = Arc::new(Mutex::new(crate::FeeOnTransferRegistry::new()));
-                let bot_state = Arc::new(StateLock::new(BotState::new()));
+                let SessionFilters {
+                    suppression,
+                    divergence,
+                    fot,
+                    bot_state,
+                } = SessionFilters::fresh();
                 let ctx = super::tests::ctx_anchored(&provider, &deployment, Some(child_anchor()));
                 let run =
                     |cands: Vec<crate::DispatchCandidate>,
@@ -1332,8 +1350,7 @@ fn the_storage_selection_changes_the_reads_and_never_the_verdict() {
                 )
             })
         })
-        .join()
-        .expect("fan-out thread");
+        .join_bounded();
 
     assert_eq!(off_batches, 1, "OFF pays the legacy prefetch batch");
     assert_eq!(
@@ -1358,11 +1375,8 @@ fn the_storage_selection_changes_the_reads_and_never_the_verdict() {
         off.gas_profitable.len() + off.gas_unprofitable.len(),
         ready.gas_profitable.len() + ready.gas_unprofitable.len()
     );
-    assert_eq!(
-        off.fail_buckets.get("empty"),
-        ready.fail_buckets.get("empty")
-    );
-    assert_eq!(off.fail_buckets.get("empty"), 2);
+    assert_eq!(off.fail_buckets.get("halt"), ready.fail_buckets.get("halt"));
+    assert_eq!(off.fail_buckets.get("halt"), 2);
 }
 
 /// The scripted chain both parity pins run on: `BLOCK - 1` built on
@@ -1371,74 +1385,19 @@ const PARENT: B256 = B256::new([0xa0; 32]);
 const ROOT: B256 = B256::new([0xa1; 32]);
 const CHILD: B256 = B256::new([0xb1; 32]);
 
-/// One fan-out's verdict surface, per candidate: the gas bucket it landed in
-/// or the failure bucket that claimed it, plus the priced figures that decide
-/// it. Two lanes agree only when every row matches.
-fn verdicts(outcome: &DispatchOutcome) -> Vec<(CandidateId, String)> {
-    let mut rows: Vec<(CandidateId, String)> = outcome
-        .gas_profitable
-        .iter()
-        .map(|result| {
-            (
-                result.candidate_id,
-                format!(
-                    "profitable gross={} net={} gas={} passed={}",
-                    result.gross_profit, result.net_profit, result.gas_used, result.passed
-                ),
-            )
-        })
-        .chain(outcome.gas_unprofitable.iter().map(|result| {
-            (
-                result.candidate_id,
-                format!(
-                    "unprofitable gross={} net={} gas={} passed={}",
-                    result.gross_profit, result.net_profit, result.gas_used, result.passed
-                ),
-            )
-        }))
-        .chain(
-            outcome
-                .failures
-                .iter()
-                .map(|failure| (failure.candidate_id, failure.bucket.clone())),
-        )
-        .collect();
-    rows.sort();
-    rows
-}
-
-/// The candidates both lanes simulate: two different sizes, so a lane's cap
-/// or pre-filter cannot pass for parity by accident.
 /// The scripted chain's head anchor: `BLOCK` built on `ROOT`.
 fn child_anchor() -> degenbot_core::canonical_head::ChainAnchor {
     degenbot_core::canonical_head::ChainAnchor::new(1, BLOCK, CHILD, ROOT)
         .expect("the scripted head names its whole identity")
 }
 
+/// The candidates both lanes simulate: two different sizes, so a lane's cap
+/// or pre-filter cannot pass for parity by accident.
 fn parity_candidates() -> Vec<DispatchCandidate> {
     vec![
         super::tests::candidate(70, 1_000_000_000_000_000_000u128, 1_000),
         super::tests::candidate(71, 500_000_000_000_000_000u128, 25),
     ]
-}
-
-/// The session-scoped handles one fan-out mutates.
-struct FanOutFilters {
-    suppression: Arc<Mutex<PathSuppression>>,
-    divergence: Arc<Mutex<crate::PoolDivergence>>,
-    fot: Arc<Mutex<crate::FeeOnTransferRegistry>>,
-    bot_state: Arc<StateLock<BotState>>,
-}
-
-/// Fresh handles per lane, so one lane's suppression/divergence feedback
-/// cannot reach the other's run.
-fn fresh_filters() -> FanOutFilters {
-    FanOutFilters {
-        suppression: Arc::new(Mutex::new(PathSuppression::new())),
-        divergence: Arc::new(Mutex::new(crate::PoolDivergence::new())),
-        fot: Arc::new(Mutex::new(crate::FeeOnTransferRegistry::new())),
-        bot_state: Arc::new(StateLock::new(BotState::new())),
-    }
 }
 
 /// One fan-out over [`parity_candidates`] at [`BLOCK`], through `cache` —
@@ -1448,7 +1407,7 @@ fn parity_fan_out(
     deployment: &SimulationDeployment,
     cache: Option<Arc<RwLock<WarmCodeCacheInner>>>,
 ) -> DispatchOutcome {
-    let filters = fresh_filters();
+    let filters = SessionFilters::fresh();
     dispatch_test_leaf(
         parity_candidates(),
         &super::tests::ctx_anchored(provider, deployment, Some(child_anchor())),
@@ -1566,9 +1525,8 @@ fn candidate_verdicts_and_failure_buckets_are_identical_with_the_pipeline_on_and
     let provider = provider(&recorder);
     let rt = runtime();
     let rec = recorder.clone();
-    let evidence = std::thread::spawn(move || rt.block_on(on_and_off_lanes(&provider, &rec)))
-        .join()
-        .expect("fan-out thread");
+    let evidence =
+        std::thread::spawn(move || rt.block_on(on_and_off_lanes(&provider, &rec))).join_bounded();
     let (off, on) = (&evidence.off, &evidence.on);
 
     assert_eq!(
@@ -1695,8 +1653,7 @@ fn the_off_lane_is_byte_identical_to_the_shipped_legacy_path() {
     let rec = recorder.clone();
     let evidence =
         std::thread::spawn(move || rt.block_on(async { legacy_and_off_lanes(&provider, &rec) }))
-            .join()
-            .expect("fan-out thread");
+            .join_bounded();
     let (legacy, session) = (&evidence.legacy, &evidence.session);
 
     assert!(
@@ -1837,10 +1794,12 @@ fn the_fanout_id_joins_selection_prefetch_sim_and_trace_rows_for_one_fan_out() {
                 super::tests::candidate(70, 1_000_000_000_000_000_000u128, 1_000),
                 super::tests::candidate(71, 1_000_000_000_000_000_000u128, 1_000),
             ];
-            let suppression = Arc::new(Mutex::new(PathSuppression::new()));
-            let divergence = Arc::new(Mutex::new(crate::PoolDivergence::new()));
-            let fot = Arc::new(Mutex::new(crate::FeeOnTransferRegistry::new()));
-            let bot_state = Arc::new(StateLock::new(BotState::new()));
+            let SessionFilters {
+                suppression,
+                divergence,
+                fot,
+                bot_state,
+            } = SessionFilters::fresh();
             // The legacy lane: this fan-out pays the prefetch batch, so all
             // four row families exist in ONE fan-out's log.
             dispatch_test_leaf(
@@ -1856,8 +1815,7 @@ fn the_fanout_id_joins_selection_prefetch_sim_and_trace_rows_for_one_fan_out() {
             )
         })
     })
-    .join()
-    .expect("fan-out thread");
+    .join_bounded();
     assert_eq!(evidence.candidate_count, 2);
 
     let text = buffer.text();
@@ -1889,33 +1847,55 @@ fn the_fanout_id_joins_selection_prefetch_sim_and_trace_rows_for_one_fan_out() {
 /// a rename has to come with the tests above.
 #[test]
 fn the_cold_reason_vocabulary_is_the_closed_set() {
+    // Every HeadCold shape the production selector can produce maps to its
+    // one metric label through the TYPED source (HeadCold::label), never a
+    // string the test could agree with itself on.
+    let cases = [
+        (HeadCold::Abandoned, "abandoned"),
+        (HeadCold::Superseded, "superseded"),
+        (HeadCold::Undelivered, "undelivered"),
+        (HeadCold::Unprepared, "unprepared"),
+        (
+            HeadCold::Settled {
+                lineage: Some(CarryRefusal::NoParent),
+                bal: None,
+            },
+            "lineage-refused",
+        ),
+        (
+            HeadCold::Settled {
+                lineage: None,
+                bal: Some(BalSkip::NoAnchorHash),
+            },
+            "bal-unreadable",
+        ),
+        (
+            HeadCold::Settled {
+                lineage: None,
+                bal: None,
+            },
+            "settled",
+        ),
+    ];
+    for (cold, expected) in cases {
+        assert_eq!(cold.label(), expected, "HeadCold label is the closed set");
+        assert_eq!(
+            StorageSelectionOutcome::Cold(cold.clone()).reason(),
+            Some(expected),
+            "the outcome projects the typed cold reason, never a copied string"
+        );
+    }
     assert_eq!(
         [
-            StorageSelectionOutcome::Cold("abandoned").reason(),
-            StorageSelectionOutcome::Cold("superseded").reason(),
-            StorageSelectionOutcome::Cold("undelivered").reason(),
-            StorageSelectionOutcome::Cold("lineage-refused").reason(),
-            StorageSelectionOutcome::Cold("bal-unreadable").reason(),
-            StorageSelectionOutcome::Cold("settled").reason(),
             StorageSelectionOutcome::LineageUnreadable.reason(),
             StorageSelectionOutcome::Ready.reason(),
             StorageSelectionOutcome::Disabled.reason(),
         ],
-        [
-            Some("abandoned"),
-            Some("superseded"),
-            Some("undelivered"),
-            Some("lineage-refused"),
-            Some("bal-unreadable"),
-            Some("settled"),
-            Some("lineage-unreadable"),
-            None,
-            None
-        ]
+        [Some("lineage-unreadable"), None, None]
     );
     assert_eq!(StorageSelectionOutcome::Ready.mode(), "delta");
     assert_eq!(
-        StorageSelectionOutcome::Cold("bal-unreadable").mode(),
+        StorageSelectionOutcome::Cold(HeadCold::Abandoned).mode(),
         "legacy"
     );
 }

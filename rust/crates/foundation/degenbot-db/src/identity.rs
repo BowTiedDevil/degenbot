@@ -490,13 +490,6 @@ pub fn seed_identity_sequences_on_conn(conn: &Connection) -> Result<(), DbError>
 
 // ── the identity-creation journal ─────────────────────────────────────────
 
-/// The row exactly as the creating `INSERT` wrote it, read back inside the
-/// creating transaction.
-///
-/// # Errors
-///
-/// Returns [`DbError::MissingRow`] when the insert left no row, and
-/// [`DbError::Sqlite`] on a query failure.
 /// The declared column's position in the relation's column order.
 fn column_index(table: IdentityTable, column: &str) -> Result<usize, DbError> {
     table
@@ -534,9 +527,22 @@ fn identity_row_cells(
                             rusqlite::types::Type::Real,
                         ))
                     }
-                    rusqlite::types::ValueRef::Text(value)
-                    | rusqlite::types::ValueRef::Blob(value) => {
-                        IdentityCell::Text(String::from_utf8_lossy(value).into_owned())
+                    rusqlite::types::ValueRef::Text(value) => {
+                        let text = std::str::from_utf8(value).map_err(|_| {
+                            rusqlite::Error::InvalidColumnType(
+                                index,
+                                table.columns()[index].to_string(),
+                                rusqlite::types::Type::Text,
+                            )
+                        })?;
+                        IdentityCell::Text(text.to_owned())
+                    }
+                    rusqlite::types::ValueRef::Blob(_) => {
+                        return Err(rusqlite::Error::InvalidColumnType(
+                            index,
+                            table.columns()[index].to_string(),
+                            rusqlite::types::Type::Blob,
+                        ))
                     }
                 });
             }
@@ -1289,5 +1295,29 @@ mod tests {
         seed_identity_sequences_on_conn(&conn).unwrap();
         let next = next_identity_id_on_conn(&conn, "aave_v3_users").unwrap();
         assert_eq!(next, 28_081, "a migrated database never reuses a stored id");
+    }
+
+    #[test]
+    fn a_blob_cell_is_refused_not_mangled_into_lossy_text() {
+        let conn = schema_db();
+        conn.execute(
+            "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, \
+             stk_aave_balance, isolation_mode_collateral_asset_id, isolation_mode_debt) \
+             VALUES (1, 1, ?1, 0, 0, NULL, NULL, '0')",
+            params![vec![0xff_u8, 0xfe_u8]],
+        )
+        .unwrap();
+        let err = identity_row_cells(&conn, IdentityTable::Users, 1).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DbError::Sqlite(rusqlite::Error::InvalidColumnType(
+                    _,
+                    _,
+                    rusqlite::types::Type::Blob
+                ))
+            ),
+            "a BLOB cell must refuse rather than become lossy TEXT: got {err:?}"
+        );
     }
 }

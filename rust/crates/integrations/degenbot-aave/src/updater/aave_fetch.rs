@@ -5,13 +5,10 @@
 //! the Aave V3 topic groups for the 7 fetch passes (pool, reserve-init,
 //! scaled-token, stkAAVE, address-provider, discount-config, oracle). Each fn returns raw
 //! [`alloy::rpc::types::Log`]s sorted by `(block_number, log_index)` (the
-
-#![expect(clippy::missing_errors_doc, clippy::doc_markdown)]
 //! fetcher's contract — deterministic `(block_number, log_index)` ordering);
 //! the per-tx grouping + the `DecodedAaveEvent` decode are the orchestrator's
-//! concern — these
-//! fetchers do NOT decode: a fetch returns raw `LogReceipt`s and the decode leaf
-//! owns the interpretation.
+//! concern — these fetchers do NOT decode: a fetch returns raw `LogReceipt`s
+//! and the decode leaf owns the interpretation.
 //!
 //! The topic groups are sourced verbatim from
 //! `degenbot_decoders::aave_event_dispatcher`'s `*_TOPIC` constants (the
@@ -26,6 +23,8 @@
 //! a re-batch + a re-sort at the group boundary. The decoder is pure +
 //! synchronous; the orchestrator calls it after grouping, per tx, on the
 //! in-memory tx-bundle (no extra RPC).
+
+#![expect(clippy::missing_errors_doc, clippy::doc_markdown)]
 
 use std::collections::HashMap;
 
@@ -63,7 +62,7 @@ use super::config_dispatch::strip_trailing_nulls_from_ascii;
 /// `Mint`/`Burn`/`BalanceTransfer` + the `DISCOUNT_PERCENT_UPDATED` events
 /// are fetched against it — mirrors `fetch_scaled_token_events`). `None`
 /// optional fields skip their fetch: an absent `discount_token` returns `[]`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AaveFetchSpec {
     /// `aave_v3_contracts` row name `POOL` — the Pool contract.
     pub pool_address: Address,
@@ -135,10 +134,11 @@ pub async fn fetch_reserve_init_logs(
 
 /// Fetch scaled-token (aToken/vToken) events (`Mint`/`Burn`/`BalanceTransfer`/
 /// `DiscountPercentUpdated`/`Upgraded`/ERC20 `Transfer`). The ERC20 `Transfer`
-/// inclusion is required for paired transfer matching: the stkAAVE
-/// discount-token Transfer pairing needs the paired ERC20 Transfer events.
-/// Returns `Ok(empty)` when `token_addresses` is empty — nothing to fetch is a
-/// success, not an error.
+/// inclusion feeds `operations_parser::scaled_tokens::decode_transfer_event`
+/// (`GhoDebtTransfer` / `Erc20CollateralTransfer` / `Erc20DebtTransfer`
+/// classification) and the seed's user demands; stkAAVE Transfers come from the
+/// separate `fetch_stk_aave_logs` pass. Returns `Ok(empty)` when
+/// `token_addresses` is empty — nothing to fetch is a success, not an error.
 pub async fn fetch_scaled_token_logs(
     fetcher: &LogFetcher,
     from_block: u64,
@@ -273,6 +273,26 @@ impl ChunkEndpointReplacements {
     }
 }
 
+/// The tracked endpoint roles an `AddressSet` id can name: the one vocabulary
+/// shared by the supplemental fetch plan and the next-chunk refresh predicate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndpointRole {
+    Pool,
+    Configurator,
+    AddressProvider,
+    Oracle,
+}
+
+fn address_set_endpoint_role(name: &str) -> Option<EndpointRole> {
+    match name {
+        "POOL" => Some(EndpointRole::Pool),
+        "POOL_CONFIGURATOR" => Some(EndpointRole::Configurator),
+        "POOL_ADDRESS_PROVIDER" => Some(EndpointRole::AddressProvider),
+        "PRICE_ORACLE" => Some(EndpointRole::Oracle),
+        _ => None,
+    }
+}
+
 /// Scan the chunk's fetched logs for endpoint replacement events and build
 /// the supplemental per-pass fetch targets. A replacement whose new address
 /// equals the pass's chunk-start address is already covered by the main pass;
@@ -293,28 +313,28 @@ pub fn chunk_endpoint_replacements(
             }
             DecodedAaveEvent::AddressSet(ev) => {
                 let name = strip_trailing_nulls_from_ascii(&ev.id);
-                match name.as_str() {
-                    "POOL" => {
+                match address_set_endpoint_role(&name) {
+                    Some(EndpointRole::Pool) => {
                         push_replacement(Some(spec.pool_address), ev.new_address, &mut plan.pool);
                     }
-                    "POOL_CONFIGURATOR" => {
+                    Some(EndpointRole::Configurator) => {
                         push_replacement(
                             Some(spec.configurator_address),
                             ev.new_address,
                             &mut plan.configurator,
                         );
                     }
-                    "POOL_ADDRESS_PROVIDER" => {
+                    Some(EndpointRole::AddressProvider) => {
                         push_replacement(
                             Some(spec.address_provider_address),
                             ev.new_address,
                             &mut plan.address_provider,
                         );
                     }
-                    "PRICE_ORACLE" => {
+                    Some(EndpointRole::Oracle) => {
                         push_replacement(spec.oracle_address, ev.new_address, &mut plan.oracle);
                     }
-                    _ => {}
+                    None => {}
                 }
             }
             _ => {}
@@ -345,10 +365,7 @@ pub fn is_endpoint_replacement_event(log: &Log) -> bool {
         DecodedAaveEvent::PriceOracleUpdated(_) => true,
         DecodedAaveEvent::AddressSet(ev) => {
             let name = strip_trailing_nulls_from_ascii(&ev.id);
-            matches!(
-                name.as_str(),
-                "POOL" | "POOL_CONFIGURATOR" | "POOL_ADDRESS_PROVIDER" | "PRICE_ORACLE"
-            )
+            address_set_endpoint_role(&name).is_some()
         }
         _ => false,
     }
@@ -751,11 +768,11 @@ pub struct AaveSubstrate {
 /// Resolve the warm-boot substrate over a provider (a side channel — these
 /// are harness inputs, not the chunk loop's recorded RPC surface).
 ///
-/// `at_block` pins the resolution to one block: a warm boot that spans a
-/// contract-migration event (`PoolDataProviderUpdated`/`PoolUpdated`) must
-/// seed the address the event's UPDATE-by-old-address path expects (the
-/// pre-window address), so the caller passes the window cursor. `None`
-/// resolves at the node's latest head.
+/// The reads resolve at whatever anchor `transport` carries: a block-pinned
+/// `BlockReads` transport aims at the caller's window cursor, while a plain
+/// provider resolves at its latest head. A caller that needs the pre-window
+/// addresses a contract-migration event's UPDATE-by-old-address path expects
+/// passes a block-pinned transport.
 ///
 /// # Errors
 ///
@@ -972,8 +989,12 @@ mod tests {
         let new_oracle = Address::repeat_byte(0xab);
         let provider = Address::repeat_byte(0x77);
         let spec = AaveFetchSpec {
+            pool_address: Address::repeat_byte(0x01),
+            configurator_address: Address::repeat_byte(0x02),
+            address_provider_address: Address::repeat_byte(0x03),
             oracle_address: Some(old_oracle),
-            ..AaveFetchSpec::default()
+            scaled_token_addresses: Vec::new(),
+            stk_aave_address: None,
         };
         let log = make_log(
             provider,
@@ -1052,8 +1073,11 @@ mod tests {
         let provider = Address::repeat_byte(0x77);
         let spec = AaveFetchSpec {
             pool_address: old_pool,
+            configurator_address: Address::repeat_byte(0x02),
+            address_provider_address: Address::repeat_byte(0x03),
             oracle_address: Some(old_oracle),
-            ..AaveFetchSpec::default()
+            scaled_token_addresses: Vec::new(),
+            stk_aave_address: None,
         };
         let mut id_bytes = [0u8; 32];
         id_bytes[..4].copy_from_slice(b"POOL");
@@ -1188,22 +1212,6 @@ mod tests {
             .block_on(fetch_scaled_token_logs(&fetcher, 1, 1_000, &[]))
             .expect("the empty-address guard short-circuits before any round trip");
         assert!(logs.is_empty(), "no addresses means no logs");
-    }
-
-    #[test]
-    fn aave_fetch_spec_default_is_all_zero_addresses() {
-        // The `Default` impl — every address is zero, every Option is None.
-        // The orchestrator MUST populate before use (a zero `pool_address`
-        // would fetch events from the zero address — nonsense). This test
-        // pins the Default shape so the orchestrator's "did I forget to set a
-        // field?" check is `spec == AaveFetchSpec::default()`.
-        let spec = AaveFetchSpec::default();
-        assert_eq!(spec.pool_address, Address::ZERO);
-        assert_eq!(spec.configurator_address, Address::ZERO);
-        assert_eq!(spec.address_provider_address, Address::ZERO);
-        assert!(spec.oracle_address.is_none());
-        assert_eq!(spec.scaled_token_addresses.len(), 0);
-        assert!(spec.stk_aave_address.is_none());
     }
 
     /// The golden capture records the `eth_getLogs` filter each pass issued for

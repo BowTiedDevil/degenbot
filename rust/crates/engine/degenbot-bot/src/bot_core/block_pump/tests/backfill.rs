@@ -171,7 +171,6 @@ async fn auto_backfill_runs_inside_resume_when_s_lt_w() {
     let combined = stream::iter(Vec::<WsEvent>::new()).boxed();
     let state = SubscribeState {
         first_block: 100,
-        first_timestamp: 0,
         combined_stream: Some(combined),
     };
     pump.start_from_snapshot(state)
@@ -204,7 +203,6 @@ async fn a_failed_backfill_aborts_resume_and_starts_no_live_loop() {
     let combined = stream::pending::<WsEvent>().boxed();
     let state = SubscribeState {
         first_block: 100,
-        first_timestamp: 0,
         combined_stream: Some(combined),
     };
     let err = tokio::time::timeout(
@@ -474,7 +472,6 @@ async fn auto_backfill_skipped_when_s_none_in_resume() {
     let combined = stream::iter(Vec::<WsEvent>::new()).boxed();
     let state = SubscribeState {
         first_block: 100,
-        first_timestamp: 0,
         combined_stream: Some(combined),
     };
     pump.start_from_snapshot(state)
@@ -502,7 +499,6 @@ async fn auto_backfill_skipped_when_s_ge_w_in_resume() {
     let combined = stream::iter(Vec::<WsEvent>::new()).boxed();
     let state = SubscribeState {
         first_block: 100,
-        first_timestamp: 0,
         combined_stream: Some(combined),
     };
     pump.start_from_snapshot(state)
@@ -714,12 +710,16 @@ async fn backfill_range_refuses_malformed_log_without_advancing_cursors() {
         .backfill_range(101, 102, &mut fsm)
         .await
         .expect_err("a block_number-less row refuses the range");
+    let detail = err.to_string();
+    let super::super::backfill::BackfillRefusal::Malformed(err) = err else {
+        panic!("expected the malformed-log refusal, got {err:?}");
+    };
 
     assert_eq!(err.position, 1, "the refusal names the malformed position");
     assert_eq!(err.log_index, Some(3));
     assert!(
-        err.to_string().contains("no block_number"),
-        "the refusal names the missing field: {err}"
+        detail.contains("no block_number"),
+        "the refusal names the missing field: {detail}"
     );
     assert_eq!(
         fsm.current_block(),
@@ -732,5 +732,37 @@ async fn backfill_range_refuses_malformed_log_without_advancing_cursors() {
             .buffered_event_count(&pool_addr),
         0,
         "the valid log ahead of the malformed one must not be dispatched"
+    );
+}
+
+/// A failed `eth_getLogs` fetch refuses the range instead of returning Ok, so
+/// the caller does not advance its cursor and recovery anchor over missing logs.
+#[tokio::test]
+async fn backfill_range_refuses_a_fetch_failure_without_advancing_cursors() {
+    let bot = Arc::new(Bot::new(1));
+    let (pump, _sink, _shutdown, asserter) =
+        pump_for_test_with_asserter(Arc::clone(&bot), Some(100));
+    asserter.push_failure_msg("injected: eth_getLogs unavailable");
+
+    let mut fsm = StageMachine::new(100, 0);
+    let err = pump
+        .backfill_range(101, 102, &mut fsm)
+        .await
+        .expect_err("a fetch failure must refuse the range");
+    assert!(
+        matches!(
+            err,
+            super::super::backfill::BackfillRefusal::FetchFailed {
+                from_block: 101,
+                to_block: 102,
+                ..
+            }
+        ),
+        "expected the typed fetch refusal, got {err:?}"
+    );
+    assert_eq!(
+        fsm.current_block(),
+        100,
+        "a refused range must leave the FSM cursor where it was"
     );
 }

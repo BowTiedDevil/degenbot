@@ -66,18 +66,31 @@ static CONSUMED: [u128; 3] = [999_999_999_999_999_999; 3];
 fn combo_hops(prots: &[Prot]) -> Vec<HopInfo> {
     (0..prots.len())
         .map(|i| {
-            let (in_t, out_t) = (
-                match i % 3 {
-                    0 => WETH,
-                    1 => USDC,
-                    _ => WBTC,
-                },
-                match (i + 1) % 3 {
-                    0 => WETH,
-                    1 => USDC,
-                    _ => WBTC,
-                },
-            );
+            let all_v2 = prots.iter().all(|p| *p == Prot::V2);
+            let (in_t, out_t) = if all_v2 {
+                let route: [alloy::primitives::Address; 3] = [WETH, USDC, WBTC];
+                (
+                    if i == 0 { WETH } else { route[i % 3] },
+                    if i + 1 == prots.len() {
+                        WETH
+                    } else {
+                        route[(i + 1) % 3]
+                    },
+                )
+            } else {
+                (
+                    match i % 3 {
+                        0 => WETH,
+                        1 => USDC,
+                        _ => WBTC,
+                    },
+                    match (i + 1) % 3 {
+                        0 => WETH,
+                        1 => USDC,
+                        _ => WBTC,
+                    },
+                )
+            };
             match prots[i] {
                 Prot::V2 => HopInfo::V2(V2HopInfo {
                     pool_address: Address::from([0xA0 + i as u8; 20]),

@@ -31,15 +31,33 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::bot::py_bot_io::parse_address_for_call;
+use crate::chain_observation::acquire_observation;
 use crate::db::db_open_err_to_py;
 use crate::db::discovery_read::PyDiscoveryPoolRow;
-use crate::db::observation::acquire_observation;
 use crate::db::pool_read::{PyExchangeRow, PyLiquidityPoolRow};
 use crate::db::read_err_to_py;
 use degenbot_db::read_session::{
     Observation, PoolChainReadSession, PoolChainScope, ReadError, TokenCatalog,
 };
 use degenbot_db::{DegenbotDb, DiscoveryPoolRow, GraphEdition};
+
+/// Test-only handshake: a reader signals from inside its observation door
+/// (the caller has already detached the GIL) so the GIL-release test waits for
+/// that fact instead of sleeping a fixed interval.
+#[cfg(test)]
+static TEST_OBSERVE_ENTERED: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn notify_test_observe_entered() {
+    let sender = TEST_OBSERVE_ENTERED
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().cloned());
+    if let Some(sender) = sender {
+        let _ = sender.send(());
+    }
+}
 
 /// A read-only chain-wide row reader over a degenbot `SQLite` DB file.
 ///
@@ -99,10 +117,8 @@ impl PyDatabaseChainReader {
             .map_err(|error| read_err_to_py(&error))?;
         let out = PyDict::new(py);
         let ids = PyDict::new(py);
-        for token in catalog.tokens() {
-            if let Some(id) = catalog.token_id(&token.address) {
-                ids.set_item(token.address.to_checksum(None), id)?;
-            }
+        for (token, id) in catalog.tokens_with_ids() {
+            ids.set_item(token.address.to_checksum(None), id)?;
         }
         out.set_item("token_ids", ids)?;
         out.set_item(
@@ -184,7 +200,12 @@ impl PyDatabaseChainReader {
 impl PyDatabaseChainReader {
     /// Open the read handle once the caller already holds the observation, so
     /// the Python constructor and the module's tests share one open path.
-    fn open(database_path: &str, chain_id: i64, observation: Observation) -> PyResult<Self> {
+    fn open(
+        database_path: &str,
+        chain_id: i64,
+        observation: crate::chain_observation::AcquiredObservation,
+    ) -> PyResult<Self> {
+        let observation = observation.into_inner();
         let database = PathBuf::from(database_path);
         let (db, _state) =
             DegenbotDb::open(&database).map_err(|error| db_open_err_to_py(&database, &error))?;
@@ -203,6 +224,8 @@ impl PyDatabaseChainReader {
         read: impl FnOnce(&PoolChainReadSession<'_>) -> Result<R, ReadError>,
     ) -> Result<R, ReadError> {
         let scope = PoolChainScope::chain(&self.database, self.chain_id)?;
+        #[cfg(test)]
+        notify_test_observe_entered();
         self.db.observe_pool_chain(&scope, self.observation, read)
     }
 
@@ -238,7 +261,7 @@ impl PyDatabaseChainReader {
 }
 
 #[cfg(test)]
-#[expect(clippy::expect_used, clippy::unwrap_used)]
+#[expect(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 // reason: a seam test refuses by panicking — a fixture or a binding that answered
 // the wrong shape must stop the test.
 mod tests {
@@ -286,19 +309,35 @@ mod tests {
 
     static NEXT_TEMP_DB: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_db(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "degenbot_chain_reader_{label}_{}_{}.db",
-            std::process::id(),
-            NEXT_TEMP_DB.fetch_add(1, Ordering::Relaxed)
-        ))
+    /// One test-owned temp DB: unique path, seeded on demand, and removed on
+    /// drop (a failed removal fails the test loudly).
+    struct TempDb {
+        path: PathBuf,
     }
 
-    fn seed(path: &Path) {
-        let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
-        let conn = db.lock();
-        conn.execute_batch(
-            "INSERT INTO erc20_tokens (id, chain, address) VALUES
+    impl TempDb {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "degenbot_chain_reader_{label}_{}_{}.db",
+                std::process::id(),
+                NEXT_TEMP_DB.fetch_add(1, Ordering::Relaxed)
+            ));
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn path_string(&self) -> String {
+            self.path.to_string_lossy().into_owned()
+        }
+
+        fn seed(&self) {
+            let (db, _state) = FixtureDb::open_for_writes(&self.path).unwrap();
+            let conn = db.lock();
+            conn.execute_batch(
+                "INSERT INTO erc20_tokens (id, chain, address) VALUES
                (1, 1, '0x1111111111111111111111111111111111111111'),
                (2, 1, '0x2222222222222222222222222222222222222222'),
                (3, 10, '0x1111111111111111111111111111111111111111');
@@ -329,21 +368,38 @@ mod tests {
                 '0x0000000000000000000000000000000000000000', 1, 2, 500, 500, 1000000, 10, 100),
                (9, '0x0000000000000000000000000000000000000000000000000000000000000002',
                 '0x0000000000000000000000000000000000000000', 1, 2, 500, 500, 1000000, 10, 100);",
-        )
-        .unwrap();
+            )
+            .unwrap();
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    panic!("failed to remove temp DB {}: {error}", self.path.display())
+                }
+            }
+        }
     }
 
     impl PyDatabaseChainReader {
         fn with_test_observation(database_path: &str, chain_id: i64) -> PyResult<Self> {
-            Self::open(database_path, chain_id, observation())
+            Self::open(
+                database_path,
+                chain_id,
+                crate::chain_observation::AcquiredObservation::for_test(observation()),
+            )
         }
     }
 
     #[test]
     fn the_reader_answers_every_lookup_from_its_chain() {
-        let path = temp_db("lookups");
-        seed(&path);
-        let path_string = path.to_string_lossy().into_owned();
+        let path = TempDb::new("lookups");
+        path.seed();
+        let path_string = path.path_string();
 
         Python::attach(|py| {
             let reader = PyDatabaseChainReader::with_test_observation(&path_string, 1).unwrap();
@@ -423,8 +479,6 @@ mod tests {
                 .unwrap()
                 .is_none());
         });
-
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -438,14 +492,18 @@ mod tests {
 
     #[test]
     fn an_unreadable_database_names_its_path() {
-        let path = temp_db("not_a_database");
-        std::fs::write(&path, b"not a sqlite database").unwrap();
-        let path_string = path.to_string_lossy().into_owned();
+        let path = TempDb::new("not_a_database");
+        std::fs::write(path.path(), b"not a sqlite database").unwrap();
+        let path_string = path.path_string();
 
         Python::attach(|_py| {
-            let error = PyDatabaseChainReader::open(&path_string, 1, observation())
-                .err()
-                .expect("a text file is not a database");
+            let error = PyDatabaseChainReader::open(
+                &path_string,
+                1,
+                crate::chain_observation::AcquiredObservation::for_test(observation()),
+            )
+            .err()
+            .expect("a text file is not a database");
             let message = error.to_string();
             assert!(
                 message.contains("cannot open database at"),
@@ -456,27 +514,19 @@ mod tests {
                 "the refusal names the path: {message}"
             );
         });
-
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn sqlite_wait_releases_gil() {
-        let path = temp_db("gil_release");
-        seed(&path);
-        let path_string = path.to_string_lossy().into_owned();
-        let (locking_db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let path = TempDb::new("gil_release");
+        path.seed();
+        let path_string = path.path_string();
+        let (locking_db, _state) = FixtureDb::open_for_writes(path.path()).unwrap();
         let lock_connection = locking_db.lock();
         lock_connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
 
-        let (probe_tx, probe_rx) = mpsc::channel();
-        let probe = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(100));
-            Python::attach(|py| {
-                let _ = py.None();
-            });
-            probe_tx.send(()).unwrap();
-        });
+        let (entered_tx, entered_rx) = mpsc::channel();
+        *super::TEST_OBSERVE_ENTERED.lock().unwrap() = Some(entered_tx);
         let caller_path = path_string.clone();
         let caller = thread::spawn(move || {
             Python::attach(|py| {
@@ -485,13 +535,28 @@ mod tests {
             });
         });
 
+        // The reader signals from inside the observation door, after the GIL
+        // is released and before SQLite's blocked read runs; only then does
+        // the probe try to attach. A reader that held the GIL across the wait
+        // would keep the probe parked.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the reader never entered its detached observation door");
+        *super::TEST_OBSERVE_ENTERED.lock().unwrap() = None;
+
+        let (probe_tx, probe_rx) = mpsc::channel();
+        let probe = thread::spawn(move || {
+            Python::attach(|py| {
+                let _ = py.None();
+            });
+            probe_tx.send(()).unwrap();
+        });
         probe_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(5))
             .expect("another Python thread could not acquire the GIL while SQLite was blocked");
         drop(lock_connection);
         drop(locking_db);
         caller.join().unwrap();
         probe.join().unwrap();
-        let _ = std::fs::remove_file(path);
     }
 }

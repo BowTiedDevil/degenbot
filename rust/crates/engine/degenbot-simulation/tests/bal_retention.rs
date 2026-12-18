@@ -86,7 +86,7 @@ fn x() -> (Address, U256) {
 /// expired.
 #[tokio::test]
 async fn a_candidate_read_refreshes_recency_and_keeps_the_entry_past_its_original_idle_window() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, x().0, x().1, 1);
     let cache = DeltaSnapshotCache::with_retention(&provider, Retention::IdleBlocks(2));
@@ -149,7 +149,7 @@ async fn a_candidate_read_refreshes_recency_and_keeps_the_entry_past_its_origina
 /// nothing, so the entry expires on its original schedule.
 #[tokio::test]
 async fn a_snapshot_lookup_does_not_refresh_recency_only_a_candidate_read_does() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, x().0, x().1, 1);
     let cache = DeltaSnapshotCache::with_retention(&provider, Retention::IdleBlocks(2));
@@ -174,7 +174,7 @@ async fn a_snapshot_lookup_does_not_refresh_recency_only_a_candidate_read_does()
 /// original schedule, however often the list rewrites it.
 #[tokio::test]
 async fn a_bal_overwrite_does_not_refresh_recency_so_a_written_entry_still_expires() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, x().0, x().1, 1);
     let cache = DeltaSnapshotCache::with_retention(&provider, Retention::IdleBlocks(2));
@@ -218,7 +218,7 @@ async fn a_bal_overwrite_does_not_refresh_recency_so_a_written_entry_still_expir
 /// refreshes that one's window.
 #[tokio::test]
 async fn a_bal_only_entry_expires_after_its_idle_window_unless_a_candidate_read_refreshes_it() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let account = address(0x22);
     let (y, z) = ((account, U256::from(9u64)), (account, U256::from(10u64)));
@@ -280,7 +280,7 @@ async fn a_bal_only_entry_expires_after_its_idle_window_unless_a_candidate_read_
 #[tokio::test]
 async fn a_write_overwrites_a_served_key_regardless_of_relevance_and_re_seeds_an_expired_key_only_when_relevant(
 ) {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, x().0, x().1, 1);
     let other = address(0x33);
@@ -369,7 +369,7 @@ async fn a_write_overwrites_a_served_key_regardless_of_relevance_and_re_seeds_an
 /// that used it keeps its own frozen view.
 #[tokio::test]
 async fn an_expired_entry_is_invisible_through_ancestors_and_the_old_reader_keeps_its_own_view() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, x().0, x().1, 1);
     stub.serve_at(HEIGHT + 3, x().0, x().1, 5);
@@ -414,7 +414,7 @@ async fn an_expired_entry_is_invisible_through_ancestors_and_the_old_reader_keep
 /// value never resurrects.
 #[tokio::test]
 async fn a_re_read_of_an_expired_entry_falls_back_dynamically_and_settles_a_fresh_idle_window() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, x().0, x().1, 1);
     stub.serve_at(HEIGHT + 3, x().0, x().1, 5);
@@ -472,7 +472,7 @@ async fn a_re_read_of_an_expired_entry_falls_back_dynamically_and_settles_a_fres
 /// of each entry independently.
 #[tokio::test]
 async fn idle_entries_expire_across_many_generations_at_their_own_schedules() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let (a, b, c, d) = (
         (address(0x11), U256::from(1u64)),
@@ -526,7 +526,7 @@ async fn idle_entries_expire_across_many_generations_at_their_own_schedules() {
 /// with their metadata, and leaves older readers' chains untouched.
 #[tokio::test]
 async fn compaction_preserves_recency_for_survivors_and_drops_expired_values_and_metadata() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, x().0, x().1, 1);
     stub.serve_at(HEIGHT + 2, address(0x11), U256::from(2u64), 7);
@@ -599,7 +599,7 @@ enum ColdSkip {
 /// A refused lineage with a decodable list still applies the child's own
 /// final write; an unreadable list applies nothing at all.
 async fn cold_case(skip: Option<ColdSkip>) {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, x().0, x().1, 1);
     let cache = DeltaSnapshotCache::with_retention(&provider, Retention::IdleBlocks(8));
@@ -681,7 +681,7 @@ async fn cold_children_and_refused_lineage_keep_the_cold_semantics_under_retenti
 /// retire on their own schedules, and the report applies nothing.
 #[tokio::test]
 async fn a_zero_write_list_carries_live_entries_and_retires_idle_ones() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, x().0, x().1, 1);
     let cache = DeltaSnapshotCache::with_retention(&provider, Retention::IdleBlocks(2));
@@ -708,7 +708,7 @@ async fn a_zero_write_list_carries_live_entries_and_retires_idle_ones() {
 /// comes back, no BAL work repeats, and no recency moves.
 #[tokio::test]
 async fn a_same_anchor_retention_advance_is_idempotent_and_refreshes_no_recency() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, x().0, x().1, 1);
     let cache = DeltaSnapshotCache::with_retention(&provider, Retention::IdleBlocks(2));
@@ -865,7 +865,7 @@ async fn both_real_fixtures_match_independent_cold_reads_at_every_anchor_with_re
 /// identity count must count it there — held can never fall below live.
 #[tokio::test]
 async fn an_identity_re_settled_after_expiry_is_still_counted_when_the_fold_drops_its_old_record() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, x().0, x().1, 1);
     stub.serve_at(HEIGHT + 3, x().0, x().1, 5);

@@ -98,7 +98,8 @@ fn main() {
     let reps = env_reps();
     let words = ScriptedWord::ALL;
     let models = [StorageLatency::ZERO, StorageLatency::STORAGE_400US];
-    let bench = scaling::run(&counts, &words, &models, reps)
+    let runtime = probe::runtime();
+    let bench = scaling::run(&runtime, &counts, &words, &models, reps)
         .expect("the scripted chain settles every head it is asked for");
 
     println!("# Controlled BAL dispatch scaling\n");
@@ -120,20 +121,20 @@ fn main() {
     println!("{}", scaling::render(&bench));
 
     let wait_shapes =
-        scaling::wait_shapes().expect("the scripted chain settles the wait shapes' heads");
+        scaling::wait_shapes(&runtime).expect("the scripted chain settles the wait shapes' heads");
     println!("{}", scaling::render_wait_shapes(&wait_shapes));
 
     // The negative control, both words: the chain serves the point's word, the
     // delta generation's list plants the OTHER one, and the matrix's own parity
     // check has to report the difference.
     let controls = ScriptedWord::ALL.map(|word| {
-        scaling::planted_divergence(PLANTED_COUNT, word, StorageLatency::ZERO)
+        scaling::planted_divergence(&runtime, PLANTED_COUNT, word, StorageLatency::ZERO)
             .expect("the scripted chain settles the planted heads")
     });
     println!("{}", scaling::render_planted(&controls));
     println!("{}", scaling::render_cost_attribution(&bench, &wait_shapes));
 
-    let mut failures = fixture_failures(&bench);
+    let mut failures = fixture_failures(&runtime, &bench);
     wait_shape_failures(&wait_shapes, &mut failures);
     planted_failures(&controls, &mut failures);
     if failures.is_empty() {
@@ -226,7 +227,7 @@ fn env_reps() -> usize {
 /// controls' empty dispatch wire, the ready generation's coverage, the covered
 /// and unknown read controls, the read witness on every candidate, and verdict
 /// parity. Timing is never a gate.
-fn fixture_failures(bench: &Bench) -> Vec<String> {
+fn fixture_failures(runtime: &tokio::runtime::Runtime, bench: &Bench) -> Vec<String> {
     let mut failures = Vec::new();
     for point in &bench.points {
         let at = format!(
@@ -268,7 +269,7 @@ fn fixture_failures(bench: &Bench) -> Vec<String> {
             continue;
         }
         widths.push(point.count);
-        let derived = scaling::prefetch_identity_set(point.count);
+        let derived = scaling::prefetch_identity_set(runtime, point.count);
         for sibling in bench
             .points
             .iter()

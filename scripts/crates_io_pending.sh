@@ -14,7 +14,8 @@
 # Output: one crate name per line on stdout, diagnostics on stderr. Exit 0 means
 # every member's state was read conclusively; exit 2 means the index could not be
 # read for at least one member, which callers must treat as "unknown state" and
-# never as "not published".
+# never as "not published"; exit 1 means the audit could not start (missing
+# version literal or unreadable publishable-member list).
 #
 # Usage:
 #   scripts/crates_io_pending.sh              # members NOT yet live
@@ -45,7 +46,7 @@ Options:
                            https://index.crates.io)
   -h, --help               this text
 
-Exit: 0 conclusive, 2 index state unknown, 64 usage error.
+Exit: 0 conclusive, 1 audit could not start, 2 index state unknown, 64 usage error.
 USAGE
 }
 

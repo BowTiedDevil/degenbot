@@ -17,19 +17,11 @@ use alloy::primitives::{U256, U512};
 // SimulationResult
 // -----------------------------------------------------------------------
 
-/// Result from simulating a multi-hop swap path.
-///
-/// `hop_outputs[i]` is the output amount after hop `i` (0-indexed).
-/// `consumed_inputs[i]` is the gross input actually consumed by hop `i`
-/// (including fees). For V2 hops, `consumed_inputs[i] == amount_in_to_hop`
 /// One per-hop row: what the hop produced and what it actually consumed.
 ///
-/// Replaces the former parallel `hop_outputs` / `consumed_inputs` Vec pair
-/// (the Cloudflare "fewer lists, fewer pointers" pattern): a single boxed
-/// slice pays one allocation instead of two and keeps every hop's (output,
-/// consumed) pair on one cache line. For V3/V4 hops the concentrated-liquidity-clamp makes it
-/// possible for `consumed_input < output` when the range boundary is hit; the
-/// unused remainder is retained by the caller (ADR-025).
+/// For V3/V4 hops the concentrated-liquidity clamp makes it possible for
+/// `consumed_input < output` when the range boundary is hit; the unused
+/// remainder is retained by the caller (ADR-025).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepOutcome {
     /// Output after this hop.
@@ -38,6 +30,7 @@ pub struct StepOutcome {
     pub consumed_input: U256,
 }
 
+/// Result from simulating a multi-hop swap path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SimulationResult {
     /// Final output amount after all hops.
@@ -69,8 +62,12 @@ pub enum HopSwapError {
     /// denominator of the exact-in inverse is degenerate) — a pool can never
     /// hand out more than it holds, so the inverse is undefined.
     InsufficientReserves,
-    /// `fee_numer >= fee_denom` — degenerate fee parameters.
+    /// `fee_numer > fee_denom` — fee parameters above 100%.
     InvalidFee,
+    /// The swap denominator `fee_denom * reserve_in + gamma_numer * x` is
+    /// zero — a degenerate pool state whose quote is undefined, not a zero
+    /// output.
+    DegeneratePool,
 }
 
 // -----------------------------------------------------------------------
@@ -131,18 +128,34 @@ impl IntHopState {
         }
     }
 
-    /// Simulate a swap through this hop using EVM-exact integer arithmetic.
+    /// Validate the hop's registration invariants: the fee denominator must
+    /// be non-zero, the retained numerator must not exceed it, and the input
+    /// reserve must be positive (a zero reserve cannot define a quote).
     ///
-    /// Returns `Ok(0)` if the denominator (`fee_denom * reserve_in +
-    /// gamma_numer * x`) is zero — the constant-product formula is undefined
-    /// there, but the swap output is well-defined as zero (no positive `x`
-    /// can extract anything from a pool whose `reserve_in`=0 or whose fee
-    /// convention degenerates).
+    /// # Errors
+    ///
+    /// Returns [`HopSwapError::InvalidFee`] or
+    /// [`HopSwapError::DegeneratePool`].
+    pub fn validate(&self) -> Result<(), HopSwapError> {
+        if self.fee_denom.is_zero() || self.gamma_numer > self.fee_denom {
+            return Err(HopSwapError::InvalidFee);
+        }
+        if self.reserve_in.is_zero() {
+            return Err(HopSwapError::DegeneratePool);
+        }
+        Ok(())
+    }
+
+    /// Simulate a swap through this hop using EVM-exact integer arithmetic.
     ///
     /// # Errors
     ///
     /// Returns [`HopSwapError::Overflow`] when a `uint256` intermediate
-    /// overflows — mirroring the on-chain `getAmountOut` `SafeMath` revert.
+    /// overflows — mirroring the on-chain `getAmountOut` `SafeMath` revert —
+    /// and [`HopSwapError::DegeneratePool`] when the denominator
+    /// (`fee_denom * reserve_in + gamma_numer * x`) is zero. A zero
+    /// denominator is a degenerate pool registration, never a legitimate
+    /// zero quote.
     /// On-chain a wider-than-`uint256` result is never produced (the call
     /// reverts first), so the swap primitive surfaces the same condition
     /// instead of returning a phantom output via a wider integer.
@@ -176,7 +189,7 @@ impl IntHopState {
             .ok_or(HopSwapError::Overflow)?;
 
         if denom.is_zero() {
-            return Ok(U256::ZERO);
+            return Err(HopSwapError::DegeneratePool);
         }
 
         // Floor division — EVM `DIV` semantics.
@@ -239,14 +252,14 @@ pub fn int_simulate_path(x: U256, hops: &[IntHopState]) -> Result<SimulationResu
     let mut steps = Vec::with_capacity(hops.len());
     for hop in hops {
         if amount.is_zero() {
-            // Original zero semantics preserved: only the hops completed so
-            // far get rows (the former code returned a partial `hop_outputs`
-            // next to a full-length `consumed_inputs` — the merged slice
-            // keeps the OUTPUT view, which is what consumers index).
-            return Ok(SimulationResult {
-                final_output: U256::ZERO,
-                steps: steps.into(),
+            // A zero amount yields a zero output and zero consumed input on
+            // every remaining hop (getAmountOut(0) = 0), so the step slice
+            // stays aligned with the hop path instead of truncating mid-path.
+            steps.push(StepOutcome {
+                output: U256::ZERO,
+                consumed_input: U256::ZERO,
             });
+            continue;
         }
         steps.push(StepOutcome {
             output: hop.swap(amount)?,
@@ -307,17 +320,48 @@ mod tests {
     }
 
     #[test]
-    fn test_int_simulate_path_zero_input() {
+    fn int_simulate_path_zero_input_keeps_full_length_steps() {
         let hops = vec![
             IntHopState::new(u256(1_000_000), u256(2_000_000), 997, 1000),
             IntHopState::new(u256(2_000_000), u256(1_000_000), 997, 1000),
         ];
         let result = int_simulate_path(U256::ZERO, &hops).unwrap();
         assert!(result.final_output.is_zero());
-        // Merged rows preserve the original partial-hop semantics: zero
-        // input at the first hop yields no rows (the zero-input early-out
-        // returns only the hops completed so far).
-        assert!(result.steps.is_empty());
+        assert_eq!(result.steps.len(), hops.len());
+        assert!(result
+            .steps
+            .iter()
+            .all(|s| s.output.is_zero() && s.consumed_input.is_zero()));
+    }
+
+    #[test]
+    fn validate_rejects_zero_reserve_and_bad_fee_before_projection() {
+        assert_eq!(
+            IntHopState::new(U256::ZERO, u256(1_000), 997, 1000).validate(),
+            Err(HopSwapError::DegeneratePool)
+        );
+        assert_eq!(
+            IntHopState::new(u256(1_000), u256(1_000), 997, 0).validate(),
+            Err(HopSwapError::InvalidFee)
+        );
+        assert_eq!(
+            IntHopState::new(u256(1_000), u256(1_000), 1001, 1000).validate(),
+            Err(HopSwapError::InvalidFee)
+        );
+        assert_eq!(
+            IntHopState::new(u256(1_000), u256(1_000), 997, 1000).validate(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn swap_rejects_zero_denominator_as_degenerate_pool() {
+        let hop = IntHopState::new(U256::ZERO, u256(1_000), 997, 1000);
+        assert_eq!(
+            hop.swap(U256::ZERO),
+            Err(HopSwapError::DegeneratePool),
+            "a zero denominator is a degenerate pool, not Ok(0)"
+        );
     }
 
     #[test]

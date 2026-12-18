@@ -21,8 +21,10 @@
 //!   represented here: the machine exposes
 //!   [`watchdog_phase`](Self::watchdog_phase) — `Healthy` / `HeaderStale` /
 //!   `LogsSilent` — the phase space the dissolved accounting's watchdogs
-//!   map onto, and every stage row stays reachable via the stage cycle
-//!   below. The tick's decisions and that pure phase are ONE classification
+//!   map onto. The stage cycle tracks the Streaming, Quiesced, Published,
+//!   and Finalized rows; the Resolve/Solve/Simulate/Gate rows are hook-only
+//!   rows the machine does not stamp. The tick's decisions and that pure phase
+//!   are ONE classification
 //!   of the injected clocks against the injected windows; the silence
 //!   alarm's latch is the only watchdog state, so the two readers cannot
 //!   drift apart.
@@ -164,6 +166,65 @@ pub enum HeaderDecision {
     /// may start a dead-logs-sub timer; the cursor holds until a real log
     /// tombstones N.
     PendingSuccessor { sealed: u64, pending: u64 },
+}
+
+/// The outcome of one [`StageMachine::on_header`] transition: whether the
+/// header was accepted at all, plus the effects the driver executes for it.
+///
+/// Acceptance is owned by the machine, never inferred by the driver from the
+/// emitted decisions: a duplicate/stale header is refused with no effects and
+/// the driver must skip EVERY accepted-header side effect (span/epoch reset,
+/// telemetry, ledger close, canonical-head poke, publish).
+#[derive(Debug)]
+pub struct HeaderTransition {
+    accepted: bool,
+    decisions: Vec<StageDecision>,
+}
+
+impl HeaderTransition {
+    /// Whether the header was accepted (false = duplicate/stale, no effects).
+    #[must_use]
+    pub const fn accepted(&self) -> bool {
+        self.accepted
+    }
+
+    /// The effects the driver executes for an accepted header.
+    #[must_use]
+    pub fn decisions(&self) -> &[StageDecision] {
+        &self.decisions
+    }
+
+    /// Consume the transition into its ordered effects.
+    #[must_use]
+    pub fn into_decisions(self) -> Vec<StageDecision> {
+        self.decisions
+    }
+}
+
+impl std::ops::Deref for HeaderTransition {
+    type Target = [StageDecision];
+
+    fn deref(&self) -> &Self::Target {
+        &self.decisions
+    }
+}
+
+impl IntoIterator for HeaderTransition {
+    type Item = StageDecision;
+    type IntoIter = std::vec::IntoIter<StageDecision>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.decisions.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a HeaderTransition {
+    type Item = &'a StageDecision;
+    type IntoIter = std::slice::Iter<'a, StageDecision>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.decisions.iter()
+    }
 }
 
 /// Decision returned by [`StageMachine::on_log`] telling the pump how to
@@ -661,17 +722,20 @@ impl StageMachine {
         metadata: BlockMetadata,
         anchor: Option<ChainAnchor>,
         now_ms: u64,
-    ) -> Vec<StageDecision> {
+    ) -> HeaderTransition {
         let mut decisions = Vec::new();
         self.last_header_at_ms = now_ms;
 
-        // Snapshot the just-finished block's metadata BEFORE overwriting
-        // `current_metadata`: the batch finalizing `current_block`
-        // must carry ITS metadata, not the incoming header's.
-        self.current_metadata = metadata;
+        // The stale/duplicate check runs BEFORE the layer's current metadata is
+        // overwritten: a rejected header must not clobber the just-finished
+        // block's metadata the batch finalizing `current_block` carries.
         if matches!(self.observe_header(number), HeaderDecision::Stale) {
-            return decisions; // duplicate/stale header — no effect.
+            return HeaderTransition {
+                accepted: false,
+                decisions,
+            }; // duplicate/stale header — no effect.
         }
+        self.current_metadata = metadata;
         self.block_metadata.insert(number, self.current_metadata);
         // A header that named no exact identity records none: the block's
         // coordinate stays metadata-only and no work item can be minted for it.
@@ -713,7 +777,10 @@ impl StageMachine {
                 metadata: self.current_metadata,
             });
         }
-        decisions
+        HeaderTransition {
+            accepted: true,
+            decisions,
+        }
     }
 
     /// Single-writer recovery discard. A stalled WS that
@@ -742,8 +809,7 @@ impl StageMachine {
     }
 
     /// Feed a header-activity event. Refreshes the header-staleness watchdog
-    /// clock (the still-inline header arm updates it here; `on_header` sets it
-    /// too once the arm routes through the FSM).
+    /// clock; `on_header` stamps production headers.
     pub fn record_header(&mut self, now_ms: u64) {
         self.last_header_at_ms = now_ms;
     }
@@ -834,9 +900,9 @@ impl StageMachine {
     /// I5's one publish has one site: take the open block's arm and, when it
     /// was quiesced at the moment of the take, emit the cycle's `Publish`.
     ///
-    /// Stage-row bookkeeping stays with the caller ([`QuiescePoint`] tells it
-    /// what happened): the row is telemetry, and the two quiesce points have
-    /// always differed there.
+    /// The Published row is stamped here, inside the shared quiesce
+    /// operation, so `on_settle` and `on_stream_end` report the same row for
+    /// the same published decision.
     fn take_quiesce_publish(&mut self, decisions: &mut Vec<StageDecision>) -> QuiescePoint {
         let Some(open) = self.latest_observed() else {
             return QuiescePoint::Unarmed;
@@ -851,6 +917,7 @@ impl StageMachine {
             open,
             metadata: self.current_metadata,
         });
+        self.stage_in_cycle = Some(Stage::Publish);
         QuiescePoint::Published(open)
     }
 
@@ -867,10 +934,7 @@ impl StageMachine {
                     to: None,
                 });
             }
-            QuiescePoint::Published(_) => {
-                // The Published row: the quiesce cycle's one publish (I5).
-                self.stage_in_cycle = Some(Stage::Publish);
-            }
+            QuiescePoint::Published(_) => {}
             // The arm was spent mid-dispatch: neither a publish nor the
             // inactivity backfill — the burst is still draining.
             QuiescePoint::Spent => {}
@@ -880,8 +944,8 @@ impl StageMachine {
 
     /// The stream-exhaustion (final settle) decision: the same quiesce point as
     /// [`on_settle`](Self::on_settle), then stop — an idle stream end emits the
-    /// stop alone, because there is no window left to backfill behind. The
-    /// stage row is left as the epoch last staged it: the loop ends here.
+    /// stop alone, because there is no window left to backfill behind. A
+    /// publish emitted here takes the same Published stage row as on_settle.
     pub fn on_stream_end(&mut self) -> Vec<StageDecision> {
         let mut decisions = Vec::new();
         let _ = self.take_quiesce_publish(&mut decisions);
@@ -946,6 +1010,11 @@ mod block_clock_contract {
         let d = fsm.on_header(100, meta(100_000), Some(anchor(100)), 2_000);
         assert!(d.is_empty());
         assert_eq!(fsm.current_block, before);
+        assert_eq!(
+            fsm.current_metadata().timestamp,
+            101_000,
+            "a rejected header must not clobber the current block's metadata"
+        );
     }
 
     #[test]
@@ -1143,8 +1212,9 @@ mod block_clock_contract {
         // backfilled range through the reorg classifier.
         assert!(!fsm.should_drop_recovered_forward(205, true));
         assert!(!fsm.should_drop_recovered_forward(150, true));
-        // A forward ABOVE the anchor is not owned — still a hard D3 fault
-        // (surfaces to the driver, never silently dropped).
+        // A forward ABOVE the anchor is not owned by the backfill range: it
+        // stays with forward tracking, where a stale one takes the same benign
+        // `LateForward` drop as any post-tombstone survivor.
         assert!(!fsm.should_drop_recovered_forward(206, false));
 
         // record_backfill only extends the anchor (monotone), never shrinks.
@@ -1466,7 +1536,7 @@ mod publish_cycle_contract {
     }
 
     #[test]
-    fn stream_end_publishes_without_stamping_the_published_row() {
+    fn both_quiesce_points_stamp_the_same_published_row() {
         let mut fsm = StageMachine::new(200, 0);
         apply_forward_log(&mut fsm, 201);
         assert_eq!(
@@ -1483,10 +1553,19 @@ mod publish_cycle_contract {
         );
         assert_eq!(
             fsm.stage(),
-            Some(Stage::StreamingComplete),
-            "the stream-end quiesce point leaves the stage row untouched"
+            Some(Stage::Publish),
+            "the stream-end quiesce point stamps the Published row exactly like on_settle"
         );
         assert!(decisions.last().is_some_and(StageDecision::stops));
+
+        let mut settled = StageMachine::new(200, 0);
+        apply_forward_log(&mut settled, 201);
+        assert_eq!(publishes(&settled.on_settle()), vec![201]);
+        assert_eq!(
+            settled.stage(),
+            fsm.stage(),
+            "the two quiesce points report the same stage row for the same decision"
+        );
     }
 
     #[test]
@@ -1976,7 +2055,9 @@ impl StageMachine {
     /// currently being dispatched (`in_flight == 0`). A block that merely
     /// entered `LogsArriving` (a tombstone-triggering log observed but not yet
     /// dispatched) is NOT quiesced, and neither is one whose cycle already
-    /// published. Used as the solver-release gate; NOT a state transition.
+    /// published. A read-only projection of the same quiesce predicate the
+    /// production `take_quiesce_publish` gate spends via `take_publish`; NOT
+    /// a state transition.
     #[must_use]
     pub fn logs_quiesced(&self, block: u64) -> bool {
         matches!(

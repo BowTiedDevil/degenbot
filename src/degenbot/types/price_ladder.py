@@ -1,9 +1,10 @@
 """The pricing ladder: the one implementation behind ``PoolPricing``.
 
 Four questions are asked of every priced pool, and every pool answers them the
-same way: ``get_absolute_price``/``get_absolute_exchange_rate`` report the
-token1-per-token0 relation in raw units, and ``get_nominal_price``/
-``get_nominal_exchange_rate`` correct it for the pair's decimal places. Only the
+same way: ``get_absolute_exchange_rate(token)`` reports units of ``token`` per
+one unit of the other token in raw units, ``get_absolute_price(token)`` is its
+reciprocal (units of the other token per one ``token``), and
+``get_nominal_price``/``get_nominal_exchange_rate`` correct for decimals. Only the
 ENCODING of that relation differs per family — a V2/Aerodrome pool encodes it in
 reserves, a V3/V4 pool in ``sqrt_price_x96`` — so the ladder owns the verb
 family and each family owns one leaf, :meth:`PriceLadder._absolute_rate`.
@@ -27,10 +28,38 @@ from fractions import Fraction
 from typing import TYPE_CHECKING
 
 from degenbot.exceptions import DegenbotValueError
+from degenbot.uniswap.v3_functions import exchange_rate_from_sqrt_price_x96
 
 if TYPE_CHECKING:
     from degenbot.erc20 import Erc20Token, NativeToken
     from degenbot.types.abstract import AbstractPoolState
+
+
+def reserve_pair_absolute_rate(
+    *, token_is_token1: bool, reserves_token0: int, reserves_token1: int
+) -> Fraction:
+    """Return the reserve-ratio leaf shared by the reserve-pair families.
+
+    Returns:
+        The absolute exchange rate as a Fraction.
+
+    """
+    return (
+        Fraction(reserves_token1, reserves_token0)
+        if token_is_token1
+        else Fraction(reserves_token0, reserves_token1)
+    )
+
+
+def sqrt_price_absolute_rate(*, token_is_token1: bool, sqrt_price_x96: int) -> Fraction:
+    """Return the concentrated-liquidity rate leaf shared by the V3/V4 families.
+
+    Returns:
+        The absolute exchange rate as a Fraction.
+
+    """
+    rate = exchange_rate_from_sqrt_price_x96(sqrt_price_x96)
+    return rate if token_is_token1 else 1 / rate
 
 
 class PriceLadder:
@@ -68,7 +97,7 @@ class PriceLadder:
         raise NotImplementedError
 
     def _absolute_rate(self, token: Erc20Token, state: AbstractPoolState) -> Fraction:
-        """Return the token1-per-token0 exchange rate, in the family's own encoding.
+        """Return the ``token``-per-other-token exchange rate, in the family's own encoding.
 
         Args:
             token: The token whose rate is being read.

@@ -127,22 +127,31 @@ async def _boot_engine(
 def _close_engine(actors: ResolvedSessionActors) -> None:
     """Close the engine behind ONE actor record - the session's one stop move.
 
-    Best-effort by contract: a torn-down engine during a partial boot must not
-    mask the in-flight exception, and an injected ``stop_engine`` actor (tests)
-    replaces the registry close while ``None`` (production) closes the real
-    engine.
+    A close failure propagates: ``shutdown()`` must not report a completed
+    teardown while the pump may still be running. The boot's failure path wraps
+    this in ``_close_engine_best_effort`` so a torn-down engine never masks the
+    original in-flight exception.
 
     Args:
         actors: The actor record whose engine is closed.
 
     """
-    if actors.stop_engine is not None:
-        actors.stop_engine()
-        return
+    actors.engine_registry.engine.close()
+
+
+def _close_engine_best_effort(actors: ResolvedSessionActors) -> None:
+    """Close the engine during a failure unwind without masking the original.
+
+    Args:
+        actors: The actor record whose engine is closed.
+
+    """
     try:
-        actors.engine_registry.engine.close()
+        _close_engine(actors)
     except Exception as exc:
-        bot_logger.warning(f"[shutdown] engine.close() failed: {exc!r}")
+        bot_logger.error(
+            f"[shutdown] engine.close() failed while unwinding a boot failure: {exc!r}"
+        )
 
 
 @dataclass  # ruff:ignore[too-many-public-methods] -- the read surface IS the session's API: each boot-payload view is one fact read as data, so folding them into accessors would widen the interface without narrowing the code behind it
@@ -354,7 +363,7 @@ class Session:
         try:
             dispatcher, sim_ctx = await _boot_engine(cfg, actors)
         except BaseException:
-            _close_engine(actors)
+            _close_engine_best_effort(actors)
             raise
 
         try:
@@ -370,7 +379,7 @@ class Session:
             self.phase = next_phase
         except BaseException:
             self.boot = None
-            _close_engine(actors)
+            _close_engine_best_effort(actors)
             raise
         # The inputs are consumed by the resolution they fed: from here the
         # resolved record is the session's only holder of a collaborator, which
@@ -421,11 +430,9 @@ class Session:
         cold-shutdown otherwise). Any exception is swallowed and logged so a
         partial-startup teardown can't mask the original in-flight exception.
 
-        This is the one place that closes the Rust core's pump — the
-        ``KeyboardInterrupt``-exits-slowly bug was the pump task (spawned on the
-        shared tokio runtime, decoupled from the asyncio loop) blocking on a
-        silent WS subscription, which ``asyncio.run``'s teardown did not reach
-        until the OS closed the socket.
+        This is the one place that closes the Rust core's pump: aborting the
+        pump task unblocks the WS stream's ``combined.next().await`` immediately
+        instead of waiting for the 60s cold-shutdown path.
         """
         # Closed from ANY phase: teardown (SIGINT, partial startup, post-run)
         # may reach here at any point; idempotent by design, and the Rust host's
@@ -513,8 +520,7 @@ class Session:
         serialization: two callers may interleave freely and each still receives
         the report its own row produced. A cancelled or timed-out caller aborts
         the stage it spawned rather than leaving its outcome queued, so a later
-        probe cannot take it — which is why the retired session lock and
-        abandoned-probe reaper are gone rather than merely unused.
+        probe cannot take it.
 
         The capital posture is ONE value (:class:`ProbeCapital`) rather than a
         ``zero_balance`` flag: ``SELF_FUND`` (the default — the executor's own
@@ -661,7 +667,7 @@ class Session:
             raise RuntimeError(msg)
         return cast("tuple[int, int]", await session.enqueue_path(path_steps, directions))
 
-    async def trigger_discovery(self, *, bound: int | None = None) -> int:
+    async def trigger_discovery(self, *, bound: int | None = None) -> tuple[str, int, bool]:
         """Trigger a bounded one-shot discovery sweep (on-demand trigger).
 
         Delegates to the engine's booted crawl session.
@@ -670,7 +676,9 @@ class Session:
             bound: The maximum number of paths the sweep processes.
 
         Returns:
-            The number of paths processed by the sweep.
+            `(kind, processed, latched)` — `kind` is `"already_covered"` or
+            `"swept"`, `processed` is the sweep's path count, and `latched`
+            says whether natural completion landed the edition latch.
 
         Raises:
             RuntimeError: if no live crawl session exists (injected fake
@@ -683,7 +691,7 @@ class Session:
             msg = "no live crawl session; on-demand discovery unavailable"
             raise RuntimeError(msg)
         return cast(
-            "int",
+            "tuple[str, int, bool]",
             await session.trigger_discovery(bound),
         )
 
@@ -826,14 +834,13 @@ class Session:
         # opened a deferred read tx so every `assemble_*_tick_map` Db-arm read
         # during `build_paths` shared one frozen DB snapshot. Pool registration
         # is done — commit the tx to release the WAL snapshot so the updater's
-        # checkpoint can reclaim `-wal` space for the hot loop. No-op for the
-        # cold-start path (no DB); `getattr` so test fakes (`_FakeBot`) without
-        # a real `_py_bot` skip. The close is safe from either branch: the core's
-        # retained-tx guard drains the tick-map assemblies still holding a
+        # checkpoint can reclaim `-wal` space for the hot loop. The handle rides
+        # the actor record as a typed optional field; no production `getattr`
+        # probing of a private member. The close is safe from either branch: the
+        # core's retained-tx guard drains the tick-map assemblies still holding a
         # handle before it runs its canary.
-        py_bot = getattr(bot, "_py_bot", None)
-        if py_bot is not None:
-            py_bot.close_snapshot_tx()
+        if actors.close_snapshot_tx is not None:
+            actors.close_snapshot_tx()
 
         # Trim redundant Python state — Rust engine owns canonical pool state.
         bot.release_python_state()
@@ -1012,8 +1019,8 @@ class Session:
         """Stop the pump through the one funnel the instant SIGINT arrives.
 
         Bound (not a closure) so the funnel is a named, testable seam. Fires
-        even while the main thread is blocked in ``find_paths`` (the Rust DFS
-        releases the GIL), then re-raises ``KeyboardInterrupt`` so the awaiting
+        even while the main thread is blocked in a long engine call that
+        releases the GIL, then re-raises ``KeyboardInterrupt`` so the awaiting
         coroutine unwinds through ``close()`` -> ``shutdown()`` (idempotent).
 
         Args:

@@ -63,7 +63,7 @@
 //! # The loop
 //!
 //! [`CrawlController::run`] is the crawl: one discovery sweep feeds a windowed
-//! submission paced by `intake_window` (the Python's `REG_INTAKE_WINDOW = 32`),
+//! submission paced by the configured `intake_window`,
 //! receipts resolve in FIFO submission order, and the single fold point
 //! ([`CrawlSummary::absorb`]) runs on the loop, never on a seat. That is the
 //! Python loop's shape with the crossings removed — the counters, the stage
@@ -219,6 +219,28 @@ impl std::fmt::Display for CrawlState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// The outcome of one operator discovery trigger.
+///
+/// `AlreadyCovered` is the cheap no-op over the latched edition. A sweep that
+/// ran always reports its processed count and whether natural completion landed
+/// the edition latch — so a genuinely empty graph (`submitted == 0, latched`),
+/// an unreadable probe (`submitted == 0, latched == false`), and a covered
+/// edition are three distinguishable answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryTrigger {
+    /// The already-latched edition matches the current probe; no sweep ran.
+    AlreadyCovered,
+    /// A sweep ran: `submitted` paths processed, and `latched` says whether
+    /// natural completion landed the edition latch (false when truncated,
+    /// capped, or the edition probe was unreadable).
+    Swept {
+        /// Number of paths the sweep processed.
+        submitted: usize,
+        /// Whether the sweep's natural completion latched its edition.
+        latched: bool,
+    },
 }
 
 /// What happened to the crawl.
@@ -1181,6 +1203,7 @@ pub struct CrawlController {
     sweep_lease: tokio::sync::Mutex<()>,
     /// Wakes an operator-only run when teardown begins.
     stop_notify: tokio::sync::Notify,
+    finished_notify: tokio::sync::Notify,
     seq: AtomicU64,
     /// The window's idle deadline — [`UNIT_IDLE_DEADLINE`] in production.
     ///
@@ -1234,6 +1257,13 @@ impl RunOutcome {
     }
 }
 
+/// One sweep's internal outcome: the processed count plus whether natural
+/// completion landed the edition latch.
+struct SweepRun {
+    submitted: usize,
+    latched: bool,
+}
+
 impl CrawlController {
     /// Configure a controller over the process's file-backed discovery reads.
     ///
@@ -1283,6 +1313,7 @@ impl CrawlController {
             receipts: Mutex::new(DeliveryChannel::detached()),
             sweep_lease: tokio::sync::Mutex::new(()),
             stop_notify: tokio::sync::Notify::new(),
+            finished_notify: tokio::sync::Notify::new(),
             seq: AtomicU64::new(0),
             unit_idle_deadline: Mutex::new(UNIT_IDLE_DEADLINE),
             held_window_budget: Mutex::new(HELD_WINDOW_BUDGET),
@@ -1344,6 +1375,34 @@ impl CrawlController {
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.run_facts().has_ended()
+    }
+
+    /// Await a latched stop (test sequencing seam: no polling loop).
+    #[cfg(test)]
+    pub(crate) async fn wait_stop_latched(&self) {
+        loop {
+            let notified = self.stop_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.state().is_tearing_down() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Await the run's terminal fact (test sequencing seam: no polling loop).
+    #[cfg(test)]
+    pub(crate) async fn wait_finished(&self) {
+        loop {
+            let notified = self.finished_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_finished() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// The window's idle deadline (see [`UNIT_IDLE_DEADLINE`]).
@@ -1473,6 +1532,7 @@ impl CrawlController {
         self.receipts.lock().close();
         self.apply_recording(CrawlEvent::RunFinished);
         record_run_facts(&mut facts, RunFacts::EndedWithoutRun);
+        self.finished_notify.notify_waiters();
     }
 
     /// The crawl: one discovery sweep, windowed submission, FIFO fold.
@@ -1516,7 +1576,7 @@ impl CrawlController {
         let window = self.config.intake_window;
         // The count is the sweep's business; the run's answer is its outcome.
         let result = if startup_discovery {
-            self.drive(None, window).await.map(|_submitted| ())
+            self.drive(None, window).await.map(|_sweep| ())
         } else {
             self.stop_notify.notified().await;
             Ok(())
@@ -1544,11 +1604,12 @@ impl CrawlController {
     ///
     /// A sweep over the already-latched edition is refused cheaply: the
     /// unchanged structure can only re-yield paths the pipeline already
-    /// processed, so the answer is `0`. A changed (or unreadable) edition
-    /// re-arms the latch before the sweep runs, and only a NATURAL, uncapped
-    /// completion latches again.
+    /// processed. A changed (or unreadable) edition re-arms the latch before
+    /// the sweep runs, and only a NATURAL, uncapped completion latches again.
     ///
-    /// Returns the number of paths the sweep processed.
+    /// Returns a typed [`DiscoveryTrigger`]: the covered no-op, or a sweep
+    /// carrying its processed count and whether natural completion latched the
+    /// edition (a failed probe, truncation, or a cap leaves it unlatched).
     ///
     /// # Errors
     ///
@@ -1558,18 +1619,22 @@ impl CrawlController {
     pub async fn trigger_discovery(
         &self,
         bound: Option<usize>,
-    ) -> Result<usize, CrawlRequestError> {
+    ) -> Result<DiscoveryTrigger, CrawlRequestError> {
         self.advance(CrawlEvent::SweepRequested)?;
         let edition = self.source.edition().ok();
         if let (Some(probe), Some(latched)) = (edition, self.last_complete()) {
             if probe == latched {
-                return Ok(0);
+                return Ok(DiscoveryTrigger::AlreadyCovered);
             }
         }
         // Re-arm: the edition moved, or the probe is unavailable (fail-open — a
         // failed probe never vetoes a sweep and never latches one).
         self.advance(CrawlEvent::EditionChanged)?;
-        self.drive(bound, 1).await
+        let sweep = self.drive(bound, 1).await?;
+        Ok(DiscoveryTrigger::Swept {
+            submitted: sweep.submitted,
+            latched: sweep.latched,
+        })
     }
 
     /// Add ONE specific path at any time (the operator surface).
@@ -1721,7 +1786,11 @@ impl CrawlController {
     /// folds, [`sweep_halt`] ends the sweep, and the window drains before the call
     /// returns. Only a [`SweepEnd::Exhausted`] end whose probe answers latches the
     /// edition.
-    async fn drive(&self, bound: Option<usize>, window: usize) -> Result<usize, CrawlRequestError> {
+    async fn drive(
+        &self,
+        bound: Option<usize>,
+        window: usize,
+    ) -> Result<SweepRun, CrawlRequestError> {
         // One sweep at a time: the FIFO window is per-call, so two interleaved
         // sweeps would each hold a partial view of the submission order.
         let _lease = self
@@ -1788,6 +1857,7 @@ impl CrawlController {
         if let Some(abort) = fold.take_fatal() {
             return Err(CrawlRequestError::Abort(abort));
         }
+        let mut latched = false;
         if end.latches() {
             // The probe decides only whether the edition is READABLE — a failed
             // probe never latches, so the next trigger sweeps instead of vetoing
@@ -1798,11 +1868,12 @@ impl CrawlController {
                 // A capped crawl REFUSES the latch (a full registry re-offers
                 // answered candidates only), so the refusal is recorded rather
                 // than read off a discarded answer: the pose stays un-advanced
-                // and the count says the latch never landed.
+                // and the latch never landed.
                 self.apply_recording(CrawlEvent::SweepLatched { edition });
+                latched = self.last_complete().is_some();
             }
         }
-        Ok(submitted)
+        Ok(SweepRun { submitted, latched })
     }
 
     /// The one fold point: counters, stage profile, the receipt stream, and the
@@ -1904,12 +1975,12 @@ impl CrawlController {
         // the typed answer the caller expects, and it leaves the facts alone.
         self.advance(CrawlEvent::RunRequested)?;
         // A run already live was just ruled out, so the lease is free; a refusal
-        // here is the lease's own fact, recorded under the event that asked.
+        // here is the lease's own fact and must refuse the arm, never leave the
+        // caller proceeding without the lease.
         if facts.arm() {
             return Ok(());
         }
-        self.record_refusal(CrawlEvent::RunRequested, "the run lease is already held");
-        Ok(())
+        Err(CrawlRequestError::RunInFlight)
     }
 
     /// The run future's resolution edge: the receipt stream ends, a latched stop
@@ -1922,7 +1993,16 @@ impl CrawlController {
     /// Holds the outermost lock throughout, so no reader observes a half-torn-down
     /// crawl: the stream closes FIRST and the fact lands second, under this lock,
     /// so whoever sees a terminal fact already sees a closed stream.
+    ///
+    /// A clean run's resolution also releases orphaned quarantined pools: pools
+    /// built during the crawl but never reached by per-path registration. A
+    /// failed or aborted run keeps them `Quarantined` — the verify tripwire is
+    /// never auto-released — and the sweep runs BEFORE the stream closes so a
+    /// consumer waking on end-of-stream observes the released state.
     fn resolve_run(&self, offer: RunFacts) {
+        if offer.outcome().is_some_and(RunOutcome::is_clean) {
+            self.host.admission.release_orphaned_quarantines();
+        }
         let mut facts = self.run_facts.lock();
         self.receipts.lock().close();
         self.apply_recording(CrawlEvent::RunFinished);
@@ -1936,6 +2016,7 @@ impl CrawlController {
             );
         }
         record_run_facts(&mut facts, offer);
+        self.finished_notify.notify_waiters();
     }
 
     /// The next submission sequence (1-based, monotone for the controller's
@@ -1950,37 +2031,27 @@ impl CrawlController {
 ///
 /// The completion clause has to END. A run's consumer is parked on the receipt
 /// stream, and that stream ends only when the run future resolves, so a single
-/// unit that never answers — a seat thread that died after accepting the future
-/// (the S2 intake fault drains held work and runs it zero times), a build
-/// flight's peer whose leader vanished, a chain read that never returns — would
-/// otherwise hold the run, the crawl, and the boot behind it open forever with
-/// no error and no log line.
+/// unit that never answers — a seat thread that died after accepting the future,
+/// a build flight's peer whose leader vanished, a chain read that never returns —
+/// would otherwise hold the run, the crawl, and the boot behind it open forever
+/// with no error and no log line.
 ///
 /// The bound is per receipt, not per window: a slow-but-progressing window
-/// resets it with every arrival, so it only ever measures SILENCE. Every unit
-/// that completes does so in microseconds (the whole 1M-path boot averaged
-/// 257µs/unit), so a minute of no receipt at all is a parked window, not slow
-/// work — and the crawl says which submissions never landed instead of parking
-/// with them.
+/// resets it with every arrival, so it only ever measures SILENCE. A minute of
+/// no receipt at all is a parked window, not slow work — and the crawl names
+/// the submissions that never landed instead of parking with them.
 const UNIT_IDLE_DEADLINE: Duration = Duration::from_secs(60);
 
 /// How long a SEAT-REPORTED hold may keep the window waiting before the run
 /// names it.
 ///
 /// The idle deadline above measures silence; a hold is not silence. The fleet
-/// seat holds this role's units whenever the posture cordon is up, and the
-/// cordon's release edge is the throttle feed's clean-window hysteresis — ten
-/// seconds by default, but there is no FLOOR on it: a host under sustained
-/// cgroup throttling never produces the clean sample the exit needs, and the
-/// hold then lasts as long as the pressure does. A live boot proved the shape:
-/// the crawl's first window filled inside a cordon, the cordon outlived the
-/// minute deadline, and the run aborted a crawl whose units were queued and
-/// healthy — not one had run, and not one was lost.
-///
-/// So a held window waits, loudly, under its own budget. Five minutes is
-/// generous against a ten-second exit hysteresis while still ending: a cordon
-/// that outlasts it is a posture problem the run must report
-/// ([`CrawlRequestError::IntakeHeld`]) rather than a window it keeps.
+/// seat holds this role's units while the posture cordon is up, and the
+/// cordon's release edge is the throttle feed's clean-window hysteresis, which
+/// has no floor: a host under sustained cgroup throttling may never produce the
+/// clean sample the exit needs. A held window therefore waits under its own
+/// budget and ends loudly when a cordon outlasts it: the run reports
+/// ([`CrawlRequestError::IntakeHeld`]) rather than keeping the window open.
 const HELD_WINDOW_BUDGET: Duration = Duration::from_secs(300);
 
 /// How often a held window re-reads the seat's hold.
@@ -2168,9 +2239,8 @@ enum WaitExpiry {
 /// landed early, and the one fold point.
 ///
 /// Seats are concurrent, so receipts arrive in any order. They are buffered by
-/// sequence and folded only when every EARLIER submission of this call has been
-/// folded — the retired workers' FIFO order, which is what the progress anchors'
-/// counter drift and the `path_count % 1000` lines depend on.
+/// submission sequence and folded only when every EARLIER submission of this
+/// call has been folded, preserving submission FIFO order.
 struct Fold<'a> {
     controller: &'a CrawlController,
     rx: mpsc::UnboundedReceiver<UnitOutcome>,

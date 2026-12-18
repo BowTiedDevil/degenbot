@@ -1,5 +1,5 @@
 //! The engine retune value — the typed operator re-parameterization crossing
-//! the driver seam .
+//! the driver seam.
 //!
 //! The engine's twin of the fleet's centralized posture feeders + wake
 //! (43121b9): one typed value carries every config-derived knob the engine
@@ -68,10 +68,10 @@ impl EngineRetune {
             // No Rust config key: the cockpit disables expiry until the
             // driver configures a max age.
             event_buffer_max_age: None,
-            // `DEGENBOT_SOLVE_ADMISSION` parse matrix (supervisor-confirmed
-            // conservative default): unset/0/false => OFF (byte-identical
-            // degrade); 1/true/on => the capacity-modulated draw. The CONFIG
-            // is the whole decision — a build may not fork it: a harness that
+            // `solve.admission_shed` (schema key; its env alias is parsed
+            // only in `degenbot-config`): the default `true` is the
+            // capacity-modulated draw and `false` is the intentional take-all
+            // no-shed stance. The CONFIG is the whole decision — a harness that
             // wants the take-all stance says so in its config
             // (`admission_shed: false`), so the production default stays
             // reachable in-crate.

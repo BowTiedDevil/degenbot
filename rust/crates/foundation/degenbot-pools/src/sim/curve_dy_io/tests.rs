@@ -11,12 +11,13 @@ use std::collections::HashMap;
 
 use alloy::primitives::{Address, U256};
 use degenbot_math::curve::{
-    calculate_dy, DVariant, LendingRateStyle, MetapoolRateStyle, MetapoolUnderlyingStyle,
-    SwapStyle, YDVariant, YVariant,
+    calculate_dy, CurveSwapError, DVariant, LendingRateStyle, MetapoolRateStyle,
+    MetapoolUnderlyingStyle, SwapStyle, YDVariant, YVariant,
 };
 
 use super::{
-    check_metapool_liquidity, check_pool_liquidity, resolve_dy_inputs, BASE_CACHE_EXPIRES,
+    check_metapool_liquidity, check_pool_liquidity, resolve_dy_inputs, CurveInputsError,
+    BASE_CACHE_EXPIRES,
 };
 use crate::sim::curve_data_provider::{CurveDataProvider, CurveDataProviderError};
 use crate::state::curve_state::CurvePoolIdentity;
@@ -71,10 +72,10 @@ fn identity(
 /// optional reads like `redemption_price` degrade to `None`).
 #[derive(Debug)]
 struct StubProvider {
-    block_timestamp: u64,
+    block_timestamp: Result<u64, CurveDataProviderError>,
     lending_rates: Option<Vec<U256>>,
     virtual_price: Option<U256>,
-    redemption_price: Option<U256>,
+    redemption_price: Result<U256, CurveDataProviderError>,
     invariant_d: Option<U256>,
     gamma: Option<U256>,
     price_scale: Option<Vec<U256>>,
@@ -85,7 +86,7 @@ struct StubProvider {
 }
 
 fn missing() -> CurveDataProviderError {
-    CurveDataProviderError::Unsupported
+    CurveDataProviderError::FixtureUnset
 }
 
 impl CurveDataProvider for StubProvider {
@@ -93,7 +94,7 @@ impl CurveDataProvider for StubProvider {
         Ok(0)
     }
     fn block_timestamp(&self, _b: u64) -> Result<u64, CurveDataProviderError> {
-        Ok(self.block_timestamp)
+        self.block_timestamp.clone()
     }
     fn token_balance(
         &self,
@@ -122,7 +123,7 @@ impl CurveDataProvider for StubProvider {
         self.admin_balances.clone().ok_or_else(missing)
     }
     fn redemption_price(&self, _b: u64) -> Result<U256, CurveDataProviderError> {
-        self.redemption_price.ok_or_else(missing)
+        self.redemption_price.clone()
     }
     fn base_cache_updated(&self, _b: u64) -> Result<u64, CurveDataProviderError> {
         self.base_cache_updated.ok_or_else(missing)
@@ -178,12 +179,12 @@ fn override_balances_replace_state() {
 #[test]
 fn lending_pool_reads_rates_from_provider() {
     let provider = StubProvider {
-        block_timestamp: 0,
+        block_timestamp: Ok(0),
         lending_rates: Some(vec![E18, E18 + E18 / U256::from(2)]),
         base_cache_updated: None,
         base_virtual_price: None,
         virtual_price: None,
-        redemption_price: None,
+        redemption_price: Err(CurveDataProviderError::Unsupported),
         invariant_d: None,
         gamma: None,
         price_scale: None,
@@ -223,27 +224,37 @@ fn lending_pool_requires_a_provider() {
     ));
 }
 
-#[test]
-fn crypto_pool_reads_d_gamma_price_scale() {
-    let mut tb = HashMap::new();
-    tb.insert(TOK0, E21);
-    tb.insert(TOK1, TWO_E21);
-    let provider = StubProvider {
-        block_timestamp: 1_700_000_000,
+fn crypto_identity() -> CurvePoolIdentity {
+    let mut ident = identity(SwapStyle::Crypto, LendingRateStyle::None, false);
+    ident.offpeg_fee_multiplier = Some(20_000_000_000);
+    ident.fee_gamma = Some(1_000_000_000);
+    ident.mid_fee = Some(3_000_000);
+    ident.out_fee = Some(30_000_000);
+    ident
+}
+
+fn crypto_provider() -> StubProvider {
+    StubProvider {
+        block_timestamp: Ok(1_700_000_000),
         lending_rates: None,
         virtual_price: None,
-        redemption_price: None,
+        redemption_price: Err(CurveDataProviderError::Unsupported),
         invariant_d: Some(U256::from(123u64)),
         gamma: Some(U256::from(7_000_000_000_u64)),
         price_scale: Some(vec![E18, E18]),
         base_cache_updated: None,
         base_virtual_price: None,
-        token_balances: tb,
+        token_balances: HashMap::new(),
         admin_balances: None,
-    };
+    }
+}
+
+#[test]
+fn crypto_pool_reads_d_gamma_price_scale() {
+    let provider = crypto_provider();
     // The pool carries the CRYPTO swap axis.
     let inputs = resolve_dy_inputs(
-        &identity(SwapStyle::Crypto, LendingRateStyle::None, false),
+        &crypto_identity(),
         &[E21, TWO_E21],
         Some(&provider),
         1,
@@ -254,18 +265,58 @@ fn crypto_pool_reads_d_gamma_price_scale() {
     assert_eq!(inputs.gamma, Some(U256::from(7_000_000_000_u64)));
     assert_eq!(inputs.price_scale, Some(vec![E18, E18]));
     assert_eq!(inputs.block_timestamp, 1_700_000_000);
+    assert_eq!(inputs.offpeg_fee_multiplier, U256::from(20_000_000_000u64));
+    assert_eq!(inputs.fee_gamma, U256::from(1_000_000_000u64));
+    assert_eq!(inputs.mid_fee, U256::from(3_000_000u64));
+    assert_eq!(inputs.out_fee, U256::from(30_000_000u64));
+}
+
+fn assert_missing_fee(
+    ident: &CurvePoolIdentity,
+    provider: &StubProvider,
+    expected_field: &'static str,
+) {
+    let err = resolve_dy_inputs(ident, &[E21, TWO_E21], Some(provider), 1, None)
+        .expect_err("a missing required fee parameter must refuse the quote");
+    assert!(
+        matches!(
+            err,
+            CurveInputsError::Swap(CurveSwapError::MissingValue(field)) if field == expected_field
+        ),
+        "expected MissingValue({expected_field}), got {err:?}"
+    );
 }
 
 #[test]
-fn live_admin_uses_effective_balances() {
+fn crypto_pool_missing_fee_gamma_refuses() {
+    let mut ident = crypto_identity();
+    ident.fee_gamma = None;
+    assert_missing_fee(&ident, &crypto_provider(), "fee_gamma");
+}
+
+#[test]
+fn crypto_pool_missing_mid_fee_refuses() {
+    let mut ident = crypto_identity();
+    ident.mid_fee = None;
+    assert_missing_fee(&ident, &crypto_provider(), "mid_fee");
+}
+
+#[test]
+fn crypto_pool_missing_out_fee_refuses() {
+    let mut ident = crypto_identity();
+    ident.out_fee = None;
+    assert_missing_fee(&ident, &crypto_provider(), "out_fee");
+}
+
+fn live_admin_provider() -> StubProvider {
     let mut tb = HashMap::new();
     tb.insert(TOK0, U256::from(4_000_000_000_000_000_000_000u128)); // 4e21 live
     tb.insert(TOK1, U256::from(8_000_000_000_000_000_000_000u128)); // 8e21 live
-    let provider = StubProvider {
-        block_timestamp: 0,
+    StubProvider {
+        block_timestamp: Ok(0),
         lending_rates: None,
         virtual_price: None,
-        redemption_price: None,
+        redemption_price: Err(CurveDataProviderError::Unsupported),
         invariant_d: None,
         gamma: None,
         price_scale: None,
@@ -273,7 +324,12 @@ fn live_admin_uses_effective_balances() {
         admin_balances: Some(vec![E21, TWO_E21]),
         base_cache_updated: None,
         base_virtual_price: None,
-    };
+    }
+}
+
+#[test]
+fn live_admin_uses_effective_balances() {
+    let provider = live_admin_provider();
     // The pool carries the LIVE_ADMIN swap axis.
     let inputs = resolve_dy_inputs(
         &identity(SwapStyle::LiveAdmin, LendingRateStyle::None, false),
@@ -302,12 +358,24 @@ fn live_admin_uses_effective_balances() {
 }
 
 #[test]
+fn live_admin_dynamic_missing_offpeg_fee_multiplier_refuses() {
+    let provider = live_admin_provider();
+    for swap_style in [
+        SwapStyle::LiveAdminDynamic,
+        SwapStyle::LiveAdminDynamicPrecision,
+    ] {
+        let ident = identity(swap_style, LendingRateStyle::None, false);
+        assert_missing_fee(&ident, &provider, "offpeg_fee_multiplier");
+    }
+}
+
+#[test]
 fn metapool_reads_virtual_and_redemption_prices() {
     let provider = StubProvider {
-        block_timestamp: 0,
+        block_timestamp: Ok(0),
         lending_rates: None,
         virtual_price: Some(E18 + E18 / U256::from(20)), // 1.05e18
-        redemption_price: Some(E18),
+        redemption_price: Ok(E18),
         // The provider serves no base-cache metadata, so the base rate
         // degrades to the live read (contract `_vp_rate()` with an expired
         // cache).
@@ -335,10 +403,10 @@ fn metapool_reads_virtual_and_redemption_prices() {
 #[test]
 fn metapool_without_redemption_degrades_to_none() {
     let provider = StubProvider {
-        block_timestamp: 0,
+        block_timestamp: Ok(0),
         lending_rates: None,
         virtual_price: Some(E18),
-        redemption_price: None, // not supported -> must degrade, not fail
+        redemption_price: Err(CurveDataProviderError::Unsupported), // not supported -> must degrade, not fail
         base_cache_updated: None,
         base_virtual_price: None,
         invariant_d: None,
@@ -356,6 +424,41 @@ fn metapool_without_redemption_degrades_to_none() {
     )
     .expect("metapool resolves");
     assert_eq!(inputs.scaled_redemption_price, None);
+}
+
+#[test]
+fn metapool_redemption_price_transport_error_refuses() {
+    let provider = StubProvider {
+        block_timestamp: Ok(0),
+        lending_rates: None,
+        virtual_price: Some(E18),
+        redemption_price: Err(CurveDataProviderError::FetchFailed),
+        base_cache_updated: None,
+        base_virtual_price: None,
+        invariant_d: None,
+        gamma: None,
+        price_scale: None,
+        token_balances: HashMap::new(),
+        admin_balances: None,
+    };
+    let err = resolve_dy_inputs(
+        &identity(SwapStyle::Standard, LendingRateStyle::None, true),
+        &[E21, TWO_E21],
+        Some(&provider),
+        1,
+        None,
+    )
+    .expect_err("a transport error must abort, not read as no redemption price");
+    assert!(matches!(
+        err,
+        CurveInputsError::Provider(CurveDataProviderError::FetchFailed)
+    ));
+}
+
+#[test]
+fn stub_fixture_unset_is_not_the_production_unsupported_sentinel() {
+    assert_eq!(missing(), CurveDataProviderError::FixtureUnset);
+    assert_ne!(missing(), CurveDataProviderError::Unsupported);
 }
 
 #[test]
@@ -384,12 +487,12 @@ fn ramping_a_interpolates_with_timestamp() {
     ident.create_timestamp = Some(500);
     ident.a_precision = 100;
     let provider = StubProvider {
-        block_timestamp: 1_500, // midpoint of the ramp
+        block_timestamp: Ok(1_500), // midpoint of the ramp
         base_cache_updated: None,
         base_virtual_price: None,
         lending_rates: None,
         virtual_price: None,
-        redemption_price: None,
+        redemption_price: Err(CurveDataProviderError::Unsupported),
         invariant_d: None,
         gamma: None,
         price_scale: None,
@@ -402,6 +505,63 @@ fn ramping_a_interpolates_with_timestamp() {
     // (the ramping A is already the full amplified A, matching the companion
     // `_a` which returns the interpolated value directly, not x A_PRECISION)
     assert_eq!(inputs.amp, U256::from(150_u64));
+}
+
+#[test]
+fn ramping_pool_without_provider_refuses_instead_of_assuming_timestamp_zero() {
+    let mut ident = identity(SwapStyle::Standard, LendingRateStyle::None, false);
+    ident.initial_a_coefficient = Some(100);
+    ident.future_a_coefficient = Some(200);
+    ident.initial_a_coefficient_time = Some(1_000);
+    ident.future_a_coefficient_time = Some(2_000);
+    ident.create_timestamp = Some(500);
+    let err = resolve_dy_inputs(&ident, &[E21, TWO_E21], None, 1, None)
+        .expect_err("a ramping pool with no provider cannot resolve a timestamp");
+    assert!(matches!(err, CurveInputsError::NoProvider(_)));
+}
+
+#[test]
+fn failing_block_timestamp_read_refuses_instead_of_timestamp_zero() {
+    let provider = StubProvider {
+        block_timestamp: Err(CurveDataProviderError::FetchFailed),
+        lending_rates: None,
+        virtual_price: None,
+        redemption_price: Err(CurveDataProviderError::Unsupported),
+        invariant_d: None,
+        gamma: None,
+        price_scale: None,
+        token_balances: HashMap::new(),
+        admin_balances: None,
+        base_cache_updated: None,
+        base_virtual_price: None,
+    };
+    let err = resolve_dy_inputs(
+        &identity(SwapStyle::Standard, LendingRateStyle::None, false),
+        &[E21, TWO_E21],
+        Some(&provider),
+        1,
+        None,
+    )
+    .expect_err("a failed block_timestamp read must refuse the quote");
+    assert!(
+        matches!(
+            err,
+            CurveInputsError::Provider(CurveDataProviderError::FetchFailed)
+        ),
+        "expected Provider(FetchFailed), got {err:?}"
+    );
+}
+
+#[test]
+fn out_of_range_a_precision_refuses_instead_of_zeroing_the_amp() {
+    let mut ident = identity(SwapStyle::Standard, LendingRateStyle::None, false);
+    ident.a_precision = u128::from(u32::MAX) + 1;
+    let err = resolve_dy_inputs(&ident, &[E21, TWO_E21], None, 1, None)
+        .expect_err("an a_precision outside u32 must refuse the quote");
+    assert!(
+        matches!(err, CurveInputsError::Swap(CurveSwapError::Overflow)),
+        "expected Swap(Overflow), got {err:?}"
+    );
 }
 
 #[test]
@@ -459,10 +619,10 @@ const GUSD_LIVE_BASE_VP: U256 = U256::from_limbs([1_039_823_717_425_675_030, 0, 
 /// so a resolved snapshot names which one the swap path chose.
 fn metapool_provider(block_timestamp: u64, base_cache_updated: Option<u64>) -> StubProvider {
     StubProvider {
-        block_timestamp,
+        block_timestamp: Ok(block_timestamp),
         lending_rates: None,
         virtual_price: Some(GUSD_LIVE_BASE_VP),
-        redemption_price: None,
+        redemption_price: Err(CurveDataProviderError::Unsupported),
         invariant_d: None,
         gamma: None,
         price_scale: None,
@@ -522,12 +682,22 @@ fn metapool_cache_expiry_boundary_is_inclusive() {
 }
 
 #[test]
-fn metapool_cache_updated_ahead_of_timestamp_stays_cached() {
-    // An observed state carries `base_cache_updated > block_timestamp`; the
-    // expiry arithmetic saturates rather than overflowing.
+fn metapool_cache_updated_ahead_of_timestamp_is_refused() {
+    // Metadata from inconsistent blocks is a provider fault, not a fresh cache.
     let provider = metapool_provider(BASE_CACHE_TS, Some(BASE_CACHE_TS + 5));
-    assert_eq!(
-        resolve_metapool(&provider).virtual_price,
-        Some(GUSD_CACHED_BASE_VP)
+    let err = resolve_dy_inputs(
+        &identity(SwapStyle::Standard, LendingRateStyle::None, true),
+        &[E21, TWO_E21],
+        Some(&provider),
+        1,
+        None,
+    )
+    .expect_err("base_cache_updated ahead of block_timestamp must be refused");
+    assert!(
+        matches!(
+            err,
+            crate::sim::curve_dy_io::CurveInputsError::InconsistentProviderMetadata
+        ),
+        "expected InconsistentProviderMetadata, got {err:?}"
     );
 }

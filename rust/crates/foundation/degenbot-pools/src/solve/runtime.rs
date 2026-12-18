@@ -20,16 +20,17 @@ pub enum AnchorSweep {
 #[expect(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SolveRuntimeConfig {
-    /// `DEGENBOT_WALK_EVENT_SOLVER=0` forces legacy grow + bisection
-    /// instead of the event solver.
+    /// Forces the legacy grow + bisection solver instead of the event solver.
     pub event_solver_legacy: bool,
     /// `DEGENBOT_WALK_EVENT_CENSUS=1` enables the event census.
     pub walk_event_census: bool,
     /// `DEGENBOT_WALK_ANCHOR_SWEEP`: 0 = off, 2 = center-only, else full.
     pub anchor_sweep: AnchorSweep,
-    /// Tangent-lines-per-hop cap (default 32).
+    /// Tangent-lines-per-hop cap (default 32); higher caps tighten (lower) the
+    /// envelope at more compose cost. The owner overrides at construction.
     pub max_tangent_lines: usize,
-    /// Composed-survivor line cap (default 48).
+    /// Composed-survivor line cap (default 48); higher caps tighten (lower) the
+    /// envelope at more compose cost. The owner overrides at construction.
     pub sampled_compose_lines: usize,
     /// `DEGENBOT_SOLVER_WALK_MEMO` (result caching ON/OFF) — the owner builds
     /// its `WalkMemo` handle from these two stances.

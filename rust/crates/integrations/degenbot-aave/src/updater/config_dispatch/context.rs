@@ -291,9 +291,28 @@ impl<'span> ChunkContext<'span> {
 
     /// Enter one log-transaction's dispatch scope: the exact transaction every
     /// read and every emitted delta for that transaction rides.
-    pub(crate) fn begin_transaction(&mut self, tx: TxRef) {
+    ///
+    /// The chunk-span rule is enforced here, at the one door every
+    /// transaction scope enters, so a transaction outside the chunk cannot
+    /// reach any handler (read or sync) and no handler needs to remember the
+    /// check on its own.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigDispatchError::OutsideChunkSpan`] when the transaction's block
+    /// lies outside the chunk span.
+    pub(crate) fn begin_transaction(&mut self, tx: TxRef) -> Result<(), ConfigDispatchError> {
+        let anchor = *tx.anchor();
+        if !self.span.contains(anchor.number()) {
+            return Err(ConfigDispatchError::OutsideChunkSpan {
+                block_number: anchor.number(),
+                chunk_start: self.span.chunk_start,
+                chunk_end: self.span.chunk_end,
+            });
+        }
         self.tx = Some(tx);
-        self.block_number = tx.anchor().number();
+        self.block_number = anchor.number();
+        Ok(())
     }
 
     /// The current transaction's exact reference.
@@ -314,28 +333,16 @@ impl<'span> ChunkContext<'span> {
     /// every configuration, revision, metadata and discount read of this
     /// transaction inherits.
     ///
-    /// The anchor is also where the chunk's span is enforced: a transaction
-    /// whose block the chunk does not cover would dispatch reads and persist
-    /// state for another chunk's position, so the read position itself is
-    /// refused. Every build refuses it; there is no debug-only spelling.
+    /// Every transaction scope was admitted inside the chunk span by
+    /// [`Self::begin_transaction`], so returning the anchor needs no second
+    /// span guard.
     ///
     /// # Errors
     ///
     /// `ConfigDispatchError::DecodeShape` when a dispatch read arrives before any
-    /// transaction scope was entered, and
-    /// [`ConfigDispatchError::OutsideChunkSpan`] when the transaction's block
-    /// lies outside the chunk span.
+    /// transaction scope was entered.
     pub(super) fn anchor(&self) -> Result<ChainAnchor, ConfigDispatchError> {
-        let tx = self.tx()?;
-        let anchor = *tx.anchor();
-        if !self.span.contains(anchor.number()) {
-            return Err(ConfigDispatchError::OutsideChunkSpan {
-                block_number: anchor.number(),
-                chunk_start: self.span.chunk_start,
-                chunk_end: self.span.chunk_end,
-            });
-        }
-        Ok(anchor)
+        Ok(*self.tx()?.anchor())
     }
 
     /// The hash-pinned read view of one exact block.
@@ -424,8 +431,11 @@ impl<'span> ChunkContext<'span> {
     /// one deterministic transaction per block, so a fixture's emitted deltas
     /// carry a stable exact position.
     #[cfg(test)]
-    pub(super) fn begin_transaction_at(&mut self, block_number: u64) {
-        self.begin_transaction(crate::updater::config_dispatch::fixture_tx(block_number));
+    pub(super) fn begin_transaction_at(
+        &mut self,
+        block_number: u64,
+    ) -> Result<(), ConfigDispatchError> {
+        self.begin_transaction(crate::updater::config_dispatch::fixture_tx(block_number))
     }
 
     /// Persist a configuration effect through the canonical writer for the
@@ -493,9 +503,6 @@ impl<'span> ChunkContext<'span> {
     /// read. A `None` here is the genuine "no GHO market row" state, never a
     /// stale snapshot.
     ///
-    /// # Errors
-    ///
-    /// Propagates the substrate lookup failure.
     pub(crate) fn gho_asset(&mut self) -> Option<AaveGhoAsset> {
         self.substrate.gho_asset()
     }
@@ -533,22 +540,6 @@ impl<'span> ChunkContext<'span> {
         self.pool_address
     }
 
-    /// The chunk overlay's ONE apply seam: commit `events` to `conn` and let
-    /// the apply arms record every cache-visible write into `substrate` (the
-    /// `Upgraded` revision bump, the scaled-token balances, the GHO dirty
-    /// mark) before any later read consults the overlay.
-    ///
-    /// The read-your-own-writes order is apply-then-read by construction,
-    /// because this is the only place the chunk loop writes an event's effect
-    /// to the overlay: the per-tx GHO revision re-resolve, the discount
-    /// pre-pass, and the next log-transaction's dispatch all read the overlay
-    /// the previous apply left behind. A refactor that dispatched a read ahead
-    /// of the write it depends on would have to bypass this method.
-    ///
-    /// # Errors
-    ///
-    /// Propagates [`degenbot_db::DbError`] from any apply failure — the caller
-    /// drops the chunk `Transaction` (rollback).
     /// Repoint the in-chunk POOL endpoint after an `AddressSet` rotation: the
     /// dispatch's own `getConfiguration` and the ops parser scope RPCs at the
     /// POOL proxy through this field, and the durable row moves in the chunk's
@@ -585,8 +576,8 @@ impl<'span> ChunkContext<'span> {
         // + ops-parser scope RPCs the POOL proxy by this field, so an
         // `AddressSet` POOL rotation applied mid-chunk must repoint it at the
         // transition boundary (the DB row is the durable half; this is the
-        // in-chunk half). The oracle target is NOT cached here —
-        // `resolve_reserve_oracle_address` reads `conn` fresh per event.
+        // in-chunk half). The oracle target is NOT cached here — the production
+        // resolver reads the substrate's current `PRICE_ORACLE` row per event.
         if let DeltaEffect::Configuration(ConfigurationEffect::ContractAddressChanged {
             name,
             new_address,
@@ -677,10 +668,12 @@ impl<'span> ChunkContext<'span> {
         //     TRANSACTION-START snapshot: the discount pre-pass below runs
         //     against it even when the tx later links the vToken.
         let gho_asset = self.gho_asset();
-        let gho_vtoken = gho_asset
-            .as_ref()
-            .and_then(|g| g.v_token_address.as_deref())
-            .and_then(|s| s.parse().ok());
+        let gho_vtoken = parse_optional_stored_address(
+            gho_asset
+                .as_ref()
+                .and_then(|g| g.v_token_address.as_deref()),
+            "aave_gho_tokens.v_token_address",
+        )?;
 
         // (1) Re-resolve the GHO vToken revision — the overlay's cached row
         //     carries the prior transaction's `Upgraded` bump.
@@ -703,6 +696,7 @@ impl<'span> ChunkContext<'span> {
             tx_logs,
             gho_vtoken,
             vtoken_revision,
+            self.market_id,
             self.substrate,
         )
         .await?;
@@ -720,17 +714,27 @@ impl<'span> ChunkContext<'span> {
     /// ride are fresh: the operation-parsing addresses, and the discount token
     /// the follow-up refresh reads — a same-tx `DiscountTokenUpdated` rotation
     /// must refresh against the NEW contract's ledger, never the tx-start one.
-    pub(crate) fn resolve_operation_identity(&mut self) -> TransactionIdentity {
+    pub(crate) fn resolve_operation_identity(
+        &mut self,
+    ) -> Result<TransactionIdentity, ConfigDispatchError> {
         let gho_asset = self.gho_asset();
-        TransactionIdentity {
-            gho_underlying_address: gho_asset
+        let gho_underlying_address = match gho_asset.as_ref() {
+            Some(gho) => Some(parse_stored_address(
+                &gho.gho_token_address,
+                "aave_gho_tokens.address",
+            )?),
+            None => None,
+        };
+        let gho_vtoken_address = parse_optional_stored_address(
+            gho_asset
                 .as_ref()
-                .and_then(|g| g.gho_token_address.parse().ok()),
-            gho_vtoken_address: gho_asset
-                .as_ref()
-                .and_then(|g| g.v_token_address.as_deref())
-                .and_then(|s| s.parse().ok()),
-        }
+                .and_then(|g| g.v_token_address.as_deref()),
+            "aave_gho_tokens.v_token_address",
+        )?;
+        Ok(TransactionIdentity {
+            gho_underlying_address,
+            gho_vtoken_address,
+        })
     }
 
     /// The `ProxyCreated` resolution through this chunk's memo + provider —
@@ -765,6 +769,25 @@ impl<'span> ChunkContext<'span> {
 #[derive(Debug)]
 pub(crate) struct TransactionPrelude {
     pub(crate) discounts: HashMap<Address, U256>,
+}
+
+/// Parse one stored contract address, refusing a present-but-malformed value
+/// as a decode fault instead of folding it into absence.
+fn parse_stored_address(raw: &str, field: &str) -> Result<Address, ConfigDispatchError> {
+    raw.parse::<Address>().map_err(|error| {
+        ConfigDispatchError::DecodeShape(format!(
+            "stored {field} address {raw:?} is not an address: {error}"
+        ))
+    })
+}
+
+/// Parse an optional stored contract address: absent stays absent.
+fn parse_optional_stored_address(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<Option<Address>, ConfigDispatchError> {
+    raw.map(|value| parse_stored_address(value, field))
+        .transpose()
 }
 
 /// The GHO addresses the operation parser and the discount refresh read, after

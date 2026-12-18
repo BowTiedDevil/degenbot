@@ -85,13 +85,13 @@ def _parse_permutation_filter(
     kebab family tag.
 
     Returns:
-        The per-depth allowed-family list, or ``None`` when ``perms`` is
-        None/empty (no filter). An entry is ``None`` when every permutation
-        allows any type at that depth.
+        The per-depth allowed-family list (each depth's set is the union of the
+        families allowed by any permutation at that depth), or ``None`` when
+        ``perms`` is None/empty (no filter).
 
     Raises:
-        ValueError: On an unknown version label, or permutations of unequal
-            depth.
+        ValueError: On an unknown version label, permutations of unequal
+            depth, or a depth outside ``MIN_DEPTH..=MAX_DEPTH``.
 
     """
     if not perms:
@@ -107,12 +107,18 @@ def _parse_permutation_filter(
         msg = f"All permutations must have the same depth, got: {perms}"
         raise ValueError(msg)
     max_depth = len(parsed[0])
+    if not (MIN_DEPTH <= max_depth <= MAX_DEPTH):
+        msg = (
+            f"Permutation depth {max_depth} is outside the crawl's depth window "
+            f"[{MIN_DEPTH}, {MAX_DEPTH}]"
+        )
+        raise ValueError(msg)
     result: list[set[PoolKind] | None] = []
     for depth in range(max_depth):
         allowed_this_depth: set[PoolKind] = {
             POOL_KIND_BY_LABEL[perm_parts[depth]] for perm_parts in parsed
         }
-        result.append(allowed_this_depth or None)
+        result.append(allowed_this_depth)
     return result
 
 
@@ -142,16 +148,15 @@ class ConstructionContext:
 
     The boot assembly: it resolves the construction-route policy, and the engine
     holds the ``Arc<Bot>`` — the context itself carries no per-unit machinery.
-    ``BotRunner.run()`` trims *main-loop* state
-    (``release_python_state()`` + ``self.bot = None``); this context is a
-    *separate* identity that the trim never severs, and it keeps the crawl
-    session the engine booted, which is the operator surface's only door.
+    The runner's main-loop trim calls ``Session.trim_python_state()``
+    (``release_python_state()`` + ``drop_bot()``); this context is a *separate*
+    identity that the trim never severs, and it keeps the crawl session the
+    engine booted, which is the operator surface's only door.
 
     The core route entry (``pool_builder::route``) owns the walk — route order,
     the DB two-step identity, get-or-register into session state — and classifies
     every failure on the build-refusal taxonomy, so no tracker or snapshot object
-    lives here (the retired three-tracker fallback chain was the bare
-    except-and-continue bug this replaces).
+    lives here.
     """
 
     bot: Bot
@@ -352,6 +357,7 @@ async def _consume(
     """
     last_progress = 0.0
     last_anchor = 0
+    register_fail_announced = 0
     async for receipt in session.receipts():
         now = time.monotonic()
         if now - last_progress >= progress_interval_s:
@@ -360,7 +366,10 @@ async def _consume(
 
         match receipt_disposition(decode_receipt_kind(receipt)):
             case ReceiptDisposition.ANNOUNCE_REGISTER_FAIL:
-                if session.summary()["register_fail_count"] <= 5:
+                # The budget belongs to this consumer, not the engine's
+                # cumulative fold: the fold can lag or lead a drained receipt.
+                if register_fail_announced < 5:
+                    register_fail_announced += 1
                     bot_logger.warning(f"Path registration failed: {receipt['tag']}")
             case ReceiptDisposition.STOP:
                 # The cap is the crawl's terminal latch: after it the stream
@@ -377,12 +386,14 @@ async def _consume(
                     # moved, so the anchor must not fire.
                     continue
                 # The anchor fires ONCE per 1000-boundary the engine's fold
-                # reaches, never once per receipt: the fold has already absorbed
+                # crosses, never once per receipt: the fold has already absorbed
                 # every receipt it sent, so a burst this consumer is still
                 # draining reads a single (unchanged) count for the whole burst —
-                # the same line, over and over.
+                # the same line, over and over. Comparing the boundary index
+                # (not exact equality) keeps a drained jump from 998 past 1000
+                # from skipping the anchor.
                 path_count = session.summary()["path_count"]
-                if path_count % 1000 == 0 and path_count != last_anchor:
+                if path_count // 1000 > last_anchor // 1000:
                     last_anchor = path_count
                     summary = session.summary()
                     bot_logger.info(
@@ -447,8 +458,7 @@ async def build_paths(
     registers the admitted paths, and folds every outcome. This function resolves
     the configuration, begins the crawl, consumes the receipt stream for the
     progress cadence and the skip-reason metric policy, and prints the engine's
-    own renders (the counters line and the unit-stage profile) — the text the
-    Python pipeline printed before the cutover, byte for byte.
+    own renders (the counters line and the unit-stage profile).
 
     The booted session is kept on the construction context, so the runner's
     operator surface (``enqueue_path`` / ``trigger_discovery``) survives the
@@ -489,7 +499,6 @@ async def build_paths(
     )
 
     start = time.perf_counter()
-    bot_logger.info("[build_paths] Calling find_paths_async...")
     bot_logger.info(
         f"[build_paths] Starting registration crawl: the engine's crawl loop, "
         f"window {REG_INTAKE_WINDOW}"
@@ -561,6 +570,3 @@ async def build_paths(
     )
     for line in session.stage_profile_lines():
         bot_logger.info(line)
-
-    # Orphan sweep: release Tracked pools whose path was skipped.
-    engine_registry.engine.release_all_v3_v4_quarantined()

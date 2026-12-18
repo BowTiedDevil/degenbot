@@ -17,9 +17,15 @@
 //! collateral by the debt in integers and scales the quotient by `1e18`, so
 //! the ratio it carries is a `U256` no float ever rounded. The `f64` beside
 //! it is the rendered form — a lossy limb sum (`u256_to_f64`, exact up to
-//! `2^53` and within `rel-1e-6` above it, the tolerance the committed Python
-//! gold fixture pins) for threshold comparison and display, never a value a
-//! caller re-derives fixed point from. The max-LTV ratio is `f64` only.
+//! `2^53` and within ~`2^-53` relative above it) for threshold comparison and
+//! display, never a value a caller re-derives fixed point from. The max-LTV
+//! ratio is `f64` only.
+//!
+//! `clippy::arithmetic_side_effects` is denied in non-test builds so an
+//! unchecked integer operator cannot enter this valuation path; overflow must
+//! travel as [`AnalysisError::WadRay`].
+
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
 use std::collections::HashMap;
 
@@ -57,6 +63,16 @@ pub enum AnalysisError {
     /// A position carrying value holds an asset with no oracle price.
     #[error(transparent)]
     Unpriced(#[from] UnpricedAsset),
+    /// A collateral position names an asset with no
+    /// `aave_v3_collateral_config` row, so whether it counts as collateral
+    /// is unknown rather than enabled.
+    #[error("no collateral configuration for asset id={asset_id} ({asset_address})")]
+    MissingCollateralConfig {
+        /// The `aave_v3_assets.id` the position names.
+        asset_id: i64,
+        /// The stored underlying address, for the operator.
+        asset_address: String,
+    },
 }
 
 /// Basis points: `10_000` = 100%.
@@ -103,9 +119,18 @@ impl CollateralPositionData {
     /// `actual_balance * price`, or `None` when the asset has no oracle
     /// price. An unpriced asset has no value to report — the caller refuses
     /// rather than pricing it at 1.
-    #[must_use]
-    pub fn price_adjusted_balance(&self) -> Option<U256> {
-        self.price.map(|price| self.actual_balance * price)
+    ///
+    /// # Errors
+    ///
+    /// [`WadRayError::Overflow`] when the product exceeds `MAX_UINT256`.
+    pub fn price_adjusted_balance(&self) -> Result<Option<U256>, WadRayError> {
+        self.price
+            .map(|price| {
+                self.actual_balance
+                    .checked_mul(price)
+                    .ok_or(WadRayError::Overflow)
+            })
+            .transpose()
     }
 }
 
@@ -116,7 +141,6 @@ pub struct DebtPositionData {
     pub asset_symbol: Option<String>,
     pub scaled_balance: U256,
     pub actual_balance: U256,
-    pub stable_debt: bool,
     pub in_emode: bool,
     pub emode_category_id: Option<i64>,
     pub price: Option<U256>,
@@ -127,9 +151,18 @@ impl DebtPositionData {
     /// `actual_balance * price`, or `None` when the asset has no oracle
     /// price. An unpriced asset has no value to report — the caller refuses
     /// rather than pricing it at 1.
-    #[must_use]
-    pub fn price_adjusted_balance(&self) -> Option<U256> {
-        self.price.map(|price| self.actual_balance * price)
+    ///
+    /// # Errors
+    ///
+    /// [`WadRayError::Overflow`] when the product exceeds `MAX_UINT256`.
+    pub fn price_adjusted_balance(&self) -> Result<Option<U256>, WadRayError> {
+        self.price
+            .map(|price| {
+                self.actual_balance
+                    .checked_mul(price)
+                    .ok_or(WadRayError::Overflow)
+            })
+            .transpose()
     }
 }
 
@@ -154,9 +187,10 @@ pub struct UserPositionSummary {
     pub total_collateral_value: U256,
     pub total_debt_value: U256,
     /// The exact health factor in wad (`1e18` is the liquidation threshold),
-    /// computed in integers by [`calculate_health_factor_value`]. This is the
-    /// value a decision carries: re-deriving it from the rendered float would
-    /// reintroduce the float's rounding as if it were the position's.
+    /// computed in integers by [`calculate_health_factor_value`]. The analysis's
+    /// own risk decisions compare the rendered `health_factor` float; this
+    /// exact value is available to callers that carry it (for example the
+    /// persisted position summary) instead of re-deriving it from the float.
     pub health_factor_ratio: Option<U256>,
     /// The same ratio rendered as a float, for threshold comparison and
     /// display.
@@ -202,7 +236,13 @@ impl PositionAnalysisResult {
     /// Total users across all buckets.
     #[must_use]
     pub fn total_users(&self) -> usize {
-        self.safe_users.len() + self.at_risk_users.len() + self.liquidatable_users.len()
+        [
+            self.safe_users.len(),
+            self.at_risk_users.len(),
+            self.liquidatable_users.len(),
+        ]
+        .into_iter()
+        .sum()
     }
 
     /// At-risk count.
@@ -218,42 +258,27 @@ impl PositionAnalysisResult {
     }
 
     /// Categorize a user summary by health factor.
-    pub fn categorize(&mut self, summary: UserPositionSummary, health_factor_threshold: f64) {
-        match summary.health_factor {
-            Some(hf) if hf < HEALTH_FACTOR_LIQUIDATABLE_THRESHOLD => {
-                self.liquidatable_users.push(summary);
-            }
-            Some(hf) if hf < health_factor_threshold => {
-                self.at_risk_users.push(summary);
-            }
-            _ => {
-                self.safe_users.push(summary);
-            }
+    ///
+    /// The bucket comes from the summary's own risk predicates, so a summary
+    /// cannot be filed at risk while its own `is_at_risk()` answers false.
+    pub fn categorize(&mut self, summary: UserPositionSummary) {
+        if summary.is_liquidatable() {
+            self.liquidatable_users.push(summary);
+        } else if summary.is_at_risk() {
+            self.at_risk_users.push(summary);
+        } else {
+            self.safe_users.push(summary);
         }
     }
 
     /// Sort at-risk + liquidatable users by health factor (lowest first).
     ///
-    /// The sort key: `None` *and* `Some(0.0)` both rank as `+∞`. A zero health
-    /// factor is indistinguishable from an absent one to the risk ranking, so
-    /// both belong at the end.
+    /// A present health factor sorts ascending, so `Some(0.0)` — the
+    /// maximally liquidatable account — ranks first. An absent health factor
+    /// (`None`, no debt) ranks last.
     pub fn sort_by_risk(&mut self) {
-        let key = |s: &UserPositionSummary| -> f64 {
-            match s.health_factor {
-                Some(hf) if hf != 0.0 => hf,
-                _ => f64::INFINITY,
-            }
-        };
-        self.at_risk_users.sort_by(|a, b| {
-            key(a)
-                .partial_cmp(&key(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        self.liquidatable_users.sort_by(|a, b| {
-            key(a)
-                .partial_cmp(&key(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        self.at_risk_users.sort_by(compare_risk);
+        self.liquidatable_users.sort_by(compare_risk);
     }
 }
 
@@ -291,6 +316,14 @@ pub fn calculate_actual_debt_balance(
     ray_mul_ceil(scaled_balance, borrow_index)
 }
 
+/// Whether an asset shares the user's active eMode category. The one
+/// eMode-match predicate: the threshold/LTV selectors and the position rows
+/// all read this same rule.
+#[must_use]
+pub fn in_user_emode(user_emode: i64, asset_emode_category_id: Option<i64>) -> bool {
+    user_emode > 0 && asset_emode_category_id == Some(user_emode)
+}
+
 /// Get the effective liquidation threshold for a collateral position.
 ///
 /// If the user is in eMode and the asset is in the same eMode category, use
@@ -302,7 +335,7 @@ pub fn get_liquidation_threshold(
     user_emode: i64,
     asset_emode_category_id: Option<i64>,
 ) -> i64 {
-    if user_emode > 0 && asset_emode_category_id == Some(user_emode) {
+    if in_user_emode(user_emode, asset_emode_category_id) {
         if let Some(lt) = emode_lt {
             return lt;
         }
@@ -321,7 +354,7 @@ pub fn get_ltv(
     user_emode: i64,
     asset_emode_category_id: Option<i64>,
 ) -> i64 {
-    if user_emode > 0 && asset_emode_category_id == Some(user_emode) {
+    if in_user_emode(user_emode, asset_emode_category_id) {
         if let Some(ltv) = emode_ltv {
             return ltv;
         }
@@ -354,7 +387,7 @@ pub fn build_collateral_position_data(
         user_emode,
         record.e_mode_category_id,
     );
-    let in_emode = user_emode > 0 && record.e_mode_category_id == Some(user_emode);
+    let in_emode = in_user_emode(user_emode, record.e_mode_category_id);
     Ok(CollateralPositionData {
         asset_address: record.underlying_address.clone(),
         asset_symbol: record.underlying_symbol.clone(),
@@ -380,13 +413,12 @@ pub fn build_debt_position_data(
     price: Option<U256>,
 ) -> Result<DebtPositionData, WadRayError> {
     let actual_balance = calculate_actual_debt_balance(record.balance, record.borrow_index)?;
-    let in_emode = user_emode > 0 && record.e_mode_category_id == Some(user_emode);
+    let in_emode = in_user_emode(user_emode, record.e_mode_category_id);
     Ok(DebtPositionData {
         asset_address: record.underlying_address.clone(),
         asset_symbol: record.underlying_symbol.clone(),
         scaled_balance: record.balance,
         actual_balance,
-        stable_debt: false,
         in_emode,
         emode_category_id: record.e_mode_category_id,
         price,
@@ -436,14 +468,20 @@ pub struct HealthFactorValue {
 pub fn calculate_health_factor_value(
     collateral_positions: &[CollateralPositionData],
     debt_positions: &[DebtPositionData],
-) -> Result<Option<HealthFactorValue>, UnpricedAsset> {
+) -> Result<Option<HealthFactorValue>, AnalysisError> {
     let Some((weighted_collateral, denominator)) =
         health_factor_terms(collateral_positions, debt_positions)?
     else {
         return Ok(None);
     };
+    let numerator = weighted_collateral
+        .checked_mul(WAD)
+        .ok_or(WadRayError::Overflow)?;
+    let ratio = numerator
+        .checked_div(denominator)
+        .ok_or(WadRayError::ZeroDivision)?;
     Ok(Some(HealthFactorValue {
-        ratio: weighted_collateral * WAD / denominator,
+        ratio,
         rendered: u256_to_f64(weighted_collateral) / u256_to_f64(denominator),
     }))
 }
@@ -458,7 +496,7 @@ pub fn calculate_health_factor_value(
 pub fn calculate_health_factor_ratio(
     collateral_positions: &[CollateralPositionData],
     debt_positions: &[DebtPositionData],
-) -> Result<Option<U256>, UnpricedAsset> {
+) -> Result<Option<U256>, AnalysisError> {
     Ok(
         calculate_health_factor_value(collateral_positions, debt_positions)?
             .map(|value| value.ratio),
@@ -475,7 +513,7 @@ pub fn calculate_health_factor_ratio(
 pub fn calculate_health_factor(
     collateral_positions: &[CollateralPositionData],
     debt_positions: &[DebtPositionData],
-) -> Result<Option<f64>, UnpricedAsset> {
+) -> Result<Option<f64>, AnalysisError> {
     Ok(
         calculate_health_factor_value(collateral_positions, debt_positions)?
             .map(|value| value.rendered),
@@ -497,17 +535,23 @@ pub fn calculate_health_factor(
 fn health_factor_terms(
     collateral_positions: &[CollateralPositionData],
     debt_positions: &[DebtPositionData],
-) -> Result<Option<(U256, U256)>, UnpricedAsset> {
+) -> Result<Option<(U256, U256)>, AnalysisError> {
     let mut weighted_collateral = U256::ZERO;
     for collateral_pos in collateral_positions {
         if !collateral_pos.is_enabled_as_collateral || collateral_pos.actual_balance == U256::ZERO {
             continue;
         }
         let priced = collateral_pos
-            .price_adjusted_balance()
+            .price_adjusted_balance()?
             .ok_or_else(|| UnpricedAsset::of(&collateral_pos.asset_address))?;
-        weighted_collateral +=
-            priced * U256::from(collateral_pos.effective_liquidation_threshold().max(0) as u64);
+        let weighted = priced
+            .checked_mul(U256::from(
+                collateral_pos.effective_liquidation_threshold().max(0) as u64,
+            ))
+            .ok_or(WadRayError::Overflow)?;
+        weighted_collateral = weighted_collateral
+            .checked_add(weighted)
+            .ok_or(WadRayError::Overflow)?;
     }
 
     let mut total_debt = U256::ZERO;
@@ -515,9 +559,10 @@ fn health_factor_terms(
         if debt_pos.actual_balance == U256::ZERO {
             continue;
         }
-        total_debt += debt_pos
-            .price_adjusted_balance()
+        let value = debt_pos
+            .price_adjusted_balance()?
             .ok_or_else(|| UnpricedAsset::of(&debt_pos.asset_address))?;
+        total_debt = total_debt.checked_add(value).ok_or(WadRayError::Overflow)?;
     }
 
     if total_debt == U256::ZERO {
@@ -525,7 +570,10 @@ fn health_factor_terms(
     }
 
     let basis_points = U256::from(BASIS_POINTS as u64);
-    Ok(Some((weighted_collateral, total_debt * basis_points)))
+    let denominator = total_debt
+        .checked_mul(basis_points)
+        .ok_or(WadRayError::Overflow)?;
+    Ok(Some((weighted_collateral, denominator)))
 }
 
 /// Analyze a single user's position for liquidation risk.
@@ -545,16 +593,17 @@ pub fn analyze_user_position(
     price_map: Option<&HashMap<String, U256>>,
 ) -> Result<UserPositionSummary, AnalysisError> {
     let user_emode = user.e_mode;
-    let empty_map = HashMap::new();
-    let prices = price_map.unwrap_or(&empty_map);
-    let default_enabled = true;
+    let price_for = |address: &str| price_map.and_then(|prices| prices.get(address)).copied();
 
     let mut collateral_data = Vec::with_capacity(collateral_positions.len());
     for pos in collateral_positions {
-        let collateral_enabled = *collateral_config_map
-            .get(&pos.asset_id)
-            .unwrap_or(&default_enabled);
-        let price = prices.get(&pos.underlying_address).copied();
+        let collateral_enabled = *collateral_config_map.get(&pos.asset_id).ok_or_else(|| {
+            AnalysisError::MissingCollateralConfig {
+                asset_id: pos.asset_id,
+                asset_address: pos.underlying_address.clone(),
+            }
+        })?;
+        let price = price_for(&pos.underlying_address);
         collateral_data.push(build_collateral_position_data(
             pos,
             user_emode,
@@ -565,7 +614,7 @@ pub fn analyze_user_position(
 
     let mut debt_data = Vec::with_capacity(debt_positions.len());
     for pos in debt_positions {
-        let price = prices.get(&pos.underlying_address).copied();
+        let price = price_for(&pos.underlying_address);
         debt_data.push(build_debt_position_data(pos, user_emode, price)?);
     }
 
@@ -583,22 +632,34 @@ pub fn analyze_user_position(
         .filter(|p| p.is_enabled_as_collateral && p.actual_balance > U256::ZERO)
     {
         let position_value = position
-            .price_adjusted_balance()
+            .price_adjusted_balance()?
             .ok_or_else(|| UnpricedAsset::of(&position.asset_address))?;
-        total_collateral_value += position_value;
-        max_ltv_capacity += position_value * U256::from(position.ltv.max(0) as u64);
+        total_collateral_value = total_collateral_value
+            .checked_add(position_value)
+            .ok_or(WadRayError::Overflow)?;
+        let ltv_capacity = position_value
+            .checked_mul(U256::from(position.ltv.max(0) as u64))
+            .ok_or(WadRayError::Overflow)?;
+        max_ltv_capacity = max_ltv_capacity
+            .checked_add(ltv_capacity)
+            .ok_or(WadRayError::Overflow)?;
     }
 
     let mut total_debt_value = U256::ZERO;
     for position in debt_data.iter().filter(|p| p.actual_balance > U256::ZERO) {
-        total_debt_value += position
-            .price_adjusted_balance()
+        let value = position
+            .price_adjusted_balance()?
             .ok_or_else(|| UnpricedAsset::of(&position.asset_address))?;
+        total_debt_value = total_debt_value
+            .checked_add(value)
+            .ok_or(WadRayError::Overflow)?;
     }
     let total_debt_raw = total_debt_value;
 
     let max_ltv_ratio = if total_debt_raw > U256::ZERO && max_ltv_capacity > U256::ZERO {
-        let numer = total_debt_raw * U256::from(BASIS_POINTS as u64);
+        let numer = total_debt_raw
+            .checked_mul(U256::from(BASIS_POINTS as u64))
+            .ok_or(WadRayError::Overflow)?;
         Some(u256_to_f64(numer) / u256_to_f64(max_ltv_capacity))
     } else {
         None
@@ -628,12 +689,19 @@ pub fn analyze_user_position(
 // Internal helpers
 // =========================================================================
 
-/// Convert a `U256` to `f64` via a lossy limb sum.
-///
-/// Python computes `int / int` as a correctly-rounded `f64` of the exact
-/// rational; this conversion rounds each limb individually, which is exact for
-/// values ≤ `2^53` and within `rel-1e-6` for all realistic magnitudes (the
-/// tolerance the committed Python gold fixture pins).
+/// Risk order for two position summaries: present health factors ascending,
+/// then absent (`None`).
+fn compare_risk(a: &UserPositionSummary, b: &UserPositionSummary) -> std::cmp::Ordering {
+    match (a.health_factor, b.health_factor) {
+        (Some(a), Some(b)) => a.total_cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Convert a `U256` to `f64` via a lossy limb sum: exact for values ≤ `2^53`,
+/// within ~`2^-53` relative above it.
 #[expect(clippy::cast_precision_loss)]
 fn u256_to_f64(v: U256) -> f64 {
     let limbs = v.into_limbs();
@@ -646,9 +714,8 @@ fn u256_to_f64(v: U256) -> f64 {
 #[expect(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
-    //! The analysis spec. Every row's inputs + asserted outputs are
-    //! transcribed verbatim from the committed Python gold fixture; this
-    //! module is what the implementation answers to.
+    //! The analysis spec: inputs and expected results for the Aave position
+    //! analysis.
 
     use super::*;
     use alloy::primitives::U256;
@@ -701,7 +768,6 @@ mod tests {
             asset_symbol: Some(asset_symbol.to_string()),
             scaled_balance: U256::from(scaled_balance),
             actual_balance: U256::from(actual_balance),
-            stable_debt: false,
             in_emode: false,
             emode_category_id: None,
             price: price.map(U256::from),
@@ -719,7 +785,7 @@ mod tests {
         calculate_health_factor(collateral, debt).expect("every fixture here prices its positions")
     }
 
-    // ── TestHealthFactorPure ──────────────────────────────────────────────
+    // ── health-factor composition ─────────────────────────────────────────
 
     #[test]
     fn no_debt_returns_none() {
@@ -898,7 +964,7 @@ mod tests {
         assert!((result.unwrap() - 0.0).abs() < 1e-9);
     }
 
-    // ── TestCollateralPositionDataProperties ──────────────────────────────
+    // ── collateral position data ──────────────────────────────────────────
 
     fn base_collateral_data() -> CollateralPositionData {
         make_collateral_position_data(ZERO_ADDR_HEX, "TEST", 0, 0, 8000, 7500, true, false, None)
@@ -932,7 +998,30 @@ mod tests {
         );
         assert_eq!(
             pos.price_adjusted_balance(),
-            Some(U256::from(100u64) * U256::from(2_000_000_000u64))
+            Ok(Some(U256::from(100u64) * U256::from(2_000_000_000u64)))
+        );
+    }
+
+    /// A balance * price past `MAX_UINT256` is an overflow refusal, never a
+    /// wrapped small valuation.
+    #[test]
+    fn price_adjusted_balance_refuses_overflow() {
+        let mut pos = make_collateral_position_data(
+            ZERO_ADDR_HEX,
+            "TEST",
+            0,
+            100,
+            8000,
+            7500,
+            true,
+            false,
+            Some(2),
+        );
+        pos.actual_balance = U256::MAX;
+        assert_eq!(
+            pos.price_adjusted_balance(),
+            Err(WadRayError::Overflow),
+            "a wrapping product must not reach the health factor"
         );
     }
 
@@ -941,7 +1030,7 @@ mod tests {
     #[test]
     fn price_adjusted_balance_without_price_is_absent() {
         let pos = base_collateral_data_with_balance(100);
-        assert_eq!(pos.price_adjusted_balance(), None);
+        assert_eq!(pos.price_adjusted_balance(), Ok(None));
     }
 
     fn base_collateral_data_with_balance(actual_balance: u128) -> CollateralPositionData {
@@ -965,7 +1054,7 @@ mod tests {
         let pos = make_debt_position_data(ZERO_ADDR_HEX, "USDC", 0, 500, Some(1_000_000));
         assert_eq!(
             pos.price_adjusted_balance(),
-            Some(U256::from(500u64) * U256::from(1_000_000u64))
+            Ok(Some(U256::from(500u64) * U256::from(1_000_000u64)))
         );
     }
 
@@ -974,7 +1063,20 @@ mod tests {
     #[test]
     fn debt_price_adjusted_balance_without_price_is_absent() {
         let pos = make_debt_position_data(ZERO_ADDR_HEX, "USDC", 0, 500, None);
-        assert_eq!(pos.price_adjusted_balance(), None);
+        assert_eq!(pos.price_adjusted_balance(), Ok(None));
+    }
+
+    /// A debt balance * price past `MAX_UINT256` refuses too; the debt leg does
+    /// not wrap into a small obligation the health factor under-counts.
+    #[test]
+    fn debt_price_adjusted_balance_refuses_overflow() {
+        let mut pos = make_debt_position_data(ZERO_ADDR_HEX, "USDC", 0, 1, Some(2));
+        pos.actual_balance = U256::MAX;
+        assert_eq!(
+            pos.price_adjusted_balance(),
+            Err(WadRayError::Overflow),
+            "a wrapping debt product must not shrink the denominator"
+        );
     }
 
     /// A contributing position whose asset the oracle never priced refuses the
@@ -996,7 +1098,7 @@ mod tests {
         let debt = make_debt_position_data(&addr(1), "USDC", 500, 500, None);
         assert_eq!(
             calculate_health_factor(&[collateral], &[debt]),
-            Err(UnpricedAsset { asset: addr(1) }),
+            Err(AnalysisError::Unpriced(UnpricedAsset { asset: addr(1) })),
             "the unpriced debt leg is named, never unit-priced"
         );
     }
@@ -1019,9 +1121,9 @@ mod tests {
         let debt = make_debt_position_data(&addr(1), "USDC", 500, 500, Some(UNIT_PRICE));
         assert_eq!(
             calculate_health_factor(&[collateral], &[debt]),
-            Err(UnpricedAsset {
+            Err(AnalysisError::Unpriced(UnpricedAsset {
                 asset: ZERO_ADDR_HEX.to_string(),
-            }),
+            })),
         );
     }
 
@@ -1328,8 +1430,9 @@ mod tests {
             None,
         )];
         let prices = price_map(&[&addr(1)]);
-        let result =
-            analyze_user_position(&user, &collateral, &[], &HashMap::new(), Some(&prices)).unwrap();
+        let mut cfg = HashMap::new();
+        cfg.insert(1i64, true);
+        let result = analyze_user_position(&user, &collateral, &[], &cfg, Some(&prices)).unwrap();
         assert!(result.health_factor.is_none());
     }
 
@@ -1395,9 +1498,9 @@ mod tests {
         )];
         let debt = vec![make_debt_record(2, 500, &addr(2), "USDC", None)];
         let prices = price_map(&[&addr(1), &addr(2)]);
-        let result =
-            analyze_user_position(&user, &collateral, &debt, &HashMap::new(), Some(&prices))
-                .unwrap();
+        let mut cfg = HashMap::new();
+        cfg.insert(1i64, true);
+        let result = analyze_user_position(&user, &collateral, &debt, &cfg, Some(&prices)).unwrap();
         assert!(result.is_isolation_mode);
         assert!(result.health_factor.is_some());
     }
@@ -1462,6 +1565,30 @@ mod tests {
         assert!(!plain.isolation_debt_ceiling_exceeded);
     }
 
+    /// An absent price map is not an empty price map priced at zero or one:
+    /// every contributing leg refuses as unpriced.
+    #[test]
+    fn analyze_refuses_a_missing_price_map() {
+        let user = make_user(1, &addr(99), 1, 0, false, 0, None);
+        let collateral = vec![make_collateral_record(
+            1,
+            1000,
+            &addr(1),
+            "WETH",
+            None,
+            8000,
+            7500,
+            None,
+            None,
+        )];
+        let mut cfg = HashMap::new();
+        cfg.insert(1i64, true);
+        assert_eq!(
+            analyze_user_position(&user, &collateral, &[], &cfg, None),
+            Err(AnalysisError::Unpriced(UnpricedAsset { asset: addr(1) }))
+        );
+    }
+
     /// A partial price map is not a cheaper analysis: the missing leg refuses the
     /// whole summary, so no consumer can read a fabricated ratio off it.
     #[test]
@@ -1489,6 +1616,150 @@ mod tests {
         );
     }
 
+    /// A collateral asset with no configuration row is unknown collateral
+    /// state: enabling it by default would raise weighted collateral and read
+    /// the account safer than its debt.
+    #[test]
+    fn analyze_refuses_a_missing_collateral_config() {
+        let user = make_user(1, &addr(99), 1, 0, false, 0, None);
+        let collateral = vec![make_collateral_record(
+            1,
+            1000,
+            &addr(1),
+            "WETH",
+            None,
+            8000,
+            7500,
+            None,
+            None,
+        )];
+        let prices = price_map(&[&addr(1)]);
+        assert_eq!(
+            analyze_user_position(&user, &collateral, &[], &HashMap::new(), Some(&prices)),
+            Err(AnalysisError::MissingCollateralConfig {
+                asset_id: 1,
+                asset_address: addr(1),
+            }),
+            "an absent collateral config row refuses instead of enabling"
+        );
+    }
+
+    /// The WAD numerator multiplication refuses instead of wrapping the exact
+    /// health factor into a small ratio.
+    #[test]
+    fn health_factor_refuses_numerator_overflow() {
+        let mut collateral = make_collateral_position_data(
+            ZERO_ADDR_HEX,
+            "WETH",
+            1,
+            1,
+            8000,
+            7500,
+            true,
+            false,
+            Some(1),
+        );
+        collateral.price = Some(U256::MAX / U256::from(8000u64));
+        let debt = make_debt_position_data(&addr(1), "USDC", 1, 1, Some(1));
+        assert_eq!(
+            calculate_health_factor(&[collateral], &[debt]),
+            Err(AnalysisError::WadRay(WadRayError::Overflow)),
+            "a wrapped numerator must not become a small health factor"
+        );
+    }
+
+    /// Debt accumulation past `MAX_UINT256` refuses instead of wrapping the
+    /// denominator down and reading the account safer.
+    #[test]
+    fn health_factor_refuses_total_debt_overflow() {
+        let mut debt_a = make_debt_position_data(&addr(1), "USDC", 1, 1, Some(1));
+        debt_a.actual_balance = U256::from(1u64);
+        debt_a.price = Some(U256::MAX);
+        let mut debt_b = make_debt_position_data(&addr(2), "DAI", 1, 1, Some(1));
+        debt_b.actual_balance = U256::from(1u64);
+        debt_b.price = Some(U256::MAX);
+        assert_eq!(
+            calculate_health_factor(&[], &[debt_a, debt_b]),
+            Err(AnalysisError::WadRay(WadRayError::Overflow)),
+            "a wrapped debt total must not shrink the denominator"
+        );
+    }
+
+    /// Collateral value accumulation past `MAX_UINT256` refuses instead of
+    /// wrapping the reported total collateral value.
+    #[test]
+    fn analyze_refuses_total_collateral_overflow() {
+        let user = make_user(1, &addr(99), 1, 0, false, 0, None);
+        let collateral = vec![
+            make_collateral_record(1, 1, &addr(1), "WETH", None, 0, 0, None, None),
+            make_collateral_record(2, 1, &addr(2), "WBTC", None, 0, 0, None, None),
+        ];
+        let mut cfg = HashMap::new();
+        cfg.insert(1i64, true);
+        cfg.insert(2i64, true);
+        let half_plus_one = U256::MAX / U256::from(2u64) + U256::from(1u64);
+        let mut prices = HashMap::new();
+        prices.insert(addr(1), half_plus_one);
+        prices.insert(addr(2), half_plus_one);
+        assert_eq!(
+            analyze_user_position(&user, &collateral, &[], &cfg, Some(&prices)),
+            Err(AnalysisError::WadRay(WadRayError::Overflow)),
+            "a wrapped collateral total must not become the reported value"
+        );
+    }
+
+    /// LTV capacity multiplication past `MAX_UINT256` refuses instead of wrapping
+    /// the borrowed-capacity figure.
+    #[test]
+    fn analyze_refuses_ltv_capacity_overflow() {
+        let user = make_user(1, &addr(99), 1, 0, false, 0, None);
+        let collateral = vec![make_collateral_record(
+            1,
+            1,
+            &addr(1),
+            "WETH",
+            None,
+            8000,
+            7500,
+            None,
+            None,
+        )];
+        let mut cfg = HashMap::new();
+        cfg.insert(1i64, true);
+        let mut prices = HashMap::new();
+        prices.insert(addr(1), U256::MAX);
+        assert_eq!(
+            analyze_user_position(&user, &collateral, &[], &cfg, Some(&prices)),
+            Err(AnalysisError::WadRay(WadRayError::Overflow)),
+            "a wrapped LTV capacity must not become a borrowing allowance"
+        );
+    }
+
+    /// Weighted collateral accumulation past `MAX_UINT256` refuses rather
+    /// than wrapping the risk-weighted value down.
+    #[test]
+    fn health_factor_refuses_weighted_collateral_overflow() {
+        let mut collateral = make_collateral_position_data(
+            ZERO_ADDR_HEX,
+            "WETH",
+            1,
+            1,
+            8000,
+            7500,
+            true,
+            false,
+            Some(1),
+        );
+        collateral.actual_balance = U256::from(2u64);
+        collateral.price = Some(U256::MAX);
+        let debt = make_debt_position_data(&addr(1), "USDC", 1, 1, Some(UNIT_PRICE));
+        assert_eq!(
+            calculate_health_factor(&[collateral], &[debt]),
+            Err(AnalysisError::WadRay(WadRayError::Overflow)),
+            "a wrapped weighted collateral must not become a confident ratio"
+        );
+    }
+
     #[test]
     fn analyze_user_metadata_preserved() {
         let user = make_user(1, &addr(42), 7, 0, false, 0, None);
@@ -1503,7 +1774,7 @@ mod tests {
     #[test]
     fn categorize_liquidatable() {
         let mut result = PositionAnalysisResult::default();
-        result.categorize(make_summary(Some(0.5)), HEALTH_FACTOR_AT_RISK_THRESHOLD);
+        result.categorize(make_summary(Some(0.5)));
         assert_eq!(result.liquidatable_count(), 1);
         assert_eq!(result.at_risk_count(), 0);
         assert_eq!(result.total_users(), 1);
@@ -1512,22 +1783,28 @@ mod tests {
     #[test]
     fn categorize_at_risk() {
         let mut result = PositionAnalysisResult::default();
-        result.categorize(make_summary(Some(1.05)), HEALTH_FACTOR_AT_RISK_THRESHOLD);
+        let summary = make_summary(Some(1.05));
+        assert!(summary.is_at_risk());
+        result.categorize(summary);
         assert_eq!(result.liquidatable_count(), 0);
-        assert_eq!(result.at_risk_count(), 1);
+        assert_eq!(
+            result.at_risk_count(),
+            1,
+            "categorize agrees with is_at_risk"
+        );
     }
 
     #[test]
     fn categorize_safe() {
         let mut result = PositionAnalysisResult::default();
-        result.categorize(make_summary(Some(1.5)), HEALTH_FACTOR_AT_RISK_THRESHOLD);
+        result.categorize(make_summary(Some(1.5)));
         assert_eq!(result.safe_users.len(), 1);
     }
 
     #[test]
     fn categorize_none_hf_is_safe() {
         let mut result = PositionAnalysisResult::default();
-        result.categorize(make_summary(None), HEALTH_FACTOR_AT_RISK_THRESHOLD);
+        result.categorize(make_summary(None));
         assert_eq!(result.safe_users.len(), 1);
     }
 
@@ -1545,5 +1822,31 @@ mod tests {
             .map(|s| s.health_factor)
             .collect();
         assert_eq!(hfs, vec![Some(1.02), Some(1.05), Some(1.08)]);
+    }
+
+    #[test]
+    fn sort_by_risk_ranks_zero_first_and_absent_last() {
+        let mut result = PositionAnalysisResult::default();
+        for hf in [Some(1.0), None, Some(0.0)] {
+            result.at_risk_users.push(make_summary(hf));
+        }
+        for hf in [None, Some(1.0), Some(0.0)] {
+            result.liquidatable_users.push(make_summary(hf));
+        }
+
+        result.sort_by_risk();
+
+        let at_risk: Vec<Option<f64>> = result
+            .at_risk_users
+            .iter()
+            .map(|s| s.health_factor)
+            .collect();
+        let liquidatable: Vec<Option<f64>> = result
+            .liquidatable_users
+            .iter()
+            .map(|s| s.health_factor)
+            .collect();
+        assert_eq!(at_risk, vec![Some(0.0), Some(1.0), None]);
+        assert_eq!(liquidatable, vec![Some(0.0), Some(1.0), None]);
     }
 }

@@ -74,6 +74,38 @@ def test_broadcast_failure_renders_at_warning() -> None:
     ), f"expected a warning naming the failure detail, got {captured.calls}"
 
 
+def test_every_submit_skip_reason_has_a_render_path() -> None:
+    """Every SubmitSkipReason member either renders a line or is the documented
+    silent DRY_RUN; a future member without an arm trips the explicit fallback."""
+    saw_line_for: set[dispatch_module.SubmitSkipReason] = set()
+    for reason in dispatch_module.SubmitSkipReason:
+        rec = dispatch_module.SkippedRecord(
+            candidate=CandidateId(path_id=7, deployment_id=1),
+            reason=reason,
+        )
+        captured = _CapturingLogger()
+        histogram = dispatch_module.render_submit_records([rec], logger=captured)
+        assert histogram == {reason.name: 1}
+        if reason is dispatch_module.SubmitSkipReason.DRY_RUN:
+            assert captured.calls == [], "dry_run is already logged above"
+        else:
+            assert captured.calls, f"{reason} rendered no [dispatch] line"
+            saw_line_for.add(reason)
+
+    assert dispatch_module.SubmitSkipReason.NONCE_CONTENDED in saw_line_for
+    captured = _CapturingLogger()
+    dispatch_module.render_submit_records(
+        [
+            dispatch_module.SkippedRecord(
+                candidate=CandidateId(path_id=8, deployment_id=1),
+                reason=dispatch_module.SubmitSkipReason.NONCE_CONTENDED,
+            )
+        ],
+        logger=captured,
+    )
+    assert any("nonce contended" in msg for _level, msg in captured.calls)
+
+
 def _live_policy() -> DisplayPolicy:
     return DisplayPolicy(live=True, sim_exit_on_fail=False, exit_ignore_buckets="")
 
@@ -171,6 +203,33 @@ class TestSubmissionSmokeFsm:
         # A batch that submits (not vetoed) resets the FSM to Quiet.
         assert smoke.observe(vetoed=False, now=10_302.0) is verdict.QUIET
         assert smoke.streak == 0
+
+
+def test_cap_and_stale_skips_emit_a_named_sim_none_line(monkeypatch) -> None:
+    """The assembly's cap and pre-selection staleness drops are typed records;
+    the render fold names each so an operator can distinguish an empty solve
+    from rows the cap ate or every row being stale."""
+    from degenbot.dispatch import AssemblyVerdict
+
+    class _SkipRecord:
+        def __init__(self, assembly, assembly_label: str, path_id: int) -> None:
+            self.assembly = assembly
+            self.candidate_id = CandidateId(path_id=path_id, deployment_id=1)
+            self.assembly_label = assembly_label
+
+    records = [
+        _SkipRecord(AssemblyVerdict.SkipOverCap, "skip-over-cap", 7),
+        _SkipRecord(AssemblyVerdict.SkipStale, "skip-stale", 8),
+    ]
+    captured = _CapturingLogger()
+    monkeypatch.setattr(_render, "bot_logger", captured)
+
+    outcome = MergedOutcome.from_records(records)
+
+    assert not outcome, "skipped rows contribute nothing to the render counters"
+    lines = [msg for level, msg in captured.calls if level == "debug"]
+    assert any("path=7" in msg and "skip-over-cap" in msg for msg in lines), lines
+    assert any("path=8" in msg and "stale" in msg for msg in lines), lines
 
 
 def test_valid_below_threshold_receipt_names_its_path(monkeypatch) -> None:

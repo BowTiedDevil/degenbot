@@ -23,6 +23,7 @@ use crate::sim::tick_fetch::FetchedTickWord;
 use crate::state::v3_state::{PoolTickCoverage, V3PoolState};
 use crate::state::v4_state::V4PoolState;
 use crate::TickInfo;
+use crate::UnknownBoundaryWord;
 
 fn tick(gross: u128, net: i128, block: u64) -> TickInfo {
     TickInfo {
@@ -130,6 +131,27 @@ fn replace_tick_data_replaces_the_map_and_bumps_the_nonce_on_both_adapters() {
             JournalHost::journal(&state).len(),
             journal_before,
             "{tag}: no journal delta"
+        );
+    }
+    case::<V3PoolState>("V3");
+    case::<V4PoolState>("V4");
+}
+
+#[test]
+fn replace_tick_data_refuses_when_the_journal_holds_history() {
+    fn case<F: ClStateFixture>(tag: &str) {
+        let mut state = F::seeded_state();
+        let before: Vec<i32> = SeedingHost::tick_data(&state).keys().copied().collect();
+        let mut replacement = HashMap::new();
+        replacement.insert(15_360, tick(700, 700, 12));
+        assert!(
+            !state.replace_tick_data(replacement, 12, 60),
+            "{tag}: replace must refuse when the journal holds rollback history"
+        );
+        let after: Vec<i32> = SeedingHost::tick_data(&state).keys().copied().collect();
+        assert_eq!(
+            before, after,
+            "{tag}: refused replace leaves the map untouched"
         );
     }
     case::<V3PoolState>("V3");
@@ -370,6 +392,63 @@ fn replace_tick_data_backward_block_panics_v4() {
     let mut state = V4PoolState::with_position(LIQ);
     assert!(state.replace_tick_data(HashMap::new(), 10, 60));
     let _ = state.replace_tick_data(HashMap::new(), 5, 60);
+}
+
+/// The checked liquidity door owns the sparse boundary-word check: an
+/// unchecked word refuses before ANY mutation, so no caller can write into an
+/// unchecked region by forgetting a predicate. A known word then applies.
+#[test]
+fn sparse_apply_refuses_an_unchecked_boundary_word_before_writing_on_both_adapters() {
+    fn case<F>(tag: &str)
+    where
+        F: ClStateFixture
+            + crate::families::concentrated_liquidity::state_mutation::ConcentratedLiquidityPoolMut,
+    {
+        let mut state = F::with_position(LIQ);
+        state.set_coverage(PoolTickCoverage::Sparse);
+        let ticks_before: Vec<i32> = SeedingHost::tick_data(&state).keys().copied().collect();
+        let journal_before = JournalHost::journal(&state).len();
+        let nonce_before = state.state_nonce();
+
+        assert_eq!(
+            crate::families::concentrated_liquidity::state_mutation::ConcentratedLiquidityPoolMut::apply_liquidity_update(
+                &mut state, -60, 60, 1_000, 97, 60,
+            ),
+            Err(UnknownBoundaryWord { word: -1 }),
+            "{tag}: the first unchecked boundary word refuses the write"
+        );
+        let ticks_after: Vec<i32> = SeedingHost::tick_data(&state).keys().copied().collect();
+        assert_eq!(
+            ticks_before, ticks_after,
+            "{tag}: a refused checked apply leaves tick_data untouched"
+        );
+        assert_eq!(
+            JournalHost::journal(&state).len(),
+            journal_before,
+            "{tag}: a refused checked apply writes no journal delta"
+        );
+        assert_eq!(
+            state.state_nonce(),
+            nonce_before,
+            "{tag}: a refused checked apply does not bump the nonce"
+        );
+
+        state.mark_words_known(&[-1, 0]);
+        assert_eq!(
+            crate::families::concentrated_liquidity::state_mutation::ConcentratedLiquidityPoolMut::apply_liquidity_update(
+                &mut state, -60, 60, 1_000, 97, 60,
+            ),
+            Ok(()),
+            "{tag}: known boundary words admit the checked write"
+        );
+        assert_eq!(
+            state.state_nonce(),
+            nonce_before.wrapping_add(1),
+            "{tag}: the applied write bumps the nonce exactly once"
+        );
+    }
+    case::<V3PoolState>("V3");
+    case::<V4PoolState>("V4");
 }
 
 #[test]

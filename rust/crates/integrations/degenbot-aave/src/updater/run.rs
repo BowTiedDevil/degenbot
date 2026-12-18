@@ -32,6 +32,8 @@ mod resolver;
 pub mod seed;
 mod stopping;
 pub mod substrate;
+#[cfg(test)]
+mod test_support;
 
 pub use activate::{
     activate_aave_market, deactivate_aave_market, fetch_activation_metadata_at, ActivatedMarket,
@@ -610,7 +612,14 @@ mod tests {
             )
             .unwrap();
         }
-        let mut spec = AaveFetchSpec::default();
+        let mut spec = AaveFetchSpec {
+            pool_address: old_pool,
+            configurator_address: old_pool,
+            address_provider_address: old_pool,
+            oracle_address: None,
+            scaled_token_addresses: Vec::new(),
+            stk_aave_address: None,
+        };
         let handle = degenbot_db::AaveUpdaterDb::borrow_fixture(&db);
         fetch::refresh_chunk_fetch_spec(&handle, 1, &mut spec).unwrap();
         assert_eq!(spec.pool_address, old_pool);

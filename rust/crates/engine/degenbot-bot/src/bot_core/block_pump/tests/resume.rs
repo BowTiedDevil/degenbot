@@ -1,11 +1,8 @@
 use super::*;
 use degenbot_core::fee::fee_ratio;
 
-/// Solve-anchor regression (ADR-008 D2 solver-release gate): the SOLVE anchor
-/// follows the LOG-DRIVEN settled block (`open`), not a header that raced a
-/// Tracer: the pump forwards a
-/// `BlockNotification` for every `newHeads` header it accepts (one per
-/// header, carrying the header's number + metadata), via
+/// The pump forwards a `BlockNotification` for every `newHeads` header it
+/// accepts (one per header, carrying the header's number + metadata), via
 /// `StageHandlers::notify_block` — independent of solve/debounce state. This
 /// is the seam that lets Python derive its block clock from `newHeads`
 /// instead of the stale `ResultBatch::solve_block`.
@@ -57,6 +54,62 @@ async fn notify_block_fires_once_per_accepted_header() {
     assert_eq!(notified[0].1, meta_101);
     assert_eq!(notified[1].0, 102);
     assert_eq!(notified[1].1, meta_102);
+}
+
+/// A duplicate header is rejected by the stage machine BEFORE any
+/// accepted-header side effect runs: it publishes no block notification or
+/// canonical head, and it does not close/reset the epoch's log ledger.
+#[tokio::test]
+async fn duplicate_header_runs_no_accepted_header_side_effects() {
+    let bot = Arc::new(Bot::new(1));
+    let (mut pump, sink, _shutdown) = pump_for_test_with_bot(Arc::clone(&bot), Some(100));
+    let header = |n: u64| WsEvent::BlockHeader {
+        number: n,
+        timestamp: n,
+        base_fee_per_gas: Some(1_000_000_001),
+        gas_used: 10_000_001,
+        gas_limit: 30_000_001,
+        hash: super::header_hash(),
+        parent_hash: super::header_parent_hash(),
+    };
+    let log_101 = make_v2_sync_log(
+        Address::from([0xfcu8; 20]),
+        U256::from(1),
+        U256::from(2),
+        101,
+        false,
+    );
+    let events: Vec<WsEvent> = vec![
+        header(101),
+        WsEvent::Pool(PoolEvent::from_log(log_101)),
+        // The SAME epoch delivered twice: accepted once, rejected the second.
+        header(101),
+    ];
+    pump.run_test_loop(stream::iter(events).boxed(), 100).await;
+
+    assert_eq!(
+        sink.notified.lock().unwrap().len(),
+        1,
+        "a duplicate header notifies no second block"
+    );
+    assert_eq!(
+        sink.canonical_heads().len(),
+        1,
+        "a duplicate header pokes no second canonical head"
+    );
+    assert_eq!(
+        sink.header_pokes(),
+        vec![("notify", 101), ("canonical", 101)],
+        "the accepted header pokes once; the duplicate pokes nothing"
+    );
+    // The accepted header 101 closed the prior epoch; the log that followed
+    // ticked the new epoch's ledger. A duplicate header must not close/reset
+    // that ledger a second time.
+    let remaining = bot.dispatcher().snapshot_epoch_logs_and_reset();
+    assert_eq!(
+        remaining.seen, 1,
+        "the duplicate header did not reset the epoch's log ledger"
+    );
 }
 
 /// Contract: the cold-start branch in `run_with_stream` must honor

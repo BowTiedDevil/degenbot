@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from degenbot.types.chain import ChecksummedAddress
 
 
-# ── Pool-shape protocols (replace ABCs) ─────────────────────────────
+# ── Pool-shape protocols ────────────────────────────────────────────
 #
 # These structural protocols identify pool families by the attributes
 # they expose, not by inheritance. A pool satisfies ConstantProductPool
@@ -34,10 +34,9 @@ if TYPE_CHECKING:
 class ConstantProductPool(Protocol):
     """Any pool using the x*y=k invariant (V2-style, Aerodrome volatile/stable).
 
-    Replaces AbstractUniswapV2Pool and AbstractAerodromeV2Pool for
-    isinstance dispatch. Aerodrome pools satisfy this protocol too —
-    they have the same structural shape (directional fees, reserves).
-    The stable flag is accessed separately when needed.
+    Aerodrome pools satisfy this protocol too — they have the same structural
+    shape (directional fees, reserves). The stable flag is accessed separately
+    when needed.
     """
 
     @property
@@ -83,10 +82,7 @@ class ConstantProductPool(Protocol):
 
 @runtime_checkable
 class ConcentratedLiquidityPool(Protocol):
-    """Any pool using concentrated liquidity (tick-based: V3, V4).
-
-    Replaces AbstractConcentratedLiquidityPool for isinstance dispatch.
-    """
+    """Any pool using concentrated liquidity (tick-based: V3, V4)."""
 
     @property
     def address(self) -> ChecksummedAddress:

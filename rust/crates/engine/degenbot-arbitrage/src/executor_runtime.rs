@@ -62,6 +62,9 @@ pub enum ExecutorRuntimeError {
         /// What about the text failed validation.
         detail: String,
     },
+    /// No path could be resolved: this build has no checkout root and the
+    /// operator supplied neither artifact key. Never a bare relative filename.
+    Unresolved,
 }
 
 impl fmt::Display for ExecutorRuntimeError {
@@ -85,6 +88,13 @@ impl fmt::Display for ExecutorRuntimeError {
                 "executor runtime bytecode at {} is not valid 0x-hex text: {detail}",
                 path.display()
             ),
+            Self::Unresolved => write!(
+                f,
+                "executor runtime bytecode path cannot be resolved: pass the explicit artifact path \
+                 (EXECUTOR_RUNTIME) or set the dispatch.contracts_dir key \
+                 (DEGENBOT_CONTRACTS_DIR) to the directory holding {EXECUTOR_RUNTIME_FILE} — this \
+                 build has no repository root to compute a source-layout candidate from"
+            ),
         }
     }
 }
@@ -93,19 +103,16 @@ impl std::error::Error for ExecutorRuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Unreadable { source, .. } => Some(source),
-            Self::NotFound { .. } | Self::Parse { .. } => None,
+            Self::NotFound { .. } | Self::Parse { .. } | Self::Unresolved => None,
         }
     }
 }
 
 /// The source-layout candidate: `<repo-root>/rust/crates/foundation/degenbot-executor/releases/v2/deployment/<file>`.
 ///
-/// `CARGO_MANIFEST_DIR` is this crate's compile-time location, so the hop to
-/// the repository root is fixed rather than a search:
-/// `<root>/rust/crates/engine/degenbot-arbitrage`. A wheel build compiles from
-/// a scratch directory, so its candidate simply does not exist at runtime —
-/// the package ships no contracts directory and the operator supplies the
-/// artifact through one of the two keys.
+/// [`repository_root`] resolves the checkout root when this crate is compiled
+/// in one; a wheel build has no such root and supplies the artifact through an
+/// explicit key.
 fn source_layout_candidate() -> Option<PathBuf> {
     repository_root().map(|root| {
         root.join("rust/crates/foundation/degenbot-executor/releases/v2/deployment")
@@ -121,7 +128,7 @@ fn source_layout_candidate() -> Option<PathBuf> {
 /// their artifacts repository-relative, so the release-bound binding resolves
 /// them against this same root. A wheel build compiles from a scratch directory,
 /// so its root simply does not hold the artifacts — the caller supplies
-/// [`Path::new`]-based roots explicitly instead of searching.
+/// [`Path`]-based roots explicitly instead of searching.
 #[must_use]
 pub fn repository_root() -> Option<PathBuf> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -144,18 +151,31 @@ pub fn repository_root() -> Option<PathBuf> {
 ///
 /// Existence is not checked here — [`load_executor_runtime`] owns the read and
 /// reports which path it tried.
-#[must_use]
+///
+/// # Errors
+///
+/// [`ExecutorRuntimeError::Unresolved`] when neither operator key is set and
+/// this build has no checkout root to compute the source-layout candidate from.
+/// The caller must supply a key; a bare relative filename is never returned.
 pub fn resolve_executor_runtime_path(
     explicit: Option<&Path>,
     contracts_dir: Option<&Path>,
-) -> PathBuf {
+) -> Result<PathBuf, ExecutorRuntimeError> {
+    resolve_executor_runtime_path_from(explicit, contracts_dir, source_layout_candidate())
+}
+
+fn resolve_executor_runtime_path_from(
+    explicit: Option<&Path>,
+    contracts_dir: Option<&Path>,
+    source_candidate: Option<PathBuf>,
+) -> Result<PathBuf, ExecutorRuntimeError> {
     if let Some(path) = explicit.filter(|path| !path.as_os_str().is_empty()) {
-        return path.to_path_buf();
+        return Ok(path.to_path_buf());
     }
     if let Some(directory) = contracts_dir.filter(|dir| !dir.as_os_str().is_empty()) {
-        return directory.join(EXECUTOR_RUNTIME_FILE);
+        return Ok(directory.join(EXECUTOR_RUNTIME_FILE));
     }
-    source_layout_candidate().unwrap_or_else(|| PathBuf::from(EXECUTOR_RUNTIME_FILE))
+    source_candidate.ok_or(ExecutorRuntimeError::Unresolved)
 }
 
 /// Resolve, read, and decode the executor-runtime bytecode artifact.
@@ -177,7 +197,7 @@ pub fn load_executor_runtime(
     explicit: Option<&Path>,
     contracts_dir: Option<&Path>,
 ) -> Result<ExecutorRuntime, ExecutorRuntimeError> {
-    let path = resolve_executor_runtime_path(explicit, contracts_dir);
+    let path = resolve_executor_runtime_path(explicit, contracts_dir)?;
     let bytecode = load_runtime_file(&path)?;
     Ok(ExecutorRuntime { path, bytecode })
 }
@@ -257,8 +277,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        load_executor_runtime, resolve_executor_runtime_path, ExecutorRuntimeError,
-        EXECUTOR_RUNTIME_FILE,
+        load_executor_runtime, resolve_executor_runtime_path, resolve_executor_runtime_path_from,
+        ExecutorRuntimeError, EXECUTOR_RUNTIME_FILE,
     };
 
     /// A unique scratch directory, removed on drop.
@@ -300,7 +320,8 @@ mod tests {
         let contracts = PathBuf::from("/declared/contracts");
 
         let resolved =
-            resolve_executor_runtime_path(Some(explicit.as_path()), Some(contracts.as_path()));
+            resolve_executor_runtime_path(Some(explicit.as_path()), Some(contracts.as_path()))
+                .expect("an explicit path resolves");
 
         assert_eq!(resolved, explicit);
     }
@@ -309,14 +330,16 @@ mod tests {
     fn the_contracts_dir_key_wins_over_the_source_candidate() {
         let contracts = PathBuf::from("/declared/contracts");
 
-        let resolved = resolve_executor_runtime_path(None, Some(contracts.as_path()));
+        let resolved = resolve_executor_runtime_path(None, Some(contracts.as_path()))
+            .expect("a contracts dir resolves");
 
         assert_eq!(resolved, contracts.join(EXECUTOR_RUNTIME_FILE));
     }
 
     #[test]
     fn the_source_layout_candidate_is_the_last_resort() {
-        let resolved = resolve_executor_runtime_path(None, None);
+        let resolved = resolve_executor_runtime_path(None, None)
+            .expect("a source checkout resolves its candidate");
 
         assert_eq!(
             resolved.file_name().and_then(|name| name.to_str()),
@@ -337,9 +360,20 @@ mod tests {
         let contracts = PathBuf::from("/declared/contracts");
 
         assert_eq!(
-            resolve_executor_runtime_path(Some(Path::new("")), Some(contracts.as_path())),
+            resolve_executor_runtime_path(Some(Path::new("")), Some(contracts.as_path()))
+                .expect("an empty explicit path is unset"),
             contracts.join(EXECUTOR_RUNTIME_FILE)
         );
+    }
+
+    #[test]
+    fn no_resolvable_root_is_a_typed_refusal_not_a_relative_filename() {
+        let error = resolve_executor_runtime_path_from(None, None, None)
+            .expect_err("no root and no keys refuses");
+        assert!(matches!(error, ExecutorRuntimeError::Unresolved));
+        let message = error.to_string();
+        assert!(message.contains("EXECUTOR_RUNTIME"), "{message}");
+        assert!(message.contains("dispatch.contracts_dir"), "{message}");
     }
 
     #[test]

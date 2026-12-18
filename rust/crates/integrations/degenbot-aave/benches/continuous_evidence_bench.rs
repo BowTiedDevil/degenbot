@@ -435,8 +435,9 @@ fn node_uri(args: &Args) -> String {
     })
 }
 
-fn build_provider(uri: &str) -> Result<AlloyProvider, Box<dyn Error>> {
-    Ok(block_on(AlloyProvider::new(uri, 5))?)
+fn build_provider(uri: &str, chain_id: i64) -> Result<AlloyProvider, Box<dyn Error>> {
+    let chain_id = u64::try_from(chain_id)?;
+    Ok(block_on(AlloyProvider::for_chain(uri, chain_id, 5))?)
 }
 
 fn anchor_at(provider: &AlloyProvider, number: u64) -> Result<ChainAnchor, Box<dyn Error>> {
@@ -1295,7 +1296,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or("pass --database <captured.db> (just bench-evidence-capture builds it)")?
         .canonicalize()?;
     let node = node_uri(&args);
-    let provider = build_provider(&node)?;
+    let provider = build_provider(&node, args.chain_id)?;
     let mut report = String::new();
 
     let (capture_db, _state) = AaveUpdaterDb::open(&capture)?;

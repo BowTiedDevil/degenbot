@@ -73,11 +73,11 @@ fn executor() -> Address {
 /// The deployment facts a session declares: WETH9 + the `PoolManager`.
 fn settlement_facts() -> PrefetchFacts {
     PrefetchFacts {
-        settlement: Some(SettlementWarmup {
-            weth_address: weth(),
-            pool_manager_address: Some(pool_manager()),
-            slots: degenbot_executor::compute_simulation_warmup_slots(executor(), weth()),
-        }),
+        settlement: Some(SettlementWarmup::new(
+            weth(),
+            Some(pool_manager()),
+            executor(),
+        )),
     }
 }
 
@@ -217,7 +217,7 @@ async fn relevance_is_the_union_of_the_registered_paths_and_the_settlement_ident
     );
 
     let hash = B256::new([0xa1; 32]);
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     stub.serve_bal_at(
         hash,
         bal_bytes(&[
@@ -272,7 +272,7 @@ async fn a_path_registered_during_preparation_is_included_when_it_lands_before_t
     let (stages, ids) = session(&[pool_a, pool_b]);
     let hash = B256::new([0xb1; 32]);
     let slot = U256::from(4u64);
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     stub.serve_bal_at(hash, bal_bytes(&[(pool_a, slot, U256::from(44u64))]));
     let provider = stub.provider();
     let driver = Arc::new(BalHeadDriver::new(&provider));
@@ -328,7 +328,7 @@ async fn a_path_registered_after_the_apply_seeds_from_the_next_head_and_its_cand
     let first = B256::new([0xc1; 32]);
     let second = B256::new([0xc2; 32]);
     let slot = U256::from(5u64);
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     stub.serve_bal_at(first, bal_bytes(&[(pool_a, slot, U256::from(55u64))]));
     stub.serve_bal_at(second, bal_bytes(&[(pool_a, slot, U256::from(66u64))]));
     stub.serve_at(HEIGHT, pool_a, slot, 55);
@@ -421,7 +421,7 @@ async fn the_set_and_slice_relevance_inputs_produce_an_identical_report() {
     for by_set in [false, true] {
         let (stages, ids) = session(&[pool_a, pool_b]);
         register_fixture_path(&stages, &ids);
-        let stub = ChainStub::serving();
+        let stub = ChainStub::serving_unscripted();
         stub.serve_bal_at(
             hash,
             bal_bytes(&[
@@ -477,7 +477,7 @@ async fn relevance_is_derived_once_per_registry_revision_and_reused_across_heads
     let pool_a = address(0x51);
     let pool_b = address(0x52);
     let (stages, ids) = session(&[pool_a, pool_b]);
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let mut previous = genesis();
     let mut hashes = Vec::new();
     for offset in 0..=4u64 {

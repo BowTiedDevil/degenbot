@@ -74,14 +74,6 @@ def get_sqrt_ratio_at_tick(tick: SupportsIndex) -> Any:
     # Errors
 
     Returns `PyValueError` if the tick value is invalid
-
-    # Example
-
-    ```python
-    from degenbot._ffi.concentrated_liquidity_math import get_sqrt_ratio_at_tick
-
-    ratio = get_sqrt_ratio_at_tick(0)
-    ```
     """
 
 def get_tick_at_sqrt_ratio(sqrt_price_x96: Any) -> int:
@@ -109,14 +101,6 @@ def get_tick_at_sqrt_ratio(sqrt_price_x96: Any) -> int:
     [`MAX_SQRT_RATIO`]: degenbot_math::concentrated_liquidity::tick_math::MAX_SQRT_RATIO
 
     Returns `PyTypeError` if the input is not an int or bytes
-
-    # Example
-
-    ```python
-    from degenbot._ffi.concentrated_liquidity_math import get_tick_at_sqrt_ratio
-
-    tick = get_tick_at_sqrt_ratio(79228162514264337593543950336)
-    ```
     """
 
 def get_tick_word_and_bit_position(

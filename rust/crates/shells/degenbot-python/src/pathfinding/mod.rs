@@ -14,11 +14,6 @@
 
 use crate::prelude::*;
 #[cfg(all(feature = "pathfinding", feature = "db"))]
-// The address maps are pre-computed to checksum strings inside the
-// `py.detach` span in `build_path_graph`, so `PathGraph` holds no
-// `alloy::primitives::Address` values; re-add the import only if a
-// downstream helper here regains an `Address`-typed surface.
-#[cfg(all(feature = "pathfinding", feature = "db"))]
 use degenbot_db::read_session::{PoolChainScope, ReadError};
 use degenbot_db::DegenbotDb;
 use degenbot_pathfinding::directions::resolve_directions as core_resolve_directions;
@@ -29,7 +24,7 @@ use degenbot_pathfinding::graph::{
     OwnedPathFinder, PoolKind as CorePoolKind, SearchSpec, MAX_HOP_DEPTH,
 };
 use degenbot_pools::RegisteredPoolFamily;
-use pyo3::exceptions::{PyKeyError, PyStopAsyncIteration, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyStopAsyncIteration, PyValueError};
 use pyo3::types::{PyDict, PyInt, PyList, PySet, PyTuple};
 use std::collections::{HashMap, HashSet};
 #[cfg(all(feature = "pathfinding", feature = "db"))]
@@ -82,9 +77,6 @@ impl PoolKind {
 }
 
 /// Validate and return one typed Python [`PoolKind`] value.
-///
-/// Unsupported values retain the driver's `ValueError` contract without
-/// consulting model metadata.
 ///
 /// # Errors
 ///
@@ -340,8 +332,9 @@ pub fn classify_pool_kinds<'py>(
 ///
 /// # Errors
 ///
-/// Returns `PyValueError` when any declared type has no known pool family, or
-/// when either level is not one of the declared shapes.
+/// Returns `DegenbotValueError` when any declared type has no known pool
+/// family, and `PyValueError` when either level is not one of the declared
+/// shapes.
 #[pyfunction]
 pub fn convert_pool_type_filter(
     py: Python<'_>,
@@ -792,8 +785,7 @@ fn build_owned_finder(
 /// answers the candidate-token set (`degree` ≥ 2 for a token to anchor a
 /// cycle) and the bulk edge + address list from the session's one transaction,
 /// so a candidate filter cannot be applied to edges read at another instant —
-/// then the candidate-token edge filter (mirrors Python `_prepare_graph`'s
-/// inline `candidate_tokens` intersection). The filtered edge list is ready to
+/// then the candidate-token edge filter. The filtered edge list is ready to
 /// pass to `find_paths_rust`; the typed edge families and address maps
 /// reconstruct `PathStep`s through `PathStepBuilder`.
 ///
@@ -895,8 +887,7 @@ type GraphBuildResult = (
 );
 
 /// Run the typed graph read + candidate-token edge filter inside the
-/// GIL-released span (mirrors Python `_prepare_graph`'s
-/// `_get_tokens_with_min_degree` + per-pool-type select + candidate filter).
+/// GIL-released span.
 ///
 /// The database is the Python caller's own file, read through the explicitly
 /// named unobserved chain session: `build_path_graph` receives a path and no
@@ -914,9 +905,8 @@ fn fetch_graph_data(
     let (db, _state) = DegenbotDb::open(database_path)?;
     let scope = PoolChainScope::chain(database_path, chain_id)?;
     // Candidate tokens: those appearing in ≥ `degree` pools across the
-    // requested kinds (mirrors Python `_get_tokens_with_min_degree`).
-    // `degree=2` matches the Python callers (a cycle needs ≥ 2 pools), and the
-    // door answers it from the SAME transaction as the edge list below.
+    // requested kinds. `degree=2` because a cycle needs at least two pools,
+    // and the door answers it from the SAME transaction as the edge list below.
     let graph = db.read_pool_chain(&scope, |session| session.path_graph(kinds, 2))?;
     let mut candidate_tokens: HashSet<u64> = graph.candidate_tokens().iter().copied().collect();
     if let Some(allowed) = allowed_intermediate_token_ids {
@@ -926,8 +916,7 @@ fn fetch_graph_data(
     // ALL chain-filtered edges; the candidate-token filter is applied below.
     let data = graph.data().clone();
 
-    // Filter edges to those where BOTH tokens are candidate tokens (mirrors
-    // Python `_prepare_graph`'s `candidate_tokens` intersection). An unknown
+    // Filter edges to those where BOTH tokens are candidate tokens. An unknown
     // core discriminant is a stale-binding/newer-core mismatch: refuse it
     // (the caller's DbError -> PyValueError mapping surfaces it to Python)
     // instead of silently mistranslating it to V4.
@@ -1095,9 +1084,8 @@ impl PathIterator {
             if (idx as usize) >= self.pool_keys.len() || self.pool_keys[idx as usize].is_none() {
                 self.materialize_pool_key(py, idx)?;
             }
-            if let Some(key) = &self.pool_keys[idx as usize] {
-                list.append(key.bind(py))?;
-            }
+            let key = materialized_pool_key(&self.pool_keys, idx)?;
+            list.append(key.bind(py))?;
         }
         self.buffer.truncate(start);
         Ok(Some(list))
@@ -1112,6 +1100,23 @@ impl PathIterator {
     }
 }
 
+/// The materialized tuple for `idx`: after `materialize_pool_keys` succeeds
+/// every slot up to `idx` is filled, so a missing slot is an internal
+/// invariant violation — raise rather than silently dropping the hop.
+fn materialized_pool_key<'a>(
+    slots: &'a [Option<Py<PyTuple>>],
+    idx: u32,
+) -> PyResult<&'a Py<PyTuple>> {
+    slots
+        .get(idx as usize)
+        .and_then(Option::as_ref)
+        .ok_or_else(|| {
+            PyRuntimeError::new_err(format!(
+                "pathfinding iterator: pool key {idx} was not materialized"
+            ))
+        })
+}
+
 /// Fill the shared per-pool tuple cache up to `idx`: only pools that appear
 /// on yielded paths ever allocate their tuple.
 fn materialize_pool_keys(
@@ -1124,7 +1129,11 @@ fn materialize_pool_keys(
     cache.resize_with(new_len, || None);
     for (i, slot) in cache.iter_mut().enumerate() {
         if slot.is_none() {
-            let pool_idx = u32::try_from(i).unwrap_or(u32::MAX);
+            let pool_idx = u32::try_from(i).map_err(|_| {
+                PyValueError::new_err(format!(
+                    "pathfinding iterator: pool index {i} exceeds the u32 index domain"
+                ))
+            })?;
             let (pool_id, pool_kind) = finder.pool_edge_key(pool_idx);
             let pool_kind = PoolKind::from_core(pool_kind).ok_or_else(|| {
                 PyValueError::new_err(format!(
@@ -1221,10 +1230,17 @@ impl PathBatchIterator {
         let batch_size = self.batch_size;
 
         crate::ambient_runtime::future_into_py(py, async move {
-            let mut taken = state
+            let taken = state
                 .lock()
                 .take()
                 .ok_or_else(|| PyStopAsyncIteration::new_err("pathfinding iterator exhausted"))?;
+            let mut guard = PutBackState {
+                state: Arc::clone(&state),
+                taken: Some(taken),
+            };
+            let taken = guard.taken.as_mut().ok_or_else(|| {
+                PyRuntimeError::new_err("pathfinding iterator state vanished during __anext__")
+            })?;
 
             // Refill the shared flat buffer only when it is drained, using the
             // SAME chunk size as the sync `PathIterator`. Both serve paths from
@@ -1247,6 +1263,7 @@ impl PathBatchIterator {
 
             if taken.batch_lens.is_empty() {
                 // Exhausted (or cancelled): drop the finder, never put it back.
+                guard.taken = None;
                 return Err(PyStopAsyncIteration::new_err(
                     "pathfinding iterator exhausted",
                 ));
@@ -1272,9 +1289,8 @@ impl PathBatchIterator {
                         {
                             materialize_pool_keys(finder, py, &mut taken.pool_keys, idx)?;
                         }
-                        if let Some(key) = &taken.pool_keys[idx as usize] {
-                            path.append(key.bind(py))?;
-                        }
+                        let key = materialized_pool_key(&taken.pool_keys, idx)?;
+                        path.append(key.bind(py))?;
                     }
                     buffer.truncate(start);
                     out.append(path)?;
@@ -1282,9 +1298,28 @@ impl PathBatchIterator {
                 Ok(out.unbind())
             })?;
 
-            *state.lock() = Some(taken);
+            let restored = guard.taken.take().ok_or_else(|| {
+                PyRuntimeError::new_err("pathfinding iterator state vanished during __anext__")
+            })?;
+            *state.lock() = Some(restored);
             Ok(batch)
         })
+    }
+}
+
+/// Restores a taken search state when an `__anext__` future is dropped (a
+/// Python task cancellation) or returns early on an error. An exhausted search
+/// clears `taken` first so the empty slot means exhausted, not abandoned.
+struct PutBackState {
+    state: Arc<parking_lot::Mutex<Option<AsyncPathState>>>,
+    taken: Option<AsyncPathState>,
+}
+
+impl Drop for PutBackState {
+    fn drop(&mut self) {
+        if let Some(taken) = self.taken.take() {
+            *self.state.lock() = Some(taken);
+        }
     }
 }
 
@@ -1295,6 +1330,44 @@ mod tests {
     use degenbot_pathfinding::graph::PathGraph;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    /// An unmaterialized pool-key slot must raise rather than skip the hop
+    /// and yield a truncated arbitrage path.
+    #[test]
+    fn an_unmaterialized_pool_key_is_an_error_not_a_skipped_hop() {
+        Python::attach(|_py| {
+            let none_slot = materialized_pool_key(&[None], 0)
+                .expect_err("a None slot after materialization is an invariant violation");
+            assert!(none_slot.to_string().contains("pool key 0"));
+            let out_of_bounds = materialized_pool_key(&[], 3)
+                .expect_err("an absent slot is an invariant violation");
+            assert!(out_of_bounds.to_string().contains("pool key 3"));
+        });
+    }
+
+    /// A cancelled or failed `__anext__` must restore the taken search state,
+    /// so the next call continues the search instead of reporting exhaustion.
+    #[test]
+    fn a_dropped_async_next_restores_the_search_state() {
+        let graph = PathGraph::from_edges(vec![(1u64, 2u64, 100u64, CorePoolKind::V2)]);
+        let finder = OwnedPathFinder::new(graph, SearchSpec::new(1, 1, 2, Some(2), false, None));
+        let state = Arc::new(parking_lot::Mutex::new(Some(AsyncPathState {
+            finder,
+            buffer: Vec::new(),
+            batch_lens: Vec::new(),
+            pool_keys: Vec::new(),
+        })));
+        let guard = PutBackState {
+            state: Arc::clone(&state),
+            taken: state.lock().take(),
+        };
+        assert!(state.lock().is_none(), "the search is in flight");
+        drop(guard);
+        assert!(
+            state.lock().is_some(),
+            "dropping the in-flight future restores the search state"
+        );
+    }
 
     /// Dropping the async iterator must set its cooperative cancel flag so an
     /// in-flight `__anext__` DFS can stop at its next advance.

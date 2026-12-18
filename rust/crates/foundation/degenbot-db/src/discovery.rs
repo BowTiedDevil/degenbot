@@ -1,10 +1,8 @@
 //! Pool discovery DB writers — the PoolCreated-event apply fns.
 //!
-//! Port of `cli/pool_updater_configs.py`'s `update_v2_pools` / `update_v3_pools`
-//! / `update_v4_pools` `SQLAlchemy`
-//! upsert loops. The Python event fetch + ABI decode + RPC fee lookup stay as
-//! the shell (`stays-python`); the Rust core owns the get-or-create-token
-//! escalate + the polymorphic pool-row insert.
+//! The Rust core owns the get-or-create-token escalate and the polymorphic
+//! pool-row insert; the shell owns event fetch, ABI decode, and RPC fee
+//! lookup.
 //!
 //! # The polymorphic two-step insert
 //!
@@ -29,11 +27,12 @@
 //! matching the Python `get_checksum_address` + the read seams
 //! ([`crate::read::DegenbotDb::fetch_pool_by_address`]).
 //!
-//! # Auto-commit (matches `liquidity_updater.rs`)
+//! # Transactions
 //!
-//! Each `INSERT`/`UPDATE` is auto-committed by `rusqlite` on the
-//! write-capable connection (the established pattern from
-//! [`crate::liquidity_updater`]); no explicit `BEGIN`/`COMMIT` wrapper.
+//! The direct write methods run their `*_on_conn` bodies on the handle's own
+//! connection, where each statement auto-commits; the `*_on_conn` variants take
+//! a caller's connection or chunk `Transaction`, so a write can commit
+//! atomically with the chunk that produced it.
 
 #[cfg(any(test, feature = "writer"))]
 use std::collections::HashMap;
@@ -492,7 +491,7 @@ impl DegenbotDb {
     }
 
     /// The v19 step: rebuild the identity record under the strict hash CHECK and
-    /// re-backfill it with CANONICAL hashes (IN5VQV review B5-S2).
+    /// re-backfill it with CANONICAL hashes.
     ///
     /// A row whose legacy hash is not a `PoolId` is refused by name, and so is one
     /// identity carried by two managed pools — after canonicalisation, so an
@@ -927,7 +926,7 @@ impl DegenbotDb {
         // detail table: the whole point of this door is to name the row before
         // its `uniswap_v4_pools` detail exists, so a detail join could only find
         // a row that was already written — and two names taken before that write
-        // would mint two rows for one pool (PM probe, card IN5VQV).
+        // would mint two rows for one pool.
         let existing: Option<i64> = conn
             .query_row(
                 "SELECT managed_pool_id FROM managed_pool_identities \
@@ -972,7 +971,7 @@ impl DegenbotDb {
         // statement pair, so the direct `&self` form must commit them together.
         // Without this transaction a CHECK/UNIQUE failure on the identity insert
         // would leave an ALREADY-COMMITTED base row with no identity — the
-        // half-named state this door exists to prevent (IN5VQV review B5-C2).
+        // half-named state this door exists to prevent.
         // Callers inside `pool_sync_transaction` compose with that transaction
         // instead; this wrapper owns one of its own only when called directly.
         let mut conn = self.lock();

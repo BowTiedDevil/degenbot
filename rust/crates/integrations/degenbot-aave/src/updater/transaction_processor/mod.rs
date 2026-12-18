@@ -44,14 +44,6 @@
 //! resolver calls, so no transaction-wide dependency travels through an argument
 //! list.
 //!
-//! # Migration note
-//!
-//! Moving reduction behind [`OperationReducer`] is an INTERFACE refactor with no
-//! storage-format change. Every delta the reducer emits is the
-//! [`CanonicalDelta`] the pre-reducer dispatch produced: same source position,
-//! same generation, same effect bytes, so
-//! [`crate::projection::DELTA_ENCODING_VERSION`] is unchanged and no stored
-//! delta needs migration.
 
 use alloy::primitives::Address;
 use degenbot_core::canonical_head::{LogRef, TxRef};
@@ -217,7 +209,10 @@ impl<'a> DeltaSink<'a> {
         for subject in effect.subjects() {
             self.position_facts(substrate, subject)?;
         }
-        self.view.observe_generation(generation);
+        // The view's observation comes from committed/chunk-seed evidence or
+        // an applied activation, never from the generation being checked.
+        substrate.observe_unobserved_generation(self.view, generation.entity());
+        let generation = self.view.observed_generation(generation, source)?;
         let delta = match effect {
             DeltaEffect::ScaledBalance {
                 subject,

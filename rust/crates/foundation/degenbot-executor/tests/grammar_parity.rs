@@ -93,8 +93,16 @@ fn every_combo_encodes_through_both_entry_points() {
         let combo = [fams[fidx % 3], fams[(fidx / 3) % 3]];
         for (flabel, opts) in &configs {
             let mut hops = Vec::with_capacity(2);
+            let all_v2 = combo == ["V2", "V2"];
             for i in 0..2 {
-                let (in_t, out_t) = (cycle[i % 3], cycle[(i + 1) % 3]);
+                let (in_t, out_t) = if all_v2 {
+                    (
+                        if i == 0 { WETH } else { USDC },
+                        if i == 0 { USDC } else { WETH },
+                    )
+                } else {
+                    (cycle[i % 3], cycle[(i + 1) % 3])
+                };
                 hops.push(match combo[i] {
                     "V2" => v2(in_t, out_t, i as u8),
                     "V3" => v3(in_t, out_t, i as u8),
@@ -214,5 +222,28 @@ fn all_v2_entries_produce_identical_plan_bytes() {
     assert_eq!(
         a, b,
         "both entries must now emit the single build_all_v2_chain Plan layout"
+    );
+}
+
+/// Regression (SP-4): an all-V2 chain that does not close its currency cycle is
+/// refused rather than funded in a token the first pool cannot spend.
+#[test]
+fn all_v2_non_cyclic_chain_is_refused() {
+    let path = PathInfo::new(vec![v2(WETH, USDC, 0), v2(USDC, WBTC, 1)]);
+    let out: Vec<u128> = vec![1_000_000_000_000_000_000u128; 2];
+    let consumed: Vec<u128> = vec![999_999_999_999_999_999u128; 2];
+    let encoded = encode_cmd_stream(
+        &EncodeContext::new(EXECUTOR, PM, WETH),
+        &EncodeRequest::new(
+            path,
+            1_000_000_000_000_000_000u128,
+            out,
+            consumed,
+            EncodeOptions::default(),
+        ),
+    );
+    assert!(
+        encoded.is_none(),
+        "a non-cyclic all-V2 path must not mint a mis-currency seed"
     );
 }

@@ -523,10 +523,9 @@ pub const NOOP_HOOK: [u8; 48] = [
 /// produced it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct V4HookFeeMeasurement {
-    /// The charge in pips of 1e6 (`1e6` = 100%). A hook that REBATES reads `0`:
-    /// a negative charge is not a fee, and searching a rebating pool at fee 0
-    /// understates its output (the conservative direction).
-    pub pips: u32,
+    /// The charge in pips of 1e6 (`1e6` = 100%); negative for a hook that
+    /// rebates (the pool pays out), kept distinct from a zero charge.
+    pub pips: i32,
     /// The leg's output as traded.
     pub traded_out: U256,
     /// The same walk with the hook neutered — the pool's own curve.
@@ -538,22 +537,28 @@ pub struct V4HookFeeMeasurement {
 /// walk the curve rounds away) has nothing to take a ratio against.
 ///
 /// The derivation is the dynamic-fee census's, where it was validated against
-/// static-fee control pools whose fee is
-/// readable off the key: the residual is the walk's curvature (worst 0.55 bps,
-/// 0.5% relative). Because a charge is a pool CONFIGURATION — flat over the
-/// census's hour-long sample, 5/5 series — the reading does not rot.
+/// static-fee control pools whose fee is readable off the key: over the offline
+/// census sample (74 walks, five constant-charge series) the residual is the
+/// walk's curvature, worst 0.55 bps (0.5% relative). A hook can change its
+/// charge; the estimator is a per-quote ratio, never a cached fee.
 #[must_use]
-pub fn implied_pips(traded_out: U256, hookless_out: U256) -> Option<u32> {
+pub fn implied_pips(traded_out: U256, hookless_out: U256) -> Option<i32> {
     if hookless_out.is_zero() {
         return None;
     }
-    if traded_out >= hookless_out {
-        // A rebate (or an exact tie): nothing charged.
-        return Some(0);
-    }
     let scale = U256::from(1_000_000u64);
-    let pips = ((hookless_out - traded_out) * scale) / hookless_out;
-    Some(u32::try_from(pips.min(U256::from(1_000_000u64))).unwrap_or(1_000_000))
+    let cap = U256::from(1_000_000u64);
+    if traded_out >= hookless_out {
+        if traded_out == hookless_out {
+            return Some(0);
+        }
+        // A rebate: negative charge in pips, never folded to zero.
+        let rebate = (((traded_out - hookless_out) * scale) / hookless_out).min(cap);
+        let rebate = i32::try_from(rebate).ok()?;
+        return Some(-rebate);
+    }
+    let pips = (((hookless_out - traded_out) * scale) / hookless_out).min(cap);
+    Some(i32::try_from(pips).ok()?)
 }
 
 impl V4BlackBoxQuoter {
@@ -984,12 +989,11 @@ mod tests {
             implied_pips(U256::from(500u64), U256::from(500u64)),
             Some(0)
         );
-        // A rebate (more out than the fee-free twin) reads 0: a negative charge
-        // is not a fee, and fee 0 understates such a pool (the conservative
-        // direction).
+        // A rebate (more traded out than the fee-free twin) is negative pips,
+        // distinct from a zero charge.
         assert_eq!(
             implied_pips(U256::from(1_000u64), U256::from(900u64)),
-            Some(0)
+            Some(-111_111)
         );
         // Nothing to take a ratio against (a walk the curve rounds away).
         assert_eq!(implied_pips(U256::from(1u64), U256::ZERO), None);
@@ -1006,25 +1010,42 @@ mod tests {
         assert_eq!(implied_pips(traded, hookless), Some(3_499));
     }
 
-    /// The twin stub's code is the four-branch shape the deployed manager
-    /// accepts: `beforeSwap` answers 96 bytes, `afterSwap` 64, each with its own
-    /// selector word (a bare zero word is `InvalidHookResponse` on chain).
+    /// The twin stub's code answers the deployed manager's both callback
+    /// shapes when executed: `beforeSwap` returns 96 bytes
+    /// (selector || delta || lpFeeOverride), `afterSwap` 64 (selector || delta),
+    /// each carrying its own selector word with zero payload (a bare zero word
+    /// is `InvalidHookResponse` on chain).
     #[test]
     fn the_noop_hook_answers_both_callback_selectors() {
-        // calldataload(0) >> 224, the selector dispatch, the jump, two bodies.
-        assert_eq!(NOOP_HOOK.len(), 48);
-        assert!(
-            NOOP_HOOK
-                .windows(4)
-                .any(|window| window == [0x57, 0x5E, 0x24, 0xB4]),
-            "the beforeSwap selector is answered"
+        const HOOK: Address = address!("0000000000000000000000000000000000009999");
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &HOOK,
+            AccountInfo::default().with_code(Bytecode::new_raw(Bytes::from_static(&NOOP_HOOK))),
         );
+        let mut scratch = scratch(db);
+        let config = stub_config();
+
+        const BEFORE_SELECTOR: [u8; 4] = [0x57, 0x5E, 0x24, 0xB4];
+        let before = scratch
+            .replay(&config.transaction(HOOK, Bytes::from_static(&BEFORE_SELECTOR)))
+            .expect("the beforeSwap call settles");
+        assert_eq!(before.status, RunVerdict::Success);
+        assert_eq!(before.output.len(), 96, "beforeSwap returns 96 bytes");
+        assert_eq!(&before.output[..4], &BEFORE_SELECTOR);
         assert!(
-            NOOP_HOOK
-                .windows(4)
-                .any(|window| window == [0xB4, 0x7B, 0x2F, 0xB1]),
-            "the afterSwap selector is answered"
+            before.output[4..].iter().all(|&b| b == 0),
+            "BeforeSwapDelta(0) and lpFeeOverride(0)"
         );
+
+        const AFTER_SELECTOR: [u8; 4] = [0xB4, 0x7B, 0x2F, 0xB1];
+        let after = scratch
+            .replay(&config.transaction(HOOK, Bytes::from_static(&AFTER_SELECTOR)))
+            .expect("the afterSwap call settles");
+        assert_eq!(after.status, RunVerdict::Success);
+        assert_eq!(after.output.len(), 64, "afterSwap returns 64 bytes");
+        assert_eq!(&after.output[..4], &AFTER_SELECTOR);
+        assert!(after.output[4..].iter().all(|&b| b == 0), "hookDelta(0)");
     }
 
     /// The frame reaches the quoter, the calldata's amount word lands where the

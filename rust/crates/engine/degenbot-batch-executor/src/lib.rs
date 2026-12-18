@@ -19,8 +19,8 @@
 //!    divergence, fee-on-transfer, thin margin, the input-order per-lane cap,
 //!    and the PRE-SELECTION staleness gate) is projected here by its one owner
 //!    (`degenbot_arbitrage::project_early_admission`). Every drop it reports
-//!    earns a typed [`AssemblyVerdict`] except the cap's and the staleness
-//!    gate's, which stay drain-invisible; the survivors leave as the
+//!    earns a typed [`AssemblyVerdict`], including the cap's (`SkipOverCap`)
+//!    and the staleness gate's (`SkipStale`); the survivors leave as the
 //!    pre-admitted transport (`degenbot_arbitrage::AdmittedCandidate`), whose
 //!    only public construction is that projection.
 //! 2. **Simulate** — the survivors ride the core fan-out's PRE-ADMITTED entry

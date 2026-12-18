@@ -32,65 +32,84 @@ use crate::bot_core::registration_ledger::{
 pub enum CensusEvent {
     /// The epoch race closed: header accepted → Published-stage dispatch
     /// (ADR-041 §3 item 1 — submission/delivery subscribe at this edge).
-    HeaderPublished { secs: f64 },
+    HeaderPublished {
+        secs: f64,
+    },
     /// The block's solve cycle finished: header accepted → the settle/drain
     /// solve's completion (the block-to-solve gap the soak percentiles read;
     /// distinct from the epoch race above, which ends at Published dispatch).
-    BlockSolved { secs: f64 },
+    BlockSolved {
+        secs: f64,
+    },
     /// The Streaming stage's wait: first relevant log → quiesce/tombstone.
-    StreamingStageWait { secs: f64 },
+    StreamingStageWait {
+        secs: f64,
+    },
     /// One stale-epoch work item dropped by the rewind-generation fail-fast
     /// (ADR-041 I3). Sustained non-zero = the stage cycle chronically spills.
     StaleEpochDrop,
     /// Header accepted → first relevant log delivered (pre-solve gap leg 1).
-    FirstLogDelivered { secs: f64 },
+    FirstLogDelivered {
+        secs: f64,
+    },
     /// First → last relevant log delivered (pre-solve gap leg 2, burst jitter).
-    LogBurstDelivered { secs: f64 },
+    LogBurstDelivered {
+        secs: f64,
+    },
     /// Last relevant log → settle decision (pre-solve gap leg 3, debounce wait).
-    SettleDecided { secs: f64 },
+    SettleDecided {
+        secs: f64,
+    },
     /// One log-decode phase duration.
-    LogDecodePhase { secs: f64 },
+    LogDecodePhase {
+        secs: f64,
+    },
     /// One successful state-apply phase duration.
-    StateApplyPhase { secs: f64 },
-    /// One accepted block header.
+    StateApplyPhase {
+        secs: f64,
+    },
     HeaderAccepted,
-    /// One relevant-topic log dispatched by the pump.
     LogDispatched,
-    /// One successful pool apply.
     LogApplied,
-    /// One relevant-topic log that decoded but matched no registered pool.
     LogUnmatched,
-    /// One reorg episode entered (`EnterReorg`).
     ReorgWindowEntered,
-    /// One per-pool journal restore that CHANGED state.
     PoolStateUnwound,
     /// Rollback depth at reorg-episode entry, in blocks.
-    ReorgDepth { blocks: u64 },
-    /// One log event discarded by the recovery-anchor rule.
+    ReorgDepth {
+        blocks: u64,
+    },
     RecoveryAnchorDropped,
     /// One forward log admitted LATE (past its block's D1 tombstone) and
     /// dropped un-applied via the benign late-admit path.
     LateLogAdmitted,
     /// The settle window the timers are currently armed with (ms), observed
     /// once per settle point.
-    QuiesceWindowArmed { ms: u64 },
+    QuiesceWindowArmed {
+        ms: u64,
+    },
     /// One WS log event received by the pump (pre topic-filter).
     WsLogReceived,
-    /// One relevant-topic log a decoder recognized.
     LogDecoded,
-    /// One relevant-topic log that matched no decoder (undecoded topic0).
     LogUndecoded,
     /// CFS throttle deltas since the previous sample. Zero deltas are
     /// skipped inside the census (no per-block sampler noise).
-    CgroupThrottleDelta { events: u64, usecs: u64 },
-    /// One executed backfill range.
+    CgroupThrottleDelta {
+        events: u64,
+        usecs: u64,
+    },
     BackfillExecuted,
     /// Signed `pool_state_head - engine_clock` divergence, in blocks.
-    HeadLag { blocks: i64 },
+    HeadLag {
+        blocks: i64,
+    },
     /// Age (seconds) of the newest accepted header; grows on a feed stall.
-    HeaderAge { secs: f64 },
+    HeaderAge {
+        secs: f64,
+    },
     /// Age (seconds) of the newest log applied to state; grows on a freeze.
-    ApplyAge { secs: f64 },
+    ApplyAge {
+        secs: f64,
+    },
     /// One flat sample of ONE pending-transaction feed's closed 7-field
     /// status snapshot; the caller's tick owns the cadence and passes
     /// counter DELTAS since its previous sample of that same source.
@@ -112,24 +131,39 @@ pub enum CensusEvent {
         decision: &'static str,
         reason: &'static str,
     },
-    /// The engine-`Mutex` hold of a dirty solve cycle closed (T2). `arm` is
+    /// The engine-`Mutex` hold of a dirty solve cycle closed. `arm` is
     /// the cycle-span vocabulary (`detached` | `in_cycle` | `skipped_empty` |
     /// `shed`).
-    SolveMutexHeld { secs: f64, arm: &'static str },
+    SolveMutexHeld {
+        secs: f64,
+        arm: &'static str,
+    },
     /// One dirty-carrying solve cycle finished (same `arm` attribution as
     /// [`CensusEvent::SolveMutexHeld`] — the pairing answers "what does
     /// degradation cost" per cycle).
-    SolveCycleRan { secs: f64, arm: &'static str },
+    SolveCycleRan {
+        secs: f64,
+        arm: &'static str,
+    },
     /// One per-path solve closure finished (gate + decomposed solver).
-    PerPathSolved { secs: f64 },
+    PerPathSolved {
+        secs: f64,
+    },
     /// One per-path profit-envelope gate evaluation finished.
-    PerPathGated { secs: f64 },
+    PerPathGated {
+        secs: f64,
+    },
     /// One solve cycle carried dirty work.
     SolveCycleDirty,
     /// The engine's current registered-path count.
-    RegisteredPaths { count: u64 },
+    RegisteredPaths {
+        count: u64,
+    },
     /// The host intake backlog depth for `role`.
-    IntakeBacklog { role: &'static str, depth: u64 },
+    IntakeBacklog {
+        role: &'static str,
+        depth: u64,
+    },
     /// One worker-census row: declared workers/slots of `resource` (the
     /// census registry ids — a small closed set).
     WorkerCensusRow {
@@ -147,7 +181,10 @@ pub enum CensusEvent {
     /// `fanout` | `inline` set naming the arm the batch landed on (the fan-out
     /// adds its pre-filter batch size; the inline/streaming arm adds one per
     /// candidate at the inline-sim seam).
-    CandidatesEntered { n: u64, arm: &'static str },
+    CandidatesEntered {
+        n: u64,
+        arm: &'static str,
+    },
     /// One solved path whose ordered first-compatible walk examined EVERY
     /// target offered to it and had every one of them decline routinely
     /// (ADR-107 D6/D9): the path selected no deployment.
@@ -156,7 +193,9 @@ pub enum CensusEvent {
     /// [`DeclineClass`] set: the path, its deployments, and each adapter's own
     /// words ride the structured log beside the emit, so no unbounded value
     /// reaches a label.
-    AllTargetsDeclined { class: DeclineClass },
+    AllTargetsDeclined {
+        class: DeclineClass,
+    },
     /// One inline-sim degrade: the installed hook produced NO payload for a
     /// clamp-admitted candidate, so the path left the inline arm un-simulated.
     ///
@@ -180,30 +219,53 @@ pub enum CensusEvent {
     SolverClampMisaligned,
     /// One distinct engine failure of the given closed-set kind
     /// (`crate::telemetry::error_kind`).
-    EngineError { kind: &'static str },
+    EngineError {
+        kind: &'static str,
+    },
     /// One per-path simulation finished.
-    PathSimulated { secs: f64 },
+    PathSimulated {
+        secs: f64,
+    },
     /// One simulation outcome (`profitable`, `not_profitable`, `error`, ...).
-    SimulateVerdict { verdict: &'static str },
+    SimulateVerdict {
+        verdict: &'static str,
+    },
     /// One candidate's economics at submit entry (wei as f64 — dashboards
     /// chart magnitudes, not exact wei).
-    CandidateEconomics { gross_wei: f64, net_wei: f64 },
+    CandidateEconomics {
+        gross_wei: f64,
+        net_wei: f64,
+    },
     /// One candidate's simulated gas.
-    CandidateGas { gas: u64 },
+    CandidateGas {
+        gas: u64,
+    },
     /// One submit outcome (`submitted`, `skipped_pools_claimed`,
     /// `skipped_dry_run`, ...).
-    SubmitOutcome { outcome: &'static str },
+    SubmitOutcome {
+        outcome: &'static str,
+    },
     /// one registration-candidate skip; `reason` is the small closed
     /// skip set (`v4-admission`, `path-cap`, `dup`, ...).
-    RegistrationSkip { reason: &'static str },
+    RegistrationSkip {
+        reason: &'static str,
+    },
     /// Candidate loop start → broadcast latency.
-    SubmitLatency { secs: f64 },
+    SubmitLatency {
+        secs: f64,
+    },
     /// Confirmed net profit added (wei).
-    ProfitRealized { wei: f64 },
+    ProfitRealized {
+        wei: f64,
+    },
     /// Un-submitted candidate net profit added (wei).
-    ProfitMissed { wei: f64 },
+    ProfitMissed {
+        wei: f64,
+    },
     /// One monitor outcome (`confirmed`, `expired`).
-    MonitorOutcome { outcome: &'static str },
+    MonitorOutcome {
+        outcome: &'static str,
+    },
     /// One delivery attempt's classified failure: the arm's verdict
     /// (`release` | `hold` | `promote`) with the class that decided it
     /// (the delivery taxonomy's closed labels, or `none` for a set with no
@@ -214,17 +276,25 @@ pub enum CensusEvent {
     },
     /// One delivery-unknown hold entered: a signed submission whose delivery
     /// attempt left its fate open now freezes the nonce it was signed against.
-    DeliveryHoldEntered { strategy: &'static str },
+    DeliveryHoldEntered {
+        strategy: &'static str,
+    },
     /// One delivery-unknown hold the head sweep released: the slot moved into
     /// replace-or-dominate and the ledger record closed stale.
-    DeliveryHoldSwept { strategy: &'static str },
+    DeliveryHoldSwept {
+        strategy: &'static str,
+    },
     /// One lease the head sweep released because the chain had passed its
     /// nonce: one stale reservation no longer freezes every lane's stamp.
-    NonceLeaseSwept { strategy: &'static str },
+    NonceLeaseSwept {
+        strategy: &'static str,
+    },
     /// One lane parked instead of signing: its own delivery-unknown hold owns
     /// the slot, so the frames in hand wait for chain evidence or an explicit
     /// replacement.
-    DeliverySlotParked { strategy: &'static str },
+    DeliverySlotParked {
+        strategy: &'static str,
+    },
     /// One solved candidate the pre-sim gas floor suppressed: its margin does
     /// not cover the path's measured execution gas at the block's base fee (the
     /// sub-gas class that ships and then fails verification as no-profit).
@@ -236,11 +306,25 @@ pub enum CensusEvent {
     /// candidate floored at the inline seam is floored again by the window, and
     /// that echo is the same decision: it is counted once, here, labelled with
     /// the seam that made it.
-    AdmissionFloored { seam: &'static str },
+    AdmissionFloored {
+        seam: &'static str,
+    },
+    /// One solved candidate refused because the block carried no base fee to
+    /// price its gas term at: an UNPRICEABLE refusal, distinct from a gas-floor
+    /// suppression, counted where the deciding seam can see it.
+    AdmissionUnpriced {
+        seam: &'static str,
+    },
+    /// One submitted candidate whose `eth_createAccessList` recompute failed
+    /// and fell back to the pre-sim access list.
+    SubmitAccessListFallback,
     /// Detached merge-pipe in-flight depth (stragglers sent but not yet
     /// applied/dropped), sampled at enqueue + per disposition.
-    MergeInFlight { count: u64 },
-    /// One detached straggler DROPPED by the Q1a stale/deregister gate.
+    MergeInFlight {
+        count: u64,
+    },
+    /// One detached straggler DROPPED because its hops advanced during the solve:
+    /// a late straggler is never applied.
     StragglerDropped,
     /// One detached outcome LOST to a dead merge drain (failed pipe send, or
     /// drained as the panicked sidecar shut down).
@@ -250,7 +334,9 @@ pub enum CensusEvent {
     /// One solve cycle SHED by capacity-modulated admission.
     CycleShed,
     /// `n` retained admission keys expired by the retention window.
-    AdmissionKeysExpired { n: u64 },
+    AdmissionKeysExpired {
+        n: u64,
+    },
     /// One detached straggler applied to the results map.
     StragglerApplied,
     /// One state-lock acquisition wait (`site` is the closed `LockSite` set,
@@ -277,17 +363,27 @@ pub enum CensusEvent {
         closing_block: u64,
     },
     /// One publish-cycle duration (first relevant log → publish).
-    PublishCycleDone { secs: f64 },
+    PublishCycleDone {
+        secs: f64,
+    },
     /// One Rewind entered (`EnterReorg`).
     RewindEntered,
     /// One Rewind open→close duration.
-    RewindClosed { secs: f64 },
+    RewindClosed {
+        secs: f64,
+    },
     /// ADR-040: one error-outcome sim tallied by its closed reason.
-    SimErrorReason { reason: &'static str },
+    SimErrorReason {
+        reason: &'static str,
+    },
     /// ADR-040: quarantine depth after a quarantine/release transition.
-    QuarantineDepth { count: usize },
+    QuarantineDepth {
+        count: usize,
+    },
     /// Close-out: current resident set bytes (drift-watch).
-    ResidentSetBytes { bytes: u64 },
+    ResidentSetBytes {
+        bytes: u64,
+    },
     /// One epoch's `WalkMemo` stats observation (the per-epoch stats tap:
     /// four drained deltas plus the live negative-entry gauge).
     WalkMemoEpoch {

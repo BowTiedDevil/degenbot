@@ -1,27 +1,15 @@
 //! The in-process-sim divergence probe — engine side.
 //!
-//! A pure-observation accessor used by the sim's `BotStateDb.storage_ref`
-//! to quantify the gap between the **engine's event-applied typed pool
-//! state** (what the solver read to derive `hop_outputs`) and the
-//! **RPC-served storage state** (what the in-process evm2 sim reads during
-//! `execute()`). The divergence on the failing V4-V3-V3 paths
-//! (`CurrencyNotSettled` — selector `0x5212cba1`) is rooted in this gap;
-//! this accessor answers the spike checkpoint question — *do the engine's
-//! scalar slots (sqrtPrice/liquidity/reserves) match the RPC at the sim
-//! block?* — which picks fix path A (extend engine state) / B (shadow-RPC
-//! at sim block) / C (gated serve when caught up).
+//! A pure-observation accessor used by the sim's `BotStateDb.get_storage` to
+//! compare the **engine's event-applied typed pool state** (what the solver
+//! read to derive `hop_outputs`) with the **RPC-served storage state** (what
+//! the in-process evm2 sim reads during `execute()`). It packs the engine's
+//! tracked fields into the on-chain storage word shape (untracked bits
+//! zeroed) for comparison against the RPC value; it does NOT serve anything.
+//! A partial serve of these slots would be inconsistent: the engine does not
+//! carry `feeGrowthGlobal`/`tickBitmap`/per-pair token balances.
 //!
-//! # What this is NOT
-//!
-//! This is **observation only**. It packs the engine's tracked fields into
-//! the on-chain storage word shape (untracked bits zeroed) for comparison
-//! against the RPC value; it does NOT serve anything. The naive
-//! `storage_ref` serve of these slots was the **reverted bug** (K-invariant /
-//! `LOK` reverts — the engine doesn't carry `feeGrowthGlobal`/`tickBitmap`/
-//! per-pair token balances, so a partial serve produced intra-sim
-//! inconsistency). See `bot_state_db.rs`'s historical note.
-//!
-//! # Scope — scalar slots only
+//! # Scope — tracked slots
 //!
 //! Covers the slots the engine carries authoritatively:
 //! - **V2** pair slot 8 (`reserves`: `uint112 reserve0 | uint112 reserve1`,
@@ -32,24 +20,19 @@
 //!   `observationIndex`/`feeProtocol`/`unlocked` are NOT tracked →
 //!   zeroed + masked).
 //! - **V3**/V4 `liquidity` (`uint128`, low 128 bits; high 128 zero on-chain).
-//!
-//! Per-tick `ticks(tick)` (`liquidityGross | liquidityNet`, slot+0 word —
-//! the engine DOES track gross/net) + the V4 `S_state` derivation are
-//! **deferred**: the tick reverse-map requires `keccak256(tick . base)` per
-//! tick per cold read. The scalar slots alone answer the checkpoint question
-//! (are the engine's price/liquidity/reserves stale vs the sim's RPC?), and
-//! are O(1) per address (`pool_addresses`) — acceptably cheap for an
-//! env-gated diagnostic. V4 `S_state` derivation (`keccak256(poolId . 6)`)
-//! IS computed here because the V4 scalar slots live at non-fixed offsets.
+//! - **V3**/V4 `ticks(tick)` slot+0 (`liquidityGross | liquidityNet`);
+//!   the per-tick slot is `keccak256(sign_extend_24(tick) . ticks_base)`
+//!   with the layout's base (V4 derives `S_state` as `keccak256(poolId . 6)`
+//!   because the V4 scalar slots live at non-fixed offsets).
 //!
 //! # Cost model
 //!
-//! `BotStateDb.storage_ref` calls [`BotState::probe_tracked_storage_slot`]
+//! `BotStateDb.get_storage` calls [`BotState::probe_tracked_storage_slot`]
 //! ONLY when the env gate `arm the sim-divergence probe` is set (checked at
 //! the call site, before this method runs). Default runs pay zero. When on:
 //! - V2/V3: O(1) `pool_id_by_address(address)`.
 //! - V4: O(v4-pools-under-this-PoolManager) `keccak256` on PM cold reads;
-//!   the sim's `CacheDB` caches `storage_ref`, so each cold slot pays once per
+//!   the sim's `CacheDB` caches `get_storage`, so each cold slot pays once per
 //!   sim. Bounded by the sim's working set of Pool.State slots.
 
 #![cfg_attr(
@@ -65,11 +48,21 @@ use degenbot_pools::{
     concentrated_liquidity_slot0_tracked_word as pack_concentrated_liquidity_slot0_word,
     pack_v2_reserves_word,
 };
-use degenbot_pools::{ConcentratedLiquiditySlotLayout, V3PoolState};
+use degenbot_pools::{ConcentratedLiquiditySlotLayout, V3PoolState, V4PoolState};
 
 use crate::{BotState, PoolEntry};
 #[cfg(test)]
 use degenbot_core::fee::fee_ratio;
+
+/// Aerodrome V2 pairs use the Solidly storage layout, never the canonical
+/// Uniswap V2 reserves slot 8.
+fn is_aerodrome_v2_variant(variant: degenbot_uniswap::dex_identity::DexVariant) -> bool {
+    matches!(
+        variant,
+        degenbot_uniswap::dex_identity::DexVariant::AerodromeV2Volatile
+            | degenbot_uniswap::dex_identity::DexVariant::AerodromeV2Stable
+    )
+}
 
 /// Which tracked-pool scalar storage slot the probe packed.
 ///
@@ -232,21 +225,61 @@ fn concentrated_liquidity_row_for_index(
     })
 }
 
+/// The V4 family's tracked scalar rows, using the same `S_state` base for
+/// slot0 (`S_state`) and liquidity (`S_state + 3`).
+fn v4_scalar_rows(
+    pool_id: &degenbot_decoders::v4_swap_decoder::V4PoolId,
+    state: &V4PoolState,
+) -> [ScalarSlotRow; 2] {
+    let s_state = derive_v4_pool_state_base(pool_id);
+    [
+        ScalarSlotRow {
+            index: s_state,
+            kind: TrackedSlotKind::V4Slot0,
+            engine_word: pack_concentrated_liquidity_slot0_word(state.sqrt_price_x96, state.tick),
+        },
+        ScalarSlotRow {
+            index: v4_liquidity_slot(s_state),
+            kind: TrackedSlotKind::V4Liquidity,
+            engine_word: pack_concentrated_liquidity_liquidity_word(state.liquidity),
+        },
+    ]
+}
+
+fn v4_liquidity_slot(s_state: U256) -> U256 {
+    s_state.checked_add(U256::from(3u64)).unwrap_or(U256::MAX)
+}
+
+fn v4_ticks_base(s_state: U256) -> U256 {
+    s_state.checked_add(U256::from(4u64)).unwrap_or(U256::MAX)
+}
+
+fn v4_row_for_index(
+    pool_id: &degenbot_decoders::v4_swap_decoder::V4PoolId,
+    state: &V4PoolState,
+    index: U256,
+) -> Option<ScalarSlotRow> {
+    v4_scalar_rows(pool_id, state)
+        .into_iter()
+        .find(|row| row.index == index)
+}
+
 impl BotState {
     /// If `address` + `index` (a storage slot the sim just SLOAD'd) maps to a
-    /// **tracked pool's scalar storage slot** the engine carries
-    /// authoritatively, return the on-chain-packed engine word (untracked
-    /// bits zeroed) plus its [`TrackedSlotKind`] + `update_block`. `None` for
-    /// untracked pools, non-pool contracts, or slots the engine doesn't carry
-    /// (per-tick `ticks(tick)`, `feeGrowthGlobal`, `tickBitmap`, `observations`
-    /// — see the module scope note).
+    /// **tracked pool's storage slot** the engine carries authoritatively
+    /// (V2 reserves, V3/V4 slot0/liquidity and ticks(tick) slot+0), return the
+    /// on-chain-packed engine word (untracked bits zeroed) plus its
+    /// [`TrackedSlotKind`] + `update_block`. `None` for untracked pools,
+    /// non-pool contracts, or slots the engine doesn't carry
+    /// (`feeGrowthGlobal`, `tickBitmap`, `observations` — see the module scope
+    /// note).
     ///
-    /// Pure observation — the caller (`BotStateDb.storage_ref`) compares the
+    /// Pure observation — the caller (`BotStateDb.get_storage`) compares the
     /// returned word against the RPC value WITHOUT changing what the sim reads.
     /// ADR-039: the ENUMERATED sim-anchor projection -
     /// the scalar surface the sim consults, projected per pool family using
-    /// the SAME pack helpers as the env-gated probe (single packing source -
-    /// the serving.rs duplication point). Snapshot is an enumerated surface,
+    /// the SAME pack helpers as the env-gated probe (single packing source).
+    /// Snapshot is an enumerated surface,
     /// never an arbitrary-key query: a new anchor slot must be added here as
     /// an enum entry with a test, never serviced through probe.
     ///
@@ -257,7 +290,7 @@ impl BotState {
         let mut out = Vec::new();
         for (&address, &pool_id) in self.pools.address_index() {
             match self.pools.get(pool_id) {
-                Some(PoolEntry::V2(p)) => out.push((
+                Some(PoolEntry::V2(p)) if !is_aerodrome_v2_variant(p.0.variant) => out.push((
                     (address, U256::from(8u64)),
                     TrackedSlotProbe {
                         kind: TrackedSlotKind::V2Reserves,
@@ -280,7 +313,8 @@ impl BotState {
                 // V4 is (PoolManager, pool_id)-keyed, not address-keyed;
                 // Aerodrome V2-style pools sit at different slots (no probe).
                 Some(
-                    PoolEntry::V4(..)
+                    PoolEntry::V2(..)
+                    | PoolEntry::V4(..)
                     | PoolEntry::AerodromeV2(..)
                     | PoolEntry::Curve(..)
                     | PoolEntry::BalancerWeighted(..)
@@ -292,29 +326,16 @@ impl BotState {
         for ((pm, pool_id_bytes), internal_pool_id) in self.pools.v4_entries() {
             if let Some(PoolEntry::V4(p)) = self.pools.get(*internal_pool_id) {
                 let state = &p.1;
-                let s_state = derive_v4_pool_state_base(pool_id_bytes);
-                out.push((
-                    (*pm, s_state),
-                    TrackedSlotProbe {
-                        kind: TrackedSlotKind::V4Slot0,
-                        engine_word: pack_concentrated_liquidity_slot0_word(
-                            state.sqrt_price_x96,
-                            state.tick,
-                        ),
-                        update_block: state.update_block,
-                    },
-                ));
-                out.push((
-                    (
-                        *pm,
-                        s_state.checked_add(U256::from(3u64)).unwrap_or(U256::MAX),
-                    ),
-                    TrackedSlotProbe {
-                        kind: TrackedSlotKind::V4Liquidity,
-                        engine_word: pack_concentrated_liquidity_liquidity_word(state.liquidity),
-                        update_block: state.update_block,
-                    },
-                ));
+                for row in v4_scalar_rows(pool_id_bytes, state) {
+                    out.push((
+                        (*pm, row.index),
+                        TrackedSlotProbe {
+                            kind: row.kind,
+                            engine_word: row.engine_word,
+                            update_block: state.update_block,
+                        },
+                    ));
+                }
             }
         }
         out
@@ -332,6 +353,7 @@ impl BotState {
         // V2/V3 path: address is the pool contract; O(1) address→pool_id.
         if let Some(pool_id) = self.pool_id_by_address(&address) {
             return match self.pools.get(pool_id)? {
+                PoolEntry::V2(p) if is_aerodrome_v2_variant(p.0.variant) => None,
                 PoolEntry::V2(p) => {
                     let state = &p.1;
                     // V2 reserves slot = 8.
@@ -346,10 +368,10 @@ impl BotState {
                     }
                 }
                 PoolEntry::V3(p) => {
-                    // Family-aware — the row table owns
-                    // the per-layout slot indices; probing a pancake pool at
-                    // the canonical Uni indices reads a NON-tracked field and
-                    // would fabricate a divergence (pool 0x1ac1A8FE, 19:03).
+                    // Family-aware — the row table owns the per-layout slot
+                    // indices; probing a pancake pool at the canonical Uni
+                    // indices reads a NON-tracked field and would fabricate a
+                    // divergence.
                     concentrated_liquidity_row_for_index(p.0.slot_layout, &p.1, index).map(|row| {
                         TrackedSlotProbe {
                             kind: row.kind,
@@ -384,27 +406,16 @@ impl BotState {
                 continue;
             };
             let state = &p.1;
+            if let Some(row) = v4_row_for_index(pool_id_bytes, state, index) {
+                return Some(TrackedSlotProbe {
+                    kind: row.kind,
+                    engine_word: row.engine_word,
+                    update_block: state.update_block,
+                });
+            }
             let s_state = derive_v4_pool_state_base(pool_id_bytes);
-            if index == s_state {
-                return Some(TrackedSlotProbe {
-                    kind: TrackedSlotKind::V4Slot0,
-                    engine_word: pack_concentrated_liquidity_slot0_word(
-                        state.sqrt_price_x96,
-                        state.tick,
-                    ),
-                    update_block: state.update_block,
-                });
-            }
-            let liquidity_slot = s_state.checked_add(U256::from(3u64)).unwrap_or(U256::MAX);
-            if index == liquidity_slot {
-                return Some(TrackedSlotProbe {
-                    kind: TrackedSlotKind::V4Liquidity,
-                    engine_word: pack_concentrated_liquidity_liquidity_word(state.liquidity),
-                    update_block: state.update_block,
-                });
-            }
             // Per-tick V4 `ticks(tick)` slot = keccak256(sign_extend_24(tick) . (S_state+4)).
-            let ticks_base = s_state.checked_add(U256::from(4u64)).unwrap_or(U256::MAX);
+            let ticks_base = v4_ticks_base(s_state);
             if let Some(probe) = probe_tick_slot(
                 state.tick_data.iter(),
                 ticks_base,
@@ -438,9 +449,10 @@ pub(crate) fn derive_v4_pool_state_base(
     degenbot_pools::v4_pool_state_base_slot(B256::new(*pool_id))
 }
 
-/// Reverse-map a per-tick `ticks(tick)` storage slot for a concentrated liquidity pool: for
-/// each tick the engine tracks, compute `keccak256(sign_extend_24(tick) .
-/// base)` + return the probe if it equals `index`. O(`tick_count`) per cold
+/// Reverse-map a per-tick `ticks(tick)` storage slot for a concentrated liquidity
+/// pool: for each tick the engine tracks, compute
+/// `keccak256(sign_extend_24(tick) . base)` and return the probe if it equals
+/// `index`. O(`tick_count`) per cold
 /// tick-slot read — cached by the outer `CacheDB` after the first read, so
 /// once per tick per sim. Acceptable for an env-gated diagnostic.
 ///
@@ -931,24 +943,5 @@ mod tests {
             slot, expected,
             "negative tick sign-extend + keccak round-trips"
         );
-    }
-
-    // ── the tick (placeholder — per-tick slot reverse-map is deferred) ──
-
-    #[test]
-    fn tick_info_gross_net_pair_shape_kept_for_future_tick_reverse_map() {
-        // The per-tick slot+0 word packs `uint128 liquidityGross | int128
-        // liquidityNet` — the engine's TickInfo DOES carry both. The
-        // reverse-map (keccak(tick . base)) is deferred (see module scope),
-        // but prove the field types are reachable so the encodes-the-tick-word
-        // extension lands here.
-        let info = TickInfo {
-            liquidity_gross: alloy::primitives::U128::from(123u128),
-            liquidity_net: -456i128,
-            block: 0,
-        };
-        let gross = U256::from(info.liquidity_gross.to::<u128>());
-        assert_eq!(gross, U256::from(123u64));
-        assert_eq!(info.liquidity_net, -456i128);
     }
 }

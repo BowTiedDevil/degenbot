@@ -27,35 +27,27 @@
 //! what makes a value from another anchor a wrong price rather than a
 //! stale-but-harmless one.
 //!
-//! # Migration notes (internal Rust API)
-//!
-//! `BotStateDb`'s cache field changed from
-//! `storage_memo: Option<Arc<StorageMemo>>` to
+//! `BotStateDb` holds its cache as
 //! `storage_view: Option<Arc<dyn StorageView + 'bot>>`, borrowing for the
-//! wrapper's own lifetime so a view may borrow the session's provider. Nothing
-//! else in the call graph moved:
+//! wrapper's own lifetime so a view may borrow the session's provider.
 //! [`BotStateDb::with_storage_memo`](super::bot_state_db::BotStateDb::with_storage_memo) and
 //! [`BotStateDb::with_storage_memo_opt`](super::bot_state_db::BotStateDb::with_storage_memo_opt)
-//! keep their signatures and install a memo-backed view, and a consumer that
-//! read the field directly reads `storage_view` instead.
+//! install a memo-backed view, and a consumer that read the field directly reads
+//! `storage_view` instead.
 //!
-//! Choosing a representation is a construction-site decision, and that is all
-//! of it: the legacy path passes `StorageMemoCache::for_anchor`'s
-//! `Arc<StorageMemo>`, a delta path passes the anchor generation it already
-//! reads through ([`DeltaSnapshotCache::installed_hub`](super::delta_snapshot::DeltaSnapshotCache::installed_hub)
+//! Choosing a representation is a construction-site decision: the legacy path
+//! passes `StorageMemoCache::for_anchor`'s `Arc<StorageMemo>`, a delta path
+//! passes the anchor generation it already reads through
+//! ([`DeltaSnapshotCache::installed_hub`](super::delta_snapshot::DeltaSnapshotCache::installed_hub)
 //! or [`BalHeadDriver::snapshot`](super::delta_snapshot::BalHeadDriver::snapshot)),
 //! and both coerce to the trait object handed to
 //! [`BotStateDb::with_storage_view`](super::bot_state_db::BotStateDb::with_storage_view).
-//! Dispatch selecting between them is a later change: the arbitrage fan-out's
-//! construction site (its per-anchor memo lookup feeding the block handle) is
-//! where a delta cache would hand over a generation instead, and this seam only
-//! makes both spellings available to the same synchronous wrapper, with the
-//! memo path and the delta path each keeping its own fallback authority.
+//! The memo path and the delta path each keep their own fallback authority.
 //!
-//! One consequence belongs with the migration: a view MISS is the wrapper's own
-//! fallback read, never a hub round, so a consumer that wants the round
-//! machinery's single flight and batching keeps reading through the hub's own
-//! seam (`DeltaHub::read_storage_handle`) rather than a view.
+//! A view MISS is the wrapper's own fallback read, never a hub round, so a
+//! consumer that wants the round machinery's single flight and batching keeps
+//! reading through the hub's own seam (`DeltaHub::read_storage_handle`) rather
+//! than a view.
 
 use alloy::primitives::{Address, StorageValue};
 

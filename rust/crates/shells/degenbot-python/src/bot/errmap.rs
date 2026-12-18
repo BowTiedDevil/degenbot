@@ -1,10 +1,13 @@
 //! Core-error → Python-exception translation for the bot shell.
 //!
-//! One home for every mapper the `PyBot` / `PyArbEngine` / `PyLiquidityPool`
-//! pymethods raise through. The Python message vocabulary is a
-//! behavioral contract: each mapper's output text is pinned by the tests in
-//! this module, and `build_paths`' exception classification rides the typed
-//! hierarchy these constructors produce.
+//! The mappers the `PyBot` / `PyArbEngine` / `PyLiquidityPool` pymethods
+//! raise through for the registration/build refusal vocabularies. Some
+//! pymethods still build their own exception text (for example `curve_get_dy`,
+//! `dispatch_reorg_log`, `narrow_reserve`, and `register_v4_pool`'s field
+//! address checks). The message vocabulary each mapper produces is a
+//! behavioral contract pinned by the tests in this module, and `build_paths`'
+//! exception classification rides the typed hierarchy these constructors
+//! produce.
 //!
 //! [`map_refusal`] is the ONE mapper over the one refusal vocabulary
 //! (ADR-077 D2): every registration-phase refusal — the register, build,
@@ -20,10 +23,12 @@
 //! message is the FINAL text — rendered once, here. Nothing downstream
 //! strips a prefix or re-derives a classification from prose.
 //!
-//! Address parsing shares the same contract:
+//! Address parsing shares the same contract for `parse_address` and
+//! `parse_address_list`:
 //! [`degenbot_bot::bot_core::parse_address_str`] owns the
-//! `Invalid address '<input>': <source>` vocabulary; the shell only wraps
-//! its error in a `ValueError`.
+//! `Invalid address '<input>': <source>` vocabulary; the shell wraps its error
+//! in a `ValueError`. `register_v4_pool` parses its named fields with its own
+//! `Invalid <field> address: <source>` messages.
 //!
 //! Other domains keep their own mappers: `db::db_err_to_py`, `abi/*`,
 //! `fork/*`, and `engine/strategy.rs` are out of scope here.
@@ -92,6 +97,9 @@ pub(crate) fn map_refusal(kind: RefusalKind) -> PyErr {
                 "pool build unknown identity at {address}: no identity selector answered"
             )),
         },
+        RefusalKind::LeaderLost { detail, .. } => {
+            PyRuntimeError::new_err(format!("registration leader lost: {detail}"))
+        }
         RefusalKind::BuildRefused { failure, .. } => map_build_failure(&failure),
         RefusalKind::RegisterRefused { family, reason, .. } => map_register_refusal(family, reason),
         RefusalKind::UnreadableIdentity { address, .. } => PyRuntimeError::new_err(format!(
@@ -395,8 +403,8 @@ pub(crate) fn swap_math_overflow() -> PyErr {
     )
 }
 
-/// The `getAmountIn` twin of [`swap_math_overflow`] — the exact-output pair
-/// calculation's overflow surface.
+/// The `getAmountIn` exact-output overflow surface, raised as
+/// `PyValueError` (its `getAmountOut` pair raises `SwapMathOverflowError`).
 pub(crate) fn swap_math_in_overflow() -> PyErr {
     PyValueError::new_err(
         "Pool swap math overflowed uint256 intermediate (on-chain getAmountIn SafeMath revert)",
@@ -471,9 +479,9 @@ pub(crate) fn encode_swap_failed(detail: &str) -> PyErr {
 
 #[cfg(test)]
 mod tests {
-    //! Pin the pinned message vocabulary per mapper. The Python seam and
-    //! its fixtures classify on the exact text (or the typed exception) these
-    //! constructors produce, so the strings below are a behavioral contract.
+    //! Message-vocabulary pins per mapper. The Python seam and its fixtures
+    //! classify on the exact text (or the typed exception) these constructors
+    //! produce, so the strings below are a behavioral contract.
     //! Addresses used in pins are all-digit hex so their rendering is
     //! identical under any case convention.
 
@@ -839,9 +847,8 @@ mod tests {
     #[test]
     fn register_v4_err_pins_the_vocabulary() {
         // The V4 refusals cross only as the one `RefusalKind` vocabulary —
-        // the admission arms ride `BuildFailure` per the ledger's fold — so
-        // the pins below construct the ledger arms directly and assert the
-        // shared `map_refusal` rendering.
+        // admission carries a `BuildFailure` — so the pins below construct the
+        // ledger arms directly and assert the shared `map_refusal` rendering.
         let kind = |reason| RefusalKind::RegisterRefused {
             family: Some(RegisteredPoolFamily::V4),
             phase: RegistrationPhase::Register,
@@ -1034,10 +1041,8 @@ mod tests {
         // The unmodeled-family verdict never reaches a builder: the driver
         // resolved the identity (a Balancer Vault pool — `getPoolId()`
         // answered) and no family arm models its shape, so the construction
-        // switchboard answers the taxonomy's reason directly. It must name the
-        // Balancer family — the measured defect was this identity falling
-        // through to the Curve arm and refusing as "curve required read
-        // reverted".
+        // switchboard answers the taxonomy's reason directly under the
+        // Balancer family name.
         let err = map_refusal(RefusalKind::unbuilt_spec_refusal(
             SpecRefusal::BalancerUnmodeledFamily,
         ));
@@ -1372,9 +1377,9 @@ mod tests {
     }
 
     #[test]
-    fn pool_hooked_pool_approximation_pins_the_archived_text() {
-        // The shell passes the negated (positive) consumed delta; the
-        // mapper renders it verbatim.
+    fn pool_hooked_pool_approximation_pins_the_message_and_rendering() {
+        // The mapper renders the negated consumed delta and the delivered
+        // delta verbatim.
         let consumed =
             alloy::primitives::I256::try_from(alloy::primitives::U256::from(102u64)).unwrap();
         let rendered = Python::attach(|_py| {

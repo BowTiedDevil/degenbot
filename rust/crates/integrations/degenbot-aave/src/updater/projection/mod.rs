@@ -352,11 +352,8 @@ pub struct PositionSubject {
     pub position_id: i64,
 }
 
-/// What one canonical delta does to the projection.
-///
-/// The variants are the operation family's outputs: every one of them was a
-/// member of `ConfigurationEffect` before it carried a chain position, and now
-/// states its effect instead of its payload alone.
+/// What one canonical delta does to the projection: each variant states the
+/// operation family's effect together with its chain position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeltaEffect {
     /// A signed scaled-balance movement (aToken/vToken Mint or Burn, both
@@ -604,6 +601,16 @@ pub enum ProjectionError {
         reduced_under: String,
         observed: String,
     },
+    /// The delta names a generation the view has no committed or chunk-seed
+    /// observation for: a delta cannot install the observation it is checked
+    /// against.
+    #[error(
+        "delta reduced under generation {reduced_under:?}, but the view has observed no generation of {entity:?}"
+    )]
+    UnobservedGeneration {
+        entity: GenerationEntity,
+        reduced_under: String,
+    },
     /// The effect's arithmetic left the `U256` balance domain.
     #[error("position id={position_id} balance arithmetic overflowed U256")]
     BalanceOverflow { position_id: i64 },
@@ -716,7 +723,8 @@ impl ProjectionView {
             })
     }
 
-    /// Record the generation a resolution observed for an entity. The latest
+    /// Record the generation a resolution observed for an entity from
+    /// committed/chunk-seed evidence or an applied activation event. The latest
     /// observation is the generation the view reads under.
     pub fn observe_generation(&mut self, generation: GenerationRef) {
         self.generations.insert(generation.entity(), generation);
@@ -749,23 +757,63 @@ impl ProjectionView {
     /// The generation a delta must be interpreted under, refusing a delta whose
     /// reduction consumed a generation the view is not reading — unless the
     /// delta is itself the activation that installs the generation it names.
-    /// This is the ONE generation rule: reduction and advance both apply it, so
-    /// a same-block replacement cannot be read under the generation it
-    /// replaced (ADR-105 D6).
+    /// An unobserved entity is its own refusal, never an invitation for the
+    /// caller to supply the observation it is being checked against. This is
+    /// the ONE generation rule: reduction and advance both apply it, so a
+    /// same-block replacement cannot be read under the generation it replaced
+    /// (ADR-105 D6).
     fn require_generation(
         &self,
         generation: GenerationRef,
         source: LogRef,
     ) -> Result<(), ProjectionError> {
+        if generation.activates_at(source) {
+            return Ok(());
+        }
         match self.generation(generation.entity()) {
-            Some(observed) if observed != generation && !generation.activates_at(source) => {
-                Err(ProjectionError::StaleGeneration {
-                    entity: generation.entity(),
-                    reduced_under: generation.encode(),
-                    observed: observed.encode(),
-                })
-            }
-            _ => Ok(()),
+            Some(observed) if observed == generation => Ok(()),
+            Some(observed) => Err(ProjectionError::StaleGeneration {
+                entity: generation.entity(),
+                reduced_under: generation.encode(),
+                observed: observed.encode(),
+            }),
+            None => Err(ProjectionError::UnobservedGeneration {
+                entity: generation.entity(),
+                reduced_under: generation.encode(),
+            }),
+        }
+    }
+
+    /// The generation the view reads for the entity a resolved delta belongs
+    /// to, requiring the resolved revision fact to match the view's
+    /// observation. A same-chunk replacement installs the activated generation
+    /// in the view, so an operation that used the new revision carries that
+    /// observed activation instead of self-attesting a seed generation.
+    ///
+    /// # Errors
+    ///
+    /// [`ProjectionError::UnobservedGeneration`] when the view has observed no
+    /// generation of the entity, and [`ProjectionError::StaleGeneration`] when
+    /// the view reads a different revision.
+    pub fn observed_generation(
+        &self,
+        resolved: GenerationRef,
+        source: LogRef,
+    ) -> Result<GenerationRef, ProjectionError> {
+        if resolved.activates_at(source) {
+            return Ok(resolved);
+        }
+        match self.generation(resolved.entity()) {
+            Some(observed) if observed.revision() == resolved.revision() => Ok(observed),
+            Some(observed) => Err(ProjectionError::StaleGeneration {
+                entity: resolved.entity(),
+                reduced_under: resolved.encode(),
+                observed: observed.encode(),
+            }),
+            None => Err(ProjectionError::UnobservedGeneration {
+                entity: resolved.entity(),
+                reduced_under: resolved.encode(),
+            }),
         }
     }
 

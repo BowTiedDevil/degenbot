@@ -146,9 +146,8 @@ pub struct PipelineInstruments {
     /// one bucket of this counter (`no_candidate`, `reverted`, a composed
     /// `bid`, ...).
     backrun_frame_observed: Counter<u64>,
-    /// Engine-`Mutex` HOLD duration for a dirty solve cycle (T2 SLOWEXEC);
-    /// distinct from `solve_duration` only if the hold moves off the calling
-    /// thread — today hold == cycle by design, so this is the hold metric.
+    /// Engine-`Mutex` hold duration for a dirty solve cycle: the lock window
+    /// inside the cycle.
     mutex_hold_duration: Histogram<f64>,
     /// Solve lock-hold duration (dirty solves only — no-op solves are gated
     /// out of the span path and the histogram alike).
@@ -166,7 +165,7 @@ pub struct PipelineInstruments {
     registered_paths: Gauge<f64>,
     /// host intake backlog depth, one series per role
     /// (`degenbot_fleet_intake_backlog{role=...}`). A stalled held backlog
-    /// becomes observable here (T9 soak reads it).
+    /// becomes observable here.
     intake_backlog: Gauge<f64>,
     /// Worker census: one row per registered execution resource
     /// (`resource` = the `degenbot_core::worker_census` registry id, a
@@ -295,8 +294,15 @@ pub struct PipelineInstruments {
     /// floored at the inline seam is floored again by the window — one
     /// decision, counted once.
     admission_floored: Counter<u64>,
+    /// Candidates refused because the block carried no base fee to price their
+    /// gas term at, by the seam that owns the decision.
+    admission_unpriced: Counter<u64>,
+    /// Submitted candidates whose access-list recompute failed and kept the
+    /// pre-sim list.
+    submit_access_list_fallback: Counter<u64>,
     detached_in_flight: Gauge<f64>,
-    /// detached stragglers DROPPED by the Q1a stale policy.
+    /// detached stragglers DROPPED because their hops advanced during the
+    /// solve, so a late straggler is never applied.
     detached_stale_dropped: Counter<u64>,
     /// detached stragglers applied to the results map.
     detached_applied: Counter<u64>,
@@ -326,12 +332,11 @@ pub struct PipelineInstruments {
     /// the registry, and a container OOM-kill presents as an overnight
     /// availability failure, not a solver symptom).
     ///
-    /// PROMETHEUS NAME COUPLING (pair-review flag, 2026-09-04): the `OTel`
-    /// name-mapping renders this gauge (dots->underscores + `By` unit
-    /// suffix) as `degenbot_process_rss_bytes`, and the Grafana panel
-    /// "Process RSS - registry drift watch" queries that string verbatim —
-    /// the match is by convention, not checked. If you rename here or drop
-    /// the unit attribute, update the panel expression in the same commit.
+    /// PROMETHEUS NAME COUPLING: the `OTel` name-mapping renders this gauge
+    /// (dots->underscores + `By` unit suffix) as `degenbot_process_rss_bytes`,
+    /// and the Grafana panel "Process RSS - registry drift watch" queries that
+    /// string verbatim. If you rename here or drop the unit attribute, update
+    /// the panel expression in the same commit.
     process_rss_bytes: Gauge<f64>,
 
     /// ADR-040: per-error-reason tally for error-outcome simulations. The
@@ -621,7 +626,7 @@ impl PipelineInstruments {
             fleet_profile: meter
                 .f64_gauge("degenbot.fleet.profile")
                 .with_description(
-                    "The resolved fleet host-binding profile (FF-T5): profile / binding / oversubscribed; alert on binding=\"serial\" (the small-host tier)",
+                    "The resolved fleet host-binding profile: profile / binding / oversubscribed; alert on binding=\"serial\" (the small-host tier)",
                 )
                 .build(),
             candidates_found: meter
@@ -780,9 +785,23 @@ impl PipelineInstruments {
                      path's execution gas at the block base fee)",
                 )
                 .build(),
+            admission_unpriced: meter
+                .u64_counter("degenbot.delivery.admission_unpriced")
+                .with_description(
+                    "Solver candidates refused because the block carried no base fee to price \
+                     their gas term at",
+                )
+                .build(),
+            submit_access_list_fallback: meter
+                .u64_counter("degenbot.submission.access_list_fallback")
+                .with_description(
+                    "Submitted candidates whose eth_createAccessList recompute failed and \
+                     kept the pre-sim access list",
+                )
+                .build(),
             registration_skips: meter
                 .u64_counter("degenbot.registration.skips")
-                .with_description("Registration-candidate skips by closed-set reason (PRG-2)")
+                .with_description("Registration-candidate skips by closed-set reason")
                 .build(),
             dispatch_storage: meter
                 .u64_counter("degenbot.dispatch.storage")
@@ -798,7 +817,7 @@ impl PipelineInstruments {
                 .build(),
             detached_stale_dropped: meter
                 .u64_counter("degenbot.detached.stale_dropped")
-                .with_description("Detached stragglers dropped by the Q1a stale/deregister policy")
+                .with_description("Detached stragglers dropped because their hops advanced during the solve")
                 .build(),
             detached_applied: meter
                 .u64_counter("degenbot.detached.applied")
@@ -902,9 +921,9 @@ impl PipelineInstruments {
         };
         // Cold-start trace: the OTel Prometheus exporter omits an instrument
         // that never recorded a measurement, so an ABSENT series is
-        // indistinguishable from a retired arm (the 2026-09-11 cold soak hit
-        // exactly that: `_applied_total` and `_in_flight` rendered, their
-        // sibling did not). These explicit zeros keep the series present and a
+        // indistinguishable from a retired arm (`_applied_total` and
+        // `_in_flight` render while their sibling would not). These explicit
+        // zeros keep the series present and a
         // scraped `0` meaningful — which is a claim, so
         // `tests/metric_name_parity.rs` fails for a zero-initialized counter
         // whose producer is gone. A missing `send_failed_total` series must
@@ -913,7 +932,7 @@ impl PipelineInstruments {
         instruments.detached_merge_panic.add(0, &[]);
         // Same zero-init contract for the admission counters — a
         // missing `shed_total`/`leads_expired_total` series must never read
-        // as "nothing shed / nothing expired" (the 9395c481b lesson).
+        // as "nothing shed / nothing expired".
         instruments.detached_shed.add(0, &[]);
         instruments.detached_leads_expired.add(0, &[]);
         // Zero-init the WalkMemo stats-tap counters (same cold-start
@@ -1142,7 +1161,7 @@ impl PipelineInstruments {
         );
     }
 
-    /// Engine-`Mutex` hold duration for a dirty solve cycle (T2 instrument).
+    /// Engine-`Mutex` hold duration for a dirty solve cycle.
     /// `arm` is the cycle-span vocabulary (`detached` | `in_cycle` |
     /// `skipped_empty` | `shed`); under the detached stance `in_cycle` IS the DEGRADED
     /// population (the cap verdict at begin), so its tail is separable from
@@ -1405,6 +1424,19 @@ impl PipelineInstruments {
             .add(1, &[KeyValue::new("seam", seam.to_owned())]);
     }
 
+    /// One candidate refused because the block carried no base fee, labelled
+    /// with the seam that owns the decision.
+    pub fn count_admission_unpriced(&self, seam: &str) {
+        self.admission_unpriced
+            .add(1, &[KeyValue::new("seam", seam.to_owned())]);
+    }
+
+    /// One submitted candidate whose access-list recompute fell back to the
+    /// pre-sim list.
+    pub fn count_submit_access_list_fallback(&self) {
+        self.submit_access_list_fallback.add(1, &[]);
+    }
+
     /// one registration-candidate skip; `reason` is a small
     /// closed set (`v4-admission`, `path-cap`, `dup`, `pool-build-error`,
     /// `engine-reject`, `register-fail`, ...). The live registration-gate
@@ -1444,7 +1476,7 @@ impl PipelineInstruments {
             .record(f64::from(u32::try_from(count).unwrap_or(u32::MAX)), &[]);
     }
 
-    /// One detached straggler DROPPED by the Q1a stale/deregister gate.
+    /// One detached straggler DROPPED because its hops advanced during the solve.
     pub fn count_detached_stale_dropped(&self) {
         self.detached_stale_dropped.add(1, &[]);
     }
@@ -1719,6 +1751,8 @@ impl PipelineInstruments {
                 self.count_delivery_slot_parked(strategy);
             }
             CensusEvent::AdmissionFloored { seam } => self.count_admission_floored(seam),
+            CensusEvent::AdmissionUnpriced { seam } => self.count_admission_unpriced(seam),
+            CensusEvent::SubmitAccessListFallback => self.count_submit_access_list_fallback(),
             CensusEvent::MergeInFlight { count } => self.set_detached_in_flight(count),
             CensusEvent::StragglerDropped => self.count_detached_stale_dropped(),
             CensusEvent::StragglerSendFailed => self.count_detached_send_failed(),
@@ -1964,10 +1998,9 @@ pub fn install_substrate_telemetry_port() {
 /// `cleanup`}), compile-pinned by the typed
 /// `degenbot_core::updater_telemetry` enums: emitters reach these
 /// instruments only through [`install_updater_telemetry_port`], the single
-/// enum→`&'static str` conversion seam (ADR-043 §9 review, 2026-10-06
-/// telemetry dispatch approved by the project manager — full citation in
-/// `tests/metric_cardinality.rs::ALLOWED_LABELS`). Per-chunk detail (chain,
-/// block range, counts) belongs in the trace spans.
+/// enum→`&'static str` conversion seam (ADR-043 §9); the closed label sets
+/// are pinned in `tests/metric_cardinality.rs::ALLOWED_LABELS`. Per-chunk
+/// detail (chain, block range, counts) belongs in the trace spans.
 pub struct UpdaterInstruments {
     /// Per-stage wall time, seconds. Long-tail buckets: a backfill chunk's
     /// fetch can legitimately run minutes (the `LATENCY_BUCKETS_SECONDS` tail
@@ -2079,8 +2112,8 @@ fn updater_pipeline() -> Option<&'static UpdaterInstruments> {
 /// install order relative to meter construction is irrelevant and un-built
 /// builds stay silent — exactly the [`install_substrate_telemetry_port`]
 /// shape. Each `.label()` call is the ONE enum→`&'static str` conversion of
-/// the closed label sets (ADR-043 §9; the reviewed names + citation live in
-/// `tests/metric_cardinality.rs::ALLOWED_LABELS`).
+/// the closed label sets (ADR-043 §9); `tests/metric_cardinality.rs::ALLOWED_LABELS`
+/// pins the names.
 pub fn install_updater_telemetry_port() {
     use degenbot_core::updater_telemetry::UpdaterInstruments as PortBundle;
     degenbot_core::updater_telemetry::register(Some(PortBundle {
@@ -2119,14 +2152,11 @@ fn pipeline() -> Option<&'static PipelineInstruments> {
     }
     PIPELINE
         .get_or_init(|| {
-            // NOTE: do NOT "touch" an instrument with a marker attribute here.
-            // A previous version added blocks_observed.add(0, {init:"true"}) to
-            // make an empty scrape distinguishable from "never registered" —
-            // but attributes are LABELS, so that touch created a permanent,
+            // NOTE: do NOT "touch" an instrument with a marker attribute here:
+            // attributes are LABELS, so a marker creates a permanent,
             // frozen-at-zero SECOND series (`degenbot_blocks_observed_total{
             // init="true"}`) that Prometheus alerts matching on rate()==0 fire
-            // against forever (observed live 2026-08-22: DegenbotHeaderStall
-            // stuck FIRING while the real series advanced). Empty-vs-absent
+            // against forever while the real series advances. Empty-vs-absent
             // scrapes are already distinguishable via target_info.
             crate::metrics::try_global_meter().map(|meter| {
                 // the census registry re-fires this hook on every
@@ -2585,7 +2615,7 @@ mod kind_tests {
 
     /// The admission counters must render BEFORE they ever fire — a
     /// missing `shed_total`/`leads_expired_total` series would read as
-    /// "nothing shed / nothing expired" (the 9395c481b zero-init lesson).
+    /// "nothing shed / nothing expired".
     #[test]
     #[expect(clippy::expect_used)]
     fn detached_admission_counters_render_before_any_event() {
@@ -2659,7 +2689,7 @@ mod kind_tests {
 
     /// the fleet intake backlog gauge renders with its role
     /// label and the live depth — a stalled held backlog must be observable
-    /// (T9 reads this series).
+    /// as this series.
     #[test]
     #[expect(clippy::expect_used)]
     fn fleet_intake_backlog_gauge_renders_with_its_role_label() {

@@ -65,7 +65,8 @@ pub(super) fn engine_amount_specified(canonical: I256) -> I256 {
 /// Errors
 /// ------
 /// [`CaptureRefusal::NotViable`] when the direction is dead at the current
-/// state (sparse-coverage pools default viable — no data to judge);
+/// state, whatever the map's coverage (no coverage flag may relabel a dead
+/// state as merely unavailable);
 /// [`CaptureRefusal::SequenceUnavailable`] when the integer tick-range
 /// sequence could not be built for the direction.
 pub(super) fn capture_hop(
@@ -73,7 +74,7 @@ pub(super) fn capture_hop(
     scalars: DesignScalars,
     zero_for_one: bool,
 ) -> Result<Arc<IntV3TickRangeSequence>, CaptureRefusal> {
-    if state.coverage == PoolTickCoverage::Tracked && !state.swap_is_viable(zero_for_one) {
+    if !state.swap_is_viable(zero_for_one) {
         return Err(CaptureRefusal::NotViable);
     }
     let sequence = state
@@ -119,7 +120,7 @@ impl FamilyApply for V4PoolState {
     fn apply_event(&mut self, event: Self::Event) {
         match event {
             BufferedV4PoolEvent::Liquidity(u) => {
-                self.apply_liquidity_update(
+                self.apply_liquidity_update_unchecked(
                     u.tick_lower,
                     u.tick_upper,
                     u.liquidity_delta,
@@ -148,9 +149,8 @@ pub(super) fn observe(state: &V4PoolState, probe: Observe, hooks: Address) -> Ob
 /// Build the V4 discovery transient: it mirrors the REGISTERED pool's
 /// coverage AND its checked-word set (V4 twin of the V3 discovery discipline
 /// — a caller-CHECKED empty word must never become a fetch target). The
-/// transient zeroes `protocol_fee`: registered pools passed the
-/// hook/dynamic-fee admission gate, and the discovery walk stages the
-/// registered pool's own coverage.
+/// transient mirrors the registered pool's `protocol_fee`, so the walk prices
+/// the same combined fee (protocol + LP) the registered read charges.
 #[must_use]
 pub(super) fn discovery_state(
     identity: &V4PoolIdentity,
@@ -162,14 +162,17 @@ pub(super) fn discovery_state(
             pool_manager: identity.pool_manager,
             pool_id: identity.pool_id,
             pool_key: identity.pool_key.clone(),
-            state_view: identity.state_view,
+            state_view: identity.state_view.unwrap_or(Address::ZERO),
+            protocol_fee: state.protocol_fee,
             sqrt_price_x96: state.sqrt_price_x96,
             liquidity: state.liquidity,
             tick: state.tick,
             tick_data: state.tick_data.clone(),
             update_block: state.update_block,
+            tick_data_block: Some(state.tick_data_block),
             coverage: state.coverage,
-            ..Default::default()
+            fetcher: None,
+            known_bitmap_words: Vec::new(),
         },
         journal_depth,
     )
@@ -183,12 +186,13 @@ pub(super) fn discovery_state(
 /// Build the V4 override (hypothetical) transient from the registered
 /// identity + the caller's override scalars. Coverage is `Sparse` and the
 /// checked-word set is NOT mirrored (a hypothetical has no established
-/// words). `protocol_fee` zeroes on the transient copy — safe by construction
-/// for registered pools (admission gate).
+/// words). `protocol_fee` is the registered pool's manager-level fee, so the
+/// transient prices the same combined swap fee as the registered pool.
 #[must_use]
 pub(super) fn override_state(
     identity: &V4PoolIdentity,
     over: &OverrideScalars<'_>,
+    protocol_fee: u32,
     update_block: u64,
     journal_depth: usize,
 ) -> Box<V4PoolState> {
@@ -197,8 +201,8 @@ pub(super) fn override_state(
             pool_manager: identity.pool_manager,
             pool_id: identity.pool_id,
             pool_key: identity.pool_key.clone(),
-            state_view: identity.state_view,
-            protocol_fee: 0,
+            state_view: identity.state_view.unwrap_or(Address::ZERO),
+            protocol_fee,
             sqrt_price_x96: over.sqrt_price_x96,
             liquidity: over.liquidity,
             tick: over.tick,
@@ -226,6 +230,50 @@ mod tests {
     // Sign-convention table (ADR-037): THE pinning test, V4 row — canonical
     // request sign -> V4 engine amountSpecified. Moved with the family from
     // the substrate swap-simulation gate; the outcome contract is unchanged.
+    #[test]
+    fn transients_preserve_the_registered_protocol_fee() {
+        use super::{discovery_state, override_state, OverrideScalars};
+        use crate::state::v3_state::PoolTickCoverage;
+        use crate::state::v4_state::{RegisterV4PoolParams, V4PoolKey, V4PoolState};
+        use alloy::primitives::{Address, U256};
+        use hashbrown::HashMap;
+
+        let params = RegisterV4PoolParams {
+            pool_manager: Address::from([0x11u8; 20]),
+            pool_id: [0x22u8; 32],
+            pool_key: V4PoolKey {
+                currency0: Address::from([0x33u8; 20]),
+                currency1: Address::from([0x44u8; 20]),
+                fee: 3_000,
+                tick_spacing: 60,
+                hooks: Address::ZERO,
+            },
+            state_view: Address::ZERO,
+            protocol_fee: 77,
+            sqrt_price_x96: U256::from(1u128) << 96,
+            liquidity: 1_000_000,
+            tick: 0,
+            tick_data: HashMap::new(),
+            update_block: 10,
+            tick_data_block: None,
+            coverage: PoolTickCoverage::Sparse,
+            fetcher: None,
+            known_bitmap_words: Vec::new(),
+        };
+        let (identity, state) = V4PoolState::from_params(params, 8);
+        let discovery = discovery_state(&identity, &state, 8);
+        assert_eq!(discovery.protocol_fee, 77);
+        let tick_data = HashMap::new();
+        let over = OverrideScalars {
+            sqrt_price_x96: U256::from(1u128) << 96,
+            liquidity: 1_000_000,
+            tick: 0,
+            tick_data: &tick_data,
+        };
+        let override_state = override_state(&identity, &over, state.protocol_fee, 10, 8);
+        assert_eq!(override_state.protocol_fee, 77);
+    }
+
     #[test]
     fn v4_sign_mapping_row() {
         let in_pos = I256::try_from(1_000_u64).expect("positive fits I256");

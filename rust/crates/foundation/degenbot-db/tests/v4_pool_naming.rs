@@ -1,4 +1,4 @@
-//! The V4 creation carve-out's naming door (ADR-119 D6, card IN5VQV): the
+//! The V4 creation carve-out's naming door (ADR-119 D6): the
 //! family must be able to NAME the `managed_pools` row its own application
 //! writes, instead of probing `MAX(managed_pools.id) + 1` and verifying after the
 //! fact.

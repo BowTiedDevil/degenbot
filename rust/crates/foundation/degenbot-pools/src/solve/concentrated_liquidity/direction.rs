@@ -4,9 +4,15 @@ use alloy::primitives::{I256, U256};
 /// refinement can compare candidates on the unprofitable side without U256
 /// underflow.
 pub(super) fn walk_profit_score(output: U256, input: U256) -> I256 {
-    let o = I256::try_from(output).unwrap_or(I256::MAX);
-    let i = I256::try_from(input).unwrap_or(I256::MAX);
-    o - i
+    if output >= input {
+        I256::try_from(output - input).unwrap_or(I256::MAX)
+    } else {
+        // Difference first, then sign: equal values above 2^255 must score 0
+        // (parity), while a real decline must stay negative, not collapse to
+        // zero by saturating both operands independently.
+        let loss = I256::try_from(input - output).unwrap_or(I256::MAX);
+        -loss
+    }
 }
 
 pub(super) struct DirectionObservation {
@@ -100,6 +106,23 @@ mod tests {
             score: I256::try_from(score).unwrap(),
             model_domain_exhausted,
         }
+    }
+
+    #[test]
+    fn large_magnitude_decline_scores_negative_and_stops_instead_of_advancing() {
+        // Probe regression: both operands at/above 2^255 used to saturate to
+        // I256::MAX independently and score 0 ("rear parity"), which
+        // direction_at_edge reads as Advance.
+        let x_r = U256::MAX / U256::from(2u64);
+        let decision = direction_at_edge(x_r, x_r, |input| DirectionObservation {
+            score: walk_profit_score(U256::MAX, input),
+            model_domain_exhausted: false,
+        });
+        assert_eq!(decision.action, DirectionAction::Stop);
+        assert_eq!(decision.stop_reason, Some(StopReason::InputSaturated));
+        assert!(walk_profit_score(U256::MAX, x_r).is_positive());
+        assert!(walk_profit_score(x_r, U256::MAX).is_negative());
+        assert!(walk_profit_score(U256::MAX, U256::MAX).is_zero());
     }
 
     #[test]

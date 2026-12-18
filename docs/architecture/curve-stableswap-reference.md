@@ -29,6 +29,12 @@ Curve's pool versions disagree about details (an `A_PRECISION` divisor present o
 - the dispatch **transliterates** the Python address-based classification without re-verifying each address against on-chain source (the Python provenance warning is preserved rather than silently dropped);
 - an unlisted address falls through to the `STANDARD`/`NONE` defaults, which is why a pool's address classification is frozen at registration and never re-resolved.
 
+No in-repo capture or golden verifies per-address table membership today; the
+table's correctness is inherited from the Python classification. Establishing
+that provenance requires an external on-chain/captured sweep per pool and is
+recorded as the legitimate external boundary of this module, not fabricated
+data.
+
 ## The frozen oracle
 
 | Artifact | Home |
@@ -50,6 +56,20 @@ just py python scripts/oracles/generate_curve_snapshot.py --check   # compare by
 ## Where the Python and Rust surfaces meet
 
 `src/degenbot/curve/types.py` mirrors the Rust enums member-for-member, and `tests/curve/test_curve_discriminant_mirror.py` pins every member: a discriminant is a contract shared with the core, not a local choice, so it is tested rather than trusted.
+
+## Documented legitimate external items
+
+- **Address → strategy provenance:** the address tables in
+  `degenbot-pools::sim::curve_strategies` are an unverified transliteration of
+  the Python classification; verifying each entry needs external on-chain
+  source/captured provenance not vendored in-repo.
+- **`fee_gamma == 0` reduction guard:** both `stableswap_reduction_coefficient`
+  implementations skip the division when `fee_gamma == 0`, returning raw `K`.
+  Settling whether the deployed Vyper contract divides unconditionally needs an
+  external Vyper source diff; the frozen oracle
+  (`reduction [300000000000000000000,500000000000000000000,400000000000000000000] 0 3 =
+  937500000000000000`) currently pins the guard, so it is retained as a
+  documented external item pending that diff.
 
 ## Owner
 

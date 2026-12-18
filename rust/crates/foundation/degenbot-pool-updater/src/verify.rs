@@ -9,8 +9,8 @@ use alloy::primitives::{Address, B256, U128, U256};
 use degenbot_core::errors::ProviderError;
 use degenbot_db::{ComputedLiquidityUpdate, PoolUpdaterDb};
 use degenbot_rpc::liquidity_verifier::{
-    verify_liquidity_map, LiquidityMap, LiquidityMapDivergence, LiquidityMapTarget,
-    LiquidityMapVerifyError,
+    bitmap_word_domain, verify_liquidity_map, LiquidityMap, LiquidityMapDivergence,
+    LiquidityMapTarget, LiquidityMapVerifyError,
 };
 use degenbot_rpc::provider::AlloyProvider;
 use hashbrown::HashMap;
@@ -59,47 +59,59 @@ pub enum LiquidityDivergence {
     },
 }
 
-impl From<LiquidityMapDivergence> for LiquidityDivergence {
-    fn from(value: LiquidityMapDivergence) -> Self {
+impl TryFrom<LiquidityMapDivergence> for LiquidityDivergence {
+    type Error = RunError;
+
+    fn try_from(value: LiquidityMapDivergence) -> Result<Self, Self::Error> {
         match value {
             LiquidityMapDivergence::TickPresence {
                 tick,
                 stored,
                 observed,
-            } => Self::TickPresence {
+            } => Ok(Self::TickPresence {
                 tick,
                 stored,
                 observed,
-            },
+            }),
             LiquidityMapDivergence::TickGross {
                 tick,
                 expected,
                 actual,
-            } => Self::TickGross {
+            } => Ok(Self::TickGross {
                 tick,
                 expected,
                 actual,
-            },
+            }),
             LiquidityMapDivergence::TickNet {
                 tick,
                 expected,
                 actual,
-            } => Self::TickNet {
-                tick,
-                expected: alloy::primitives::I256::try_from(expected)
-                    .unwrap_or(alloy::primitives::I256::ZERO),
-                actual: alloy::primitives::I256::try_from(actual)
-                    .unwrap_or(alloy::primitives::I256::ZERO),
-            },
+            } => {
+                let expected = alloy::primitives::I256::try_from(expected).map_err(|_| {
+                    RunError::Provider(ProviderError::DecodingError {
+                        message: format!("tick {tick} net value {expected} does not fit I256"),
+                    })
+                })?;
+                let actual = alloy::primitives::I256::try_from(actual).map_err(|_| {
+                    RunError::Provider(ProviderError::DecodingError {
+                        message: format!("tick {tick} net value {actual} does not fit I256"),
+                    })
+                })?;
+                Ok(Self::TickNet {
+                    tick,
+                    expected,
+                    actual,
+                })
+            }
             LiquidityMapDivergence::BitmapWord {
                 word,
                 expected,
                 actual,
-            } => Self::BitmapWord {
+            } => Ok(Self::BitmapWord {
                 word,
                 expected,
                 actual,
-            },
+            }),
         }
     }
 }
@@ -123,36 +135,41 @@ fn shared_map(computed: &ComputedLiquidityUpdate) -> Result<LiquidityMap, RunErr
     }
     Ok(LiquidityMap::tracked_with_spacing(
         ticks,
-        derive_bitmaps(&computed.tick_data, computed.tick_spacing),
+        derive_bitmaps(&computed.tick_data, computed.tick_spacing)?,
         computed.tick_spacing,
     ))
 }
 
 /// Derive the tick-bitmap words the chain verifier reads from the LOCAL tick
-/// rows: every initialized tick sets its bit in its word. This is the
-/// derive-at-call-site posture the live pool verifier already runs with
-/// (`bot_core::liquidity_verifier::map_from_ticks`) — the persisted word map is
-/// no longer read, so the verifier can only discover on-chain-only ticks inside
-/// words the local rows already imply.
+/// rows, claiming the FULL spacing-bounded word domain: every word starts zero
+/// and each initialized tick sets its bit. Seeding the whole domain keeps an
+/// on-chain-only word (one with no local row) inside the comparison instead of
+/// being an unasked question, and makes an empty local map a bitmap-bearing
+/// claim rather than a vacuous rows-only pass.
+///
+/// # Errors
+///
+/// Returns [`RunError::Provider`] when `tick_spacing` is outside the valid
+/// bitmap-domain range.
 fn derive_bitmaps(
     tick_data: &HashMap<i32, degenbot_db::ApplyLiquidityAtTick>,
     tick_spacing: i32,
-) -> HashMap<i32, U256> {
-    let mut bitmaps: HashMap<i32, U256> = HashMap::new();
-    // Spacing outside this range is invalid: zero panics `div_euclid` here,
-    // and the verifier's `validate_map_domains` rejects any such spacing
-    // loudly, so the guard leaves that error path reachable instead of a
-    // panic. No bitmaps are derived for an invalid spacing.
-    if (1..=32_767).contains(&tick_spacing) {
-        for &tick in tick_data.keys() {
-            let compressed = tick.div_euclid(tick_spacing);
-            let word = compressed >> 8;
-            let bit = compressed.rem_euclid(256) as u32;
-            let entry = bitmaps.entry(word).or_insert(U256::ZERO);
-            *entry |= U256::from(1u8) << bit;
-        }
+) -> Result<HashMap<i32, U256>, RunError> {
+    let (lowest, highest) = bitmap_word_domain(tick_spacing).map_err(|error| {
+        RunError::Provider(ProviderError::DecodingError {
+            message: format!("invalid tick spacing {tick_spacing}: {error}"),
+        })
+    })?;
+    let mut bitmaps: HashMap<i32, U256> =
+        (lowest..=highest).map(|word| (word, U256::ZERO)).collect();
+    for &tick in tick_data.keys() {
+        let compressed = tick.div_euclid(tick_spacing);
+        let word = compressed >> 8;
+        let bit = compressed.rem_euclid(256) as u32;
+        let entry = bitmaps.entry(word).or_insert(U256::ZERO);
+        *entry |= U256::from(1u8) << bit;
     }
-    bitmaps
+    Ok(bitmaps)
 }
 
 fn map_error(error: &LiquidityMapVerifyError) -> RunError {
@@ -169,9 +186,11 @@ fn map_error(error: &LiquidityMapVerifyError) -> RunError {
 fn project(
     result: Result<Vec<LiquidityMapDivergence>, LiquidityMapVerifyError>,
 ) -> Result<Vec<LiquidityDivergence>, RunError> {
-    result
-        .map(|facts| facts.into_iter().map(LiquidityDivergence::from).collect())
-        .map_err(|error| map_error(&error))
+    let facts = result.map_err(|error| map_error(&error))?;
+    facts
+        .into_iter()
+        .map(LiquidityDivergence::try_from)
+        .collect()
 }
 
 /// Verify a computed map against on-chain truth through the shared verifier.
@@ -616,7 +635,10 @@ mod tests {
                 actual: U256::from(6),
             },
         ];
-        let projected: Vec<LiquidityDivergence> = facts.into_iter().map(Into::into).collect();
+        let projected: Vec<LiquidityDivergence> = facts
+            .into_iter()
+            .map(|fact| LiquidityDivergence::try_from(fact).unwrap())
+            .collect();
         assert_eq!(
             projected[0],
             LiquidityDivergence::TickPresence {
@@ -629,14 +651,50 @@ mod tests {
     }
 
     #[test]
-    fn empty_computed_map_is_a_tracked_full_map() {
+    fn empty_computed_map_claims_the_full_bitmap_domain() {
         let map = shared_map(&ComputedLiquidityUpdate {
             tick_data: HashMap::new(),
             ..computed()
         })
         .unwrap();
         assert!(map.ticks.is_empty());
-        assert!(map.bitmaps.is_empty());
+        let (lowest, highest) = bitmap_word_domain(1).unwrap();
+        assert_eq!(
+            map.bitmaps.len(),
+            usize::try_from(highest - lowest + 1).unwrap(),
+            "every domain word is in the comparison, not only words local rows imply"
+        );
+        assert!(map.bitmaps.values().all(|word| *word == U256::ZERO));
+    }
+
+    #[test]
+    fn an_invalid_tick_spacing_refuses_bitmap_derivation() {
+        let error = derive_bitmaps(&HashMap::new(), 0).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RunError::Provider(ProviderError::DecodingError { .. })
+            ),
+            "invalid spacing must refuse loudly, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn tick_net_extremes_project_without_zero_coercion() {
+        let fact = LiquidityMapDivergence::TickNet {
+            tick: 1,
+            expected: i128::MAX,
+            actual: i128::MIN,
+        };
+        let projected = LiquidityDivergence::try_from(fact).unwrap();
+        assert_eq!(
+            projected,
+            LiquidityDivergence::TickNet {
+                tick: 1,
+                expected: alloy::primitives::I256::try_from(i128::MAX).unwrap(),
+                actual: alloy::primitives::I256::try_from(i128::MIN).unwrap(),
+            }
+        );
     }
 
     /// One prefix, EXACTLY: `B256::from_str` already tolerates one, so a manual

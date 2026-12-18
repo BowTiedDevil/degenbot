@@ -170,11 +170,11 @@ pub(crate) fn prune(lines: &mut Vec<Line>, upper: U256, stats: &mut GateStats) {
             surv.push(lines[item.idx]);
         }
     }
-    // Saturation guard (live crash 2026-08-30): when EVERY line's endpoint
-    // eval saturates to I512::MAX, the strict improvement test keeps none
-    // and the downstream hull indexed an empty set. Keep the smallest-key0
-    // line — still a sound global upper bound, so the envelope can only
-    // loosen, never under-cut.
+    // Saturation guard: when EVERY line's endpoint eval saturates to
+    // I512::MAX, the strict improvement test keeps none and the downstream
+    // hull would index an empty set. Keep the smallest-key0 line — still a
+    // sound global upper bound, so the envelope can only loosen, never
+    // under-cut.
     if surv.is_empty() {
         surv.push(lines[indexed[0].idx]);
     }
@@ -500,11 +500,16 @@ pub(crate) fn record_gate<R>(stats: &mut GateStats, f: impl FnOnce(&mut GateStat
     f(stats)
 }
 
-/// The gate's typed verdict: [`Envelope::Bound`] is a
-/// rigorous upper bound on `max_x [path_output(x) − x]` — skip ONLY when its
-/// value is at or below the caller's profit floor. [`Envelope::Unsupported`]
-/// means NO sound bound exists: the path is SOLVED unscreened, never skipped
-/// (type-enforced replacement of the overloaded `None`).
+/// The gate's typed verdict: [`Envelope::Bound`] is the path's skip-test
+/// value. With no floor it is a rigorous upper bound on
+/// `max_x [path_output(x) − x]`; from [`path_profit_bound_with_floor`] the scan
+/// stops at the first candidate strictly above the floor, so the value may be
+/// as small as that first over-floor point. It is sound ONLY for the skip
+/// comparison (`bound <= min_profit`), never as a tightness or capture
+/// measurement of the true optimum. Skip ONLY when its value is at or below
+/// the caller's profit floor. [`Envelope::Unsupported`] means NO sound bound
+/// exists: the path is SOLVED unscreened, never skipped (type-enforced
+/// replacement of the overloaded `None`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Envelope {
     Bound(U256),
@@ -547,7 +552,7 @@ pub struct GateDeps<'a> {
     /// census for this solve. Mirrors [`Self::walk_memo`] — the collector and
     /// the memo are constructed adjacently at the engine.
     pub(crate) telemetry: Option<&'a crate::solve::concentrated_liquidity::WalkTelemetry>,
-    /// the owner's runtime stance (envelope caps + trace gate),
+    /// The owner's runtime stance (envelope caps and walk/compose knobs),
     /// instance-scoped and passed down — the gate reads no environment.
     pub(crate) runtime: SolveRuntimeConfig,
 }
@@ -561,7 +566,7 @@ impl GateDeps<'_> {
 
     /// Offline/cacheless with a custom runtime stance: the offline posture
     /// (no prefix reuse, epoch 0, capture off, no memo) carrying the caller's
-    /// `runtime` (envelope caps + trace gate) instead of the default.
+    /// `runtime` (envelope caps and walk/compose knobs) instead of the default.
     #[must_use]
     pub fn offline_with_runtime(runtime: SolveRuntimeConfig) -> Self {
         Self {
@@ -808,17 +813,25 @@ pub(crate) fn compose_path_bound(
             _ => None,
         }
     };
+    // The key chain must cover EVERY hop the cached hull was composed from.
+    // A non-chainable hop has no content key, so once one appears no prefix
+    // of this path is cacheable: restarting the chain at the next chainable
+    // hop would key a hull composed over the full prefix on a suffix key.
     let mut chain: Vec<HopCacheKey> = Vec::with_capacity(hops.len());
+    let mut cache_covers_prefix = cache.is_some();
     for (hop_idx, (hop_ls, _)) in all_hops.iter_mut().enumerate() {
-        match if cache.is_some() {
+        let key = if cache_covers_prefix {
             hop_key(hop_idx)
         } else {
             None
-        } {
-            Some(k) => chain.push(k),
-            None => chain.clear(),
+        };
+        if let Some(k) = key {
+            chain.push(k);
+        } else {
+            chain.clear();
+            cache_covers_prefix = false;
         }
-        let chainable = cache.is_some() && !chain.is_empty();
+        let chainable = cache_covers_prefix && !chain.is_empty();
         if chainable {
             // Cache lookup for this exact content chain. The key IS the full
             // per-hop content, so a hit is a content match; entries from an
@@ -881,8 +894,9 @@ pub(crate) fn compose_path_bound(
         // tangent cap: min(fewer lines) ≥ min(all lines), so the bound can
         // only rise (skip less, never more). With the live min-profit floor
         // of zero the tightness loss does not affect skips.
-        // Cache the composed prefix set under the content-key chain. Only
-        // miss paths reach here; a hit path returns early above.
+        // Cache the composed prefix set under the full-prefix content-key
+        // chain (the key covers every hop 0..=hop_idx). Only miss paths reach
+        // here; a hit path returns early above.
         if chainable {
             if let Some((store, epoch)) = cache {
                 store.insert(epoch, chain.clone(), next.clone());
@@ -1092,7 +1106,7 @@ pub(crate) mod tests {
     };
     use crate::solve::profit_envelope::derive::tests::hop_lines_and_cap;
     use crate::solve::profit_envelope::derive::HopMath;
-    use crate::solve::profit_envelope::kernel::{Line, COMPOSE_TARGET_BITS};
+    use crate::solve::profit_envelope::kernel::Line;
     use crate::state::int_v3_hop::{IntV3TickRangeHop, IntV3TickRangeSequence};
     use degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_internal;
 
@@ -1103,6 +1117,26 @@ pub(crate) mod tests {
     // with an explicit local accumulator.
     pub(crate) fn prune(lines: &mut Vec<Line>, upper: U256) {
         super::prune(lines, upper, &mut GateStats::default());
+    }
+
+    /// An impossible negative bound must surface as a named cause (solved
+    /// unscreened), never be clamped to ZERO — ZERO compares at or below the
+    /// floor and would become the strongest possible skip.
+    #[test]
+    fn finalize_bound_negative_bound_surfaces_domain_overflow_not_zero() {
+        let negative = [Line {
+            a: -I512::from(U512::from(1u64)),
+            b: I512::ZERO,
+            c: I512::from(U512::from(1u64)),
+        }];
+        let mut stats = GateStats::EMPTY;
+        let result = finalize_bound(&negative, U256::from(10u64), Some(U256::ZERO), &mut stats);
+        assert_eq!(
+            result,
+            Err(GateSkipCause::DomainOverflow),
+            "negative bound must be an unsupported cause, not ZERO"
+        );
+        assert_ne!(result, Ok(U256::ZERO));
     }
 
     /// T5 oracle v2: hop truth with CHAINED pricing (entry = previous
@@ -1123,18 +1157,6 @@ pub(crate) mod tests {
             // Capacity check: if the full crossing of range i exceeds the
             // remaining input, the swap lands inside — simulate with a clone
             // whose entry price is the chained one.
-            let full = if r.liquidity == 0 {
-                (U256::ZERO, U256::ZERO)
-            } else {
-                let mut gross = U256::ZERO;
-                let target_out = U256::ZERO;
-                // Reuse simulate_v3_range_swap with a saturated input to get
-                // the full-crossing cost? Too heavy; instead detect landing
-                // via accumulated crossing compare below.
-                let _ = (&mut gross, target_out);
-                (U256::ZERO, U256::ZERO)
-            };
-            let _ = full;
             let entry = if i == 0 {
                 r.sqrt_price_x96
             } else if r.zero_for_one {
@@ -1157,104 +1179,6 @@ pub(crate) mod tests {
             x -= res.consumed_input;
         }
         out
-    }
-
-    /// T5 zoom 2: for the pathological tail range (index 46 of hop 1), print
-    /// the raw fields, the crossing table's drain, and the per-range oracle's
-    /// output at partial inputs, to pin which model diverges from on-chain
-    /// computeSwapStep semantics.
-    // Fixture JSON is committed data: a malformed fixture SHOULD panic the
-    // test, so unwrap() is the honest call here.
-    // Fixture JSON is committed data: panicking on a malformed fixture IS
-    // the test behavior, and these fns deliberately stdout-dump their stage
-    // derivations for --nocapture debugging.
-    #[expect(
-        clippy::unwrap_used,
-        reason = "test fixture parsing - panicking is the desired test behavior"
-    )]
-    #[expect(
-        clippy::print_stdout,
-        reason = "stage-by-stage derivation dump for --nocapture debugging"
-    )]
-    #[test]
-    fn gate_false_skip_93794_tail_range_dump() {
-        let raw = include_str!("../../../tests/fixtures/gate_false_skip_93794.json");
-        let row: serde_json::Value = serde_json::from_str(raw).expect("fixture json");
-        let parse_range = |v: &serde_json::Value| -> IntV3TickRangeHop {
-            IntV3TickRangeHop {
-                liquidity: v["liquidity"].as_str().unwrap().parse().unwrap(),
-                sqrt_price_x96: v["sqrt_price_x96"].as_str().unwrap().parse().unwrap(),
-                sqrt_price_lower_x96: v["sqrt_price_lower_x96"].as_str().unwrap().parse().unwrap(),
-                sqrt_price_upper_x96: v["sqrt_price_upper_x96"].as_str().unwrap().parse().unwrap(),
-                gamma_numer: v["gamma_numer"].as_u64().unwrap(),
-                fee_denom: v["fee_denom"].as_u64().unwrap(),
-                zero_for_one: v["zero_for_one"].as_bool().unwrap(),
-                word_boundary_prices: v["word_boundary_prices"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|w| w.as_str().unwrap().parse().unwrap())
-                    .collect(),
-            }
-        };
-        let seqs: Vec<IntV3TickRangeSequence> = row["hops"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|hop| {
-                IntV3TickRangeSequence::new(
-                    hop.as_array()
-                        .unwrap()
-                        .iter()
-                        .map(parse_range)
-                        .collect::<Vec<_>>(),
-                )
-                .expect("captured ranges are fee/direction homogeneous")
-            })
-            .collect();
-        let s = &seqs[1];
-        assert!(s.ranges[0].zero_for_one);
-        for idx in [44usize, 45, 46, 47] {
-            let r = &s.ranges[idx];
-            println!(
-                "range[{idx}] liq={} sp0={} low={} high={} words={} gamma={}",
-                r.liquidity,
-                r.sqrt_price_x96,
-                r.sqrt_price_lower_x96,
-                r.sqrt_price_upper_x96,
-                r.word_boundary_prices.len(),
-                r.gamma_numer
-            );
-            if !r.word_boundary_prices.is_empty() {
-                println!(
-                    "    word[0]={} word[-1]={}",
-                    r.word_boundary_prices[0],
-                    r.word_boundary_prices[r.word_boundary_prices.len() - 1]
-                );
-            }
-        }
-        let crossings = build_concentrated_liquidity_crossing_table(s);
-        for idx in [44usize, 45, 46, 47] {
-            println!(
-                "cr[{idx}] acc_in={} acc_out={}",
-                crossings[idx].crossing_gross_input, crossings[idx].crossing_output
-            );
-        }
-        // Oracle: partial input into range 46 alone.
-        for &x in &[
-            1_000_000_000u64,
-            10_000_000_000u64,
-            100_000_000_000u64,
-            1_000_000_000_000u64,
-            5_000_000_000_000u64,
-        ] {
-            let res =
-                simulate_v3_range_swap(U256::from(x), &s.ranges[46], &mut WalkTally::default());
-            println!(
-                "sim46(x={x}) out={} consumed={}",
-                res.output, res.consumed_input
-            );
-        }
     }
 
     /// T5 forensic: the soak's gate produced bound=1 against golden profit
@@ -1329,7 +1253,6 @@ pub(crate) mod tests {
         let hop_truth = |seq: &IntV3TickRangeSequence, x: U256| -> U256 { chained_hop_out(seq, x) };
 
         // --- Stage 1: per-hop tangent lines vs the oracle on a grid.
-        let mut all_hop_lines: Vec<Vec<Line>> = Vec::new();
         let mut xmax = U256::ZERO;
         for (hi, s) in seqs.iter().enumerate() {
             let view = HopMath::ConcentratedLiquidity(ConcentratedLiquidityHop {
@@ -1366,41 +1289,25 @@ pub(crate) mod tests {
                 worst_gap.is_zero(),
                 "hop{hi} line set UNDER-CUTS its true curve at x={worst_x} by {worst_gap}"
             );
-            all_hop_lines.push(lines);
         }
 
-        // --- Stage 2: replicate the compose chain (prune + compose + sample
-        // + reduce per boundary) and check the composed envelope against the
-        // path oracle on the same grid.
-        let mut acc: Vec<Line> = vec![Line::IDENTITY];
-        for (hi, hop_ls) in all_hop_lines.iter().enumerate() {
-            let mut hls = hop_ls.clone();
-            prune(&mut hls, xmax);
-            let mut next: Vec<Line> = Vec::new();
-            for outer in &hls {
-                for inner in &acc {
-                    next.push(outer.compose(inner).expect("compose ok on grid test"));
-                }
-            }
-            prune(&mut next, xmax);
-            for l in &mut next {
-                l.reduce(COMPOSE_TARGET_BITS);
-            }
-            // sampled_compose_lines cap (default 48).
-            if next.len() > 48 {
-                let step = next.len() / 48;
-                let mut sampled: Vec<Line> = Vec::new();
-                let mut i = 0;
-                while i < next.len() {
-                    sampled.push(next[i]);
-                    i += step.max(1);
-                }
-                if sampled.last() != Some(&next[next.len() - 1]) {
-                    sampled.push(next[next.len() - 1]);
-                }
-                next = sampled;
-            }
-            acc = next;
+        // --- Stage 2: compose through the production chain-composition path
+        // (`path_bound_lines_with_stats` -> `compose_path_bound`) and check the
+        // composed envelope against the path oracle on the same grid.
+        for hi in 0..seqs.len() {
+            let views: Vec<Option<HopMath>> = seqs[..=hi]
+                .iter()
+                .map(|s| Some(HopMath::concentrated_liquidity_derived(s)))
+                .collect();
+            let mut stats = GateStats::EMPTY;
+            let bound = path_bound_lines_with_stats(
+                &views,
+                &SolveRuntimeConfig::default(),
+                None,
+                &mut stats,
+            )
+            .expect("composed bound derivable");
+            let acc = bound.lines;
 
             // Composed-envelope check at this boundary vs the truth using
             // only the composed hops 0..=hi.
@@ -1456,7 +1363,7 @@ pub(crate) mod tests {
     /// anchor with `liq` (a fat table that trips the tangent sample cap).
     fn fat_walk_seq(n: i32, liq: u128) -> IntV3TickRangeSequence {
         let sp_at =
-            |tick: i32| U256::from(get_sqrt_ratio_at_tick_internal(tick).unwrap_or_default());
+            |tick: i32| U256::from(get_sqrt_ratio_at_tick_internal(tick).expect("valid tick"));
         let ranges = (0..n)
             .map(|i| {
                 let (tick_lo, tick_hi) = (-(i + 1), -i);

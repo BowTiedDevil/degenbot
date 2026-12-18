@@ -95,13 +95,19 @@ impl FrameLedger {
 /// A zero head can only name a substituted failed observation, so the soak's
 /// verdict requires a nonzero record count with zero zero-heads.
 #[must_use]
-pub(crate) fn stage_heads(trace: &str) -> (usize, usize) {
+/// Parse a JSONL trace through one decoder so every verdict helper shares the
+/// same line rules.
+pub(crate) fn parse_trace_events(trace: &str) -> Vec<serde_json::Value> {
+    trace
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect()
+}
+
+pub(crate) fn stage_heads_from_events(events: &[serde_json::Value]) -> (usize, usize) {
     let mut records = 0;
     let mut zero = 0;
-    for line in trace.lines() {
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
+    for event in events {
         if event["kind"] != "stages" {
             continue;
         }
@@ -111,6 +117,10 @@ pub(crate) fn stage_heads(trace: &str) -> (usize, usize) {
         }
     }
     (records, zero)
+}
+
+pub(crate) fn stage_heads(trace: &str) -> (usize, usize) {
+    stage_heads_from_events(&parse_trace_events(trace))
 }
 
 #[cfg(test)]

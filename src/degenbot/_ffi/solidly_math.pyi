@@ -125,7 +125,7 @@ def calc_k(balance_0: Any, balance_1: Any, decimals_0: Any, decimals_1: Any) -> 
     """
     `calc_k` — the Solidly/Aerodrome invariant `k = a*b` over
     decimal-scaled reserves. Surfaces the deployed-contract's
-    `InvalidUint256` revert as `ZeroDivisionError`-tagged `ValueError`.
+    `InvalidUint256` revert as a `ValueError` carrying the revert string.
 
     # Errors
 
@@ -151,7 +151,7 @@ def camelot_get_y_camelot(x_0: Any, xy: Any, y: Any) -> Any:
 
     Raises the deployed contract's own reverts: `ValueError` when the Newton
     walk exhausts its 255-iteration cap ("Failed to converge on a value for y"),
-    and `ZeroDivisionError` when the inner `calc_d` would divide by zero.
+    or when the inner `calc_d` overflow guard refuses.
     """
 
 def camelot_k(balance_0: Any, balance_1: Any, decimals_0: Any, decimals_1: Any) -> Any:

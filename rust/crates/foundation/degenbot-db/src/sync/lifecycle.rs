@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::sync::error::SyncError;
+use crate::sync::error::{SyncError, SyncField};
 use crate::sync::identity::ProjectionFamily;
 
 /// Which write mode a run record belongs to (ADR-112 D6, ADR-111 D1).
@@ -37,7 +37,7 @@ impl Mode {
             .copied()
             .find(|mode| mode.as_str() == value)
             .ok_or_else(|| SyncError::Unknown {
-                field: "mode",
+                field: SyncField::Mode,
                 value: value.to_string(),
             })
     }
@@ -161,7 +161,7 @@ impl Lifecycle {
             .copied()
             .find(|state| state.as_str() == value)
             .ok_or_else(|| SyncError::Unknown {
-                field: "lifecycle",
+                field: SyncField::Lifecycle,
                 value: value.to_string(),
             })
     }
@@ -287,6 +287,10 @@ pub enum StopReason {
     FinalizedObservationFailed,
     /// The resume anchor could not be observed.
     AnchorUnavailable,
+    /// A writer acquisition or commit lost a race to another writer
+    /// (`MarketHeld`/`StaleWriter`); the supervisor's next acquisition settles
+    /// it, so this is ordinary contention rather than an anchor fault.
+    ContentionLost,
     /// A `Forward` cursor is above the finalized watermark observed at startup.
     ContinuousResetRequired,
     /// The requested target sits above the allowed ceiling.
@@ -320,6 +324,7 @@ impl StopReason {
         Self::ObservationExhausted,
         Self::FinalizedObservationFailed,
         Self::AnchorUnavailable,
+        Self::ContentionLost,
         Self::ContinuousResetRequired,
         Self::TargetAboveAllowedCeiling,
         Self::FollowPhaseOwed,
@@ -343,6 +348,7 @@ impl StopReason {
             Self::ObservationExhausted => "observation_exhausted",
             Self::FinalizedObservationFailed => "finalized_observation_failed",
             Self::AnchorUnavailable => "anchor_unavailable",
+            Self::ContentionLost => "contention_lost",
             Self::ContinuousResetRequired => "continuous_reset_required",
             Self::TargetAboveAllowedCeiling => "target_above_allowed_ceiling",
             Self::FollowPhaseOwed => "follow_phase_owed",
@@ -367,7 +373,7 @@ impl StopReason {
             .copied()
             .find(|reason| reason.as_str() == value)
             .ok_or_else(|| SyncError::Unknown {
-                field: "stop reason",
+                field: SyncField::StopReason,
                 value: value.to_string(),
             })
     }
@@ -384,6 +390,7 @@ impl StopReason {
             Self::ObservationExhausted
             | Self::FinalizedObservationFailed
             | Self::AnchorUnavailable
+            | Self::ContentionLost
             | Self::ContinuousResetRequired => TerminalDisposition::Retryable,
             Self::TargetAboveAllowedCeiling | Self::ModeMismatch => {
                 TerminalDisposition::OperatorActionRequired
@@ -489,7 +496,7 @@ impl TerminalDisposition {
             .copied()
             .find(|disposition| disposition.as_str() == value)
             .ok_or_else(|| SyncError::Unknown {
-                field: "disposition",
+                field: SyncField::Disposition,
                 value: value.to_string(),
             })
     }
@@ -597,7 +604,7 @@ impl CursorOrigin {
             .copied()
             .find(|origin| origin.as_str() == value)
             .ok_or_else(|| SyncError::Unknown {
-                field: "cursor origin",
+                field: SyncField::CursorOrigin,
                 value: value.to_string(),
             })
     }
@@ -644,7 +651,7 @@ impl ContinuousEligibility {
             .copied()
             .find(|eligibility| eligibility.as_str() == value)
             .ok_or_else(|| SyncError::Unknown {
-                field: "continuous eligibility",
+                field: SyncField::ContinuousEligibility,
                 value: value.to_string(),
             })
     }
@@ -684,7 +691,7 @@ impl RecordOrigin {
             .copied()
             .find(|origin| origin.as_str() == value)
             .ok_or_else(|| SyncError::Unknown {
-                field: "record origin",
+                field: SyncField::RecordOrigin,
                 value: value.to_string(),
             })
     }
@@ -759,6 +766,9 @@ pub enum Health {
     Stale,
     /// Fence held and heartbeat fresh, but the cursor trails the caller's head.
     Lagging,
+    /// The record's mirrored cursor or the caller's observed head is absent, so
+    /// the lag cannot be measured and liveness cannot be certified.
+    Unknown,
     /// Fence held, heartbeat fresh, cursor within the lag threshold.
     Live,
 }

@@ -13,7 +13,7 @@ use degenbot_substrate::state_lock::LockSite;
 /// derived per-pool family seed read INSIDE the held cut. The `SnapshotStore`
 /// is NOT populated (the Store is retired; the held cut replaces it).
 #[test]
-fn load_snapshot_from_db_populates_store_and_seed_block() {
+fn load_snapshot_from_db_reads_held_cut_and_seed_block() {
     use degenbot_db::snapshot::TickMapDb;
     use degenbot_db::HeldRead;
     use degenbot_substrate::held_tick_maps::HeldTickMaps;

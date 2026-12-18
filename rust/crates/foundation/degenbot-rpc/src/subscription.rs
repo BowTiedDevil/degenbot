@@ -908,7 +908,7 @@ pub async fn pump_blocks(provider: Arc<dyn Provider<Ethereum>>, handle: Arc<Subs
 /// Each subscribe attempt is bounded by [`HEADER_WATCHDOG_SECS`] so a hung dead
 /// socket (one that accepts the `eth_subscribe` write but never responds)
 /// cannot re-stall the pump. Retries indefinitely with the shared backoff curve
-/// ([`crate::provider::rpc_retry_policy`]) so a transiently-downed provider
+/// ([`crate::retry_policy::rpc_retry_policy`]) so a transiently-downed provider
 /// recovers without an operator restart — the bot process stays alive.
 pub(crate) async fn reconnect_new_heads_stream(
     provider: Arc<dyn Provider<Ethereum>>,
@@ -1075,9 +1075,11 @@ async fn pump_header_stream<S, F, Fut>(
     let resume_handle = Arc::clone(&handle);
     let end_handle = Arc::clone(&handle);
 
-    // Every re-established stream resumes the lifecycle. A reconnect that gives up
-    // leaves the handle in `Reconnecting`, which the reader observes as a
-    // transient phase rather than a terminal close.
+    // Every re-established stream resumes the lifecycle. The production
+    // reconnect (`reconnect_new_heads_stream`) retries forever and never yields
+    // `None`; a `None` from an injected test reconnect leaves the handle in
+    // `Reconnecting`, which `read_next` treats as "keep waiting" rather than a
+    // terminal close.
     let reconnect = move || {
         let next = next_stream();
         let resume_handle = Arc::clone(&resume_handle);

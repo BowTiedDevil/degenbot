@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from degenbot.provider._rust import RustAlloyProvider
-from degenbot.provider.block_helpers import resolve_block_tag
+from degenbot.provider.block_helpers import block_timestamp_from, resolve_block_tag
 from degenbot.utils.bytes import to_bytes
 
 if TYPE_CHECKING:
@@ -40,9 +40,10 @@ if TYPE_CHECKING:
     from degenbot.types.aliases import BlockNumber
     from degenbot.types.rpc_types import BlockData, LogData, TxParams
 
-# The format marker the corpus recorder stamps into per-block chain-data JSON
-# (the wire-cassette `degenbot.cassette/v1` convention). Legacy recorded-pool
-# docs sharing the fixture homes predate it and stay unmarked.
+# The format marker the corpus recorder stamps into per-block chain-data JSON;
+# distinct from the wire-cassette `degenbot.cassette/v1` format (ADR-068).
+# Legacy recorded-pool docs sharing the fixture homes predate it and stay
+# unmarked.
 CHAIN_DATA_FORMAT_V1 = "degenbot.chain-data/v1"
 
 
@@ -332,15 +333,9 @@ class _OfflineDataMixin(_OfflineBacked):
         Returns:
             The block timestamp as an integer (Unix seconds).
 
-        Raises:
-            ValueError: If the block is not found.
-
         """
-        block_data = self.get_block(block if block is not None else self.get_block_number())
-        if block_data is None:
-            msg = f"Block {block} not found"
-            raise ValueError(msg)
-        return block_data["timestamp"]
+        block_data = self.get_block(block if block is not None else "latest")
+        return block_timestamp_from(block_data, block)
 
     def make_request(self, method: str, params: list[Any]) -> Any:  # ruff:ignore[any-type]
         """Raw JSON-RPC request — not supported by OfflineProvider."""

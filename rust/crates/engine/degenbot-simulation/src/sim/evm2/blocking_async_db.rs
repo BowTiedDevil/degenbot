@@ -1,15 +1,13 @@
-//! The synchronous driver for [`AlloyAsyncDb`] — the evm2 mirror of revm's
-//! `WrapDatabaseAsync<AlloyDB>`: every read blocks the current tokio task on
-//! the async fetch (`block_in_place` + `Handle::block_on`), so the whole
-//! sync verb surface (`Evm2SimSession::run`/`run_sequence`,
+//! The synchronous driver for [`AlloyAsyncDb`]: every read blocks the current
+//! tokio task on the async fetch (`block_in_place` + `Handle::block_on`), so
+//! the whole sync verb surface (`Evm2SimSession::run`/`run_sequence`,
 //! `Evm2ScratchEvm::replay*`) drives the production stack unchanged.
 //!
-//! evm2's async-native path (`transact_async` on stackful coroutines) is the
-//! post-cutover coroutine fan-out in the performance roadmap; until it
-//! lands, the blocking adapter keeps the evm2 production stack
-//! behavior-identical to the revm one it replaces, including the same
-//! construction failure mode ([`BlockingAsyncDb::new`] returns `None` with
-//! no ambient multi-threaded runtime).
+//! The async-native coroutine fan-out lives in `super::async_fanout`; this
+//! adapter is the blocking bridge for the sync verb surface and keeps the evm2
+//! production stack behavior-identical, including the construction failure
+//! mode ([`BlockingAsyncDb::new`] returns `None` with no ambient
+//! multi-threaded runtime).
 
 use alloy::primitives::{Address, B256};
 

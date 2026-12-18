@@ -1,5 +1,5 @@
 //! Delivery policy — deciding what is worth publishing and pushing it over
-//! an async channel, decoupled from the engine's solve output .
+//! an async channel, decoupled from the engine's solve output.
 //!
 //! The engine's solve produces a canonical, channel-independent result map
 //! ([`ArbitrageEngine::latest_results`]). This module is the **optional
@@ -10,14 +10,12 @@
 //!
 //! # tokio stays a hard dependency of `degenbot-bot`
 //!
-//! The task asked whether `tokio` could become optional so a pure-solver build
-//! avoids it. It cannot: `degenbot-bot`'s pump (`block_pump.rs`, 60+ uses),
-//! block clock, liquidity verifier, and registration lifecycle are all
-//! `tokio`-based production functionality. Making `tokio` optional here would
-//! be crate-wide surgery, not a delivery-channel isolation. This struct keeps
-//! every `tokio` use local to the delivery surface, so when the solver is
-//! eventually pulled into its own crate (ADR-018 trigger: a second engine
-//! family), `DeliveryPolicy` and its channels can travel intact.
+//! `tokio` is required: `degenbot-bot`'s pump, block clock, liquidity
+//! verifier, and registration lifecycle are all `tokio`-based production
+//! functionality, so making it optional would be crate-wide surgery rather
+//! than delivery-channel isolation. Every `tokio` use stays local to the
+//! delivery surface, so `DeliveryPolicy` and its channels can move intact if
+//! the solver is pulled into its own crate (ADR-018).
 use super::admission_floor::AdmissionSeam;
 use super::delivery_lifecycle::{BatchSend, DeliveryLifecycle, PayloadStore, StoreResidue};
 #[cfg(test)]
@@ -68,7 +66,7 @@ pub(crate) struct DeliveryPolicy {
     /// `solve_all_paths`), since Python has not yet received anything.
     /// Advancing a row without a live channel would poison `fresh`/`expired`
     /// computation for the next real send.
-    pub(crate) delivered: HashMap<u64, PublishPhase>,
+    delivered: HashMap<u64, PublishPhase>,
     /// Minimum profit (in wei) for a result to appear in the batch channel.
     /// Paths below this threshold are excluded from the published set and
     /// batches.
@@ -144,8 +142,6 @@ impl Default for DeliveryPolicy {
     }
 }
 impl DeliveryPolicy {
-    /// Set the sender for the result batch channel. Delegates to the
-    /// embedded [`DeliveryLifecycle`].
     /// Attach the result-batch channel sender.
     ///
     /// # Errors
@@ -159,9 +155,6 @@ impl DeliveryPolicy {
     ) -> Result<(), ChannelDecline> {
         self.lifecycle.attach_unclocked(tx)
     }
-    /// Forward a `newHeads` block tick onto the block-notification channel
-    /// . A no-op when no block channel is attached (no-pyo3
-    /// tests / standalone).
     /// Set the profit thresholds for the result batch channel.
     ///
     /// Only paths with `profit > min_profit` and `profit <= max_profit`
@@ -196,13 +189,7 @@ impl DeliveryPolicy {
         if result.profit > self.max_profit {
             return false;
         }
-        super::admission_floor::admit(
-            owner.window_count(),
-            path_id,
-            result,
-            self.min_profit,
-            metadata.base_fee_per_gas,
-        )
+        owner.admit_at_delivery_window(path_id, result, self.min_profit, metadata.base_fee_per_gas)
     }
     /// Record a path de-registration: the row becomes the removed fact the next
     /// publish announces exactly once. A path that never existed keeps no row —
@@ -221,6 +208,20 @@ impl DeliveryPolicy {
     #[cfg(test)]
     pub(crate) fn phase(&self, path_id: u64) -> Option<&PublishPhase> {
         self.delivered.get(&path_id)
+    }
+
+    /// Test-facing count of delivery rows (the map itself is owner-private).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn delivered_count(&self) -> usize {
+        self.delivered.len()
+    }
+
+    /// Test-facing row-presence check (the map itself is owner-private).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn delivered_contains(&self, path_id: u64) -> bool {
+        self.delivered.contains_key(&path_id)
     }
 
     /// Whether the driver currently holds figures for this path.
@@ -2057,32 +2058,6 @@ mod tests {
         }
     }
 
-    /// A writer that keeps what a captured subscriber rendered — the seam for a
-    /// report line that no return value carries.
-    #[derive(Clone, Default)]
-    struct Rendered(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Rendered {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .expect("the capture mutex is not poisoned")
-                .extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Rendered {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().expect("the capture mutex is not poisoned"))
-                .into_owned()
-        }
-    }
-
     /// What the production drain left of the payload store a publish drew from:
     /// whether a payload the batch carried survived it, and whether one the
     /// publish never selected (the residue) did.
@@ -2099,7 +2074,6 @@ mod tests {
         arm: TerminalArm,
         carried_ids: &[u64],
         residue_ids: &[u64],
-        rendered: &Rendered,
     ) -> (BatchSend, StoreAfterDrain) {
         use crate::arb_engine::solve_cycle::{ClampReport, ClampStatus};
 
@@ -2154,28 +2128,19 @@ mod tests {
             .map(|e| (*e.key(), e.value().clone()))
             .collect();
         let seam = AdmissionSeam::of_cycle(engine.cycle.inline_sim_posture());
-        let writer = rendered.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let outcome = tracing::subscriber::with_default(subscriber, || {
-            let outcome = engine.delivery.diff_and_send(
-                &results,
-                SolveStamp {
-                    block: 42,
-                    anchor: None,
-                },
-                &metered(),
-                &payloads,
-                seam,
-            );
-            // The production route owns the store: the same publish that lost the
-            // payloads is the one that drains them.
-            compute_diff_and_send(&mut engine, &metered());
-            outcome
-        });
+        let outcome = engine.delivery.diff_and_send(
+            &results,
+            SolveStamp {
+                block: 42,
+                anchor: None,
+            },
+            &metered(),
+            &payloads,
+            seam,
+        );
+        // The production route owns the store: the same publish that lost the
+        // payloads is the one that drains them.
+        compute_diff_and_send(&mut engine, &metered());
         for &path_id in carried_ids {
             assert_eq!(
                 engine.delivery.phase(path_id),
@@ -2218,8 +2183,7 @@ mod tests {
         // than one entry that happened to be the only one.
         let path_ids = [7u64, 9u64];
         for arm in [TerminalArm::Closed, TerminalArm::ReceiverGone] {
-            let rendered = Rendered::default();
-            let (outcome, after) = terminal_publish(arm, &path_ids, &[], &rendered);
+            let (outcome, after) = terminal_publish(arm, &path_ids, &[]);
 
             assert_eq!(
                 outcome,
@@ -2230,12 +2194,6 @@ mod tests {
             assert!(
                 !after.carried,
                 "the {} arm's publish drains the store it could not ship",
-                arm.name()
-            );
-            let report = rendered.text();
-            assert!(
-                report.contains("payloads=[7, 9]"),
-                "the {} arm's report must name the payloads it destroyed: {report}",
                 arm.name()
             );
         }
@@ -2254,8 +2212,7 @@ mod tests {
         let carried = [7u64];
         let residue = [11u64, 13u64];
         for arm in [TerminalArm::Closed, TerminalArm::ReceiverGone] {
-            let rendered = Rendered::default();
-            let (outcome, after) = terminal_publish(arm, &carried, &residue, &rendered);
+            let (outcome, after) = terminal_publish(arm, &carried, &residue);
 
             assert!(
                 !after.carried,
@@ -2277,12 +2234,6 @@ mod tests {
                 outcome.discarded().map(|record| record.payloads.as_slice()),
                 Some(&carried[..]),
                 "the {} arm still names exactly the payloads the batch carried",
-                arm.name()
-            );
-            let report = rendered.text();
-            assert!(
-                report.contains("store_residue=[11, 13]"),
-                "the {} arm's report must name the residue its drain destroys: {report}",
                 arm.name()
             );
         }

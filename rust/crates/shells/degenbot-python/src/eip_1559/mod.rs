@@ -2,9 +2,8 @@
 //! `degenbot-core::eip_1559` module.
 //!
 //! Exposes the EIP-1559 `next_base_fee` to the Python driver from the Rust core
-//! (single source of truth): the `BotRunner` computes `base_fee_next` here (Rust
-//! math) and pipes it into the Rust dispatch seam, so the driver path holds no
-//! second implementation of the [EIP-1559] formula.
+//! (single source of truth); the Python driver holds no second implementation
+//! of the [EIP-1559] formula.
 //!
 //! [EIP-1559]: https://eips.ethereum.org/EIPS/eip-1559
 

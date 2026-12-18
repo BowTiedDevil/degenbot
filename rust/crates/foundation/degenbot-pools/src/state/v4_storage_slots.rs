@@ -6,8 +6,7 @@
 //! typed fields into the EXACT storage layout the canonical V4 `PoolManager`
 //! singleton bytecode reads during a real `Pool.swap()` (via `unlock()`).
 //! V4 twin of [`crate::v3_storage_slots`]; see that module's docs for the
-//! "test oracle can seed the swap-math slots the production seam could not
-//! serve" rationale .
+//! swap-math slot seeding rationale.
 //!
 //! ## V4 storage layout (PoolManager singleton, v4-core `Pool.State`)
 //!
@@ -40,10 +39,10 @@
 //! `[232..256)` unused (24 bits).
 //!
 //! NOTE: V4 has no `unlocked` flag in `Slot0` — the PoolManager's `locked`
-//! state is in TRANSIENT storage (EIP-1153 `TSTORE`/`TLOAD`); the Tier-3b
-//! end-to-end oracle  handles the `unlock` entry + transient
-//! seed, NOT these encoders. V4 `swap()` also reads `CurrencyDelta` (transient)
-//! during settle — written by the swap itself, no pre-seed needed.
+//! state is in TRANSIENT storage (EIP-1153 `TSTORE`/`TLOAD`); the unlock entry
+//! and transient seed live in the execution/ledger layer, NOT these encoders.
+//! V4 `swap()` also reads `CurrencyDelta` (transient) during settle — written
+//! by the swap itself, no pre-seed needed.
 
 use alloy::primitives::{keccak256, Address, B256, U256};
 
@@ -270,12 +269,6 @@ mod tests {
     const V4_PINNED_LIQUIDITY_HEX: &str =
         "0x0000000000000000000000000000000000000000000000000130470b58738b1e";
 
-    // Cast-keccak oracle (offline `cast keccak`, NOT RPC) for S_state from the
-    // pinned poolId:
-    //   keccak256(abi.encode(bytes32 poolId, uint256(6)))
-    // cast computed 0xda8cac…bdfc — matches the pinned mainnet S_state.
-    const V4_S_STATE_CAST: &str = V4_PINNED_S_STATE;
-
     // Cast-keccak oracle: V4 per-tick slot for tick=-887270 at the pinned
     // pool's ticks base (S_state + 4):
     //   keccak256(abi.encode(int24(-887270), uint256(S_state+4)))
@@ -301,22 +294,16 @@ mod tests {
         degenbot_core::hex_utils::parse_hex_quantity::<U256>(hex).expect("valid hex U256")
     }
 
-    /// `v4_pool_state_base_slot(pinned poolId) == pinned mainnet S_state`,
-    /// verified independently against the offline `cast keccak` oracle. This is
-    /// the S_state derivation — the keccak preimage is `abi.encode(poolId, 6)`.
+    /// `v4_pool_state_base_slot(pinned poolId) == pinned mainnet S_state`:
+    /// the keccak preimage is `abi.encode(poolId, 6)`.
     #[test]
-    fn v4_pool_state_base_slot_matches_pinned_mainnet_and_cast_oracle() {
+    fn v4_pool_state_base_slot_matches_pinned_mainnet() {
         let pool_id = b256(V4_PINNED_POOL_ID);
         let s_state = v4_pool_state_base_slot(pool_id);
         assert_eq!(
             s_state,
             u256(V4_PINNED_S_STATE),
             "S_state must match the pinned mainnet value"
-        );
-        assert_eq!(
-            s_state,
-            u256(V4_S_STATE_CAST),
-            "S_state must match the offline cast keccak oracle"
         );
     }
 
@@ -351,9 +338,20 @@ mod tests {
             pinned,
             "round-trip encode(decode(pinned)) must equal pinned byte-exact"
         );
-        // The V4 `Slot0` interface guarantees the sqrtPrice lives in the low
-        // 160 bits (the swap-math entry point reads exactly those).
-        assert_eq!(parts.sqrt_price_x96, pinned & MASK_160);
+        // Pin every decoded field against the recorded mainnet Slot0, so a
+        // transposition between protocol_fee and lp_fee (or a tick/price swap)
+        // cannot pass by being mirrored in both encode and decode.
+        assert_eq!(
+            parts.sqrt_price_x96,
+            u256("0x2d6f3af955d0e737f29c9"),
+            "sqrtPriceX96 is the low 160-bit field"
+        );
+        assert_eq!(parts.tick, -200_944, "int24 tick is the next 24-bit field");
+        assert_eq!(
+            parts.protocol_fee, 512_125,
+            "protocolFee occupies bits [184, 208) (0x7d/0x7d direction halves)"
+        );
+        assert_eq!(parts.lp_fee, 500, "lpFee occupies bits [208, 232)");
     }
 
     #[test]

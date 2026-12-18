@@ -6,8 +6,9 @@
 //! capability gap. A per-family entry point could not tell them apart without
 //! the caller consulting the family tag itself.
 //!
-//! Only the reserve-pair family carries an encoder today; adding a family adds
-//! an arm here, never a second entry point.
+//! Only the Uniswap-V2 family carries an encoder today; a registered family
+//! without one (including Aerodrome V2) returns `UnsupportedFamily`. Adding a
+//! family adds an arm here, never a second entry point.
 
 use alloy::primitives::{Address, U256};
 

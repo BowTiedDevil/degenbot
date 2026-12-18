@@ -36,7 +36,7 @@ use degenbot_db::{
     AaveGhoAsset, AaveGhoDiscountHolderRow, AaveStkAaveHolderRow, AaveVerificationPositionRow,
     AaveVerificationTx, DbError, ScaledTokenPosition,
 };
-use degenbot_rpc::chain_evidence::{resolve_anchor_at, BlockReads};
+use degenbot_rpc::chain_evidence::{resolve_anchor_at_for_chain, BlockReads};
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_rpc::read_evidence::ReadEvidence;
 
@@ -545,6 +545,15 @@ pub enum VerificationEvidenceError {
         /// What the read carried.
         evidence: ReadEvidence<U256>,
     },
+    /// The position-truth batch answered a different number of outcomes than
+    /// the two-per-row calls it was issued.
+    #[error("position truth batch answered {actual} outcomes for {expected} requests")]
+    BatchStride {
+        /// The exact outcome count the calls require.
+        expected: usize,
+        /// The outcomes the batch answered.
+        actual: usize,
+    },
     /// The GHO discount read answered a word outside the stored percent column.
     #[error("user {user_id} ({user_address}) GHO discount at {token_address} = {value} does not fit a signed 64-bit percent")]
     GhoDiscountOutOfRange {
@@ -642,9 +651,14 @@ pub async fn acquire_position_truth(
             ));
         }
         let results = reads.batch(&calls).await?;
-        // The batch yields exactly one outcome per call, so pairing the
-        // stride is exact and the remainder is structurally empty.
-        let (result_pairs, _remainder) = results.as_chunks::<2>();
+        let (result_pairs, remainder) = results.as_chunks::<2>();
+        if !remainder.is_empty() || result_pairs.len() != rows.len() {
+            return Err(VerificationEvidenceError::BatchStride {
+                expected: rows.len() * 2,
+                actual: results.len(),
+            }
+            .into());
+        }
         for (row, chunk) in rows.iter().zip(result_pairs) {
             let present = token_code_present(reads, &mut code, row.token_address).await?;
             truth.push(PositionTruth {
@@ -749,6 +763,25 @@ pub enum VerificationDivergence {
         expected: i64,
         actual: i64,
     },
+    /// A stored stkAAVE holder row has no acquired chain truth to compare
+    /// against (check 3 join). Acquisition produces one truth per row, so a
+    /// missing join is a broken acquisition/join, never a silent green match.
+    StkAaveTruthMissing {
+        user_id: i64,
+        user_address: Address,
+        token_address: Address,
+        block_number: u64,
+        expected: U256,
+    },
+    /// A stored GHO discount holder row has no acquired chain truth (check 4
+    /// join) — the mirror of StkAaveTruthMissing.
+    GhoDiscountTruthMissing {
+        user_id: i64,
+        user_address: Address,
+        token_address: Address,
+        block_number: u64,
+        expected: i64,
+    },
 }
 
 /// The one-line rendering of any of the 4 checks' divergences, under the same
@@ -778,6 +811,26 @@ impl std::fmt::Display for VerificationDivergence {
                 f,
                 "gho discount: user {user_address:?} token {token_address:?} \
                  expected={expected} actual={actual}",
+            ),
+            Self::StkAaveTruthMissing {
+                user_address,
+                token_address,
+                expected,
+                ..
+            } => write!(
+                f,
+                "stkAAVE balance truth missing: user {user_address:?} token \
+                 {token_address:?} expected={expected}",
+            ),
+            Self::GhoDiscountTruthMissing {
+                user_address,
+                token_address,
+                expected,
+                ..
+            } => write!(
+                f,
+                "gho discount truth missing: user {user_address:?} token \
+                 {token_address:?} expected={expected}",
             ),
         }
     }
@@ -839,8 +892,9 @@ pub struct VerificationTruthRows {
 ///
 /// # Errors
 ///
-/// A row whose address, balance, `last_index` or present `stk_aave_balance`
-/// column does not parse refuses the load (never a dropped row).
+/// A row whose address, balance, `last_index`, present `stk_aave_balance`,
+/// or holder `user_address` does not parse refuses the load (never a dropped
+/// row).
 pub fn load_verification_truth_rows(
     reads: &impl VerificationReads,
     market_id: i64,
@@ -899,10 +953,14 @@ fn stk_aave_discount_token(
     let Some(gho_asset) = reads.gho_asset(chain_id)? else {
         return Ok(None);
     };
-    Ok(gho_asset
-        .v_gho_discount_token
-        .as_deref()
-        .and_then(|token| token.parse::<Address>().ok()))
+    let Some(raw) = gho_asset.v_gho_discount_token.as_deref() else {
+        return Ok(None);
+    };
+    raw.parse::<Address>().map(Some).map_err(|error| {
+        DbError::Decode(format!(
+            "aave_gho_tokens.v_gho_discount_token {raw:?} is not an address: {error}"
+        ))
+    })
 }
 
 /// The GHO vToken's discount-check target, when the mechanism is live at the
@@ -918,17 +976,26 @@ fn gho_discount_target(
     let Some(v_token_id) = gho_asset.v_token_id else {
         return Ok(None);
     };
-    let Some(v_token_address) = gho_asset
-        .v_token_address
-        .as_deref()
-        .and_then(|token| token.parse::<Address>().ok())
-    else {
+    let Some(raw_address) = gho_asset.v_token_address.as_deref() else {
         return Ok(None);
     };
+    let v_token_address = raw_address.parse::<Address>().map_err(|error| {
+        DbError::Decode(format!(
+            "aave_gho_tokens.v_token_address {raw_address:?} is not an address: {error}"
+        ))
+    })?;
     let revision: Option<i64> = reads.v_token_revision(market_id, v_token_id)?;
-    if revision
-        .is_none_or(|r| u32::try_from(r).is_ok_and(crate::updater::revision::gho_discount_retired))
-    {
+    let Some(revision) = revision else {
+        return Err(DbError::MissingRow(format!(
+            "aave_v3_assets v_token_revision missing for v_token_id {v_token_id} in market {market_id}"
+        )));
+    };
+    let revision = u32::try_from(revision).map_err(|_| {
+        DbError::Decode(format!(
+            "v_token_revision {revision} for v_token_id {v_token_id} does not fit u32"
+        ))
+    })?;
+    if crate::updater::revision::gho_discount_retired(revision) {
         return Ok(None);
     }
     Ok(Some((v_token_id, v_token_address)))
@@ -953,9 +1020,15 @@ fn load_stk_aave_rows(
 ) -> Result<Vec<StkAaveRow>, DbError> {
     let mut rows = Vec::new();
     for row in reads.stk_aave_rows(market_id, user_addresses)? {
-        let Ok(user_address) = row.user_address.parse() else {
-            continue;
-        };
+        let user_address: Address = row.user_address.parse().map_err(|e| {
+            decode_position_row(
+                "aave_v3_users",
+                row.user_id,
+                "address",
+                &row.user_address,
+                e,
+            )
+        })?;
         let expected = match row.stk_aave_balance.as_deref() {
             None => U256::ZERO,
             Some(text) => parse_u256(text).map_err(|e| {
@@ -979,9 +1052,15 @@ fn load_gho_discount_rows(
 ) -> Result<Vec<GhoDiscountRow>, DbError> {
     let mut rows = Vec::new();
     for row in reads.gho_discount_rows(market_id, v_token_id, user_addresses)? {
-        let Ok(user_address) = row.user_address.parse() else {
-            continue;
-        };
+        let user_address: Address = row.user_address.parse().map_err(|e| {
+            decode_position_row(
+                "aave_v3_users",
+                row.user_id,
+                "address",
+                &row.user_address,
+                e,
+            )
+        })?;
         rows.push(GhoDiscountRow {
             user_id: row.user_id,
             user_address,
@@ -1131,6 +1210,13 @@ pub fn compare_verification_truth(
                 .iter()
                 .find(|entry| entry.user_id == row.user_id)
             else {
+                divergences.push(VerificationDivergence::StkAaveTruthMissing {
+                    user_id: row.user_id,
+                    user_address: row.user_address,
+                    token_address,
+                    block_number,
+                    expected: row.expected,
+                });
                 continue;
             };
             if truth_row.balance != row.expected {
@@ -1153,6 +1239,13 @@ pub fn compare_verification_truth(
                 .iter()
                 .find(|entry| entry.user_id == row.user_id)
             else {
+                divergences.push(VerificationDivergence::GhoDiscountTruthMissing {
+                    user_id: row.user_id,
+                    user_address: row.user_address,
+                    token_address: v_token_address,
+                    block_number,
+                    expected: row.expected,
+                });
                 continue;
             };
             if truth_row.discount != row.expected {
@@ -1182,10 +1275,11 @@ pub fn compare_verification_truth(
 /// [`RunError::ExactRead`] when the node cannot serve a read at the anchor.
 pub async fn acquire_position_truth_at(
     provider: &AlloyProvider,
+    chain_id: u64,
     block_number: u64,
     positions: &[VerificationPosition],
 ) -> Result<Vec<PositionTruth>, RunError> {
-    let anchor = resolve_anchor_at(provider, block_number).await?;
+    let anchor = resolve_anchor_at_for_chain(provider, chain_id, block_number).await?;
     acquire_position_truth(&BlockReads::at(provider, anchor), positions).await
 }
 
@@ -1198,17 +1292,13 @@ pub async fn acquire_position_truth_at(
 /// [`RunError::ExactRead`] when the node cannot serve a read at the anchor.
 pub async fn acquire_verification_truth_at(
     provider: &AlloyProvider,
+    chain_id: u64,
     block_number: u64,
     rows: &VerificationTruthRows,
 ) -> Result<VerificationTruth, RunError> {
-    let anchor = resolve_anchor_at(provider, block_number).await?;
+    let anchor = resolve_anchor_at_for_chain(provider, chain_id, block_number).await?;
     acquire_verification_truth(rows, &BlockReads::at(provider, anchor)).await
 }
-
-// Safety net: thiserror's `#[from]` on RunError::Db(#[from] DbError) +
-// RunError::Provider(#[from] ProviderError) generates the From impls — so the
-// `?` operator on DbError / ProviderError values in the fns above resolves to
-// RunError::Db / RunError::Provider directly. No manual From impls here.
 
 // ── verification-policy predicates (pure logic, no RPC) ───────────────
 
@@ -1217,14 +1307,15 @@ pub async fn acquire_verification_truth_at(
 ///
 /// Fires when `interval` is `Some(n)` and the chunk CROSSES or LANDS-ON a
 /// multiple of `n`: i.e. the multiple-of-`n` boundary in `[working_start,
-/// chunk_end]` — equivalently `floor((working_start - 1) / n) !=
-/// floor(chunk_end / n)`. A chunk larger than `n` (`chunk_size` > n) still
-/// fires because it spans a multiple. `interval = None` never fires.
+/// chunk_end]` — equivalently `(working_start.saturating_sub(1) / n) !=
+/// (chunk_end / n)`. A chunk larger than `n` (`chunk_size` > n) still fires
+/// because it spans a multiple. `interval = None` never fires.
 ///
-/// Edge case: `chunk_end == 0` → false (no block processed). The interval is a
-/// non-zero block count by type, so the zero that would divide by zero — and,
-/// worse, silently disable the market-wide gate for a whole run — cannot be
-/// stated at all.
+/// Edge cases: `chunk_end == 0` → false (no block processed); `working_start
+/// == 0` saturates to 0 in the before term. The interval is a non-zero block
+/// count by type, so the zero that would divide by zero — and, worse,
+/// silently disable the market-wide gate for a whole run — cannot be stated at
+/// all.
 pub(crate) fn should_run_full_verify_at_interval(
     working_start: u64,
     chunk_end: u64,
@@ -1290,14 +1381,15 @@ mod tests {
     /// never stated.
     #[test]
     fn a_present_unreadable_stk_aave_balance_refuses_the_load_with_its_row() {
-        let conn = seed_with_position(USER_ADDRESS, A_TOKEN_ADDRESS, "0", None);
+        let db = seed_with_position(USER_ADDRESS, A_TOKEN_ADDRESS, "0", None);
+        let conn = db.lock();
         for text in ["", "  ", "0x", "nonsense"] {
             conn.execute(
                 "UPDATE aave_v3_users SET stk_aave_balance = ?1 WHERE id = 1",
                 [text],
             )
             .unwrap();
-            let error = load_stk_aave_rows(&conn, 1, None)
+            let error = load_stk_aave_rows(&*conn, 1, None)
                 .expect_err("a present unreadable cached balance is not zero");
             let message = error.to_string();
             assert!(
@@ -1379,6 +1471,91 @@ mod tests {
         }
     }
 
+    /// A reader serving holder rows with single-column facts for the loader
+    /// refusal tests.
+    struct HolderRowsOnly {
+        stk: Vec<AaveStkAaveHolderRow>,
+        gho: Vec<AaveGhoDiscountHolderRow>,
+    }
+
+    impl VerificationReads for HolderRowsOnly {
+        fn gho_asset(&self, _chain_id: i64) -> Result<Option<AaveGhoAsset>, DbError> {
+            Ok(None)
+        }
+
+        fn v_token_revision(
+            &self,
+            _market_id: i64,
+            _v_token_id: i64,
+        ) -> Result<Option<i64>, DbError> {
+            Ok(None)
+        }
+
+        fn position_rows(
+            &self,
+            _market_id: i64,
+            _position: ScaledTokenPosition,
+            _user_addresses: Option<&[Address]>,
+        ) -> Result<Vec<AaveVerificationPositionRow>, DbError> {
+            Ok(Vec::new())
+        }
+
+        fn stk_aave_rows(
+            &self,
+            _market_id: i64,
+            _user_addresses: Option<&[Address]>,
+        ) -> Result<Vec<AaveStkAaveHolderRow>, DbError> {
+            Ok(self.stk.clone())
+        }
+
+        fn gho_discount_rows(
+            &self,
+            _market_id: i64,
+            _v_token_id: i64,
+            _user_addresses: Option<&[Address]>,
+        ) -> Result<Vec<AaveGhoDiscountHolderRow>, DbError> {
+            Ok(self.gho.clone())
+        }
+    }
+
+    /// A holder row whose `user_address` does not parse refuses the load with
+    /// its row context instead of being silently dropped from the comparison.
+    #[test]
+    fn an_unparseable_holder_address_refuses_both_holder_loaders() {
+        let bad = "not-an-address".to_string();
+        let stk_reader = HolderRowsOnly {
+            stk: vec![AaveStkAaveHolderRow {
+                user_id: 7,
+                user_address: bad.clone(),
+                stk_aave_balance: Some("123".to_string()),
+            }],
+            gho: Vec::new(),
+        };
+        let error = load_stk_aave_rows(&stk_reader, 1, None)
+            .expect_err("an unparseable stkAAVE holder address must refuse");
+        let message = error.to_string();
+        assert!(
+            message.contains("aave_v3_users id=7") && message.contains("address"),
+            "the refusal names the table, row and column: {message}"
+        );
+
+        let gho_reader = HolderRowsOnly {
+            stk: Vec::new(),
+            gho: vec![AaveGhoDiscountHolderRow {
+                user_id: 9,
+                user_address: bad,
+                gho_discount: 250,
+            }],
+        };
+        let error = load_gho_discount_rows(&gho_reader, 1, 3, None)
+            .expect_err("an unparseable GHO holder address must refuse");
+        let message = error.to_string();
+        assert!(
+            message.contains("aave_v3_users id=9") && message.contains("address"),
+            "the refusal names the table, row and column: {message}"
+        );
+    }
+
     fn sel(signature: &str) -> [u8; 4] {
         let hash = keccak256(signature.as_bytes());
         let mut selector = [0u8; 4];
@@ -1416,7 +1593,7 @@ mod tests {
         let runtime = degenbot_core::runtime::get_runtime();
         let provider = runtime.block_on(chain.provider());
         runtime.block_on(async {
-            let anchor = degenbot_rpc::chain_evidence::resolve_anchor_at(&provider, HEAD_NUMBER)
+            let anchor = resolve_anchor_at_for_chain(&provider, 1, HEAD_NUMBER)
                 .await
                 .expect("the scripted chain serves its head header");
             let positions =
@@ -1430,12 +1607,13 @@ mod tests {
     /// evidence that the position is zero.
     #[test]
     fn a_reverted_read_for_an_expected_zero_position_refuses_the_acquisition() {
-        let conn = seed_with_position(
+        let db = seed_with_position(
             USER_ADDRESS,
             A_TOKEN_ADDRESS,
             "0",
             Some("1000000000000000000000000000"),
         );
+        let conn = db.lock();
         let chain = position_chain(Answer::Revert, Answer::Return(word(27)));
 
         let result = acquire(&chain, &conn);
@@ -1457,12 +1635,13 @@ mod tests {
     /// carry the word the verifier asked for, so it is not a zero balance.
     #[test]
     fn a_short_read_refuses_the_acquisition_instead_of_reading_zero() {
-        let conn = seed_with_position(
+        let db = seed_with_position(
             USER_ADDRESS,
             A_TOKEN_ADDRESS,
             "0",
             Some("1000000000000000000000000000"),
         );
+        let conn = db.lock();
         let chain = position_chain(Answer::Return(Bytes::new()), Answer::Return(word(27)));
 
         let result = acquire(&chain, &conn);
@@ -1486,12 +1665,13 @@ mod tests {
     /// there is no state to compare against.
     #[test]
     fn a_tracked_token_with_no_code_refuses_the_acquisition() {
-        let conn = seed_with_position(
+        let db = seed_with_position(
             USER_ADDRESS,
             A_TOKEN_ADDRESS,
             "0",
             Some("1000000000000000000000000000"),
         );
+        let conn = db.lock();
         let chain =
             position_chain(Answer::Return(word(0)), Answer::Return(word(27))).no_code(a_token());
 
@@ -1514,12 +1694,13 @@ mod tests {
     /// token.
     #[test]
     fn the_code_presence_is_read_once_per_distinct_token() {
-        let conn = seed_with_position(
+        let db = seed_with_position(
             USER_ADDRESS,
             A_TOKEN_ADDRESS,
             "123456789",
             Some("1000000000000000000000000000"),
         );
+        let conn = db.lock();
         conn.execute(
             "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, isolation_mode_debt) VALUES (2, 1, '0x2222222222222222222222222222222222222222', 0, 0, '0')",
             [],
@@ -1597,12 +1778,13 @@ mod tests {
     /// is not evidence about positions.
     #[test]
     fn a_transport_fault_aborts_the_acquisition_with_its_cause() {
-        let conn = seed_with_position(
+        let db = seed_with_position(
             USER_ADDRESS,
             A_TOKEN_ADDRESS,
             "0",
             Some("1000000000000000000000000000"),
         );
+        let conn = db.lock();
         let chain = position_chain(
             Answer::Refuse {
                 code: -32_603,
@@ -1631,12 +1813,13 @@ mod tests {
     /// requireCanonical: true}` pin across the whole batch.
     #[test]
     fn every_position_read_names_the_verification_anchor() {
-        let conn = seed_with_position(
+        let db = seed_with_position(
             USER_ADDRESS,
             A_TOKEN_ADDRESS,
             "123456789",
             Some("1000000000000000000000000000"),
         );
+        let conn = db.lock();
         let chain = position_chain(Answer::Return(word(123)), Answer::Return(word(27)));
 
         let truth = acquire(&chain, &conn).expect("the scripted answers carry the words");
@@ -1659,27 +1842,17 @@ mod tests {
         }
     }
 
-    /// Seed an in-memory `SQLite` `DB` with the minimal aave schema + seed one
-    /// collateral position for `(user_id, asset_id)` with the given balance +
-    /// `last_index`. Returns the open `Connection` (the `DegenbotDb` handle's
-    /// connection wrapper).
+    /// Seed one collateral position for `(user_id, asset_id)` with the given
+    /// balance + `last_index` on the full fixture schema (the same embedded DDL
+    /// production runs).
     fn seed_with_position(
         user_address: &str,
         a_token_address: &str,
         balance: &str,
         last_index: Option<&str>,
-    ) -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        // Schema (minimal subset of `schema_head.sql`).
-        conn.execute_batch(
-            "CREATE TABLE aave_v3_markets (id INTEGER NOT NULL PRIMARY KEY, chain_id INTEGER NOT NULL, name TEXT NOT NULL, active INTEGER NOT NULL, last_update_block INTEGER);
-             CREATE TABLE aave_v3_users (id INTEGER NOT NULL PRIMARY KEY, market_id INTEGER NOT NULL, address VARCHAR(42) NOT NULL, e_mode INTEGER NOT NULL, gho_discount INTEGER NOT NULL, stk_aave_balance VARCHAR(78), isolation_mode_collateral_asset_id INTEGER, isolation_mode_debt VARCHAR(78) NOT NULL);
-             CREATE TABLE erc20_tokens (id INTEGER NOT NULL PRIMARY KEY, chain INTEGER NOT NULL, address VARCHAR(42) NOT NULL);
-             CREATE TABLE aave_v3_assets (id INTEGER NOT NULL PRIMARY KEY, market_id INTEGER NOT NULL, underlying_asset_id INTEGER NOT NULL, a_token_id INTEGER NOT NULL, a_token_revision INTEGER NOT NULL, v_token_id INTEGER NOT NULL, v_token_revision INTEGER NOT NULL, e_mode_category_id INTEGER, price_source VARCHAR(42), last_update_block INTEGER, liquidity_index VARCHAR(78) NOT NULL, liquidity_rate VARCHAR(78) NOT NULL, borrow_index VARCHAR(78) NOT NULL, borrow_rate VARCHAR(78) NOT NULL);
-             CREATE TABLE aave_v3_collateral_positions (id INTEGER NOT NULL PRIMARY KEY, user_id INTEGER NOT NULL, asset_id INTEGER NOT NULL, balance VARCHAR(78) NOT NULL, last_index VARCHAR(78));
-             CREATE TABLE aave_v3_debt_positions (id INTEGER NOT NULL PRIMARY KEY, user_id INTEGER NOT NULL, asset_id INTEGER NOT NULL, balance VARCHAR(78) NOT NULL, last_index VARCHAR(78));",
-        )
-        .unwrap();
+    ) -> degenbot_db::fixture::FixtureDb {
+        let (db, _state) = degenbot_db::fixture::FixtureDb::open_in_memory_for_writes().unwrap();
+        let conn = db.lock();
         conn.execute(
             "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) VALUES (1, 1, 'mainnet', 1, 100)",
             [],
@@ -1714,20 +1887,22 @@ mod tests {
             rusqlite::params![balance, last_index],
         )
         .unwrap();
-        conn
+        drop(conn);
+        db
     }
 
     /// `load_position_rows` returns the seeded collateral row joined to the
     /// aToken address (no user-address filter).
     #[test]
     fn load_position_rows_returns_collateral_position_joined_to_atoken() {
-        let conn = seed_with_position(
+        let db = seed_with_position(
             "0x1111111111111111111111111111111111111111",
             "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "123456789",
             Some("1000000000000000000000000000"),
         );
-        let rows = load_position_rows(&conn, 1, PositionKind::Collateral, None).unwrap();
+        let conn = db.lock();
+        let rows = load_position_rows(&*conn, 1, PositionKind::Collateral, None).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].position_id, 1);
         assert_eq!(rows[0].balance, U256::from(123_456_789_u64));
@@ -1746,12 +1921,13 @@ mod tests {
     /// disagrees with chain on every stored row.
     #[test]
     fn dead_transport_aborts_verification_instead_of_fabricating_divergences() {
-        let conn = seed_with_position(
+        let db = seed_with_position(
             "0x1111111111111111111111111111111111111111",
             "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "123456789",
             Some("1000000000000000000000000000"),
         );
+        let conn = db.lock();
         // A recorded chain with no recorded calls: every eth_call misses, which
         // the provider surfaces as a non-revert RPC error.
         let json = serde_json::json!({
@@ -1765,9 +1941,9 @@ mod tests {
             .unwrap()
             .as_alloy_provider();
 
-        let positions = load_verification_positions(&conn, 1, None).expect("the seeded row loads");
+        let positions = load_verification_positions(&*conn, 1, None).expect("the seeded row loads");
         let result = degenbot_core::runtime::get_runtime()
-            .block_on(acquire_position_truth_at(&provider, 100, &positions));
+            .block_on(acquire_position_truth_at(&provider, 1, 100, &positions));
 
         // The terminal anchor resolves BEFORE any gate read, so a dead
         // transport aborts here — still an abort, never a fabricated fan of
@@ -1786,13 +1962,14 @@ mod tests {
     /// dropped position as green.
     #[test]
     fn load_position_rows_refuses_an_unparseable_row_naming_it() {
-        let conn = seed_with_position(
+        let db = seed_with_position(
             "0x1111111111111111111111111111111111111111",
             "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "1234x56789",
             Some("1000000000000000000000000000"),
         );
-        let err = load_position_rows(&conn, 1, PositionKind::Collateral, None)
+        let conn = db.lock();
+        let err = load_position_rows(&*conn, 1, PositionKind::Collateral, None)
             .expect_err("an unparseable balance must refuse the load, not drop the row");
         let DbError::Decode(message) = &err else {
             panic!("expected a typed decode error, got {err:?}");
@@ -1814,7 +1991,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let err = load_position_rows(&conn, 1, PositionKind::Collateral, None)
+        let err = load_position_rows(&*conn, 1, PositionKind::Collateral, None)
             .expect_err("an unparseable last_index must refuse the load too");
         let DbError::Decode(message) = &err else {
             panic!("expected a typed decode error, got {err:?}");
@@ -1828,12 +2005,13 @@ mod tests {
     /// The user-address filter narrows the loaded rows to the specified set.
     #[test]
     fn load_position_rows_filters_by_user_addresses() {
-        let conn = seed_with_position(
+        let db = seed_with_position(
             "0x1111111111111111111111111111111111111111",
             "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "123456789",
             Some("1000000000000000000000000000"),
         );
+        let conn = db.lock();
         // Add a second user with a different collateral position.
         conn.execute(
             "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, isolation_mode_debt) VALUES (2, 1, '0x2222222222222222222222222222222222222222', 0, 0, '0')",
@@ -1846,7 +2024,7 @@ mod tests {
         )
         .unwrap();
         let wanted = [Address::repeat_byte(0x22)];
-        let rows = load_position_rows(&conn, 1, PositionKind::Collateral, Some(&wanted)).unwrap();
+        let rows = load_position_rows(&*conn, 1, PositionKind::Collateral, Some(&wanted)).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].position_id, 2);
         assert_eq!(rows[0].balance, U256::from(42u64));
@@ -1981,20 +2159,14 @@ mod tests {
         assert!(!is_final_chunk(990_000, 1_000_000, false));
     }
 
-    /// The seed plus the empty GHO row the stkAAVE/discount checks read (both
-    /// no-op without one; the comparison must still be pure).
+    /// The seed on the full fixture schema (which includes `aave_gho_tokens`).
     fn seed_with_position_and_gho_row(
         user_address: &str,
         a_token_address: &str,
         balance: &str,
         last_index: Option<&str>,
-    ) -> Connection {
-        let conn = seed_with_position(user_address, a_token_address, balance, last_index);
-        conn.execute_batch(
-            "CREATE TABLE aave_gho_tokens (id INTEGER NOT NULL PRIMARY KEY, chain_id INTEGER NOT NULL, token_id INTEGER NOT NULL, v_token_id INTEGER, v_gho_discount_rate_strategy VARCHAR(42), v_gho_discount_token VARCHAR(42));",
-        )
-        .unwrap();
-        conn
+    ) -> degenbot_db::fixture::FixtureDb {
+        seed_with_position(user_address, a_token_address, balance, last_index)
     }
 
     /// The comparison phase is the only part of a verification-enabled chunk
@@ -2002,12 +2174,13 @@ mod tests {
     /// truth produces no divergence and, critically, no provider round trip.
     #[test]
     fn compare_verification_truth_is_rpc_free_and_accepts_matching_truth() {
-        let conn = seed_with_position_and_gho_row(
+        let db = seed_with_position_and_gho_row(
             "0x1111111111111111111111111111111111111111",
             "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "123456789",
             Some("1000000000000000000000000000"),
         );
+        let conn = db.lock();
         let truth = VerificationTruth {
             positions: vec![PositionTruth {
                 kind: PositionKind::Collateral,
@@ -2018,7 +2191,7 @@ mod tests {
             ..VerificationTruth::default()
         };
 
-        let rows = load_verification_truth_rows(&conn, 1, 1, None).unwrap();
+        let rows = load_verification_truth_rows(&*conn, 1, 1, None).unwrap();
         let before = degenbot_rpc::provider::rpc_round_trips();
         let divergences = compare_verification_truth(&rows, &truth, 100);
         let after = degenbot_rpc::provider::rpc_round_trips();
@@ -2034,17 +2207,72 @@ mod tests {
         );
     }
 
+    /// A stored holder row whose chain truth was not acquired is a divergence
+    /// in BOTH joins — asymmetry with the stored-row-missing direction would
+    /// let a broken acquisition report green.
+    #[test]
+    fn a_missing_holder_truth_is_a_divergence_in_both_joins() {
+        let rows = VerificationTruthRows {
+            positions: Vec::new(),
+            stk_aave_token: Some(Address::repeat_byte(0xaa)),
+            stk_aave_rows: vec![StkAaveRow {
+                user_id: 7,
+                user_address: Address::repeat_byte(0x11),
+                expected: U256::from(123u64),
+            }],
+            gho_target: Some((3, Address::repeat_byte(0xbb))),
+            gho_rows: vec![GhoDiscountRow {
+                user_id: 9,
+                user_address: Address::repeat_byte(0x22),
+                expected: 250,
+            }],
+        };
+        let divergences = compare_verification_truth(&rows, &VerificationTruth::default(), 100);
+        assert_eq!(
+            divergences.len(),
+            2,
+            "each stored holder row with no acquired truth reports: {divergences:?}"
+        );
+        let VerificationDivergence::StkAaveTruthMissing {
+            user_id,
+            expected,
+            token_address,
+            ..
+        } = &divergences[0]
+        else {
+            panic!("expected an stkAAVE truth-missing divergence: {divergences:?}");
+        };
+        assert_eq!(
+            (*user_id, *expected, *token_address),
+            (7, U256::from(123u64), Address::repeat_byte(0xaa))
+        );
+        let VerificationDivergence::GhoDiscountTruthMissing {
+            user_id,
+            expected,
+            token_address,
+            ..
+        } = &divergences[1]
+        else {
+            panic!("expected a GHO truth-missing divergence: {divergences:?}");
+        };
+        assert_eq!(
+            (*user_id, *expected, *token_address),
+            (9, 250, Address::repeat_byte(0xbb))
+        );
+    }
+
     /// A disagreement between the acquired truth and the (uncommitted) row is
     /// the divergence the gate rolls the chunk back on, and it is still
     /// detected with no provider access at all.
     #[test]
     fn compare_verification_truth_names_a_mismatch_without_a_provider_round_trip() {
-        let conn = seed_with_position_and_gho_row(
+        let db = seed_with_position_and_gho_row(
             "0x1111111111111111111111111111111111111111",
             "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "123456789",
             Some("1000000000000000000000000000"),
         );
+        let conn = db.lock();
         let truth = VerificationTruth {
             positions: vec![PositionTruth {
                 kind: PositionKind::Collateral,
@@ -2055,7 +2283,7 @@ mod tests {
             ..VerificationTruth::default()
         };
 
-        let rows = load_verification_truth_rows(&conn, 1, 1, None).unwrap();
+        let rows = load_verification_truth_rows(&*conn, 1, 1, None).unwrap();
         let before = degenbot_rpc::provider::rpc_round_trips();
         let divergences = compare_verification_truth(&rows, &truth, 100);
         let after = degenbot_rpc::provider::rpc_round_trips();
@@ -2153,6 +2381,7 @@ mod tests {
             let mut cx = Context::from_waker(waker);
             let mut acquired = Box::pin(acquire_position_truth_at(
                 &provider,
+                1,
                 HEAD_NUMBER,
                 &positions,
             ));
@@ -2165,8 +2394,12 @@ mod tests {
                 "the position-truth acquisition parked on the chain with no guard held"
             );
             drop(acquired);
-            let mut verified =
-                Box::pin(acquire_verification_truth_at(&provider, HEAD_NUMBER, &rows));
+            let mut verified = Box::pin(acquire_verification_truth_at(
+                &provider,
+                1,
+                HEAD_NUMBER,
+                &rows,
+            ));
             match verified.as_mut().poll(&mut cx) {
                 Poll::Pending => {}
                 Poll::Ready(outcome) => panic!("the acquisition completed: {outcome:?}"),

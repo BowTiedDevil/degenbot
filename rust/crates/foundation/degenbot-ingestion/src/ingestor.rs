@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use crate::events::IngestEvent;
 use crate::events::PoolEvent;
 use crate::handshake::{HandshakeCompletion, HandshakeEffect, HandshakeEvent, HandshakeMachine};
-use crate::topics::{is_relevant_log, RELEVANT_TOPICS};
+use crate::topics::is_relevant_log;
 
 /// How long to wait with no activity before assuming the connection is dead
 /// (the runtime's settle window AND the handshake's degraded-path deadline).
@@ -176,8 +176,7 @@ impl WsIngestor {
     /// # Errors
     /// Provider error (transport / rate-limit / payload cap).
     pub async fn fetch_logs(&self, from: u64, to: u64) -> ProviderResult<Vec<Log>> {
-        let topic0: Vec<String> = RELEVANT_TOPICS.iter().map(|t| format!("{t:#x}")).collect();
-        let filter = degenbot_rpc::provider::LogFilter::new(from, to, None, Some(vec![topic0]))?;
+        let filter = crate::filter::backfill_log_filter(from, to)?;
         self.provider.get_logs(&filter).await
     }
 

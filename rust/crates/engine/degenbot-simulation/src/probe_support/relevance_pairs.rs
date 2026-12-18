@@ -522,10 +522,7 @@ pub fn summarize(gaps: Vec<u64>) -> GapStats {
     }
     let mut gaps = gaps;
     gaps.sort_unstable();
-    let at = |percent: usize| {
-        let rank = (gaps.len() * percent).div_ceil(100).max(1).min(gaps.len());
-        gaps[rank - 1]
-    };
+    let at = |percent: usize| super::nearest_rank_percentile(&gaps, percent).unwrap_or(0);
     GapStats {
         count: gaps.len(),
         p50: at(50),
@@ -553,19 +550,25 @@ pub struct RetentionDelta {
     pub extra_members: u64,
     /// Chain hits the windowed leg lost.
     pub lost_hits: usize,
-    /// Live entries at the last anchor: unbounded, then windowed.
-    pub live: (usize, usize),
+    /// Live entries at the last anchor: unbounded, then windowed. Each side is
+    /// `None` when that lane never measured the gauge — absent, never zero.
+    pub live: (Option<usize>, Option<usize>),
 }
 
 /// Measure one variant's retention window against its unbounded control.
-#[must_use]
+///
+/// # Errors
+///
+/// When a windowed measurement contradicts its control (fewer storage members
+/// or more hits than the unbounded leg): the difference is an unusable
+/// measurement, never a zero loss.
 pub fn retention_delta(
     unbounded_reads: &[ReadEvent],
     windowed_reads: &[ReadEvent],
     unbounded: &AnchorReuse,
     windowed: &AnchorReuse,
     window: u64,
-) -> RetentionDelta {
+) -> Result<RetentionDelta, String> {
     let reads = re_reads(unbounded_reads);
     let hits = reads.iter().filter(|read| read.hit).count();
     let over_window = reads
@@ -578,19 +581,26 @@ pub fn retention_delta(
         .filter(|read| !read.hit && read.gap > 0)
         .count();
     let windowed_hits = conversions.iter().filter(|read| read.hit).count();
-    RetentionDelta {
+    let extra_members = windowed
+        .storage_members
+        .checked_sub(unbounded.storage_members)
+        .ok_or_else(|| {
+            format!(
+                "windowed storage members {} are below the unbounded control's {}",
+                windowed.storage_members, unbounded.storage_members
+            )
+        })?;
+    let lost_hits = hits.checked_sub(windowed_hits).ok_or_else(|| {
+        format!("windowed hits {windowed_hits} exceed the unbounded leg's {hits}")
+    })?;
+    Ok(RetentionDelta {
         hits,
         over_window,
         converted,
-        extra_members: windowed
-            .storage_members
-            .saturating_sub(unbounded.storage_members),
-        lost_hits: hits.saturating_sub(windowed_hits),
-        live: (
-            unbounded.live.unwrap_or_default(),
-            windowed.live.unwrap_or_default(),
-        ),
-    }
+        extra_members,
+        lost_hits,
+        live: (unbounded.live, windowed.live),
+    })
 }
 
 /// One leg's measured totals, folded from its per-anchor map.

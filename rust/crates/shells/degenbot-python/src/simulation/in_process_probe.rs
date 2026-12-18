@@ -243,8 +243,6 @@ pub fn simulate_in_process_revert_probe<'py>(
         &overrides,
     );
 
-    // GIL-free: no Python objects are held across the call, so the release is
-    // implicit.
     let mut buckets = FailBuckets::new();
     let path = smoke_v2_path(path_id);
     let result = simulate_in_process_with_db(&ctx, cache_db, &path, &mut buckets).map_err(|e| {

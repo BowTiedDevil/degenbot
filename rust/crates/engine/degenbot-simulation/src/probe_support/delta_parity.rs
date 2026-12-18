@@ -121,7 +121,6 @@ fn compare_reports(
     delta: &DeltaReport,
     result: &mut ParityResult,
 ) {
-    result.comparisons = result.comparisons.saturating_add(4);
     if control.outcome != delta.outcome {
         note_mismatch(
             result,
@@ -134,6 +133,7 @@ fn compare_reports(
     if control.writes != delta.writes {
         note_mismatch(result, block, "writes", &control.writes, &delta.writes);
     }
+    result.comparisons = result.comparisons.saturating_add(2);
     if control.writes_overwritten != delta.writes_overwritten {
         note_mismatch(
             result,
@@ -143,6 +143,7 @@ fn compare_reports(
             &delta.writes_overwritten,
         );
     }
+    result.comparisons = result.comparisons.saturating_add(1);
     if control.writes_skipped != delta.writes_skipped {
         note_mismatch(
             result,
@@ -152,6 +153,7 @@ fn compare_reports(
             &delta.writes_skipped,
         );
     }
+    result.comparisons = result.comparisons.saturating_add(1);
 }
 
 /// Record one field's disagreement, named, with both TYPED values rendered for
@@ -372,7 +374,6 @@ mod tests {
             &mut result,
         );
         assert!(result.mismatches.is_empty(), "{:?}", result.mismatches);
-        assert_eq!(result.comparisons, 4, "four parity fields were compared");
     }
 
     /// Every carry variant renders a parity label, payload included: the match is

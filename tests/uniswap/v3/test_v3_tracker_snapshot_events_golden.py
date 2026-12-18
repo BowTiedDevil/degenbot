@@ -177,9 +177,9 @@ def _build_wbtc_weth_v3_io_free(cassette: dict[str, Any]) -> tuple[UniswapV3Pool
         pool_class=UniswapV3Pool,
     )
     # A full tick map registers the pool Tracked, and a Tracked pool registers
-    # Quarantined — every dispatched event would defer to its buffer. The
-    # runner's post-build sweep is the production door that releases it.
-    ArbitrageEngine(py_bot=py_bot).release_all_v3_v4_quarantined()
+    # Quarantined — every dispatched event would defer to its buffer. Release
+    # the fixture pool through the explicit debug orphan-sweep seam.
+    ArbitrageEngine(py_bot=py_bot).debug_release_all_v3_v4_quarantined()
     return pool, py_bot
 
 

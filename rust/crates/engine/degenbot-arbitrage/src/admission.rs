@@ -71,8 +71,9 @@
 //! to the list the reorder produced: with the `order-index` feature the reorder
 //! is the net-profit ranking, so the cap keeps the profit prefix; without it
 //! the caller's own pre-sort is the contract and the cap keeps the input
-//! prefix. Dropping a candidate at the cap is silent — no tally — and frees no
-//! slot for a dropped sibling, because the cap is the LAST stage.
+//! prefix. The cap tallies its dropped tail under `cap_dropped` (never
+//! silent) and frees no slot for a dropped sibling, because the cap is the
+//! LAST stage.
 //!
 //! The caller's early cap is the first of those two facts applied early: it
 //! keeps its input prefix at its own (clamped) count, so the leaf's same-cap
@@ -101,6 +102,7 @@ use degenbot_substrate::state_lock::StateLock;
 use degenbot_substrate::BotState;
 
 use crate::candidate::DispatchCandidate;
+use crate::identity::DispatchRefusal;
 use crate::{hop_input_token, hop_pool_key, FeeOnTransferRegistry, PoolDivergence};
 
 // -------------------------------------------------------------------------
@@ -189,6 +191,8 @@ pub(crate) struct AdmissionSkips {
     pub(crate) thin_margin: usize,
     /// Candidates whose solve-time hop nonce is no longer current.
     pub(crate) stale: usize,
+    /// Candidates dropped by the final `MAX_SIMULATE_CONCURRENT` cap.
+    pub(crate) cap: usize,
 }
 
 impl AdmissionSkips {
@@ -198,7 +202,12 @@ impl AdmissionSkips {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn total(&self) -> usize {
-        self.suppressed + self.divergent + self.fee_on_transfer + self.thin_margin + self.stale
+        self.suppressed
+            + self.divergent
+            + self.fee_on_transfer
+            + self.thin_margin
+            + self.stale
+            + self.cap
     }
 }
 
@@ -343,11 +352,10 @@ impl AdmittedCandidate {
 /// (a peer task panicked while holding it) — the same loud failure the fan-out
 /// bookends have always had, so a poisoned ledger is never silently read as
 /// "nothing suppressed".
-#[must_use]
 pub(crate) fn admit(
     mut candidates: Vec<DispatchCandidate>,
     policy: &AdmissionPolicy<'_>,
-) -> Admission {
+) -> Result<Admission, DispatchRefusal> {
     let reads = policy.finalization();
 
     // 1. Suppression — the STAMPING read (see the module docs).
@@ -367,9 +375,9 @@ pub(crate) fn admit(
     let stale = take_stale(&mut candidates, &reads).len();
 
     // 6. Reorder, then cap what the reorder produced.
-    reorder_and_cap(&mut candidates);
+    let cap = reorder_and_cap(&mut candidates)?;
 
-    Admission {
+    Ok(Admission {
         admitted: candidates,
         skips: AdmissionSkips {
             suppressed,
@@ -377,8 +385,9 @@ pub(crate) fn admit(
             fee_on_transfer,
             thin_margin: thin.len(),
             stale,
+            cap,
         },
-    }
+    })
 }
 
 /// Finalize PRE-ADMITTED candidates in the order their caller transported them.
@@ -405,11 +414,10 @@ pub(crate) fn admit(
 ///
 /// Panics if a policy mutex is poisoned — the same loud failure the raw pass
 /// has.
-#[must_use]
 pub(crate) fn finalize(
     admitted: Vec<AdmittedCandidate>,
     policy: &FinalizationPolicy<'_>,
-) -> Admission {
+) -> Result<Admission, DispatchRefusal> {
     let mut candidates: Vec<DispatchCandidate> = admitted
         .into_iter()
         .map(AdmittedCandidate::into_candidate)
@@ -430,10 +438,11 @@ pub(crate) fn finalize(
     // 5. Reorder, then the SAME cap over the order it produced. The caller's
     //    assembly already capped its lanes at this cap, so with the `order-index`
     //    feature on the truncation preserves the survivors it was handed and
-    //    only the simulation order moves.
-    reorder_and_cap(&mut candidates);
+    //    only the simulation order moves. Any tail beyond the cap is tallied
+    //    under `cap`.
+    let cap = reorder_and_cap(&mut candidates)?;
 
-    Admission {
+    Ok(Admission {
         admitted: candidates,
         // `thin_margin` is structurally zero: the pre-admitted pass has no thin
         // stage (see the `finalize` docs).
@@ -443,8 +452,9 @@ pub(crate) fn finalize(
             fee_on_transfer,
             thin_margin: 0,
             stale,
+            cap,
         },
-    }
+    })
 }
 
 // -------------------------------------------------------------------------
@@ -525,11 +535,10 @@ pub struct EarlyAdmissionPolicy<'a> {
     /// The retry-interval ledger, already locked by the caller: the projection
     /// takes a shared reference so it can only perform the non-stamping read.
     pub suppression: &'a PathSuppression,
-    /// Pools flagged `SolverCalc` within the decay window. A poisoned mutex is
-    /// RECOVERED here (the caller's frame keeps running); the authoritative
-    /// passes panic instead.
+    /// Pools flagged `SolverCalc` within the decay window. A poisoned mutex
+    /// panics here, the same loud contract the authoritative passes have.
     pub divergence: &'a Mutex<PoolDivergence>,
-    /// Tokens confirmed fee-on-transfer — same poison policy as `divergence`.
+    /// Tokens confirmed fee-on-transfer — same poison contract as `divergence`.
     pub fee_on_transfer: &'a Mutex<FeeOnTransferRegistry>,
     /// The engine's shared state owner — the PRE-SELECTION staleness gate's
     /// sample source, read at [`LockSite::Sim`] for one retain. `None` skips the
@@ -646,13 +655,13 @@ impl EarlyProjection {
 /// [`CandidateId`] before the target-selection walk: a caller that hand-builds a
 /// duplicate set gets a typed refusal there, never a doubled simulation.
 ///
-/// # Poisoned registries are recovered
+/// # Poisoned registries are refused
 ///
-/// The divergence and fee-on-transfer locks are taken with
-/// `PoisonError::into_inner`, so a registry poisoned by a panicking peer task is
-/// still read (the caller's frame keeps simulating). The authoritative passes
-/// keep panicking loudly — an early projection is best-effort, finalization is
-/// not.
+/// The divergence and fee-on-transfer locks take the same loud poison contract
+/// as the authoritative passes: a registry poisoned by a panicking peer task
+/// panics here instead of being read as whatever torn state the panic left.
+/// Early and final admission never disagree about whether a poisoned policy
+/// registry is a usable answer.
 ///
 /// Both registries are taken as ONE pair — divergence then fee-on-transfer,
 /// before the suppression read and held across the early sequence — so no
@@ -706,7 +715,7 @@ impl EarlyProjection {
 /// `&PathSuppression` and can only read it), and the thin-margin floor travels
 /// here — the pre-admitted leaf has no thin stage, so a caller that stops
 /// passing it anywhere silently disables it.
-#[must_use]
+#[expect(clippy::expect_used)] // the poison guard is the policy's one loud-failure contract
 pub fn project_early_admission(
     mut candidates: Vec<DispatchCandidate>,
     policy: &EarlyAdmissionPolicy<'_>,
@@ -721,11 +730,11 @@ pub fn project_early_admission(
     let mut divergence = policy
         .divergence
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .expect("pool_divergence mutex poisoned");
     let mut fee_on_transfer = policy
         .fee_on_transfer
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .expect("fot_registry mutex poisoned");
 
     // 1. Suppression — the NON-STAMPING read over the caller's locked ledger:
     //    a not-due benched candidate is dropped here AND at finalization, while
@@ -740,7 +749,7 @@ pub fn project_early_admission(
         .map(|c| EarlyDrop::at(c, EarlyDropReason::Suppressed)),
     );
 
-    // 2. Pool divergence — a poisoned memo is recovered (see the docs).
+    // 2. Pool divergence — a poisoned memo panics like finalization (see the docs).
     let divergent = retain_dropped(&mut candidates, |c| {
         candidate_is_divergent(c, &divergence, policy.current_block)
     });
@@ -753,7 +762,7 @@ pub fn project_early_admission(
             .map(|c| EarlyDrop::at(c, EarlyDropReason::DivergentPool)),
     );
 
-    // 3. Fee-on-transfer — same lifetime tally, same poison recovery.
+    // 3. Fee-on-transfer — same lifetime tally, same poison contract.
     let fot = retain_dropped(&mut candidates, |c| {
         candidate_is_fee_on_transfer(c, &fee_on_transfer, policy.current_block)
     });
@@ -967,7 +976,17 @@ fn drop_stale(
         return Vec::new();
     };
     let guard = state.read_at(degenbot_substrate::state_lock::LockSite::Sim);
-    retain_dropped(candidates, |c| candidate_is_stale(&guard, c))
+    // A state owner with no registered pools is the fixture/empty-state shape:
+    // it is equivalent to `None` (no rule to judge) and the gate is not armed.
+    // Once the owner is populated, a candidate the gate cannot judge (shape
+    // mismatch or an unresolved hop identity) is REFUSED, never admitted fresh.
+    if guard.pool_count() == 0 {
+        return Vec::new();
+    }
+    retain_dropped(candidates, |c| match candidate_is_stale(&guard, c) {
+        Ok(stale) => stale,
+        Err(_) => true,
+    })
 }
 
 /// The authoritative staleness stage: [`drop_stale`] over the pass' own policy.
@@ -979,13 +998,16 @@ fn take_stale(
 }
 
 /// The optional order-index reorder, then the [`MAX_SIMULATE_CONCURRENT`] cap
-/// over the order it produced.
-fn reorder_and_cap(candidates: &mut Vec<DispatchCandidate>) {
+/// over the order it produced. Returns the number of candidates the cap
+/// dropped so the pass can tally them instead of discarding them silently.
+///
+/// A ranking that does not cover every candidate is refused
+/// ([`DispatchRefusal::RankingIncomplete`]), never silently replaced by the
+/// caller's input order.
+fn reorder_and_cap(candidates: &mut Vec<DispatchCandidate>) -> Result<usize, DispatchRefusal> {
     #[cfg(feature = "order-index")]
-    order_index_top_selection(candidates);
-    // The authoritative passes report their cap drops through the caller's
-    // `candidate_count` rather than per row, so the tail is discarded here.
-    drop(cap_tail(candidates, MAX_SIMULATE_CONCURRENT));
+    order_index_top_selection(candidates)?;
+    Ok(cap_tail(candidates, MAX_SIMULATE_CONCURRENT).len())
 }
 
 // -------------------------------------------------------------------------
@@ -994,11 +1016,10 @@ fn reorder_and_cap(candidates: &mut Vec<DispatchCandidate>) {
 
 /// Drop solver results whose gross-profit margin is too low.
 ///
-/// S1 found that the dominant IIA reverts in V3/V4-heavy perms are razor-thin
-/// arb (gross profit ~0.001 USD on ~0.06-1.30 USD input = sub-0.2 bps margin)
-/// that cannot survive 1-block drift — the chain has already arbitraged these
-/// away by the time the sim runs. Filtering them pre-sim saves an RPC + a
-/// revert per attempt + keeps them out of the TSV `Reverts` column.
+/// Thin-margin results cannot survive 1-block drift — the chain has already
+/// arbitraged them away by the time the sim runs — so filtering them pre-sim
+/// saves an RPC and a revert per attempt and keeps them out of the TSV
+/// `Reverts` column.
 ///
 /// `min_profit_margin_bps` is in basis points of `optimal_input` (e.g. `50` =
 /// 0.5% — a result with profit < 0.5% of its input is dropped). `0` disables
@@ -1008,11 +1029,6 @@ fn reorder_and_cap(candidates: &mut Vec<DispatchCandidate>) {
 /// a result is kept iff `profit * BPS_DENOM >= optimal_input *
 /// min_profit_margin_bps`, OR `optimal_input == 0` (no input basis to ratio
 /// against).
-///
-/// # Parity-gate note
-///
-/// Ports the reference from `examples/eth_backrun_helpers.py`. The leaf is
-/// standalone-usable (pure int + zero allocation beyond the kept vec).
 #[must_use]
 pub fn filter_thin_margin_results(
     results: Vec<DispatchCandidate>,
@@ -1064,30 +1080,76 @@ fn partition_thin_margin(
 // Staleness gate
 // -------------------------------------------------------------------------
 
+/// Why the staleness gate could not judge a candidate: its shape or a hop
+/// identity is unusable, so no fresh/stale verdict exists. The gate refuses the
+/// candidate instead of admitting it as fresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleRefusal {
+    /// `steps` and `path_info.hops` disagree: one step per hop is the
+    /// candidate's shape contract.
+    StepCountMismatch {
+        /// Number of path hops.
+        hops: usize,
+        /// Number of solve steps.
+        steps: usize,
+    },
+    /// A hop's pool identity does not resolve on `BotState`.
+    UnresolvedHop {
+        /// Zero-based index of the unresolvable hop.
+        hop: usize,
+    },
+}
+
+impl std::fmt::Display for StaleRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StepCountMismatch { hops, steps } => write!(
+                f,
+                "candidate shape mismatch: {steps} solve steps for {hops} path hops"
+            ),
+            Self::UnresolvedHop { hop } => write!(
+                f,
+                "candidate hop {hop} identity does not resolve on BotState"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StaleRefusal {}
+
 /// Resolve a hop's `pool_id` on `BotState` and check whether its current
 /// `state_nonce` has advanced past the snapshot `candidate.steps[hop]`.
-/// Returns `true` (stale) if ANY hop's nonce has advanced. A hop whose
-/// `pool_id` cannot be resolved is treated as fresh (the path-validity guard
-/// at resolve time already dropped unresolvable paths; a transient miss here
-/// is the registry's responsibility, not a staleness signal).
+/// Returns `Ok(true)` (stale) if ANY hop's nonce has advanced. A candidate
+/// whose shape or hop identity cannot be judged is
+/// [`StaleRefusal`] — never treated as fresh.
 ///
 /// The executor chains the solver's predicted hop outputs as exact-in
 /// amounts, so a stale hop's over-prediction becomes an IIA underpayment
 /// revert. Dropping the candidate pre-sim avoids the revert.
+///
+/// # Errors
+///
+/// [`StaleRefusal::StepCountMismatch`] when `steps.len() != hops.len()`, or
+/// [`StaleRefusal::UnresolvedHop`] when a hop identity does not resolve.
 #[must_use]
-pub fn candidate_is_stale(core: &BotState, candidate: &DispatchCandidate) -> bool {
+pub fn candidate_is_stale(
+    core: &BotState,
+    candidate: &DispatchCandidate,
+) -> Result<bool, StaleRefusal> {
+    let hops = candidate.path_info.hops.len();
+    let steps = candidate.steps.len();
+    if steps != hops {
+        return Err(StaleRefusal::StepCountMismatch { hops, steps });
+    }
     for (i, hop) in candidate.path_info.hops.iter().enumerate() {
-        let Some(step) = candidate.steps.get(i) else {
-            return false; // Mismatched lengths — let the sim path handle it.
-        };
         let Some(current_nonce) = hop_state_nonce(core, hop) else {
-            return false; // Identity does not resolve — no rule to judge.
+            return Err(StaleRefusal::UnresolvedHop { hop: i });
         };
-        if current_nonce != step.state_nonce {
-            return true;
+        if current_nonce != candidate.steps[i].state_nonce {
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// The live `state_nonce` of `hop`'s pool, or `None` when the hop's identity
@@ -1117,27 +1179,64 @@ fn hop_state_nonce(core: &BotState, hop: &HopInfo) -> Option<u64> {
 /// emits no per-path gas, so `gas = 0` and `net == gross == engine_profit`; the
 /// seam becomes net-aware as soon as per-path gas is available.
 #[cfg(feature = "order-index")]
-fn order_index_top_selection(candidates: &mut [DispatchCandidate]) {
+fn order_index_top_selection(
+    candidates: &mut Vec<DispatchCandidate>,
+) -> Result<(), DispatchRefusal> {
     use degenbot_order_index::{EnvelopeIndex, OrderIndex};
     let mut idx = EnvelopeIndex::<CandidateId>::new();
     for c in candidates.iter() {
-        idx.insert(c.candidate_id, U256::ZERO, U256::from(c.engine_profit));
+        if idx
+            .insert(c.candidate_id, U256::ZERO, U256::from(c.engine_profit))
+            .is_err()
+        {
+            return Err(DispatchRefusal::RankingIncomplete {
+                ranked: 0,
+                candidates: candidates.len(),
+            });
+        }
     }
-    let ranked = idx.top_k(U256::ZERO, candidates.len());
-    // `ranked` is every id in (net desc, id asc) order. Safe-guard: only enforce
-    // when it covers every candidate. Candidate ids ARE unique here — the
-    // dispatch entries refuse a repeated identity before this pass runs
-    // (`crate::identity`) — so a short ranking means the index dropped an entry,
-    // and falling back to the caller's order is the honest response.
-    if ranked.len() != candidates.len() {
-        return;
+    let ranked = idx.top_k(U256::ZERO, candidates.len()).map_err(|_| {
+        DispatchRefusal::RankingIncomplete {
+            ranked: 0,
+            candidates: candidates.len(),
+        }
+    })?;
+    reorder_by_ranking(candidates, ranked)
+}
+
+/// Apply a candidate ranking to `candidates`, refusing a short or mismatched
+/// ranking instead of silently keeping the caller's input order.
+#[cfg(feature = "order-index")]
+fn reorder_by_ranking(
+    candidates: &mut Vec<DispatchCandidate>,
+    ranked: Vec<CandidateId>,
+) -> Result<(), DispatchRefusal> {
+    let candidate_ids: HashSet<CandidateId> = candidates.iter().map(|c| c.candidate_id).collect();
+    let ranked_ids: HashSet<CandidateId> = ranked.iter().copied().collect();
+    if candidate_ids.len() != candidates.len()
+        || ranked.len() != candidates.len()
+        || ranked_ids.len() != ranked.len()
+        || candidate_ids != ranked_ids
+    {
+        return Err(DispatchRefusal::RankingIncomplete {
+            ranked: ranked.len(),
+            candidates: candidates.len(),
+        });
     }
-    let pos: HashMap<CandidateId, usize> = ranked
-        .into_iter()
-        .enumerate()
-        .map(|(i, id)| (id, i))
+    let mut by_id: HashMap<CandidateId, DispatchCandidate> = candidates
+        .drain(..)
+        .map(|candidate| (candidate.candidate_id, candidate))
         .collect();
-    candidates.sort_by_key(|c| pos.get(&c.candidate_id).copied().unwrap_or(usize::MAX));
+    for id in ranked {
+        let Some(candidate) = by_id.remove(&id) else {
+            return Err(DispatchRefusal::RankingIncomplete {
+                ranked: candidates.len(),
+                candidates: candidates.len(),
+            });
+        };
+        candidates.push(candidate);
+    }
+    Ok(())
 }
 
 #[expect(clippy::unwrap_used)]
@@ -1298,6 +1397,7 @@ mod tests {
                 min_profit_margin_bps,
             },
         )
+        .unwrap()
     }
 
     /// Transport raw rows the way a caller's assembly would: one
@@ -1323,6 +1423,7 @@ mod tests {
                 current_block: block,
             },
         )
+        .unwrap()
     }
 
     /// A `BotState` with each pool in `pools` registered as a V2 pair.
@@ -1515,8 +1616,11 @@ mod tests {
         );
         assert_eq!(
             admission.skips,
-            AdmissionSkips::default(),
-            "the cap is a silent drop — no per-stage tally"
+            AdmissionSkips {
+                cap: 1,
+                ..AdmissionSkips::default()
+            },
+            "the cap drop is tallied under its own stage"
         );
         assert!(
             suppressed_at(&ledger, 999, 100),
@@ -1754,29 +1858,53 @@ mod tests {
         assert_eq!(admission.skips.total(), 1);
     }
 
-    /// A hop whose pool identity does not resolve on `BotState` is a
-    /// transient registry miss, not an advanced nonce: the gate has no rule to
-    /// judge, so the candidate is FRESH.
+    /// A hop whose pool identity does not resolve on `BotState` is a typed
+    /// refusal, never a fresh verdict — and the gate refuses the candidate
+    /// instead of admitting it.
     #[test]
-    fn a_candidate_with_an_unresolvable_hop_is_not_stale() {
+    fn an_unresolvable_hop_is_a_typed_refusal_not_fresh() {
         let core = bot_state_with(&[POOL_A]);
         let unregistered = Address::repeat_byte(0xab);
         let candidate = candidate_through_pool(5, unregistered, 7);
-        assert!(
-            !candidate_is_stale(&core, &candidate),
-            "an unresolvable hop carries no staleness verdict"
+        assert_eq!(
+            candidate_is_stale(&core, &candidate),
+            Err(StaleRefusal::UnresolvedHop { hop: 0 }),
+            "an unresolvable hop carries no fresh verdict"
+        );
+        let ledger = registries();
+        let state = StateLock::new(core);
+        let admission = run(&ledger, Some(&state), 100, 0, vec![candidate]);
+        assert!(admission.admitted.is_empty(), "the gate refuses the row");
+        assert_eq!(admission.skips.stale, 1);
+    }
+
+    /// A step/hop shape mismatch is refused by name, never treated as fresh.
+    #[test]
+    fn a_step_count_mismatch_is_a_typed_refusal_not_fresh() {
+        let core = bot_state_with(&[POOL_A]);
+        let mut candidate = candidate_through_pool(5, POOL_A, 7);
+        candidate.steps = Box::new([]);
+        assert_eq!(
+            candidate_is_stale(&core, &candidate),
+            Err(StaleRefusal::StepCountMismatch { hops: 1, steps: 0 })
         );
     }
 
     // -- the cap and the reorder -----------------------------------------
 
     #[test]
-    fn the_cap_truncates_the_survivors_and_keeps_no_tally() {
+    fn the_cap_truncates_the_survivors_and_tallies_the_drop() {
         let ledger = registries();
         let cap = u64::try_from(MAX_SIMULATE_CONCURRENT).unwrap();
         let admission = run(&ledger, None, 100, 0, candidates(cap + 10, |_| 100_000));
         assert_eq!(admission.admitted.len(), MAX_SIMULATE_CONCURRENT);
-        assert_eq!(admission.skips, AdmissionSkips::default());
+        assert_eq!(
+            admission.skips,
+            AdmissionSkips {
+                cap: 10,
+                ..AdmissionSkips::default()
+            }
+        );
     }
 
     /// Feature off: the caller's pre-sort is the contract, so the cap keeps the
@@ -1930,13 +2058,49 @@ mod tests {
         };
         // Deliberately passed in a non-sorted order, with a profit tie (100).
         let mut cands = vec![mk(10, 100), mk(5, 500), mk(9, 100), mk(20, 300)];
-        order_index_top_selection(&mut cands);
+        order_index_top_selection(&mut cands).unwrap();
         let order: Vec<(u64, u128)> = cands
             .iter()
             .map(|c| (c.candidate_id.path_id(), c.engine_profit))
             .collect();
         // profit descending, then id ascending on the 100-tie.
         assert_eq!(order, vec![(5, 500), (20, 300), (9, 100), (10, 100)]);
+    }
+
+    /// A ranking that loses a candidate is refused by name, never silently
+    /// replaced by the caller's input order.
+    #[expect(clippy::expect_used)] // test-only: the expect_err IS the short-ranking refusal assertion
+    #[cfg(feature = "order-index")]
+    #[test]
+    fn a_short_index_ranking_is_refused_not_silently_skipped() {
+        let path = two_v2_hops();
+        let mk = |id: u64, profit: u128| DispatchCandidate {
+            candidate_id: candidate_id(id),
+            optimal_input: 0,
+            engine_profit: profit,
+            steps: Box::new([]),
+            solve_block: 100,
+            path_info: path.clone(),
+            prepared: None,
+        };
+        let mut cands = vec![mk(10, 100), mk(5, 500)];
+        let refusal = reorder_by_ranking(&mut cands, vec![candidate_id(5)])
+            .expect_err("a short ranking is refused");
+        assert!(matches!(
+            refusal,
+            DispatchRefusal::RankingIncomplete {
+                ranked: 1,
+                candidates: 2
+            }
+        ));
+        assert_eq!(
+            cands
+                .iter()
+                .map(|c| c.candidate_id.path_id())
+                .collect::<Vec<_>>(),
+            vec![10, 5],
+            "a refused ranking leaves the input order untouched"
+        );
     }
 
     // -- the pre-admitted finalization pass ------------------------------

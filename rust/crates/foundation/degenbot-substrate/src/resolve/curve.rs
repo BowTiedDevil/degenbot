@@ -47,7 +47,7 @@ fn curve_refusal(refusal: curve_read::CaptureRefusal) -> MissingHopReason {
 mod tests {
     #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::super::MissingHopReason;
-    use super::project_curve;
+    use super::{curve_refusal, project_curve};
     use crate::{BotState, RegisterCurvePoolParams};
     use alloy::primitives::{Address, U256};
     use degenbot_pools::solve::{HopType, MixedPoolRef, ResolvedHop};
@@ -168,13 +168,15 @@ mod tests {
 
     #[test]
     fn project_curve_reason_qa() {
-        // QA of the reachable failure -> variant mapping.
-        // Unregistered pool: identity first -> MissingIdentity.
-        // Not constructible via the registration API (documented so the QA
-        // stays honest): TooFewTokens (token vector shape validated at
-        // registration), OutOfRange (the index bounds track xp's length for
-        // a well-formed pool). Both remain the defensive mappings for
-        // malformed or future state.
+        use degenbot_pools::families::curve_stableswap::CaptureRefusal;
+        assert_eq!(
+            curve_refusal(CaptureRefusal::TooFewTokens),
+            MissingHopReason::TooFewTokens
+        );
+        assert_eq!(
+            curve_refusal(CaptureRefusal::OutOfRange),
+            MissingHopReason::OutOfRange
+        );
         let core = BotState::new();
         let reason = project_curve(&core, &cr_ref(777_777, true)).unwrap_err();
         assert_eq!(reason, MissingHopReason::MissingIdentity);

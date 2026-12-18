@@ -1,4 +1,4 @@
-"""Aerodrome contract ABI definitions and decoders."""
+"""Aerodrome V2 pool ABI definitions (the JSON literal; decoding is Rust-owned)."""
 
 import pydantic_core
 

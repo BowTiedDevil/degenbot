@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::sync::{CatchUpWriter, ChunkCommitError, ChunkEvidence, StopReason};
 use degenbot_db::AaveUpdaterDb;
-use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
+use degenbot_rpc::chain_evidence::{resolve_anchor_at_for_chain, ChainEvidenceError};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
 use super::activate::ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK;
@@ -24,14 +24,6 @@ use super::stopping::{journal_free_chunk, JournalFreeChunk, JournalFreeTarget};
 use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
 use crate::aave_fetch::AaveFetchSpec;
 
-/// The capability the loop commits through: a writer whose chunk is the
-/// forward-only atomic chunk, and whose preparation window the chunk's read phase
-/// takes.
-///
-/// The forward-only backfill and the continuous run's catch-up are the only two
-/// implementations. Both advance the same forward numeric cursor and neither
-/// writes a frame, a delta, a checkpoint, or a branch row, which is why one loop
-/// serves them.
 /// One acquired run's forward progress: the chunks it committed, the canonical
 /// deltas they applied, the anchor its last commit names, and the disposition it
 /// reached.
@@ -49,16 +41,10 @@ pub(super) struct ForwardProgress {
 }
 
 /// The stop one forward chunk loop walks to, and the selection its candidates
-/// come from.
-///
-/// Two arms, and only one of them is the unified engine's: the retiring
-/// forward-only arm names its resolved target alone (ADR-111 D1), while the
-/// journal-free phase names a [`JournalFreeTarget`], whose candidate selection can
-/// never exceed the observed finalized watermark (D2).
+/// come from: the unified engine's journal-free selection, bounded by the
+/// observed finalized watermark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ForwardTarget {
-    /// The retiring forward-only arm's selection: the chunk width capped at the
-    /// resolved target. It retires with the arm at the cutover card.
     /// The unified engine's journal-free selection, bounded by the watermark.
     JournalFree(JournalFreeTarget),
 }
@@ -147,6 +133,7 @@ impl ForwardLoop<'_> {
             self.db,
             writer,
             self.market_id,
+            self.chain,
             self.provider,
             self.fetcher,
             start,
@@ -154,7 +141,6 @@ impl ForwardLoop<'_> {
         .await?;
         let stop = target.stop();
         let mut spec = build_fetch_spec(self.db, self.market_id, self.chain_id)?.0;
-        let mut endpoints_dirty = false;
         let mut progress = ForwardProgress {
             chunks_committed: 0,
             total_events_applied: 0,
@@ -171,19 +157,11 @@ impl ForwardLoop<'_> {
                 return Ok(progress);
             }
             let outcome = self
-                .drive_chunk(
-                    writer,
-                    &mut spec,
-                    endpoints_dirty,
-                    chunk,
-                    stop,
-                    progress.chunks_committed,
-                )
+                .drive_chunk(writer, &mut spec, chunk, stop, progress.chunks_committed)
                 .await?;
             progress.chunks_committed += 1;
             progress.total_events_applied += outcome.events_applied;
             progress.terminal = Some(outcome.terminal);
-            endpoints_dirty = outcome.endpoints_dirty;
 
             if last_progress_log.elapsed() >= super::PROGRESS_LOG_INTERVAL || outcome.end >= stop {
                 degenbot_core::op_info!(
@@ -222,7 +200,6 @@ impl ForwardLoop<'_> {
         &self,
         writer: &mut CatchUpWriter<'_>,
         spec: &mut AaveFetchSpec,
-        endpoints_dirty: bool,
         chunk: JournalFreeChunk,
         target: u64,
         committed: usize,
@@ -244,21 +221,13 @@ impl ForwardLoop<'_> {
         let max_chunks_hit = self.max_chunks.is_some_and(|limit| committed + 1 >= limit);
         let is_final = crate::verify::is_final_chunk(chunk_end, target, max_chunks_hit);
         let prepared = self
-            .stage(
-                spec,
-                endpoints_dirty,
-                working_start,
-                chunk_end,
-                terminal,
-                is_final,
-            )
+            .stage(spec, working_start, chunk_end, terminal, is_final)
             .prepare(writer)
             .await?;
         let PreparedChunk {
             fetch_time,
             mut resolution,
             truths,
-            endpoints_dirty: observed_replacements,
         } = prepared;
 
         let mut chunk_progress = AaveChunkProgress::from_chunk(
@@ -321,7 +290,6 @@ impl ForwardLoop<'_> {
             end: chunk_end,
             terminal,
             events_applied: core.events_applied,
-            endpoints_dirty: observed_replacements,
         })
     }
 
@@ -330,7 +298,6 @@ impl ForwardLoop<'_> {
     fn stage<'a>(
         &'a self,
         spec: &'a mut AaveFetchSpec,
-        endpoints_dirty: bool,
         start: u64,
         end: u64,
         terminal: ChainAnchor,
@@ -341,7 +308,6 @@ impl ForwardLoop<'_> {
             provider: self.provider,
             fetcher: self.fetcher,
             spec,
-            endpoints_dirty,
             chain_id: self.chain_id,
             market_id: self.market_id,
             start,
@@ -355,7 +321,7 @@ impl ForwardLoop<'_> {
 
     /// Resolve one height to its exact anchor, under the run's own taxonomy.
     pub(super) async fn anchor_at(&self, number: u64) -> Result<ChainAnchor, RunError> {
-        Ok(resolve_anchor_at(self.provider, number).await?)
+        Ok(resolve_anchor_at_for_chain(self.provider, self.chain, number).await?)
     }
 
     /// Refuse an anchor from another chain: an anchor is chain-local evidence.
@@ -380,7 +346,6 @@ struct ChunkOutcome {
     /// triple names.
     terminal: ChainAnchor,
     events_applied: usize,
-    endpoints_dirty: bool,
 }
 
 /// The first block a cold-boot run processes: the deployment block itself, one

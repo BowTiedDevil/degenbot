@@ -23,8 +23,8 @@
 //! # One home for path state
 //!
 //! This module holds NO path map. The id space, the dedup signature index, and
-//! the registered-path cap belong to whoever owns path identity today (the
-//! engine's `PathRegistry`), and the session reaches them through
+//! the registered-path cap belong to the owner of path identity (the engine's
+//! `PathRegistry`), and the session reaches them through
 //! [`PathObjectAdapter`]. An adapter is a view over that one owner, so the
 //! session can name a path without a second store that could disagree with it
 //! about which route is which.
@@ -189,12 +189,14 @@ impl PathObject {
     /// The object the path-identity owner mints for a route it has just
     /// allocated `path_id` to.
     ///
-    /// Crate-private because the owner side of [`PathObjectAdapter`] is the
-    /// only legitimate constructor: a session reaches its path objects through
-    /// the registry, and the registry reaches them through the owner. The
-    /// `chain_id` is an argument rather than a read of the first hop so that
-    /// the SESSION stamps the scope — a hop object cannot be used to mint an
-    /// object claiming a different chain.
+    /// The owner side of [`PathObjectAdapter`] is the only legitimate
+    /// constructor: a session reaches its path objects through the registry,
+    /// and the registry reaches them through the owner. `mint` is public so an
+    /// adapter implementation may live in another crate; calling it with a
+    /// `path_id` the owner never allocated breaks the one-route/one-identity
+    /// join. The `chain_id` is an argument rather than a read of the first hop
+    /// so that the SESSION stamps the scope — a hop object cannot be used to
+    /// mint an object claiming a different chain.
     #[must_use]
     pub fn mint(chain_id: u64, identity: PathIdentity, path_id: u64) -> Self {
         Self {

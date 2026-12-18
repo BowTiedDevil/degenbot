@@ -2,11 +2,8 @@
 
 The cockpit's single owner of a pump session's end-state (the GLOSSARY.md
 *session watch* term): the watch-set assembly ({consumer} + optional
-{registration, watchdog} — exactly the task sets the former twin await loops
-``_await_main_loop_with_registration_fail_fast`` /
-``_await_main_loop_with_pump_watchdog`` watched), the fact gather, and the
-cancel/teardown duties the ``run()`` finally / ``__aexit__`` / twin-loop sites
-hand-rolled.
+{registration, watchdog}), the fact gather, and the cancel/teardown duties the
+``run()`` finally / ``__aexit__`` sites would otherwise repeat.
 
 The verdict and the raise slot are the core's **Session-end ranking** (the
 GLOSSARY.md term): this watch translates its own task facts into the core's
@@ -248,8 +245,7 @@ class SessionWatch:
     field.
 
     Watch-set: {consumer} + {pump-finished watchdog} + optional {background
-    registration} — assembled exactly as the former twin loops' sets. The
-    watchdog stays in the set for the WHOLE loop (a timed-exit pump can still
+    registration}. The watchdog stays in the set for the WHOLE loop (a timed-exit pump can still
     finish after registration completes and must not be missed). Its
     completion IS a pump end, always: the engine's completion future stays
     pending until the pump genuinely stops, so test doubles that never finish
@@ -286,10 +282,10 @@ class SessionWatch:
         self._watchdog_factory = watchdog_factory
 
     def attach_registration(self, registration_task: asyncio.Task[Any]) -> None:
-        """Attach the optional registration member (the Sub-B background task).
+        """Attach the optional registration member.
 
-        Inline/injected sessions never call this — the watch-set is
-        then exactly {consumer, watchdog}.
+        Inline/injected sessions never call this — the watch-set is then
+        exactly {consumer, watchdog}.
         """
         self._registration_task = registration_task
 
@@ -424,9 +420,8 @@ class SessionWatch:
             if registration == "Failed":
                 self._registration_error = error
         if cause is not None and pending is not None and not pending.done():
-            # The detection path cancels the still-climbing registration
-            # (the teardown duty reaps it) — the former twin's watchdog-True
-            # branch.
+            # The detection path cancels the still-climbing registration and
+            # the teardown duty reaps it.
             pending.cancel()
         return cause, registration
 

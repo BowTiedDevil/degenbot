@@ -223,90 +223,69 @@ fn anchor(op: &crate::operations::Operation<'_>) -> u64 {
 /// The recorded tx parses, and every liquidation owns its own collateral leg.
 #[test]
 fn every_collateral_leg_belongs_to_the_liquidation_that_emitted_it() {
-    let (_document, market, _logs) = captured();
-    let db = seeded_market(&market);
-    let conn = db.lock();
-    let mut substrate =
-        crate::updater::run::seed::ChunkSeed::for_tests(&conn, 1, market.chain_id, &[])
-            .into_substrate();
-    let mut parser = TransactionOperationsParser::new(
-        1,
-        market.chain_id,
-        market.pool,
-        Some(market.gho_token),
-        Some(market.gho_vtoken),
-        &mut substrate,
-    )
-    .expect("the parser resolves the market's pool revision");
-    let evidence = captured_evidence();
+    with_parsed_capture(|parsed, _evidence, _logs| {
+        let mut owned: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for op in &parsed.operations {
+            if matches!(
+                op.operation_type,
+                OperationType::Liquidation | OperationType::GhoLiquidation
+            ) {
+                owned.insert(
+                    anchor(op),
+                    op.scaled_events.iter().map(|ev| ev.log_index).collect(),
+                );
+            }
+        }
+        assert_eq!(
+            owned.keys().copied().collect::<Vec<_>>(),
+            LIQUIDATION_LOG_INDICES,
+            "every LiquidationCall in the tx becomes one operation"
+        );
 
-    let parsed = parser
-        .parse_evidence(&evidence, evidence.tx().hash().0)
-        .unwrap_or_else(|e| {
-            panic!("the captured block must parse (the chunk aborts otherwise): {e}")
-        });
+        // Liquidation 78 seizes WBTC: its CollateralBurn and its protocol-fee
+        // BalanceTransfer are the logs emitted before its own LiquidationCall.
+        let wbtc = &owned[&78];
+        assert!(wbtc.contains(&73), "the WBTC leg owns its burn: {wbtc:?}");
+        assert!(
+            wbtc.contains(&76),
+            "the WBTC leg owns its protocol-fee transfer: {wbtc:?}"
+        );
 
-    let mut owned: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    for op in &parsed.operations {
-        if matches!(
-            op.operation_type,
-            OperationType::Liquidation | OperationType::GhoLiquidation
-        ) {
-            owned.insert(
-                anchor(op),
-                op.scaled_events.iter().map(|ev| ev.log_index).collect(),
+        // Liquidation 96 seizes dust against a larger interest accrual, so its
+        // collateral debit is the interest-exceeds Mint at log 89, not a Burn.
+        let first_weth = &owned[&96];
+        assert!(
+            first_weth.contains(&89),
+            "the interest-exceeds Mint is the collateral debit of the WETH leg: {first_weth:?}"
+        );
+        assert!(
+            first_weth.contains(&94),
+            "the WETH leg owns its own protocol-fee transfer: {first_weth:?}"
+        );
+
+        // Liquidation 196 seizes WETH: the Burn at 191 and the fee transfer at
+        // 194 are emitted between liquidation 96 and 196, so they belong to 196 -
+        // not to the earlier WETH liquidation.
+        let second_weth = &owned[&196];
+        assert!(
+            second_weth.contains(&191),
+            "the second WETH leg owns the burn emitted in its own range: {second_weth:?}"
+        );
+        assert!(
+            second_weth.contains(&194),
+            "the second WETH leg owns the fee transfer emitted in its own range: {second_weth:?}"
+        );
+        assert!(
+            !second_weth.contains(&94),
+            "the second WETH leg must not inherit the earlier leg's fee transfer: {second_weth:?}"
+        );
+        for absent in [191_u64, 194] {
+            assert!(
+                !first_weth.contains(&absent),
+                "the first WETH leg must not claim the later leg's log {absent}: {first_weth:?}"
             );
         }
-    }
-    assert_eq!(
-        owned.keys().copied().collect::<Vec<_>>(),
-        LIQUIDATION_LOG_INDICES,
-        "every LiquidationCall in the tx becomes one operation"
-    );
-
-    // Liquidation 78 seizes WBTC: its CollateralBurn and its protocol-fee
-    // BalanceTransfer are the logs emitted before its own LiquidationCall.
-    let wbtc = &owned[&78];
-    assert!(wbtc.contains(&73), "the WBTC leg owns its burn: {wbtc:?}");
-    assert!(
-        wbtc.contains(&76),
-        "the WBTC leg owns its protocol-fee transfer: {wbtc:?}"
-    );
-
-    // Liquidation 96 seizes dust against a larger interest accrual, so its
-    // collateral debit is the interest-exceeds Mint at log 89, not a Burn.
-    let first_weth = &owned[&96];
-    assert!(
-        first_weth.contains(&89),
-        "the interest-exceeds Mint is the collateral debit of the WETH leg: {first_weth:?}"
-    );
-    assert!(
-        first_weth.contains(&94),
-        "the WETH leg owns its own protocol-fee transfer: {first_weth:?}"
-    );
-
-    // Liquidation 196 seizes WETH: the Burn at 191 and the fee transfer at
-    // 194 are emitted between liquidation 96 and 196, so they belong to 196 -
-    // not to the earlier WETH liquidation.
-    let second_weth = &owned[&196];
-    assert!(
-        second_weth.contains(&191),
-        "the second WETH leg owns the burn emitted in its own range: {second_weth:?}"
-    );
-    assert!(
-        second_weth.contains(&194),
-        "the second WETH leg owns the fee transfer emitted in its own range: {second_weth:?}"
-    );
-    assert!(
-        !second_weth.contains(&94),
-        "the second WETH leg must not inherit the earlier leg's fee transfer: {second_weth:?}"
-    );
-    for absent in [191_u64, 194] {
-        assert!(
-            !first_weth.contains(&absent),
-            "the first WETH leg must not claim the later leg's log {absent}: {first_weth:?}"
-        );
-    }
+    });
 }
 
 // ── total receipt ownership over the captured receipt (ADR-105 D5) ────────
@@ -358,6 +337,30 @@ pub(super) fn bound_evidence(
         .expect("the committed captures are one execution")
 }
 
+/// Build the captured receipt's market rows, substrate, and parser in the
+/// caller's scope, so every capture test shares one fixture construction while
+/// keeping the parser's lifetime tied to its local substrate.
+macro_rules! capture_parser {
+    ($parser:ident, $logs:ident) => {
+        let (_document, market, $logs) = captured();
+        let db = seeded_market(&market);
+        let conn = db.lock();
+        let log_refs: Vec<&Log> = $logs.iter().collect();
+        let mut substrate =
+            crate::updater::run::seed::ChunkSeed::for_tests(&conn, 1, market.chain_id, &log_refs)
+                .into_substrate();
+        let mut $parser = TransactionOperationsParser::new(
+            1,
+            market.chain_id,
+            market.pool,
+            Some(market.gho_token),
+            Some(market.gho_vtoken),
+            &mut substrate,
+        )
+        .expect("the parser resolves the market's pool revision");
+    };
+}
+
 /// Drive the capture through the production entry point: its complete receipt,
 /// joined to its call trace, parsed against the fixture's market rows.
 fn with_parsed_capture<R>(
@@ -367,21 +370,7 @@ fn with_parsed_capture<R>(
         &[Log],
     ) -> R,
 ) -> R {
-    let (_document, market, logs) = captured();
-    let db = seeded_market(&market);
-    let conn = db.lock();
-    let mut substrate =
-        crate::updater::run::seed::ChunkSeed::for_tests(&conn, 1, market.chain_id, &[])
-            .into_substrate();
-    let mut parser = TransactionOperationsParser::new(
-        1,
-        market.chain_id,
-        market.pool,
-        Some(market.gho_token),
-        Some(market.gho_vtoken),
-        &mut substrate,
-    )
-    .expect("the parser resolves the market's pool revision");
+    capture_parser!(parser, logs);
     let evidence = captured_evidence();
     let parsed = parser
         .parse_evidence(&evidence, evidence.tx().hash().0)
@@ -416,7 +405,10 @@ fn the_capture_is_owned_exactly_once_per_log() {
         let claimed: std::collections::BTreeSet<u64> = parsed
             .operations
             .iter()
-            .flat_map(Operation::claimed_log_indices)
+            .flat_map(|op| {
+                op.claimed_log_indices()
+                    .expect("captured receipt logs carry indices")
+            })
             .collect();
         assert_eq!(
             claimed.len(),
@@ -625,23 +617,8 @@ fn the_capture_keeps_its_parsed_operations() {
 /// is `MissingCallEvidence`, never a silently window-attributed parse.
 #[test]
 fn the_capture_cannot_be_parsed_receipt_only() {
-    let (_document, market, logs) = captured();
-    let db = seeded_market(&market);
-    let conn = db.lock();
-    let mut substrate =
-        crate::updater::run::seed::ChunkSeed::for_tests(&conn, 1, market.chain_id, &[])
-            .into_substrate();
-    let mut parser = TransactionOperationsParser::new(
-        1,
-        market.chain_id,
-        market.pool,
-        Some(market.gho_token),
-        Some(market.gho_vtoken),
-        &mut substrate,
-    )
-    .expect("the parser resolves the market's pool revision");
+    capture_parser!(parser, logs);
     let events: Vec<&Log> = logs.iter().collect();
-
     match parser.parse(&events, [0u8; 32]) {
         Err(ParseError::MissingCallEvidence { log_index }) => assert_eq!(
             log_index, 78,

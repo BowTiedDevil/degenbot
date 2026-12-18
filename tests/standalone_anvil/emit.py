@@ -76,7 +76,7 @@ def emit_tx(
     while True:
         receipt = provider.get_transaction_receipt(txh)
         if receipt is not None:
-            return EmittedTx(block=_to_int(receipt["blockNumber"]), tx_hash=txh[2:])
+            return EmittedTx(block=_to_int(receipt["block_number"]), tx_hash=txh[2:])
         if time.monotonic() > deadline:
             msg = f"tx not mined within {timeout:.0f}s: {txh}"
             raise TimeoutError(msg)

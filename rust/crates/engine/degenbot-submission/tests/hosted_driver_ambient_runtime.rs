@@ -76,6 +76,7 @@ async fn hosted_driver_builds_the_blocking_db() {
         Arc::new(RouteRegistry::new(V2ConnectorIndex::default())),
         Arc::new(NonceAuthority::new(7)),
     );
+    host.set_state_root("/test-fixture/state");
     let id = StrategyId::new("backrun");
     host.register(id.clone(), FacetStatus::Configured)
         .expect("register");

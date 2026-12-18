@@ -149,6 +149,11 @@ _RED_SOURCES = {
     "regrowth assertion": [
         "assert not reintroduced\n",
         "assert regrown == []\n",
+        "assert regrown_mirrors == []\n",
+        "assert!(regrown.is_empty());\n",
+        "assert!(!regrown.is_empty());\n",
+        "assert_eq!(regrown_mirrors.len(), 0);\n",
+        "debug_assert!(regrown.is_empty());\n",
     ],
 }
 
@@ -182,6 +187,26 @@ def test_the_rust_source_scan_signature_fires(tmp_path: Path) -> None:
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "retired-name grep" in result.stderr
+
+
+def test_a_rust_regrowth_assertion_fires(tmp_path: Path) -> None:
+    """A Rust `assert!(regrown...)` / `assert_eq!(regrown_mirrors...)` tripwire
+    is scanned in a `.rs` test file, not only in Python fixtures."""
+    body = (
+        "fn t(regrown: Vec<&str>, regrown_mirrors: Vec<&str>) {\n"
+        "    assert!(regrown.is_empty());\n"
+        "    assert_eq!(regrown_mirrors.len(), 0);\n"
+        "}\n"
+    )
+    repo = tmp_path / "tree"
+    (repo / "rust" / "crate" / "tests").mkdir(parents=True)
+    _git(repo, "init", "--quiet")
+    (repo / "rust" / "crate" / "tests" / "pin.rs").write_text(body, encoding="utf-8")
+
+    result = _run(repo)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "regrowth assertion" in result.stderr
 
 
 # --- the prose shapes: review-owned, not scanned ----------------------------

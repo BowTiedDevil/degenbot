@@ -3,8 +3,9 @@
 The V3 companion sits on the same `Pool` handle topology as the V2
 `UniswapV2Pool`. Rust `BotState` is the single
 source of truth for V3 mutable state (scalars, tick data, reorg journal);
-this companion reads it through `self._py_pool` (the atomic `snapshot_v3()`
-for scalars + `tick_data()`/`tick_bitmap` for the tick maps). The companion is
+this companion reads it through `self._py_pool` (the atomic
+`concentrated_liquidity()` for scalars + `tick_data()`/`tick_bitmap` for the
+tick maps). The companion is
 a READ surface: state moves on the pump's own door (`Bot.dispatch_log` →
 `LogDispatcher` decode → apply), never through a companion write method.
 Immutable identity (tokens, factory, fee, tick_spacing) stays Python-side —
@@ -65,8 +66,8 @@ class UniswapV3Pool(
 
     Rust owns the mutable state (scalars + tick data + reorg journal) as
     ``V3PoolState``; this companion reads it through ``self._py_pool`` (one
-    atomic ``snapshot_v3()`` for scalars + ``tick_data_snapshot()`` /
-    ``tick_data()``/``tick_bitmap`` for the tick maps). Immutable identity
+    atomic ``concentrated_liquidity()`` for scalars + ``tick_data()`` /
+    ``tick_bitmap`` for the tick maps). Immutable identity
     (tokens, factory, fee, tick_spacing) stays Python-side — matches V2.
 
     Construct via ``Bot.build_pool()`` (which registers in Rust and hands the
@@ -237,7 +238,7 @@ class UniswapV3Pool(
 
         Returns:
             The current pool state, built from one atomic Rust scalar snapshot
-            (``_py_pool.snapshot_v3()``) + the tick-map snapshots. The scalars
+            (``_py_pool.concentrated_liquidity()``) + the tick-map snapshots. The scalars
             (sqrt_price/liquidity/tick/block) cannot tear; the tick maps are
             deep-copied snapshots the simulation path can mutate freely.
 

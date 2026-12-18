@@ -3,9 +3,9 @@
 Two species, one round trip. The volatile species answers a registered read when
 no override state is given (Rust reads reserves + fee under one guard, no Python
 state shadow to interleave with a pump update) and the Rust swap-simulation door
-when one is; the Camelot solidly-stable species answers its own Solidly leaf,
-because the door refuses a ``stable`` identity — its arm would need the
-``10**decimals`` scales the V2 registration does not carry.
+when one is; the Camelot solidly-stable species answers its own Solidly leaf
+(the core's reserve-pair read routes a stable_swap identity to its Solidly
+Camelot arm when token decimals are registered).
 """
 
 from __future__ import annotations
@@ -340,8 +340,7 @@ class UniswapV2SwapQuoter(DoorSwapQuoter):
 
         Exact input reads a not-computable refusal as the ``uint256`` overflow
         the on-chain pair reverts with; exact output as an overdraw of the
-        output reserve (the same verdict the registered read's ``0`` sentinel
-        carries).
+        output reserve.
 
         """
         if request.exact_input:

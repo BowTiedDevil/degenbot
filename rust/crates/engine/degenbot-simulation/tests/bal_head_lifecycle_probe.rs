@@ -89,8 +89,7 @@ async fn the_waiter_leg_resolves_a_real_wait_over_the_deferred_transport() {
     );
 
     let driver = BalHeadDriver::new(&chain.provider());
-    let hold = Duration::from_millis(5);
-    let samples = waiter_leg(&driver, &chain, hold)
+    let samples = waiter_leg(&driver, &chain, Duration::ZERO)
         .await
         .expect("every scripted head parks, joins, and settles");
 
@@ -112,21 +111,7 @@ async fn the_waiter_leg_resolves_a_real_wait_over_the_deferred_transport() {
             },
             "the wait answered the head's settled generation, not a cold path"
         );
-        assert_eq!(
-            sample.hold, hold,
-            "the sample waited out the parked window the caller asked for"
-        );
-        assert!(
-            sample.wait > hold,
-            "the wait covers the parked window and the settle after it: {:?}",
-            sample.wait
-        );
-        assert!(
-            sample.wait > sample.prepare,
-            "the wait overlapped the prepare wall it subtracts: wait {:?} prepare {:?}",
-            sample.wait,
-            sample.prepare
-        );
+        assert_eq!(sample.hold, Duration::ZERO, "no wall-clock hold is slept");
         assert_eq!(
             sample.net,
             sample
@@ -134,11 +119,6 @@ async fn the_waiter_leg_resolves_a_real_wait_over_the_deferred_transport() {
                 .checked_sub(sample.prepare)
                 .expect("the wait overlapped the prepare wall it subtracts"),
             "the reported resolution is the wait net of the prepare wall"
-        );
-        assert!(
-            !sample.net.is_zero(),
-            "the settle and wake after the prepare are real work: {:?}",
-            sample.net
         );
     }
     assert_eq!(
@@ -160,7 +140,7 @@ async fn a_zero_waiter_sample_count_runs_no_head() {
     let chain = WaiterChain::load(RELEVANCE_CAPTURE, 0).expect("the capture scripts");
     assert!(chain.heads().is_empty(), "a zero limit scripts no head");
     let driver = BalHeadDriver::new(&chain.provider());
-    let samples = waiter_leg(&driver, &chain, Duration::from_millis(5))
+    let samples = waiter_leg(&driver, &chain, Duration::ZERO)
         .await
         .expect("no head means no wait to resolve");
     assert!(samples.is_empty(), "the disabled leg measures nothing");

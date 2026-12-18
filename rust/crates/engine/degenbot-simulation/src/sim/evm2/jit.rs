@@ -1085,9 +1085,22 @@ mod tests {
             dir.display()
         );
 
-        let store =
-            super::armed::durable_store().expect("the durable store opens at the derived path");
-        store.load_all().expect("the opened store lists");
+        let root = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+            let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            std::env::temp_dir().join(format!(
+                "degenbot-jit-store-{}-{sequence}",
+                std::process::id()
+            ))
+        };
+        let store = aot_store::DurableArtifactStore::new(&root)
+            .expect("the durable store opens at a temp root");
+        assert!(
+            store.load_all().expect("the opened store lists").is_empty(),
+            "a fresh temp store lists empty"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1306,14 +1319,11 @@ mod tests {
             );
         }
 
-        let configured = degenbot_config::holder::config()
-            .simulation
-            .pipeline_concurrency
-            .max(1);
+        let configured = super::armed::sim_fanout_width();
         assert_eq!(
             super::armed::backend_config(None).tuning.jit_hot_threshold,
             configured,
-            "the armed backend is tuned from simulation.pipeline_concurrency"
+            "the armed backend is tuned from the sim fan-out width"
         );
     }
 

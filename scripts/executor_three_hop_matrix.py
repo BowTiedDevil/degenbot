@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Inject and audit the fixed WETH/USDC/WBTC three-hop protocol matrix.
 
-The injection command proves registration only. The report command correlates
-returned engine path IDs with production solver/simulation logs and fails until
-all 27 permutations have a valid execution receipt. It also fails if a submission
-record appears in what is required to be a dry-run log.
+The injection command proves registration only. The legacy ``report`` command
+folds rendered production log lines per permutation (``[sim-ok]``/``[profit]
+path=`` renders) and fails if a submission record appears in what is required to
+be a dry-run log; it is a log-fold audit, not the typed-receipt evidence path.
 
-The ``probe`` command drives the operator's explicit execution probe and writes a
+The ``probe`` command is the typed evidence path: it drives the operator's
+explicit execution probe and writes a
 versioned, fail-closed report. Every probe asks for one explicit fixed input
 (``--fixed-input``, wei) and the report states it, so the amount vector is part
 of the evidence; ``--metadata-file`` embeds a reproducibility document (chain,
@@ -55,9 +56,8 @@ DIRECTED_PATH_COUNT = 27
 CAPITAL_MODES = ("production", "self_fund", "zero_balance")
 DEFAULT_CAPITAL = "self_fund"
 
-#: The fixed swap input (wei) a probe runs when nobody states one: the value the
-#: operator wire has always fallen back to, now explicit in the request and the
-#: report.
+#: The fixed swap input (wei) a probe request states when ``--fixed-input`` is
+#: omitted; every request and report carries the amount explicitly.
 DEFAULT_FIXED_INPUT = 10**15
 
 #: The failure bucket of a **capital-policy refusal** — the core ledger answered
@@ -359,8 +359,8 @@ def probe_request(
     Args:
         path_id: The engine path ID the registration returned.
         capital: The capital posture spelling the probe asks for
-            (:data:`CAPITAL_MODES`); ``self_fund`` is the default the wire has
-            always carried.
+            (:data:`CAPITAL_MODES`); ``DEFAULT_CAPITAL`` matches the host
+            ``capital_from_wire`` default (``self_fund``) when the wire omits it.
         fixed_input: The fixed swap input (wei) the probe runs at — stated
             explicitly so the report's rows and the run's metadata describe the
             same amount vector.

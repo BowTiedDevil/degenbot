@@ -91,8 +91,9 @@ class UniswapV4SwapQuoter(DoorSwapQuoter):
         )
         amount_in, amount_out = signed_amounts(read, zero_for_one=zero_for_one)
         self._hooks_verdict(amount_in, amount_out, override_state=override_state)
-        # The verdict is the seam's (`specified_met`); the payload amounts are
-        # the read's own end amounts, never a re-derivation from the deltas.
+        # The verdict is the seam's (`specified_met`); the payload amounts
+        # come from `signed_amounts(read, zero_for_one=zero_for_one)`, which
+        # negates the read's deltas.
         if not read.specified_met:
             raise IncompleteSwap(amount_in=amount_in, amount_out=amount_out)
         return amount_out

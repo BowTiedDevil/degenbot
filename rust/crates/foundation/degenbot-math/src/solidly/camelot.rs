@@ -36,9 +36,8 @@ pub fn f_camelot(x0: U256, y: U256) -> U256 {
     left.wrapping_add(right)
 }
 
-/// `k = a*b` for unnormalized reserves. Same form as
-/// [`crate::solidly::solidly::calc_k`] but surfaced as a separate function
-/// (the Camelot contract addresses its own `k`).
+/// `k = a*b` for unnormalized reserves. Delegates to the shared
+/// [`crate::solidly::solidly::calc_k`] owner.
 ///
 /// # Errors
 ///
@@ -49,15 +48,7 @@ pub fn k_camelot(
     decimals_0: U256,
     decimals_1: U256,
 ) -> Result<U256, SolidlyMathError> {
-    if decimals_0.is_zero() || decimals_1.is_zero() {
-        return Err(SolidlyMathError::Overflow);
-    }
-    let x = balance_0.wrapping_mul(ONE) / decimals_0;
-    let y = balance_1.wrapping_mul(ONE) / decimals_1;
-    let a = x.wrapping_mul(y) / ONE;
-    let b = (x.wrapping_mul(x) / ONE).wrapping_add(y.wrapping_mul(y) / ONE);
-    let ab = a.checked_mul(b).ok_or(SolidlyMathError::Overflow)?;
-    Ok(ab / ONE)
+    crate::solidly::solidly::calc_k(balance_0, balance_1, decimals_0, decimals_1)
 }
 
 /// Solve for `y` in the Camelot invariant using Newton's method.

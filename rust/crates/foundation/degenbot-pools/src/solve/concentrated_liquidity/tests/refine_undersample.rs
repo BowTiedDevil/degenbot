@@ -1,15 +1,15 @@
 //! Refine-window under-sampling regression on wide/deep books.
 //!
-//! The A/B corpora (`examples/concentrated_liquidity_mobius_vs_brent_ab.rs`,
-//! `examples/concentrated_liquidity_mobius_vs_brent_shared.rs`) surfaced paths where the
-//! bounded-Brent helper's profit strictly exceeds the active-set walk's by
-//! more than one wei. This test reconstructs the corpus generator locally
-//! (the examples are separate compilation units) and pins the walk against
-//! the same `ConcentratedLiquidityPathSim` + bounded-Brent oracle for the stress families whose
-//! deep books exposed the shortfall.
+//! The retired A/B corpora surfaced paths where the bounded-Brent helper's
+//! profit strictly exceeds the active-set walk's by more than one wei. This
+//! test owns the corpus generator now (its former example copies were retired
+//! as closed-experiment probes) and pins the walk against the same
+//! `ConcentratedLiquidityPathSim` + bounded-Brent oracle for the stress
+//! families whose deep books exposed the shortfall.
 //!
-//! The generator is a deliberate copy of the cold example's topology: the
-//! XORSHIFT stream must be consumed identically for path ids to reconstruct.
+//! The XORSHIFT stream's consumption order is part of the corpus contract:
+//! path ids index the committed capture fixtures, so changing it renumbers the
+//! paths.
 
 #![expect(
     clippy::cast_possible_truncation,
@@ -39,6 +39,11 @@ const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const MAX_INPUT_F64: f64 = 20_000e18;
 const XATOL: f64 = 1.0;
 const PER_FAMILY: usize = 43;
+/// The actionable profit-share gap, in basis points (2.5 %).
+const ACTIONABLE_GAP_BPS: u64 = 250;
+/// The worst residual plateau tie tolerated, in basis points (10 bps = 1000 ppm).
+const RESIDUAL_NOISE_CAP_BPS: u64 = 10;
+const BPS_DENOMINATOR: u64 = 10_000;
 const FAMILIES: [&str; 7] = [
     "viz_uniform",
     "viz_decaying",
@@ -453,9 +458,17 @@ fn floor_input(x: f64) -> U256 {
 /// The A/B harness's Brent-helper oracle: bounded Brent over `ConcentratedLiquidityPathSim`.
 fn brent_helper_run(sim: &ConcentratedLiquidityPathSim) -> (U256, U256) {
     let mut objective = |x: f64| -> f64 {
-        let xi = x.floor();
-        let out = sim.output(floor_input(x)).final_output;
-        -(u256_to_f64(out) - xi)
+        // Subtract in exact wei BEFORE converting to f64: out and the input
+        // are both large, so their f64 difference would lose the spread to
+        // cancellation. Preserve the sign of the loss (a saturating subtract
+        // would flatten every losing input to zero and hide the peak).
+        let candidate = floor_input(x);
+        let out = sim.output(candidate).final_output;
+        if out >= candidate {
+            -u256_to_f64(out - candidate)
+        } else {
+            u256_to_f64(candidate - out)
+        }
     };
     let r = minimize_scalar_bounded(&mut objective, (1.0, MAX_INPUT_F64), XATOL, DEFAULT_MAXFUN);
     let x_int = floor_input(r.x);
@@ -505,7 +518,9 @@ fn refine_window_matches_brent_helper_on_stress_books() {
                 Some(w) if w.3 >= bps => w,
                 _ => (path.id, walk_profit, helper, bps),
             });
-            if U512::from(gap) * U512::from(40u64) > U512::from(helper) {
+            if U512::from(gap) * U512::from(BPS_DENOMINATOR)
+                > U512::from(helper) * U512::from(ACTIONABLE_GAP_BPS)
+            {
                 actionable.push(format!(
                     "id={} family={} ranges={:?} walk_x={walk_x} walk_profit={walk_profit} helper_profit={helper} gap_bps={bps:.2} pieces={} refine_sims={}",
                     path.id, path.family, path.ranges, walk.stats.pieces, walk.stats.refine_sims,
@@ -520,8 +535,9 @@ fn refine_window_matches_brent_helper_on_stress_books() {
     );
     if let Some((id, wp, hp, bps)) = worst {
         assert!(
-            U512::from(hp.saturating_sub(wp)) * U512::from(1_000u64) < U512::from(hp),
-            "residual plateau tie on path {id} exceeds the 10 bps noise cap: walk={wp} helper={hp} gap_bps={bps}"
+            U512::from(hp.saturating_sub(wp)) * U512::from(BPS_DENOMINATOR)
+                < U512::from(hp) * U512::from(RESIDUAL_NOISE_CAP_BPS),
+            "residual plateau tie on path {id} exceeds the {RESIDUAL_NOISE_CAP_BPS} bps noise cap: walk={wp} helper={hp} gap_bps={bps}"
         );
         println!(
             "refine-undersample: {checked} stress paths, worst plateau tie id={id} gap_bps={bps:.6} (walk={wp} helper={hp})"
@@ -532,14 +548,13 @@ fn refine_window_matches_brent_helper_on_stress_books() {
 }
 
 fn captured_anchor_sequences(path_id: u64) -> Vec<IntV3TickRangeSequence> {
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/concentrated_liquidity_capture_offline.jsonl");
-    let content = std::fs::read_to_string(fixture).unwrap();
-    let row = content
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+    let content = crate::solve::fixtures::read_fixture(crate::solve::fixtures::fixture_path(
+        "concentrated_liquidity_capture_offline.jsonl",
+    ));
+    let row = crate::solve::fixtures::rows(&content)
+        .into_iter()
         .find(|row| row["path_id"].as_u64() == Some(path_id) && !row["golden"].is_null())
-        .unwrap();
+        .expect("the captured path row is present in the offline fixture");
     sequences_from_capture_row(&row)
 }
 
@@ -578,7 +593,11 @@ fn solve_with_section_telemetry(refs: &[&IntV3TickRangeSequence]) -> (WalkOutcom
     (outcome, telemetry.drain_ns())
 }
 
-fn assert_mobius_matches_brent(label: &str, seqs: &[IntV3TickRangeSequence]) {
+fn assert_mobius_matches_brent(
+    label: &str,
+    seqs: &[IntV3TickRangeSequence],
+    require_telemetry: bool,
+) {
     let refs: Vec<&IntV3TickRangeSequence> = seqs.iter().collect();
     #[cfg(feature = "telemetry")]
     let (walk, ns) = solve_with_section_telemetry(&refs);
@@ -606,7 +625,7 @@ fn assert_mobius_matches_brent(label: &str, seqs: &[IntV3TickRangeSequence]) {
         "{label}: gas census diverged from exact path output"
     );
     #[cfg(feature = "telemetry")]
-    if matches!(label, "path 4 uncut" | "path 105 uncut") {
+    if require_telemetry {
         assert!(
             walk.stats.pieces > 0
                 && walk.stats.sims > 0
@@ -635,14 +654,14 @@ fn assert_mobius_matches_brent(label: &str, seqs: &[IntV3TickRangeSequence]) {
 fn captured_anchor_path4_mobius_matches_brent() {
     let full = captured_anchor_sequences(4);
     let minimized = truncate_sequences(&full, &[5, 29]);
-    assert_mobius_matches_brent("path 4 minimized", &minimized);
-    assert_mobius_matches_brent("path 4 uncut", &full);
+    assert_mobius_matches_brent("path 4 minimized", &minimized, false);
+    assert_mobius_matches_brent("path 4 uncut", &full, true);
 }
 
 #[test]
 fn captured_anchor_path105_mobius_matches_brent() {
     let full = captured_anchor_sequences(105);
-    assert_mobius_matches_brent("path 105 uncut", &full);
+    assert_mobius_matches_brent("path 105 uncut", &full, true);
 }
 
 #[cfg(feature = "capture-fixtures")]
@@ -660,7 +679,7 @@ fn golden_bearing_captures_mobius_match_brent() {
             }
             let path_id = row["path_id"].as_u64().unwrap();
             let seqs = sequences_from_capture_row(&row);
-            assert_mobius_matches_brent(&format!("{file} path {path_id}"), &seqs);
+            assert_mobius_matches_brent(&format!("{file} path {path_id}"), &seqs, false);
         }
     }
 }

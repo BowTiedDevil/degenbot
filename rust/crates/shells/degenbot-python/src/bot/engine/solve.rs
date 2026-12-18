@@ -83,176 +83,12 @@ impl PyArbEngine {
         self.with_stages(py, degenbot_bot::arb_engine::EngineStages::v4_pool_count)
     }
 
-    /// Apply all buffered **backfill** V3 Mint/Burn events for a pool address
-    /// on top of the snapshot-seeded tick data.
-    ///
-    /// Under the shared-BotState design (ADR-006) V3 pools enter `BotState` via
-    /// the bot builders (`py_bot.register_v3_pool`, tick data seeded inline),
-    /// NOT via the engine's verify-gated `register_v3_pool`. That builder path
-    /// seeds the snapshot tick map but never drains the backfill/pump buffer —
-    /// so Mint/Burn events that fired during the backfill window (before
-    /// the pool was registered) sit undrained, leaving phantom/missing
-    /// liquidity that fails on-chain verification. This drains both the
-    /// backfill and the pump buffer in order (backfill first, then pump).
-    /// Safe to call on
-    /// an already-registered pool; a no-op if the pool is unregistered or has no
-    /// buffered events.
-    #[pyo3(signature = (pool_address))]
-    fn apply_buffer_v3(&self, py: Python<'_>, pool_address: &str) -> PyResult<()> {
-        let addr = pool_address.parse::<Address>().map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("Invalid pool address: {e}"))
-        })?;
-        let stages = Arc::clone(&self.stages);
-        // release the GIL across the `core.write()` hold so the live
-        // pump + asyncio loop keep making GIL progress while the main thread
-        // awaits the lock. The SINGLE `core.write()` hold across both drains
-        // AND the post-drain pin is PRESERVED; `py.detach` wraps the
-        // OUTSIDE, it does NOT split the hold. The GIL carried across this
-        // widened hold would be the worst park in `build_paths` (engine.lock() +
-        // core.write() across drain+pin). The closure touches no Python
-        // objects.
-        py.detach(move || {
-            let core = stages.core();
-            let mut core = core.write_at(degenbot_substrate::state_lock::LockSite::Python);
-            PoolLookup::from_address(*addr).backfill(&mut core);
-            PoolLookup::from_address(*addr).pump(&mut core);
-            PoolLookup::from_address(addr).pin_post_drain(&mut core);
-        });
-        Ok(())
-    }
-
-    /// Apply all buffered **backfill** V4 `ModifyLiquidity` events for a pool
-    /// on top of the snapshot-seeded tick data. V4 analogue of
-    /// [`apply_buffer_v3`][Self::apply_buffer_v3].
-    #[pyo3(signature = (pool_manager, pool_id_hex))]
-    fn apply_buffer_v4(
-        &self,
-        py: Python<'_>,
-        pool_manager: &str,
-        pool_id_hex: &str,
-    ) -> PyResult<()> {
-        let pm = pool_manager.parse::<Address>().map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("Invalid pool_manager address: {e}"))
-        })?;
-        let pool_id = crate::bot::engine::hex_string_to_pool_id(pool_id_hex)?;
-        let stages = Arc::clone(&self.stages);
-        // release the GIL across the `core.write()` hold (V4 twin of
-        // `apply_buffer_v3`). The single-write-hold invariant is preserved —
-        // `py.detach` wraps the OUTSIDE.
-        py.detach(move || {
-            let core = stages.core();
-            let mut core = core.write_at(degenbot_substrate::state_lock::LockSite::Python);
-            PoolLookup::V4 {
-                pool_manager: pm,
-                pool_id,
-            }
-            .backfill(&mut core);
-            PoolLookup::V4 {
-                pool_manager: pm,
-                pool_id,
-            }
-            .pump(&mut core);
-            PoolLookup::V4 {
-                pool_manager: pm,
-                pool_id,
-            }
-            .pin_post_drain(&mut core);
-        });
-        Ok(())
-    }
-
-    /// Set a V3 pool's registration lifecycle to `Quarantined`. The
-    /// live pump then defers the pool's Swap/Mint/Burn events to the pump
-    /// buffer until [`set_v3_pool_live`] transitions it back. Call at the
-    /// start of `register_v3_pool` (before the first RPC await) so a live
-    /// event landing during the drain+pin+verify window cannot advance
-    /// `update_block` past `last_complete_block` (the live direct-apply gap
-    /// the `drain_pump_completed` buffer gate does NOT cover). No-op for
-    /// unregistered pools.
-    #[pyo3(signature = (pool_address))]
-    fn set_v3_pool_quarantined(&self, py: Python<'_>, pool_address: &str) -> PyResult<()> {
-        let addr = pool_address.parse::<Address>().map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("Invalid pool address: {e}"))
-        })?;
-        // GIL hygiene: write guard acquired inside the accessor's py.detach.
-        self.with_core_mut(py, |s| {
-            PoolLookup::from_address(addr).begin_registration_quarantine(&mut *s);
-        });
-        Ok(())
-    }
-
-    /// Set a V4 pool's registration lifecycle to `Quarantined`. V4
-    /// twin of [`set_v3_pool_quarantined`]. Call at the start of
-    /// `register_v4_pool` (before the first RPC await).
-    #[pyo3(signature = (pool_manager, pool_id_hex))]
-    fn set_v4_pool_quarantined(
-        &self,
-        py: Python<'_>,
-        pool_manager: &str,
-        pool_id_hex: &str,
-    ) -> PyResult<()> {
-        let pm = pool_manager.parse::<Address>().map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("Invalid pool_manager address: {e}"))
-        })?;
-        let pool_id = crate::bot::engine::hex_string_to_pool_id(pool_id_hex)?;
-        // GIL hygiene: write guard acquired inside the accessor's py.detach.
-        self.with_core_mut(py, |s| {
-            PoolLookup::V4 {
-                pool_manager: pm,
-                pool_id,
-            }
-            .begin_registration_quarantine(s);
-        });
-        Ok(())
-    }
-
-    /// Transition a V3 pool from `Quarantined` to `Live`: flush the
-    /// retained in-progress-block pump tail via the unguarded `drain_pump`
-    /// in insertion order, then mark `Live`. Call after the post-drain
-    /// verification passes. No-op for unregistered / already-`Live` pools.
-    #[pyo3(signature = (pool_address))]
-    fn set_v3_pool_live(&self, py: Python<'_>, pool_address: &str) -> PyResult<()> {
-        let addr = pool_address.parse::<Address>().map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("Invalid pool address: {e}"))
-        })?;
-        // GIL hygiene: write guard acquired inside the accessor's py.detach.
-        self.with_core_mut(py, |s| {
-            PoolLookup::from_address(addr).mark_registration_live(&mut *s);
-        });
-        Ok(())
-    }
-
-    /// Transition a V4 pool from `Quarantined` to `Live`. V4 twin
-    /// of [`set_v3_pool_live`]. Call after the post-drain verification passes.
-    #[pyo3(signature = (pool_manager, pool_id_hex))]
-    fn set_v4_pool_live(
-        &self,
-        py: Python<'_>,
-        pool_manager: &str,
-        pool_id_hex: &str,
-    ) -> PyResult<()> {
-        let pm = pool_manager.parse::<Address>().map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("Invalid pool_manager address: {e}"))
-        })?;
-        let pool_id = crate::bot::engine::hex_string_to_pool_id(pool_id_hex)?;
-        // GIL hygiene: write guard acquired inside the accessor's py.detach.
-        self.with_core_mut(py, |s| {
-            PoolLookup::V4 {
-                pool_manager: pm,
-                pool_id,
-            }
-            .mark_registration_live(s);
-        });
-        Ok(())
-    }
-
-    /// Batch-release every pool still `Quarantined` (orphan sweep).
-    /// With Tracked pools now registering `Quarantined` by default, call once
-    /// after `build_paths` finishes so a Tracked pool built but never reached
-    /// by `register_v3/v4_pool` (path skipped before registration) is released
-    /// to `Live` instead of deferring events to its buffer indefinitely.
+    /// Debug/test seam: batch-release every pool still `Quarantined` (explicit
+    /// orphan sweep). Production does not drive this: the crawl's clean-run
+    /// resolution releases orphaned quarantined pools itself, and per-path
+    /// registration runs the core-owned verify lifecycle.
     #[expect(clippy::unnecessary_wraps)]
-    fn release_all_v3_v4_quarantined(&self, py: Python<'_>) -> PyResult<()> {
+    fn debug_release_all_v3_v4_quarantined(&self, py: Python<'_>) -> PyResult<()> {
         // GIL hygiene: write guard acquired inside the accessor's py.detach.
         self.with_core_mut(py, degenbot_substrate::BotState::release_all_quarantined);
         Ok(())
@@ -261,8 +97,8 @@ impl PyArbEngine {
     /// Debug/test seam: buffer a V3 backfill liquidity update (Mint/Burn) for
     /// a pool address WITHOUT applying it. If the pool is already registered it
     /// is applied directly (mirroring `BotState::buffer_backfill_v3_liquidity_update`);
-    /// otherwise it is buffered for a later [`apply_buffer_v3`] drain. Used to
-    /// test `apply_buffer_v3` against a primed buffer without an RPC backfill.
+    /// otherwise it is buffered for the registration lifecycle's drain. Used to
+    /// prime the buffer without an RPC backfill.
     #[pyo3(signature = (pool_address, tick_lower, tick_upper, liquidity_delta, block_number))]
     fn debug_buffer_v3_liquidity_update(
         &self,
@@ -527,5 +363,44 @@ impl PyArbEngine {
                 "sync_v4_pool_states refused: {refusal}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Per-pool registration has no caller-sequenced steps: the core-owned
+    //! registration lifecycle is the only per-pool entrance, and an explicit
+    //! orphan sweep exists only as a debug seam.
+
+    use pyo3::prelude::*;
+    use pyo3::PyTypeInfo;
+
+    use super::PyArbEngine;
+
+    #[test]
+    fn the_engine_surface_has_no_caller_sequenced_registration_steps() {
+        Python::attach(|py| {
+            let engine = PyArbEngine::type_object(py);
+            for retired in [
+                "apply_buffer_v3",
+                "apply_buffer_v4",
+                "set_v3_pool_quarantined",
+                "set_v4_pool_quarantined",
+                "set_v3_pool_live",
+                "set_v4_pool_live",
+            ] {
+                assert!(
+                    matches!(engine.hasattr(retired), Ok(false)),
+                    "{retired} would let a caller re-sequence the registration lifecycle"
+                );
+            }
+            assert!(
+                matches!(
+                    engine.hasattr("debug_release_all_v3_v4_quarantined"),
+                    Ok(true)
+                ),
+                "the explicit debug orphan sweep remains available for fixtures"
+            );
+        });
     }
 }

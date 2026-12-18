@@ -69,16 +69,31 @@ pub fn word_of(tick: i32, tick_spacing: i32) -> i32 {
 pub type TickWordFingerprint = (u64, usize, u64);
 
 /// The fingerprint of one tick map (see [`TickWordFingerprint`]).
+///
+/// The third component mixes every row's key and all four fields, so even a
+/// transient caller-owned map mutated mid-fetch (same row count, same stamp
+/// sum, changed liquidity) changes the fingerprint and makes the staged install
+/// report `Raced`.
 #[must_use]
 pub(crate) fn tick_map_fingerprint(
     update_block: u64,
     tick_data: &HashMap<i32, TickInfo>,
 ) -> TickWordFingerprint {
-    (
-        update_block,
-        tick_data.len(),
-        tick_data.values().map(|tick| tick.block).sum(),
-    )
+    let mut content = 0u64;
+    for (&tick, info) in tick_data {
+        let gross = info.liquidity_gross.to::<u128>();
+        let net = info.liquidity_net;
+        let gross_hi = (gross >> 64) as u64;
+        let gross_lo = gross as u64;
+        let net_hi = ((net as u128) >> 64) as u64;
+        let net_lo = net as u64;
+        content = content
+            .wrapping_add(tick as u64)
+            .wrapping_add(info.block)
+            .wrapping_add(gross_lo ^ gross_hi.rotate_left(17))
+            .wrapping_add(net_lo ^ net_hi.rotate_left(31));
+    }
+    (update_block, tick_data.len(), content)
 }
 
 /// Where one fetched tick word lands — the seam the merge policy merges through,
@@ -141,8 +156,6 @@ impl<'a> TransientTickMap<'a> {
 
 impl TickWordMergeTarget for TransientTickMap<'_> {
     fn tick_word_fingerprint(&self) -> Option<TickWordFingerprint> {
-        // A caller-owned map has no concurrent writer, so the guard only has to
-        // be stable across one stage/install pair of the SAME call.
         Some(tick_map_fingerprint(0, self.tick_data))
     }
 
@@ -609,6 +622,19 @@ mod tests {
     }
 
     #[test]
+    fn transient_target_fingerprint_changes_on_a_mid_fetch_mutation() {
+        let mut tick_data: HashMap<i32, TickInfo> = HashMap::from_iter([(60, tick(200))]);
+        let before = TransientTickMap::new(&mut tick_data).tick_word_fingerprint();
+        let row = tick_data.get_mut(&60).expect("probe row exists");
+        row.liquidity_net += 1;
+        let after = TransientTickMap::new(&mut tick_data).tick_word_fingerprint();
+        assert_ne!(
+            before, after,
+            "a caller mutation with the same count and stamp sum must still move the fingerprint"
+        );
+    }
+
+    #[test]
     fn a_transient_target_overlays_the_two_stamp_rule() {
         // What: the transient merge target carries the same stamp discipline as
         // a registered one — a fetched row older than the resident row never
@@ -617,7 +643,10 @@ mod tests {
         let fetched = fetched_at(&[60, 120], 99);
         {
             let mut target = TransientTickMap::new(&mut tick_data);
-            assert_eq!(target.tick_word_fingerprint(), Some((0, 1, 200)));
+            assert!(
+                target.tick_word_fingerprint().is_some(),
+                "a live transient map fingerprints its current state"
+            );
             target.apply_fetched_word(&fetched);
         }
 

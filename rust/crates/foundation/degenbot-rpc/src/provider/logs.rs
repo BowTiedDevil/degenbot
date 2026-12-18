@@ -1263,144 +1263,109 @@ mod tests {
 
     #[test]
     fn test_to_alloy_filter_skips_empty_topic_slots() {
-        // Verify that empty inner vecs are skipped without error
+        let topic0_val = "0x0000000000000000000000000000000000000000000000000000000000000001";
+        let topic2_val = "0x0000000000000000000000000000000000000000000000000000000000000003";
         let filter = LogFilter::new(
             100,
             200,
             None,
             Some(vec![
-                vec![
-                    "0x0000000000000000000000000000000000000000000000000000000000000001"
-                        .to_string(),
-                ],
-                vec![], // should be skipped
-                vec![
-                    "0x0000000000000000000000000000000000000000000000000000000000000003"
-                        .to_string(),
-                ],
+                vec![topic0_val.to_string()],
+                vec![], // empty slot stays skipped
+                vec![topic2_val.to_string()],
             ]),
         )
         .expect("valid filter");
 
-        let _ = filter.to_alloy_filter(); // infallible, just verifying no panic
+        let alloy_filter = filter.to_alloy_filter();
+        let topics = &alloy_filter.topics;
+        assert_eq!(
+            topics[0].clone().into_iter().collect::<Vec<_>>(),
+            vec![B256::from_str(topic0_val).unwrap()],
+            "topic position 0 is preserved"
+        );
+        assert!(
+            topics[1].clone().into_iter().next().is_none(),
+            "the empty position 1 slot is skipped, not shifted"
+        );
+        assert_eq!(
+            topics[2].clone().into_iter().collect::<Vec<_>>(),
+            vec![B256::from_str(topic2_val).unwrap()],
+            "topic position 2 keeps its own position after the empty slot"
+        );
     }
-    // ── Chunk calculation ───────────────────────────────────────────────
+    // ── Chunk planning through the real fetch_logs_chunked entry ──────
 
-    #[test]
-    fn test_chunk_ranges_exact_division() {
-        // 100 blocks, 100 per chunk → 1 chunk
-        let from = 0u64;
-        let to = 99u64;
-        let chunk_size = 100u64;
-
-        let mut chunks = Vec::new();
-        let mut current = from;
-        while current <= to {
-            let end = std::cmp::min(current + chunk_size - 1, to);
-            chunks.push((current, end));
-            current = end + 1;
+    /// The range planner lives in `LogFetcher::fetch_logs_chunked`; the test
+    /// calls that entry and observes the eth_getLogs ranges it actually
+    /// dispatches instead of reimplementing the arithmetic.
+    #[tokio::test]
+    async fn fetch_logs_chunked_plans_the_expected_ranges() {
+        for (from, to, chunk_size, expected) in [
+            (0u64, 99u64, 100u64, vec![(0u64, 99u64)]),
+            (0, 249, 100, vec![(0, 99), (100, 199), (200, 249)]),
+            (42, 42, 100, vec![(42, 42)]),
+            (500, 799, 100, vec![(500, 599), (600, 699), (700, 799)]),
+        ] {
+            let (provider, requests) = ScriptedLogsStub::provider(|_, _, _| Ok(Vec::new()));
+            let fetcher = LogFetcher::new(Arc::new(provider), chunk_size).with_concurrency(1);
+            fetcher
+                .fetch_logs_chunked(from, to, None, None)
+                .await
+                .expect("an empty scripted log response succeeds");
+            let mut recorded: Vec<(u64, u64)> = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&(start, end, _)| (start, end))
+                .collect();
+            recorded.sort_unstable();
+            assert_eq!(
+                recorded, expected,
+                "ranges for {from}..={to} at {chunk_size}/chunk"
+            );
         }
-
-        assert_eq!(chunks, vec![(0, 99)]);
     }
 
-    #[test]
-    fn test_chunk_ranges_partial() {
-        // 250 blocks, 100 per chunk → 3 chunks
-        let from = 0u64;
-        let to = 249u64;
-        let chunk_size = 100u64;
-
-        let mut chunks = Vec::new();
-        let mut current = from;
-        while current <= to {
-            let end = std::cmp::min(current + chunk_size - 1, to);
-            chunks.push((current, end));
-            current = end + 1;
-        }
-
-        assert_eq!(chunks, vec![(0, 99), (100, 199), (200, 249)]);
-    }
-
-    #[test]
-    fn test_chunk_ranges_single_block() {
-        // 1 block → 1 chunk of size 1
-        let from = 42u64;
-        let to = 42u64;
-        let chunk_size = 100u64;
-
-        let mut chunks = Vec::new();
-        let mut current = from;
-        while current <= to {
-            let end = std::cmp::min(current + chunk_size - 1, to);
-            chunks.push((current, end));
-            current = end + 1;
-        }
-
-        assert_eq!(chunks, vec![(42, 42)]);
-    }
-
-    #[test]
-    fn test_chunk_ranges_non_zero_start() {
-        // Starting from block 500
-        let from = 500u64;
-        let to = 799u64;
-        let chunk_size = 100u64;
-
-        let mut chunks = Vec::new();
-        let mut current = from;
-        while current <= to {
-            let end = std::cmp::min(current + chunk_size - 1, to);
-            chunks.push((current, end));
-            current = end + 1;
-        }
-
-        assert_eq!(chunks, vec![(500, 599), (600, 699), (700, 799)]);
-    }
     #[tokio::test]
     async fn test_fetch_logs_chunked_zero_chunk_size_rejected() {
-        let max_blocks_per_request = 0u64;
-
-        // This is the check from fetch_logs_chunked:
-        let result = if max_blocks_per_request == 0 {
-            Err(ProviderError::InvalidParams {
-                message: "max_blocks_per_request must be greater than 0".to_string(),
-            })
-        } else {
-            Ok(())
-        };
-
-        assert!(result.is_err());
-        match result {
-            Err(ProviderError::InvalidParams { message }) => {
+        let (provider, requests) = ScriptedLogsStub::provider(|_, _, _| Ok(Vec::new()));
+        let fetcher = LogFetcher::new(Arc::new(provider), 0);
+        let err = fetcher
+            .fetch_logs_chunked(0, 10, None, None)
+            .await
+            .expect_err("a zero chunk size is refused before dispatch");
+        match err {
+            ProviderError::InvalidParams { message } => {
                 assert!(message.contains("greater than 0"));
             }
             other => panic!("Expected InvalidParams, got {other:?}"),
         }
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "validation refuses before any eth_getLogs request is dispatched"
+        );
     }
+
     #[tokio::test]
     async fn test_fetch_logs_chunked_invalid_range_rejected() {
-        let from_block = 200u64;
-        let to_block = 100u64;
-
-        // This is the check from fetch_logs_chunked:
-        let result = if from_block > to_block {
-            Err(ProviderError::InvalidBlockRange {
-                from: from_block,
-                to: to_block,
-            })
-        } else {
-            Ok(())
-        };
-
-        assert!(result.is_err());
-        match result {
-            Err(ProviderError::InvalidBlockRange { from, to }) => {
+        let (provider, requests) = ScriptedLogsStub::provider(|_, _, _| Ok(Vec::new()));
+        let fetcher = LogFetcher::new(Arc::new(provider), 10);
+        let err = fetcher
+            .fetch_logs_chunked(200, 100, None, None)
+            .await
+            .expect_err("an inverted block range is refused before dispatch");
+        match err {
+            ProviderError::InvalidBlockRange { from, to } => {
                 assert_eq!(from, 200);
                 assert_eq!(to, 100);
             }
             other => panic!("Expected InvalidBlockRange, got {other:?}"),
         }
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "validation refuses before any eth_getLogs request is dispatched"
+        );
     }
     // ── LogFetcher concurrency cap ─────────────────────────────────────
 

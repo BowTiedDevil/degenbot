@@ -27,7 +27,8 @@ def mark_progress() -> None:
     block the pump delivers + dispatches). The stuck-watchdog reads this.
 
     Cheap: one relaxed atomic store. Safe to call from any thread holding
-    the GIL (the example's main loop) — no allocation, no I/O.
+    the GIL (the runner's outcome-drain loop in `runner/_consume.py` and the
+    example pump-dispatch loop call it) — no allocation, no I/O.
     """
 
 def start_gil_probe(
@@ -44,10 +45,11 @@ def start_gil_probe(
 
     # Arguments
     * `interval_ms` — sampling period (default 50 ms).
-    * `threshold_ms` — log `[gil-probe] GIL held` when an acquire exceeds
-      this (default 100 ms).
-    * `stuck_ms` — log `[gil-probe] *** MAIN LOOP STUCK` when no
-      `mark_progress()` call for this long (default 30 000 ms).
+    * `threshold_ms` — log `GIL held` when an acquire reaches this
+      (default 100 ms).
+    * `stuck_ms` — log `GIL DEADLOCK confirmed` / `main loop idle: no progress
+      — busy, not a GIL deadlock` when no `mark_progress()` call for this long
+      (default 30 000 ms).
 
     # Errors
     Returns `PyErr` only if thread spawning fails (extremely rare).

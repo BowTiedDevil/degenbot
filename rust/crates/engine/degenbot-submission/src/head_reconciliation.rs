@@ -353,12 +353,21 @@ mod tests {
     use degenbot_bot::strategy_host::{FacetStatus, StrategyHost};
     use degenbot_eventhub::Hub;
     use degenbot_substrate::nonce::{
-        DeclineKind, HeldFees, HoldWindow, LanePolicy, NonceAuthority, NonceLease, NonceOccupant,
+        BroadcastExpiryVerdict, DeclineKind, HeldFees, HoldWindow, LanePolicy, NonceAuthority,
+        NonceLease, NonceOccupant,
     };
     use degenbot_substrate::route_registry::RouteRegistry;
 
     use super::*;
     use crate::submission_ledger::{SubmissionLedger, SubmissionState, TargetId};
+
+    struct TestVerdict(u64);
+
+    impl BroadcastExpiryVerdict for TestVerdict {
+        fn nonce(&self) -> u64 {
+            self.0
+        }
+    }
 
     struct FakeRead {
         calls: AtomicU64,
@@ -613,7 +622,7 @@ mod tests {
         // an earlier head tick first lands the record and lifts the confirmed
         // clock to 2.
         rig.authority
-            .release_broadcast(&rig.strategy, 0)
+            .release_broadcast(&rig.strategy, &TestVerdict(0))
             .expect("vacate");
         let _ = rig.host.lock().on_head(2);
         let rec = reconciliation(&rig);

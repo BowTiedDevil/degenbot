@@ -60,8 +60,8 @@ pub fn create2_address(deployer: Address, salt: B256, init_hash: B256) -> Addres
 /// Compute a V2-style CREATE2 pool address.
 ///
 /// `salt = keccak256(abi.encodePacked(token0_sorted, token1_sorted))` — the
-/// two addresses packed into 40 bytes (no padding), in sorted order. Mirrors
-/// `generate_v2_pool_address` in `src/degenbot/uniswap/v2_functions.py`.
+/// two addresses packed into 40 bytes (no padding), in sorted order. The
+/// Python companion `generate_v2_pool_address` forwards to this derivation.
 ///
 /// # Examples
 ///
@@ -136,8 +136,9 @@ pub fn compute_v3_address(
 // Aerodrome EIP-1167 clone address derivation
 // ---------------------------------------------------------------------------
 
-/// The EIP-1167 minimal-proxy creation bytecode prefix (10 bytes):
-/// `0x3d602d80600a3d3981f3` (the constructor that returns the runtime code).
+/// The EIP-1167 minimal-proxy bytecode prefix (20 bytes): the 10-byte
+/// constructor `0x3d602d80600a3d3981f3` followed by the 10-byte runtime head
+/// `0x363d3d373d3d3d363d73`.
 const EIP1167_PREFIX: [u8; 20] = [
     0x3d, 0x60, 0x2d, 0x80, 0x60, 0x0a, 0x3d, 0x39, 0x81, 0xf3, // 10-byte constructor
     0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73, // 10-byte runtime head
@@ -183,8 +184,8 @@ pub fn eip1167_init_code_hash(implementation: Address) -> B256 {
 /// `implementation`:
 /// `keccak256(0xFF ++ deployer ++ salt ++ keccak256(minimal_proxy_code))[12:]`.
 ///
-/// Mirrors `generate_aerodrome_v2_pool_address` in
-/// `src/degenbot/aerodrome/functions.py` (the Python parity oracle).
+/// The Python companion `generate_aerodrome_v2_pool_address` forwards to this
+/// derivation.
 ///
 /// # Examples
 ///
@@ -224,8 +225,8 @@ pub fn compute_aerodrome_v2_address(
 /// address is the CREATE2 deployment of the EIP-1167 minimal-proxy bytecode
 /// templated on `implementation`.
 ///
-/// Mirrors `generate_aerodrome_v3_pool_address` in
-/// `src/degenbot/aerodrome/functions.py` (the Python parity oracle).
+/// The Python companion `generate_aerodrome_v3_pool_address` forwards to this
+/// derivation.
 ///
 /// # Examples
 ///
@@ -344,10 +345,7 @@ mod tests {
     }
 
     // --- Aerodrome EIP-1167 clone-address parity ---------
-    // Cross-checked byte-for-byte against the Python
-    // `generate_aerodrome_v2_pool_address` / `_v3_pool_address` parity oracle
-    // (`src/degenbot/aerodrome/functions.py`) over a Base-deployment fixture
-    // corpus (red-green parity).
+    // Expected addresses below come from the Base-deployment fixture corpus.
 
     const AERODROME_V2_BASE_DEPLOYER: Address =
         address!("420DD381b31aEf6683db6B902084cB0FFECe40Da");

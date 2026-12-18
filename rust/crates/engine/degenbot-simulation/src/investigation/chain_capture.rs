@@ -571,7 +571,15 @@ mod tests {
     use super::*;
     use alloy::primitives::I256;
     use degenbot_rpc::abi::{IUniswapV3Pool, IUniswapV4StateView};
-    use degenbot_rpc::verifier_support::{aggregate_return, call_key};
+    /// The recorded-cassette key shape `OfflineProvider` reads: a lowercase
+    /// `0x`-prefixed address, a colon, and the `0x`-prefixed calldata.
+    fn recorded_call_key(to: Address, calldata: &[u8]) -> String {
+        format!(
+            "0x{}:0x{}",
+            alloy::hex::encode(to.as_slice()),
+            alloy::hex::encode(calldata)
+        )
+    }
 
     const FIXTURE_73385: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -649,9 +657,61 @@ mod tests {
         alloy::hex::encode(data)
     }
 
+    /// The golden's independent wire convention: 1024 sub-calls per canonical
+    /// Multicall3 `aggregate3` batch, the Uniswap tick/spacing floor-division
+    /// bitmap indexing, and a test-local ABI encoding of the int24 tick range.
+    const GOLDEN_BATCH_SIZE: usize = 1024;
+
+    fn golden_word_and_bit(tick: i32, tick_spacing: i32) -> (i16, u8) {
+        let index = tick / tick_spacing;
+        let word = index.div_euclid(256);
+        let bit = index.rem_euclid(256) as u8;
+        (i16::try_from(word).expect("bitmap word fits i16"), bit)
+    }
+
+    fn golden_word_positions(tick_spacing: i32) -> std::ops::RangeInclusive<i16> {
+        let min_index = -887_272 / tick_spacing;
+        let max_index = 887_272 / tick_spacing;
+        (i16::try_from(min_index.div_euclid(256)).expect("min word fits i16"))
+            ..=(i16::try_from(max_index.div_euclid(256)).expect("max word fits i16"))
+    }
+
+    fn golden_encode_aggregate3(calls: &[(Address, Bytes)]) -> Vec<u8> {
+        use alloy::dyn_abi::DynSolValue;
+        let tuples: Vec<DynSolValue> = calls
+            .iter()
+            .map(|(target, data)| {
+                DynSolValue::Tuple(vec![
+                    DynSolValue::Address(*target),
+                    DynSolValue::Bool(true),
+                    DynSolValue::Bytes(data.to_vec()),
+                ])
+            })
+            .collect();
+        let params = DynSolValue::Tuple(vec![DynSolValue::Array(tuples)]);
+        let mut calldata = vec![0x82, 0xad, 0x56, 0xcb];
+        calldata.extend_from_slice(&params.abi_encode_params());
+        calldata
+    }
+
+    fn golden_aggregate_return(results: &[(bool, Vec<u8>)]) -> String {
+        use alloy::dyn_abi::DynSolValue;
+        let values: Vec<DynSolValue> = results
+            .iter()
+            .map(|(success, data)| {
+                DynSolValue::Tuple(vec![
+                    DynSolValue::Bool(*success),
+                    DynSolValue::Bytes(data.clone()),
+                ])
+            })
+            .collect();
+        alloy::hex::encode(DynSolValue::Array(values).abi_encode())
+    }
+
     /// Synthesize the recorded chain: scalars at `target_block` plus every word
-    /// answer the harness will batch — chunked exactly like [`aggregate3`]
-    /// (MULTICALL3_BATCH_SIZE sub-calls per `aggregate3` key).
+    /// answer the harness will batch — chunked at the golden's own 1024-sub-call
+    /// batch boundary and indexed by the golden's own tick/spacing arithmetic,
+    /// independent of the production helpers under test.
     fn recorded_chain(
         doc: &serde_json::Value,
         scan: TickScan,
@@ -659,24 +719,21 @@ mod tests {
     ) -> serde_json::Value {
         let target = doc["target_block"].as_u64().expect("target_block");
         let mut calls = serde_json::Map::new();
-        // Mirrors `aggregate3`'s chunking: one recorded answer per encoded batch.
+        // One recorded answer per golden-chunked batch.
         let record_batches = |chunk: &[(Address, Bytes)], results: Vec<(bool, Vec<u8>)>| {
             let mut by_batch: Vec<(String, serde_json::Value)> = Vec::new();
             for (batch, items) in chunk
-                .chunks(MULTICALL3_BATCH_SIZE)
-                .zip(results.chunks(MULTICALL3_BATCH_SIZE))
+                .chunks(GOLDEN_BATCH_SIZE)
+                .zip(results.chunks(GOLDEN_BATCH_SIZE))
             {
                 by_batch.push((
-                    call_key(
-                        MULTICALL3_ADDRESS,
-                        &encode_aggregate3(batch).expect("encode"),
-                    ),
-                    serde_json::Value::String(aggregate_return(items)),
+                    recorded_call_key(MULTICALL3_ADDRESS, &golden_encode_aggregate3(batch)),
+                    serde_json::Value::String(golden_aggregate_return(items)),
                 ));
             }
             by_batch
         };
-        for (key, entry) in doc["pools"].as_object().expect("pools") {
+        for (_key, entry) in doc["pools"].as_object().expect("pools") {
             let family = entry["family"].as_str().expect("family");
             let ticks: BTreeMap<i32, (i128, u128)> = match entry
                 .get("tick_data")
@@ -731,29 +788,36 @@ mod tests {
                         .expect("liq"),
                 );
                 calls.insert(
-                    call_key(
+                    recorded_call_key(
                         state_view,
                         &IUniswapV4StateView::getSlot0Call { poolId: pid }.abi_encode(),
                     ),
                     serde_json::Value::String(hex_str(&slot0)),
                 );
                 calls.insert(
-                    call_key(
+                    recorded_call_key(
                         state_view,
                         &IUniswapV4StateView::getLiquidityCall { poolId: pid }.abi_encode(),
                     ),
                     serde_json::Value::String(hex_str(&liq)),
                 );
-                let words: Vec<i16> = word_positions(spacing).collect();
-                let bitmap_calls: Vec<(Address, Bytes)> = words
+                let words: Vec<i16> = golden_word_positions(spacing).collect();
+                let bitmaps: Vec<U256> = words
                     .iter()
                     .map(|word| {
                         let mut bitmap = U256::ZERO;
                         for t in ticks.keys() {
-                            if word_and_bit(*t, spacing).0 == *word {
-                                bitmap.set_bit(word_and_bit(*t, spacing).1 as usize, true);
+                            let (tick_word, bit) = golden_word_and_bit(*t, spacing);
+                            if tick_word == *word {
+                                bitmap.set_bit(usize::from(bit), true);
                             }
                         }
+                        bitmap
+                    })
+                    .collect();
+                let bitmap_calls: Vec<(Address, Bytes)> = words
+                    .iter()
+                    .map(|word| {
                         (
                             state_view,
                             Bytes::from(
@@ -766,20 +830,9 @@ mod tests {
                         )
                     })
                     .collect();
-                let bitmap_results: Vec<(bool, Vec<u8>)> = bitmap_calls
+                let bitmap_results: Vec<(bool, Vec<u8>)> = bitmaps
                     .iter()
-                    .map(|(_, calldata)| {
-                        let decoded = IUniswapV4StateView::getTickBitmapCall::abi_decode(calldata)
-                            .expect("call decodes");
-                        let word = decoded.wordPosition;
-                        let mut bitmap = U256::ZERO;
-                        for t in ticks.keys() {
-                            if word_and_bit(*t, spacing).0 == word {
-                                bitmap.set_bit(word_and_bit(*t, spacing).1 as usize, true);
-                            }
-                        }
-                        (true, word_be_u(bitmap).to_vec())
-                    })
+                    .map(|bitmap| (true, word_be_u(*bitmap).to_vec()))
                     .collect();
                 for (k, v) in record_batches(&bitmap_calls, bitmap_results) {
                     calls.insert(k, v);
@@ -813,7 +866,6 @@ mod tests {
                 for (k, v) in record_batches(&tick_calls, tick_results) {
                     calls.insert(k, v);
                 }
-                let _ = &key;
             } else if family.ends_with("_v3") {
                 let pool: Address = entry["address"]
                     .as_str()
@@ -843,24 +895,24 @@ mod tests {
                         .expect("liq"),
                 );
                 calls.insert(
-                    call_key(
+                    recorded_call_key(
                         pool,
                         &degenbot_rpc::abi::IUniswapV3Pool::slot0Call {}.abi_encode(),
                     ),
                     serde_json::Value::String(hex_str(&slot0)),
                 );
                 calls.insert(
-                    call_key(
+                    recorded_call_key(
                         pool,
                         &degenbot_rpc::abi::IUniswapV3Pool::liquidityCall {}.abi_encode(),
                     ),
                     serde_json::Value::String(hex_str(&liq)),
                 );
-                let words: Vec<i16> = word_positions(spacing).collect();
+                let words: Vec<i16> = golden_word_positions(spacing).collect();
                 let per_word = |word: i16| {
                     let mut entries = Vec::new();
                     for t in ticks.keys() {
-                        if word_and_bit(*t, spacing).0 == word {
+                        if golden_word_and_bit(*t, spacing).0 == word {
                             let (net, gross) = ticks[t];
                             entries.push((*t, net, gross));
                         }
@@ -927,7 +979,10 @@ mod tests {
                             .map(|word| {
                                 let mut bitmap = U256::ZERO;
                                 for (t, _, _) in per_word(*word) {
-                                    bitmap.set_bit(word_and_bit(t, spacing).1 as usize, true);
+                                    bitmap.set_bit(
+                                        usize::from(golden_word_and_bit(t, spacing).1),
+                                        true,
+                                    );
                                 }
                                 (true, word_be_u(bitmap).to_vec())
                             })
@@ -977,7 +1032,7 @@ mod tests {
                     word_be_u(U256::from(entry["block_number"].as_u64().expect("ts"))),
                 ]);
                 calls.insert(
-                    call_key(
+                    recorded_call_key(
                         pair,
                         &degenbot_rpc::abi::IUniswapV2Pair::getReservesCall {}.abi_encode(),
                     ),
@@ -1033,10 +1088,12 @@ mod tests {
         out
     }
 
-    /// The recorded fixture's own chain answers, re-scraped through the real
-    /// fetch path, must reproduce the document EXCEPT that a chain snapshot
-    /// stamps its capture block as the liquidity-update marker where the corpus
-    /// recorded the tracker's older marker (an intentional, documented delta).
+    /// The golden-wire chain answers built by the test-local ABI layout
+    /// (independent of the production helpers under test), re-scraped through
+    /// the real fetch path, must reproduce the document EXCEPT that a chain
+    /// snapshot stamps its capture block as the liquidity-update marker where
+    /// the corpus recorded the tracker's older marker (an intentional, documented
+    /// delta).
     async fn pseudo_golden(path: &str, scan: TickScan) {
         use crate::investigation::capture::{diff_state, refresh_fixture};
         let doc = load(path);
@@ -1079,7 +1136,7 @@ mod tests {
         let chain = |reserve0: U256| {
             let mut calls = serde_json::Map::new();
             calls.insert(
-                call_key(
+                recorded_call_key(
                     pair,
                     &degenbot_rpc::abi::IUniswapV2Pair::getReservesCall {}.abi_encode(),
                 ),
@@ -1165,7 +1222,7 @@ mod tests {
             })
             .collect();
         let first_batch = &lens_calls[..MULTICALL3_BATCH_SIZE.min(lens_calls.len())];
-        let hole_key = call_key(
+        let hole_key = recorded_call_key(
             MULTICALL3_ADDRESS,
             &encode_aggregate3(first_batch).expect("encode"),
         );

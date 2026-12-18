@@ -14,25 +14,13 @@
 //! caps, `DEGENBOT_IO_WORKERS`) rather than recovered by a ceil. `Q` comes
 //! from [`crate::quota`].
 //!
-//! # Discrepancy note (recorded, not redesigned)
-//!
-//! The worked 8-core table in `docs/architecture/worker-fleet.md` §5 lists
-//! ambient `A = 2` while the
-//! rule column reads `max(1, floor((Q−H)/4))`, which evaluates to 1 at
-//! `Q = 8, H = 1` (leaving `S = 4`). This implementation follows the RULE
-//! literally; a deployed operator recovers the table's `A = 2, S = 3` split
-//! with `DEGENBOT_IO_WORKERS=2` (the terminal override both the table and
-//! this code honor). The SUM invariant holds under either assignment.
-//!
-//! # Pin count = the LPT bin count (sizing reconciliation)
+//! # Pin count = the LPT bin count
 //!
 //! Solver pins are STRUCTURAL, not a share multiple: one seat per LPT bin,
 //! the bin count following the same policy as
 //! `degenbot_core::cpu_budget`'s solve bins — `floor(Q)` minus
-//! [`degenbot_core::cpu_budget::DEFAULT_SOLVE_HEADROOM`]. At the deployed
-//! Q = 8 that is 6 pins, exactly the bin count every dispatch arm binds at
-//! (the ad-hoc `shares x 2` pin derivation — 8 seats at Q = 8 against
-//! 6 bins — retires with the hard cutover). Walk ADMISSION stays the
+//! [`degenbot_core::cpu_budget::DEFAULT_SOLVE_HEADROOM`]. At Q = 8 that is 6
+//! pins; `SlotLayout::of` refuses a drifted count. Walk ADMISSION stays the
 //! share `S`: a gated bin parks, per worker-fleet.md §5.
 //!
 //! # Cross-authority contract: floor, both sides
@@ -95,9 +83,6 @@ impl BudgetOverrides {
             solver_cpus: cfg.fleet.solver_cpus.and_then(|v| u64::try_from(v).ok()),
             sim_slot_cap: cfg.fleet.sim_slot_cap,
             pool_state_updater_slots: cfg.fleet.pool_state_updater_slots,
-            // The typed headroom override
-            // reaches the budget derive; unset stays None and the documented
-            // constant rules below.
             solve_headroom: cfg.solve.solve_headroom,
         }
     }
@@ -122,11 +107,8 @@ pub enum BudgetError {
     /// Fractional quota below the pinned-role floor (`H+A+R+M+2`).
     #[error(
         "fractional quota {quota:.2} below the pinned-role floor of {required} cores \
-         (reserve H + ambient A + resolve R + merge M + the 2-core Solver minimum); \
-         the fleet cannot host the pinned latency roles there — the \
-         serial/sequential fallback DECISION POINT is here (reth \
-         has_enough_parallelism(): lane capability is explicit, never silently \
-         narrower); the fallback arm is a DOWNSTREAM decision"
+         (reserve H + ambient A + resolve R + merge M + the 2-core Solver minimum) — \
+         the fleet cannot host the pinned latency roles at this quota"
     )]
     QuotaTooSmallForPinnedRoles {
         /// The fractional quota (cores).
@@ -142,9 +124,9 @@ pub enum BudgetError {
         /// [`MIN_SOLVER_CPUS`].
         min: u64,
     },
-    /// Fractional quota below the 2-core host floor (FLEETFLOOR: one
-    /// core for I/O work, one core for solve work) — no binding can host
-    /// the fleet there, forced or not.
+    /// Fractional quota below the 2-core host floor (one core for I/O work,
+    /// one core for solve work) — no binding can host the fleet there, forced or
+    /// not.
     #[error(
         "fractional quota {quota:.2} below the 2-core host floor (one core for I/O \
          work, one core for solve work) — no binding can host the fleet there \
@@ -234,9 +216,11 @@ pub struct FleetBudget {
     /// fractional remainder only) — the registration intake station's
     /// bounded per-role unit pool. Behind Solver precedence at dispatch.
     pub pool_state_updater_slots: usize,
-    /// The fractional remainder `Q − Σ(shares)` — spendable ONLY by
-    /// I/O-dominant consumers, enforced by construction: it is never
-    /// included in the integer sum check.
+    /// `Q − Σ(shares)` where the shares are the integer reserved plus Solver
+    /// total (Pinned/PinnedMarked; clamped at zero for the marked tier,
+    /// `Q − 2` for Serial). Spendable only by I/O-dominant consumers and never
+    /// part of the integer sum check; a terminal `solver_cpus` override below
+    /// the derived share can leave this above 1 core.
     pub fractional_remainder: f64,
 }
 
@@ -482,14 +466,19 @@ impl FleetBudget {
 }
 
 /// Fractional quota detection seam: the typed `fleet.quota_cpus` override
-/// wins (terminal, per the worker-fleet.md §5 override rule); unset detects the real cgroup
-/// via [`crate::quota::fractional_cpu_budget`]. Tests inject values
+/// wins (terminal, per the worker-fleet.md §5 override rule); unset detects the
+/// real cgroup via [`crate::quota::fractional_cpu_budget`]. Tests inject values
 /// directly into [`FleetBudget::derive`].
-#[must_use]
-pub fn detected_quota_cpus(cfg: &FleetConfig) -> f64 {
-    cfg.quota_cpus
-        .filter(|q| *q >= 1.0)
-        .unwrap_or_else(crate::quota::fractional_cpu_budget)
+///
+/// # Errors
+///
+/// [`crate::quota::QuotaDetectionError`] when no override is set and the proc
+/// bodies cannot be read: the caller decides how to refuse.
+pub fn detected_quota_cpus(cfg: &FleetConfig) -> Result<f64, crate::quota::QuotaDetectionError> {
+    if let Some(quota) = cfg.quota_cpus.filter(|q| *q >= 1.0) {
+        return Ok(quota);
+    }
+    crate::quota::fractional_cpu_budget()
 }
 
 #[cfg(test)]
@@ -512,7 +501,7 @@ mod tests {
         assert_eq!(b.merge_cpus, 1);
         // The rule column: A = max(1, floor((Q-H)/4)) = 1, leaving S = 4.
         // (The doc TABLE's A=2/S=3 split is reachable via the terminal
-        // DEGENBOT_IO_WORKERS override — see the module discrepancy note.)
+        // DEGENBOT_IO_WORKERS override — see docs/architecture/worker-fleet.md §5.)
         assert_eq!(b.ambient_cpus, 1);
         assert_eq!(b.solver_cpus, 4);
         // Pins are STRUCTURAL: one seat per LPT bin = floor(Q) - the solve
@@ -658,8 +647,8 @@ mod tests {
     /// matrix quota × headroom, under INJECTED quotas only (no detector may
     /// run in tests): the test passes host-hardware-independently (cgroup-
     /// limited CI and a bare host alike). A quota below the capacity floor
-    /// refuses TYPED, naming the floor and the serial/sequential fallback
-    /// decision point — never a silently narrower lane.
+    /// refuses TYPED, naming the required floor — never a silently narrower
+    /// lane.
     #[test]
     fn seat_count_is_quota_headroom_derived_under_the_documented_formula_only() {
         for quota in [1.0_f64, 1.5, 4.0, 8.0, 24.0] {
@@ -681,19 +670,16 @@ mod tests {
                 let q_floor = quota.max(1.0).floor() as u64;
                 // Boot OR refuse, never a silent mis-size: the pinned-role
                 // floor (H+A+R+M+2) and the headroom+1 floor both refuse
-                // TYPED, naming the floor and the serial fallback point.
+                // TYPED, naming the required floor.
                 let b = match FleetBudget::derive(quota, &overrides) {
                     Ok(b) => b,
-                    Err(err @ BudgetError::QuotaTooSmallForPinnedRoles { .. }) => {
+                    Err(err @ BudgetError::QuotaTooSmallForPinnedRoles { required, .. }) => {
                         let msg = err.to_string();
                         assert!(
-                            msg.contains(&format!("{q_floor} numerically"))
-                                || msg.contains("pinned-role floor"),
+                            msg.contains(&format!(
+                                "below the pinned-role floor of {required} cores"
+                            )),
                             "the capacity-floor error must name the floor: {msg}"
-                        );
-                        assert!(
-                            msg.contains("serial/sequential"),
-                            "the typed floor error must name the serial/sequential fallback decision point (reth has_enough_parallelism): {msg}"
                         );
                         continue;
                     }
@@ -735,7 +721,7 @@ mod tests {
                     let quoted = quota - f64::from(q);
                     assert!(
                         (b.fractional_remainder - quoted).abs() < 1e-12,
-                        "the fractional remainder is Q − floor(Q), spendable only by I/O:                          {} vs {quoted}",
+                        "the remainder is Q − floor(Q): {} vs {quoted}",
                         b.fractional_remainder
                     );
                 }
@@ -795,12 +781,10 @@ mod tests {
         );
     }
 
-    /// Quota below the capacity floor is a TYPED refusal naming the floor and
-    /// pointing at the serial/sequential fallback decision point (reth
-    /// `has_enough_parallelism()` lesson: lane capability is explicit, never
-    /// silently narrower). The fallback arm itself is a DOWNSTREAM decision.
+    /// Quota below the capacity floor is a TYPED refusal naming the required
+    /// floor number.
     #[test]
-    fn quota_below_the_capacity_floor_refuses_typed_naming_the_fallback_point() {
+    fn quota_below_the_capacity_floor_refuses_typed_naming_the_floor() {
         let err = FleetBudget::derive(2.0, &overrides())
             .expect_err("quota 2.0 < the pinned-role floor must refuse typed");
         assert!(matches!(
@@ -809,8 +793,8 @@ mod tests {
         ));
         let msg = err.to_string();
         assert!(
-            msg.contains("serial"),
-            "the typed floor error must name the serial/sequential fallback decision point: {msg}"
+            msg.contains("below the pinned-role floor of 6 cores"),
+            "the typed floor error must name the required floor: {msg}"
         );
     }
 

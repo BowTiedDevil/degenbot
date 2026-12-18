@@ -29,10 +29,10 @@ class ChainId(IntEnum):
     BASE = 8453
 
 
-#: A hex-encoded string (with optional ``0x`` prefix) — was ``eth_typing.HexStr``.
+#: A hex-encoded string (with optional ``0x`` prefix).
 type HexStr = str
 
-#: A hex-encoded address string — was ``eth_typing.HexAddress``.
+#: A hex-encoded address string.
 type HexAddress = str
 
 #: An EVM address string in EIP-55 checksummed form (plain ``str``).
@@ -40,17 +40,17 @@ type HexAddress = str
 #: instead of from ``degenbot._ffi`` (ADR-013 barrier).
 type ChecksummedAddress = str
 
-#: A hex-encoded 32-byte hash — was ``eth_typing.Hash32``.
+#: A hex-encoded 32-byte hash.
 type Hash32 = str
 
-#: A canonical address string — was ``eth_typing.Address``.
+#: A canonical address string.
 type Address = str
 
-#: Block reference tags — was ``eth_typing.evm.BlockParams``.
+#: Block reference tags.
 BlockParams = Literal["latest", "earliest", "pending", "safe", "finalized"]
 
 
-#: String representation of an ABI type — was ``eth_typing.TypeStr``.
+#: String representation of an ABI type.
 type TypeStr = str
 
 

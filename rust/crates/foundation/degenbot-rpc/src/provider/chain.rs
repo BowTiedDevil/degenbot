@@ -46,8 +46,8 @@ impl AlloyProvider {
     /// Get chain ID.
     ///
     /// An endpoint bound to a chain answers from the value its binding
-    /// verified, so a hot-path read costs no round-trip; an unbound provider
-    /// reads `eth_chainId` as usual.
+    /// verified; an unbound provider reads `eth_chainId` once and caches the
+    /// endpoint fact, so repeated reads cost no round trip.
     ///
     /// # Errors
     ///
@@ -56,6 +56,11 @@ impl AlloyProvider {
         if let Some(verified) = self.verified_chain_id() {
             return Ok(verified);
         }
-        rpc_call!(self, "Failed to get chain ID", self.inner.get_chain_id())
+        if let Some(cached) = self.chain_id_cache.get() {
+            return Ok(*cached);
+        }
+        let chain_id = rpc_call!(self, "Failed to get chain ID", self.inner.get_chain_id())?;
+        let _ = self.chain_id_cache.set(chain_id);
+        Ok(chain_id)
     }
 }

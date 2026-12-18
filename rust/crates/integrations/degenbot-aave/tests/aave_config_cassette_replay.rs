@@ -84,7 +84,7 @@ const FORWARD_SURFACE: [(&str, u64); 5] = [
     ("eth_getLogs", 6),
     ("eth_call", 1),
     ("eth_getTransactionReceipt", 4),
-    ("eth_getBlockByNumber", 16),
+    ("eth_getBlockByNumber", 13),
     ("eth_chainId", 3),
 ];
 

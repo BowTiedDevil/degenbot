@@ -120,7 +120,7 @@ pub use account_cache::{AccountCache, ACCOUNT_CACHE_DEPTH};
 pub use balance_vector_orchestration::BotCurveBasePoolPort;
 pub use concentrated_liquidity_orchestration::{
     ConcentratedLiquidityApplyError, ConcentratedLiquidityOrchestration, RegisteredV4,
-    StagedWordFetch,
+    StagedWordFetch, WordFetchContext,
 };
 pub use divergence_probe::{TrackedSlotKind, TrackedSlotProbe};
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -147,8 +147,8 @@ mod tests;
 /// Python holds `PyBot` — an `Arc` pointing here.
 ///
 /// ADR-006 D4: `BotState` is the pure-data submodule (no I/O) behind the
-/// thin `Bot` orchestrator facade. `pub` — callers cross the
-/// orchestrator seam; `BotState` is a private deep module with its own test
+/// thin `Bot` orchestrator facade. It is `pub` so both consumers can reach
+/// the state layer across the orchestrator seam, and it carries its own test
 /// seam.
 pub struct BotState {
     /// The pool table: the registered entries, the address and V4 key

@@ -26,7 +26,7 @@ use degenbot_db::sync::{
     RunOutcome, RunStart, StatusUpdate, StopReason, SyncError,
 };
 use degenbot_db::{DbError, PoolUpdaterDb};
-use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
+use degenbot_rpc::chain_evidence::{resolve_anchor_at_for_chain, ChainEvidenceError};
 use degenbot_rpc::factory_enumeration::{
     enumerate_factory_pools_with, EnumerationOutcome, FactoryEnumerator,
 };
@@ -795,6 +795,9 @@ where
         for member in &mut members {
             member.recover_stale()?;
         }
+        let chain_id = exchanges
+            .first()
+            .map_or(0, |exchange| exchange.chain_id.cast_unsigned());
         let chain_exchange_id = exchanges.first().map_or(0, |exchange| exchange.id);
         let stop;
         'cycles: loop {
@@ -803,7 +806,7 @@ where
                 stop = RunStop::Cancelled;
                 break;
             }
-            let head = resolve_forever_head(&provider, chain_exchange_id)?;
+            let head = resolve_forever_head(&provider, chain_id, chain_exchange_id)?;
             let mut all_idle = true;
             for member in &mut members {
                 if cancel.load(Ordering::Acquire) {
@@ -857,6 +860,7 @@ where
 
 fn resolve_forever_head(
     provider: &AlloyProvider,
+    chain_id: u64,
     exchange_id: i64,
 ) -> Result<BlockCoordinate, CoordinatorRunError> {
     let number = bridged_block_on(provider.get_block_number()).map_err(|error| {
@@ -865,7 +869,7 @@ fn resolve_forever_head(
             reason: format!("the head read failed: {error}"),
         }
     })?;
-    let anchor = bridged_block_on(resolve_anchor_at(provider, number))?;
+    let anchor = bridged_block_on(resolve_anchor_at_for_chain(provider, chain_id, number))?;
     Ok(BlockCoordinate::new(anchor.number(), anchor.hash()))
 }
 
@@ -1362,7 +1366,7 @@ fn run_v4<'db>(
     })?;
     let store = DbPoolSyncStore::new_fenced(db, exchange.id, Rc::clone(fence));
     // The ceiling is a TARGET, resolved by ONE header read; no pin is forced.
-    let target = resolve_target(&provider, ceiling)?;
+    let target = resolve_target(&provider, exchange.chain_id.cast_unsigned(), ceiling)?;
     // No enumeration-based reconciliation for V4: the `PoolManager` singleton does
     // not list its pools, so the only discovery evidence is the `Initialize` scan.
     // The uniform rule therefore leans on `covered_history` here: a V4 run whose
@@ -1457,7 +1461,7 @@ pub fn assemble_v4_run<'a>(
         reason: format!("the V4 read half could not be built: {error}"),
     })?;
     let store = DbPoolSyncStore::new(db, exchange.id);
-    let target = resolve_target(&provider, ceiling)?;
+    let target = resolve_target(&provider, exchange.chain_id.cast_unsigned(), ceiling)?;
     let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?.with_progress_identity(
         exchange.chain_id,
         exchange.id,
@@ -2143,7 +2147,7 @@ fn run_v3<'db>(
         reason: format!("the V3 adapter could not be built: {error}"),
     })?;
     let store = DbPoolSyncStore::new_fenced(db, exchange.id, Rc::clone(fence));
-    let target = resolve_target(&provider, ceiling)?;
+    let target = resolve_target(&provider, exchange.chain_id.cast_unsigned(), ceiling)?;
     let reconciled = u64::try_from(known.len()).unwrap_or(0);
     let recheck = |addresses: &[Address]| -> Result<Vec<Address>, CoordinatorRunError> {
         let mut missing = Vec::new();
@@ -2279,7 +2283,7 @@ where
     };
     let chain_id = exchange.chain_id;
     let exchange_id = exchange.id;
-    let target = resolve_target(&provider, ceiling)?;
+    let target = resolve_target(&provider, exchange.chain_id.cast_unsigned(), ceiling)?;
     let coordinator = assemble(adapter, store, exchange_id, plan, &known)?.with_progress_identity(
         exchange.chain_id,
         exchange.id,
@@ -2316,11 +2320,12 @@ where
 /// Resolve the ceiling to the ONE target coordinate, with one header read.
 fn resolve_target(
     provider: &AlloyProvider,
+    chain_id: u64,
     ceiling: Option<u64>,
 ) -> Result<Option<BlockCoordinate>, CoordinatorRunError> {
     match ceiling {
         Some(number) => {
-            let anchor = bridged_block_on(resolve_anchor_at(provider, number))?;
+            let anchor = bridged_block_on(resolve_anchor_at_for_chain(provider, chain_id, number))?;
             Ok(Some(BlockCoordinate::new(anchor.number(), anchor.hash())))
         }
         None => Ok(None),

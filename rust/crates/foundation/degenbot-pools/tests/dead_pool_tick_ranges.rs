@@ -176,8 +176,9 @@ fn crossing_table_is_monotone_on_the_floor_state() {
 #[test]
 fn unaligned_floor_tick_still_anchors_range_zero() {
     let tick_data = live_tick_map();
-    let (ranges, current_index) =
-        compute_tick_ranges(&tick_data, MIN_TICK, TICK_SPACING, 0, false).expect("ranges");
+    let (ranges, current_index) = compute_tick_ranges(&tick_data, MIN_TICK, TICK_SPACING, 0, false)
+        .expect("valid tick spacing")
+        .expect("ranges");
     assert_eq!(current_index, 0);
     assert_eq!(
         ranges[0].tick_lower, MIN_TICK,

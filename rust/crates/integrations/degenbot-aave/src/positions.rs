@@ -91,6 +91,20 @@ pub enum PriceSourceRefusal {
         /// The fault, in the source's own words.
         reason: String,
     },
+    /// A stored asset address is not an address: the row reproduces unchanged.
+    #[error("the stored asset address {asset} is not an address: {reason}")]
+    CorruptAsset {
+        /// The stored value.
+        asset: String,
+        /// The parse refusal.
+        reason: String,
+    },
+    /// The oracle answered a price for an address that was never requested.
+    #[error("the oracle answered an unexpected asset {address}")]
+    UnexpectedPrice {
+        /// The unexpected address.
+        address: Address,
+    },
 }
 
 impl PriceSourceRefusal {
@@ -145,11 +159,13 @@ impl AavePriceSource for OraclePriceSource {
             })?;
         let mut by_address: HashMap<Address, String> = HashMap::with_capacity(assets.len());
         for asset in assets {
-            let address = asset
-                .parse::<Address>()
-                .map_err(|error| PriceSourceRefusal::Fault {
-                    reason: format!("the stored asset address {asset} is not an address: {error}"),
-                })?;
+            let address =
+                asset
+                    .parse::<Address>()
+                    .map_err(|error| PriceSourceRefusal::CorruptAsset {
+                        asset: asset.clone(),
+                        reason: error.to_string(),
+                    })?;
             by_address.insert(address, asset.clone());
         }
         let requested: Vec<Address> = by_address.keys().copied().collect();
@@ -166,14 +182,25 @@ impl AavePriceSource for OraclePriceSource {
                 })
             }
         };
-        Ok(prices
+        let mut valued: HashMap<String, U256> = HashMap::with_capacity(prices.len());
+        for (address, price) in prices {
+            let Some(stored) = by_address.get(&address) else {
+                return Err(PriceSourceRefusal::UnexpectedPrice { address });
+            };
+            valued.insert(stored.clone(), price);
+        }
+        let missing: Vec<Address> = requested
             .into_iter()
-            .filter_map(|(address, price)| {
+            .filter(|address| {
                 by_address
-                    .get(&address)
-                    .map(|stored| (stored.clone(), price))
+                    .get(address)
+                    .is_none_or(|stored| !valued.contains_key(stored))
             })
-            .collect())
+            .collect();
+        if !missing.is_empty() {
+            return Err(PriceSourceRefusal::Unpriced { assets: missing });
+        }
+        Ok(valued)
     }
 }
 
@@ -190,9 +217,8 @@ impl AavePriceSource for OraclePriceSource {
 /// acts on a position pays the updater requirement, and only work that acts on
 /// a position is refused when no healthy continuous updater exists.
 pub struct AaveCurrentPositionObserver<P> {
-    reads: AavePositionReader,
+    observer: AavePositionObserver,
     provider: P,
-    prices: Arc<dyn AavePriceSource>,
 }
 
 impl<P> AaveCurrentPositionObserver<P> {
@@ -211,9 +237,8 @@ impl<P> AaveCurrentPositionObserver<P> {
         prices: Arc<dyn AavePriceSource>,
     ) -> Self {
         Self {
-            reads: AavePositionReader::new(db),
+            observer: AavePositionObserver::with_price_source(db, prices),
             provider,
-            prices,
         }
     }
 }
@@ -224,11 +249,6 @@ impl<P: ObservationProvider + Send + Sync> PositionObserver for AaveCurrentPosit
         identity: &PositionIdentity,
         freshness: &Freshness,
     ) -> Result<PositionReading, PositionRefusal> {
-        let Some(chain_id) = i64::try_from(identity.chain_id()).ok() else {
-            return Err(PositionRefusal::MarketNotServed {
-                identity: *identity,
-            });
-        };
         let observation = degenbot_core::runtime::get_runtime()
             .block_on(Observation::acquire(&self.provider))
             .map_err(|error| PositionRefusal::TransientRead {
@@ -237,17 +257,8 @@ impl<P: ObservationProvider + Send + Sync> PositionObserver for AaveCurrentPosit
                     "the current-state chain observation could not be acquired: {error}"
                 ),
             })?;
-        let cut = self
-            .reads
-            .read_current(
-                chain_id,
-                &address_to_checksum_string(&identity.market()),
-                observation,
-                |position| cut_in(position, identity, freshness),
-            )
-            .map_err(|error| classify_current(&error, *identity))??;
-        let prices = price_map(Some(&*self.prices), &cut, *identity)?;
-        value_position(&cut, &prices, identity)
+        self.observer
+            .read_position_current(identity, freshness, observation)
     }
 }
 
@@ -294,25 +305,20 @@ impl PositionObserver for AavePositionObserver {
     ) -> Result<PositionReading, PositionRefusal> {
         // The chain is part of the key and the row's own chain is part of the
         // lookup, so a position cannot be answered for by another chain's rows.
-        let Some(chain_id) = i64::try_from(identity.chain_id()).ok() else {
-            return Err(PositionRefusal::MarketNotServed {
-                identity: *identity,
-            });
-        };
+        let chain_id = stored_chain_id(identity)?;
         // One transaction covers the market resolution, the freshness decision,
         // and the account's rows: the reading is one cut of the updater's
         // state, and a read that refuses on freshness never touches an account
         // row. The prices follow the cut, outside it.
-        let cut = self
-            .reads
-            .read(
+        self.finish(
+            self.reads.read(
                 chain_id,
                 &address_to_checksum_string(&identity.market()),
                 |position| cut_in(position, identity, freshness),
-            )
-            .map_err(|error| classify_read(&error, *identity))??;
-        let prices = price_map(self.prices.as_deref(), &cut, *identity)?;
-        value_position(&cut, &prices, identity)
+            ),
+            identity,
+            classify_read,
+        )
     }
 }
 
@@ -339,20 +345,28 @@ impl AavePositionObserver {
         freshness: &Freshness,
         observation: Observation,
     ) -> Result<PositionReading, PositionRefusal> {
-        let Some(chain_id) = i64::try_from(identity.chain_id()).ok() else {
-            return Err(PositionRefusal::MarketNotServed {
-                identity: *identity,
-            });
-        };
-        let cut = self
-            .reads
-            .read_current(
+        let chain_id = stored_chain_id(identity)?;
+        self.finish(
+            self.reads.read_current(
                 chain_id,
                 &address_to_checksum_string(&identity.market()),
                 observation,
                 |position| cut_in(position, identity, freshness),
-            )
-            .map_err(|error| classify_current(&error, *identity))??;
+            ),
+            identity,
+            classify_current,
+        )
+    }
+
+    /// Value one position cut — classify the read refusal, then price and
+    /// value the cut — so both read doors share the valuation order.
+    fn finish(
+        &self,
+        cut: Result<Result<PositionCut, PositionRefusal>, ReadError>,
+        identity: &PositionIdentity,
+        classify_error: fn(&ReadError, PositionIdentity) -> PositionRefusal,
+    ) -> Result<PositionReading, PositionRefusal> {
+        let cut = cut.map_err(|error| classify_error(&error, *identity))??;
         let prices = price_map(self.prices.as_deref(), &cut, *identity)?;
         value_position(&cut, &prices, identity)
     }
@@ -377,16 +391,11 @@ fn cut_in<P: Policy>(
         }));
     };
 
-    let Some(observed_block) = market
-        .last_update_block
-        .and_then(|block| u64::try_from(block).ok())
-    else {
-        return Ok(Err(PositionRefusal::StaleObservation {
-            identity: *identity,
-            observed_block: None,
-            required: *freshness,
-        }));
-    };
+    let observed_block =
+        match observed_block_from_column(market.last_update_block, identity, *freshness) {
+            Ok(block) => block,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
     if !freshness.accepts(Some(observed_block)) {
         return Ok(Err(PositionRefusal::StaleObservation {
             identity: *identity,
@@ -418,6 +427,40 @@ struct PositionCut {
     observed_block: u64,
     oracle_address: Option<String>,
     account: AaveAccountSnapshot,
+}
+
+/// The stored `aave_v3_markets.chain_id` for an identity: a chain id that
+/// does not fit the signed column is a corrupt identity, never a market this
+/// session merely does not serve.
+fn stored_chain_id(identity: &PositionIdentity) -> Result<i64, PositionRefusal> {
+    i64::try_from(identity.chain_id()).map_err(|_| PositionRefusal::UnreadablePosition {
+        identity: *identity,
+        reason: format!(
+            "chain id {} does not fit the stored signed 64-bit column",
+            identity.chain_id()
+        ),
+    })
+}
+
+/// The market's stored update block as its observation: `None` is a market
+/// never advanced; a negative value is a corrupt row and refuses rather than
+/// reading as never-advanced.
+fn observed_block_from_column(
+    block: Option<i64>,
+    identity: &PositionIdentity,
+    freshness: Freshness,
+) -> Result<u64, PositionRefusal> {
+    let Some(block) = block else {
+        return Err(PositionRefusal::StaleObservation {
+            identity: *identity,
+            observed_block: None,
+            required: freshness,
+        });
+    };
+    u64::try_from(block).map_err(|_| PositionRefusal::UnreadablePosition {
+        identity: *identity,
+        reason: format!("market last_update_block {block} is negative"),
+    })
 }
 
 impl PositionCut {
@@ -506,8 +549,7 @@ fn is_retryable_sqlite(error: &rusqlite::Error) -> bool {
     matches!(primary, code if code == rusqlite::ffi::SQLITE_BUSY
         || code == rusqlite::ffi::SQLITE_LOCKED
         || code == rusqlite::ffi::SQLITE_IOERR
-        || code == rusqlite::ffi::SQLITE_INTERRUPT
-        || code == rusqlite::ffi::SQLITE_CANTOPEN)
+        || code == rusqlite::ffi::SQLITE_INTERRUPT)
 }
 
 /// The typed refusal a read-session failure turns into: the substrate's own
@@ -523,7 +565,6 @@ fn classify_read(error: &ReadError, identity: PositionIdentity) -> PositionRefus
     }
 }
 
-/// The typed refusal a substrate failure turns into.
 /// The typed refusal a failed current-state admission turns into: the policy's
 /// own refusal verbatim, in the one arm a caller retries — restoring the
 /// continuous updater is what makes the retry answer, so reporting this as a
@@ -540,6 +581,7 @@ fn classify_current(error: &ReadError, identity: PositionIdentity) -> PositionRe
     }
 }
 
+/// The typed refusal a substrate failure turns into.
 fn classify(error: &DbError, identity: PositionIdentity) -> PositionRefusal {
     let reason = error.to_string();
     match &error {
@@ -568,9 +610,14 @@ const fn health_factor(ratio: Option<U256>) -> HealthFactor {
 
 #[cfg(test)]
 mod tests {
-    use super::is_retryable_sqlite;
+    use super::{
+        classify, is_retryable_sqlite, observed_block_from_column, stored_chain_id,
+        PriceSourceRefusal,
+    };
     use alloy::primitives::{Address, U256};
-    use degenbot_core::session_positions::{HealthFactor, PositionIdentity, PositionRefusal};
+    use degenbot_core::session_positions::{
+        Freshness, HealthFactor, PositionIdentity, PositionRefusal,
+    };
     use degenbot_db::DbError;
 
     fn identity() -> PositionIdentity {
@@ -598,7 +645,66 @@ mod tests {
         assert!(!is_retryable_sqlite(&sqlite(
             rusqlite::ffi::SQLITE_CONSTRAINT
         )));
+        assert!(!is_retryable_sqlite(&sqlite(
+            rusqlite::ffi::SQLITE_CANTOPEN
+        )));
         assert!(!is_retryable_sqlite(&rusqlite::Error::QueryReturnedNoRows));
+    }
+
+    /// A corrupt stored asset address reproduces unchanged: advertising it as
+    /// transient sends a caller into a retry loop that can never clear it.
+    #[test]
+    fn a_corrupt_stored_asset_address_is_not_retryable() {
+        let identity = identity();
+        let refusal = PriceSourceRefusal::CorruptAsset {
+            asset: "not-an-address".to_string(),
+            reason: "bad hex".to_string(),
+        }
+        .refuse(identity);
+        assert!(matches!(
+            refusal,
+            PositionRefusal::UnreadablePosition { .. }
+        ));
+        assert!(!refusal.is_retryable());
+        let unexpected = PriceSourceRefusal::UnexpectedPrice {
+            address: Address::repeat_byte(0x11),
+        }
+        .refuse(identity);
+        assert!(!unexpected.is_retryable());
+    }
+
+    /// A chain id past the signed column is a corrupt identity, not an unserved
+    /// market; a negative stored update block is unreadable, not never-advanced.
+    #[test]
+    fn a_lossy_stored_identity_cast_is_unreadable_not_absent() {
+        let wide = PositionIdentity::new(u64::MAX, Address::ZERO, Address::ZERO);
+        let chain = stored_chain_id(&wide);
+        assert!(matches!(
+            chain,
+            Err(PositionRefusal::UnreadablePosition { .. })
+        ));
+        let block = observed_block_from_column(Some(-1), &identity(), Freshness::Any);
+        assert!(matches!(
+            block,
+            Err(PositionRefusal::UnreadablePosition { .. })
+        ));
+        let never = observed_block_from_column(None, &identity(), Freshness::Any);
+        assert!(matches!(
+            never,
+            Err(PositionRefusal::StaleObservation {
+                observed_block: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn classify_keeps_cantopen_permanent() {
+        let refusal = classify(
+            &DbError::Sqlite(sqlite(rusqlite::ffi::SQLITE_CANTOPEN)),
+            identity(),
+        );
+        assert!(!refusal.is_retryable());
     }
 
     /// The refusal a substrate fault maps into, and the one property a caller

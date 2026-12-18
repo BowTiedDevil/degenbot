@@ -6,14 +6,15 @@
 //! DECISION layer lives here as a pure function ([`decide`]) so the safety
 //! invariants are testable without a network.
 //!
-//! Safety model (task acceptance):
-//! - observe-only default: no bid unless `bid_mode` is set AND the budget is
-//!   non-zero (bid mode gated behind an explicit flag AND a non-zero budget);
+//! Safety model:
+//! - observe-only default: `BackrunConfig::bid_mode_legal` requires `bid_mode`
+//!   AND a non-zero budget;
 //! - no bid without a passing sim (the oracle gate is upstream of `decide`);
 //! - hard per-bundle + cumulative budget caps;
-//! - STOP kill-switch file: existence halts all bidding, then the loop;
-//! - a target whose tx already mined never dispatches (the bid-path receipt
-//!   probe observes `already_settled`).
+//! - a STOP kill-switch file (`stop_file`) halts all bidding;
+//! - a target whose tx already mined never dispatches (`gate_mined_target`
+//!   reports `already_settled`; pinned by
+//!   `mined_target_gate_observes_already_settled`).
 
 use std::path::PathBuf;
 
@@ -102,8 +103,9 @@ impl SubmissionSlot {
 #[derive(Debug, Clone)]
 pub struct BackrunConfig {
     /// The pending-transaction source: the `MEVBlocker` searcher feed (the
-    /// mevblocker arm; the txpool arm leaves it unused — its driver scans the
-    /// chain node's txpool).
+    /// mevblocker arm, resolved from the same endpoints as its submission slot;
+    /// the txpool arm leaves it unused — its driver scans the chain node's
+    /// txpool).
     pub feed_url: String,
     pub rpc_url: String,
     pub key_file: Option<PathBuf>,
@@ -186,10 +188,16 @@ impl BackrunKnobs {
         rpc_url: String,
         submission: SubmissionSlot,
     ) -> BackrunConfig {
+        let feed_url = match &submission {
+            SubmissionSlot::Mevblocker { bundle_url, .. } => bundle_url.clone(),
+            SubmissionSlot::PublicFanOut { .. } | SubmissionSlot::BuilderRelay { .. } => {
+                degenbot_config::DEFAULT_BACKRUN_STREAM_URL.to_string()
+            }
+        };
         BackrunConfig {
-            // The source slot is shared: both backrun arms consume the
-            // MEVBlocker searcher pending-tx feed.
-            feed_url: degenbot_config::DEFAULT_BACKRUN_STREAM_URL.to_string(),
+            // The MEVBlocker source is the submission slot's own endpoint, so a
+            // configured searcher feed cannot diverge from the relay it binds.
+            feed_url,
             rpc_url,
             key_file: self.key_file,
             bid_mode: self.bid_mode,
@@ -505,8 +513,7 @@ pub enum ObserveReason {
     GapPending,
     /// The frame cannot run as fetched (zero gas, call gas over the limit).
     MalformedTransaction,
-    /// The frame's fee fields cannot clear the base fee, even after the
-    /// disabled retry.
+    /// The frame's fee fields cannot clear the base fee.
     MispricedTransaction,
     /// The frame's replay failed for a retryable class.
     ReplayFailed,
@@ -903,7 +910,10 @@ mod tests {
         assert_eq!(c.executor, "0x00000000000000000000000000000000000000aa");
         assert_eq!(c.operator, "0x00000000000000000000000000000000000000bb");
         assert_eq!(c.sim_url.as_deref(), Some("http://sim.local:8545"));
-        assert_eq!(c.feed_url, degenbot_config::DEFAULT_BACKRUN_STREAM_URL);
+        assert_eq!(
+            c.feed_url, "wss://stream.local",
+            "the pending-tx feed is the endpoint the submission slot binds"
+        );
         assert_eq!(
             c.submission,
             SubmissionSlot::Mevblocker {

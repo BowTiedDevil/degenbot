@@ -161,7 +161,8 @@ pub fn decode_config_word(config: U256) -> (u8, u16, u8, U256) {
     (profit_mode, bribe_bips, bribe_recipient_idx, min_profit)
 }
 
-/// Offline-review capture (env-gated): append one JSON line describing a
+/// Offline-review capture (gated by the typed `logging.trace_jsonl` key or
+/// the session `trace.jsonl` fallback): append one JSON line describing a
 /// bundle-wire round-trip (request envelope + relay response) so the auction
 /// behavior can be replayed away from the hot loop. Best-effort: capture
 /// failures never disturb submission.
@@ -211,10 +212,11 @@ pub enum BundleRelayError {
 ///
 /// **Mostly cancel-safe**: the connect, the response await, and the close are
 /// each a single `await` on a Tokio primitive that loses nothing when
-/// dropped — a retry re-runs the whole one-shot exchange against a fresh
-/// socket. Bids are **single-shot per block** by contract (see the driver's
+/// dropped. Bids are **single-shot per block** by contract (see the driver's
 /// retry/session policy above): there is no partial-progress state to resume,
-/// so cancelling before the send simply means no bid was placed.
+/// so cancelling before the send means no bid was placed — and a cancelled
+/// call that reached the send MUST NOT be retried (see the unsafe remainder
+/// below).
 ///
 /// **The unsafe remainder — the send is fire-and-forget once issued**: the
 /// `ws.send(Message::Text(..))` is an await that, once its bytes are handed

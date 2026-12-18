@@ -74,31 +74,29 @@ pub(crate) fn configured_rate_limit(rpc_url: &str) -> Option<(u32, NonZeroU32)> 
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::test_config_holder::{govern_nodes, CONFIG_LOCK};
+    use crate::test_config_holder::govern_nodes;
     #[test]
     fn configured_rate_limit_off_when_unset() {
-        let _guard = CONFIG_LOCK.lock().unwrap();
-        govern_nodes(None, None);
+        let _governed = govern_nodes(None, None);
         assert_eq!(configured_rate_limit("https://rpc.example.com"), None);
     }
 
     #[test]
     fn configured_rate_limit_applies_with_burst_defaulting_to_rps() {
-        let _guard = CONFIG_LOCK.lock().unwrap();
-        govern_nodes(Some(25), None);
-        let (rps, burst) = configured_rate_limit("https://rpc.example.com").unwrap();
-        assert_eq!(rps, 25);
-        assert_eq!(burst.get(), 25);
-        govern_nodes(Some(25), Some(5));
+        {
+            let _governed = govern_nodes(Some(25), None);
+            let (rps, burst) = configured_rate_limit("https://rpc.example.com").unwrap();
+            assert_eq!(rps, 25);
+            assert_eq!(burst.get(), 25);
+        }
+        let _governed = govern_nodes(Some(25), Some(5));
         let (_, burst) = configured_rate_limit("https://rpc.example.com").unwrap();
         assert_eq!(burst.get(), 5);
-        govern_nodes(None, None);
     }
 
     #[test]
     fn configured_rate_limit_skips_local_endpoints() {
-        let _guard = CONFIG_LOCK.lock().unwrap();
-        govern_nodes(Some(25), None);
+        let _governed = govern_nodes(Some(25), None);
         for url in [
             "http://localhost:8545/",
             "http://127.0.0.1:8545/",
@@ -112,7 +110,6 @@ mod tests {
                 "local url throttled: {url}"
             );
         }
-        govern_nodes(None, None);
     }
 
     /// The exemption compares the URL's parsed host, so every input a substring

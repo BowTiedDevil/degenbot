@@ -487,7 +487,9 @@ pub(crate) fn exchange_status_on(
 /// supplied, `name`. Orphan registry entries are included by parsed projection
 /// key when they match the chain; a name filter only matches configured
 /// exchanges. Pool-exchange and Aave projects already judged by the spine use
-/// `RunRecord::health(probe, None, now_ms)`, never cursor lag.
+/// `RunRecord::health(probe, None, now_ms)`: this read takes no chain
+/// observation, so lag is unmeasurable and health is `Unknown` rather than
+/// `Live`.
 ///
 /// # Errors
 ///

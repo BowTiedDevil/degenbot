@@ -62,6 +62,8 @@ use std::path::{Path, PathBuf};
 use parking_lot::MutexGuard;
 use rusqlite::Connection;
 
+use alloy::primitives::Address;
+
 use crate::aave::AaveGhoAsset;
 use crate::connection::DegenbotDb;
 use crate::error::DbError;
@@ -225,7 +227,10 @@ impl<'db> AaveUpdaterDb<'db> {
     /// # Errors
     ///
     /// See [`DegenbotDb::fetch_aave_scaled_token_addresses_on_conn`].
-    pub fn fetch_aave_scaled_token_addresses(&self, chain_id: i64) -> Result<Vec<String>, DbError> {
+    pub fn fetch_aave_scaled_token_addresses(
+        &self,
+        chain_id: i64,
+    ) -> Result<Vec<Address>, DbError> {
         DegenbotDb::fetch_aave_scaled_token_addresses_on_conn(&self.lock(), chain_id)
     }
 
@@ -373,8 +378,8 @@ impl<'db> AaveUpdaterDb<'db> {
         &self,
         read: impl FnOnce(&Connection) -> Result<R, DbError>,
     ) -> Result<R, DbError> {
-        let connection = self.lock();
-        let transaction = connection.unchecked_transaction()?;
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
         let value = read(&transaction)?;
         transaction.rollback()?;
         Ok(value)
@@ -410,7 +415,7 @@ impl<'db> AaveUpdaterDb<'db> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AaveFetchSpecRows {
     contracts: Vec<AaveV3ContractRow>,
-    scaled_token_addresses: Vec<String>,
+    scaled_token_addresses: Vec<Address>,
     gho_asset: Option<AaveGhoAsset>,
 }
 
@@ -421,10 +426,9 @@ impl AaveFetchSpecRows {
         &self.contracts
     }
 
-    /// The chain's aToken + vToken addresses, in the query's own order, as the
-    /// raw read stores them.
+    /// The chain's aToken + vToken addresses, in the query's own order.
     #[must_use]
-    pub fn scaled_token_addresses(&self) -> &[String] {
+    pub fn scaled_token_addresses(&self) -> &[Address] {
         &self.scaled_token_addresses
     }
 
@@ -581,17 +585,6 @@ impl AaveUpdaterConnection<'_> {
 mod tests {
     use super::*;
 
-    /// The statement ledger is one process-global slot, and cargo runs this
-    /// binary's tests as threads of one process: a ledger test holds this guard
-    /// for its whole session instead of racing a sibling into `LedgerArmed`.
-    #[cfg(feature = "sql-ledger")]
-    fn ledger_session() -> std::sync::MutexGuard<'static, ()> {
-        static LEDGER_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LEDGER_SESSION
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     #[test]
     fn an_owned_handle_names_the_file_it_writes_and_reads_that_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -636,7 +629,6 @@ mod tests {
     #[cfg(feature = "sql-ledger")]
     #[test]
     fn a_fixture_borrow_writes_through_the_armed_ledger_connection() {
-        let _session = ledger_session();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture.db");
         let (ledger, _state) = crate::sql_ledger::LedgerDb::open_for_writes(&path).unwrap();
@@ -669,7 +661,6 @@ mod tests {
     #[cfg(feature = "sql-ledger")]
     #[test]
     fn the_fetch_spec_door_reads_its_rows_in_one_window() {
-        let _session = ledger_session();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fetch-spec.db");
         seed_two_markets(&path);

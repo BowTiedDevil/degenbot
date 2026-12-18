@@ -40,13 +40,10 @@ _DEFAULT_EXECUTOR_ADDRESS = "0x543C7eF4F2368a9411c94A055e7236E6Dc6f99D5"
 _DEFAULT_INJECTED_ADDRESS = "0x0D6d4c3cF3BD3b769De1821f2BE0d7d99913E4F1"
 _DEFAULT_EXECUTOR_OWNER = "0x9C56a29c7231974c269E24F9FB3c29203039089E"
 
-# Dry-run operator placeholder: a VALID secp256k1 private key + its derived
+# Dry-run operator placeholder: a valid secp256k1 private key + its derived
 # address, used when the process environment omits `OPERATOR_*` in non-live mode.
-# The (now-eager) `TxSigner(key=operator_private_key, chain_id=1)` site
-# rejects the former all-zero placeholder (zero is not a valid scalar) and
-# raised `ValueError: signature error`. The Anvil account-0 key is a
-# well-known valid throwaway that never signs in dry-run: the Rust submit
-# leaf's `dry_run` guard skips `sign_eip1559` for every candidate.
+# The Anvil account-0 key is a well-known throwaway that never signs in dry-run:
+# the Rust submit leaf's `dry_run` guard skips `sign_eip1559` for every candidate.
 _DRY_RUN_OPERATOR_PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 _DRY_RUN_OPERATOR_ADDRESS = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
 

@@ -139,11 +139,11 @@ pub struct AssetRow {
     /// The vToken's revision — the revision the scaled-token processor
     /// dispatches its debt events on.
     pub v_token_revision: u32,
-    /// The underlying-token address (HexBytes-free lowercase hex string).
+    /// The underlying-token address (checksummed hex string).
     pub underlying_token_address: String,
-    /// The aToken address (lowercase hex string).
+    /// The aToken address (checksummed hex string).
     pub a_token_address: String,
-    /// The vToken address (lowercase hex string).
+    /// The vToken address (checksummed hex string).
     pub v_token_address: String,
 }
 
@@ -196,6 +196,19 @@ fn existing_user(
         "SELECT id FROM aave_v3_users WHERE market_id = ?1 AND address = ?2",
         params![market_id, address],
     )
+}
+
+/// Decode a stored a/v-token revision, refusing a value outside `u32` instead
+/// of coercing it to the "original revision" zero.
+fn decode_asset_revision(value: Option<i64>, asset_id: i64, column: &str) -> Result<u32, DbError> {
+    match value {
+        None => Ok(0),
+        Some(raw) => u32::try_from(raw).map_err(|_| {
+            DbError::Decode(format!(
+                "aave_v3_assets id={asset_id} {column}={raw} is outside the u32 revision range"
+            ))
+        }),
+    }
 }
 impl DegenbotDb {
     conn_writer! {
@@ -502,10 +515,10 @@ impl DegenbotDb {
     conn_writer! {
         /// Apply an `AssetCollateralInEModeChanged` event's category assignment
         /// to the asset's `aave_v3_asset_configs` row's `e_mode_category_id`.
-        /// The newer Aave v3.4+ variant. Sets `e_mode_category_id`
-        /// to the category ONLY when `is_collateral && category_id > 0`; when
-        /// `is_collateral` is false the row is LEFT UNCHANGED (the Python `elif`
-        /// branch does nothing on removal). Returns the row `id`.
+        /// The newer Aave v3.4+ variant. Sets `e_mode_category_id` to the
+        /// category when `is_collateral && category_id > 0`; a removal
+        /// (`is_collateral=false`) or a zero category clears it to `None`.
+        /// Returns the row `id`.
         ///
         /// # Errors
         ///
@@ -516,20 +529,8 @@ impl DegenbotDb {
             category_id: i64,
             is_collateral: bool,
         ) -> Result<i64, DbError> {
-            if is_collateral && category_id > 0 {
-                Self::set_asset_emode_category_on_conn(conn, asset_id, Some(category_id))
-            } else {
-                // the Python elif branch: removal (is_collateral=false) or
-                // category_id=0 leaves the row's e_mode_category_id unchanged.
-                // If there's no existing row, create one with the None category
-                // (matching the Python create-time `is_collateral && category_id
-                // > 0` gate evaluating to None here).
-                if let Some(id) = existing_asset_config(conn, asset_id)? {
-                    Ok(id)
-                } else {
-                    Self::set_asset_emode_category_on_conn(conn, asset_id, None)
-                }
-            }
+            let new_value = (is_collateral && category_id > 0).then_some(category_id);
+            Self::set_asset_emode_category_on_conn(conn, asset_id, new_value)
         }
     }
 
@@ -772,23 +773,31 @@ impl DegenbotDb {
              JOIN erc20_tokens t_v ON t_v.id = a.v_token_id \
              WHERE a.id = ?1",
         )?;
-        let row = stmt
+        let row: Option<(i64, Option<i64>, Option<i64>, String, String, String)> = stmt
             .query_row(rusqlite::params![asset_id], |r| {
-                Ok(AssetRow {
-                    id: r.get(0)?,
-                    a_token_revision: r
-                        .get::<_, Option<i64>>(1)?
-                        .map_or(0, |v| u32::try_from(v).unwrap_or(0)),
-                    v_token_revision: r
-                        .get::<_, Option<i64>>(2)?
-                        .map_or(0, |v| u32::try_from(v).unwrap_or(0)),
-                    underlying_token_address: r.get::<_, String>(3)?,
-                    a_token_address: r.get::<_, String>(4)?,
-                    v_token_address: r.get::<_, String>(5)?,
-                })
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })
             .optional()?;
-        Ok(row)
+        row.map(
+            |(id, a_rev, v_rev, underlying, a_token, v_token)| -> Result<AssetRow, DbError> {
+                Ok(AssetRow {
+                    id,
+                    a_token_revision: decode_asset_revision(a_rev, asset_id, "a_token_revision")?,
+                    v_token_revision: decode_asset_revision(v_rev, asset_id, "v_token_revision")?,
+                    underlying_token_address: underlying,
+                    a_token_address: a_token,
+                    v_token_address: v_token,
+                })
+            },
+        )
+        .transpose()
     }
 
     /// Whether an `aave_v3_assets` row holds `asset_id` — the existence probe a

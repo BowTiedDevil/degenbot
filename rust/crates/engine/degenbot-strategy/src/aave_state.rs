@@ -208,7 +208,8 @@ impl HealthLossReason {
             | ReadError::Cursor(_)
             | ReadError::Scope(_)
             | ReadError::HeldReadClosed
-            | ReadError::UntrackedHandle => Self::ReadFailure,
+            | ReadError::UntrackedHandle
+            | ReadError::NoMarket => Self::ReadFailure,
         }
     }
 
@@ -237,7 +238,7 @@ impl HealthLossReason {
                 Health::Compromised => Self::Compromised,
                 Health::Stale => Self::Stale,
                 Health::Lagging => Self::Lagging,
-                Health::Live | Health::NotApplicable => Self::ReadFailure,
+                Health::Live | Health::NotApplicable | Health::Unknown => Self::ReadFailure,
             },
         }
     }

@@ -51,7 +51,7 @@ fn balancer_stable_refusal(refusal: stable_read::CaptureRefusal) -> MissingHopRe
 mod tests {
     #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::super::MissingHopReason;
-    use super::project_balancer_stable;
+    use super::{balancer_stable_refusal, project_balancer_stable};
     use crate::{BotState, RegisterBalancerStablePoolParams};
     use alloy::primitives::{Address, U256};
     use degenbot_pools::solve::{HopType, MixedPoolRef, ResolvedHop};
@@ -129,15 +129,19 @@ mod tests {
 
     #[test]
     fn project_balancer_stable_reason_qa() {
-        // QA of the reachable failure -> variant mapping.
-        // Unregistered pool: identity is checked FIRST in this arm ->
-        // MissingIdentity.
-        // Not constructible via the registration API (documented here so the
-        // QA stays honest): TooFewTokens (registration validates the vector
-        // shapes), OutOfRange (the bpt-skip bounds track the upscaled length
-        // for a well-formed pool), InvariantError (the invariant math does
-        // not err on sane positive balances). Those three remain the
-        // defensive mappings for malformed or future state.
+        use degenbot_pools::families::balancer_stable::CaptureRefusal;
+        assert_eq!(
+            balancer_stable_refusal(CaptureRefusal::TooFewTokens),
+            MissingHopReason::TooFewTokens
+        );
+        assert_eq!(
+            balancer_stable_refusal(CaptureRefusal::OutOfRange),
+            MissingHopReason::OutOfRange
+        );
+        assert_eq!(
+            balancer_stable_refusal(CaptureRefusal::InvariantError),
+            MissingHopReason::InvariantError
+        );
         let core = BotState::new();
         let reason = project_balancer_stable(&core, &bs_ref(888_888, true)).unwrap_err();
         assert_eq!(reason, MissingHopReason::MissingIdentity);

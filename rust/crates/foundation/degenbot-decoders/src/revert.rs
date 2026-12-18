@@ -13,7 +13,7 @@
 //! # Parity gate (`docs/architecture/parity-gate.md`)
 //!
 //! Every revert category produces a **stable label string** — pinned by the
-//! `revert::tests::parity_vs_python_oracle` fixture corpus covering every
+//! `revert::tests::classify_revert_corpus` fixture corpus covering every
 //! category + the truncation / empty / undecodable edge cases. The corpus was
 //! captured from the Python `classify_revert` porting oracle, which has since
 //! been retired; [`classify_revert`] is now the sole implementation and these
@@ -87,6 +87,9 @@ pub enum RevertClass {
     Short(String),
     /// `Panic(uint256 code)` — carries the 256-bit panic code.
     Panic(U256),
+    /// `Panic(uint256)` revert whose code word is missing or truncated
+    /// (return-data shorter than 4 + 32 bytes).
+    PanicUndecodable,
     /// `Error(string)` revert whose length field could not be read
     /// (return-data truncated before the length word).
     ErrorStringUndecodable,
@@ -124,8 +127,11 @@ impl RevertClass {
         }
         let selector = &hexed[..8];
         if selector == PANIC_SELECTOR {
-            // Panic(uint256 code) — code = bytes[4..36] if present, else 0.
-            return Self::Panic(panic_code(&hexed));
+            // Panic(uint256 code) — code = bytes[4..36], refused when absent.
+            return match panic_code(&hexed) {
+                Some(code) => Self::Panic(code),
+                None => Self::PanicUndecodable,
+            };
         }
         if selector == ERROR_STRING_SELECTOR {
             return classify_error_string(&hexed);
@@ -155,6 +161,7 @@ impl RevertClass {
             Self::Empty => "empty".to_string(),
             Self::Short(h) => format!("short:{h}"),
             Self::Panic(code) => format!("Panic(0x{code:x})"),
+            Self::PanicUndecodable => "Panic(undecodable)".to_string(),
             Self::ErrorStringUndecodable => "Error(string:undecodable)".to_string(),
             Self::ErrorStringEmpty => "Error(string:empty)".to_string(),
             Self::ErrorString(msg) => msg.clone(),
@@ -165,15 +172,16 @@ impl RevertClass {
     }
 }
 
-/// Read the `Panic(uint256)` code from `hexed[8..72]` (bytes 4..36), or 0 if
-/// the return-data is shorter than 36 bytes. Python: `int(hexed[8:72], 16)`
-/// when `len(hexed) >= 72` else 0.
-fn panic_code(hexed: &str) -> U256 {
+/// Read the `Panic(uint256)` code from `hexed[8..72]` (bytes 4..36), or
+/// `None` when the return-data is shorter than 36 bytes or the word is not
+/// valid hex. The caller maps absence to `PanicUndecodable`, never to a
+/// plausible code 0.
+fn panic_code(hexed: &str) -> Option<U256> {
     if hexed.len() < 72 {
-        return U256::ZERO;
+        return None;
     }
     // hexed[8..72] is exactly 64 hex chars (32 bytes) — a 256-bit big-endian.
-    U256::from_str_radix(&hexed[8..72], 16).unwrap_or(U256::ZERO)
+    U256::from_str_radix(&hexed[8..72], 16).ok()
 }
 
 /// Classify an `Error(string)` revert. Python unpacks the standard layout
@@ -276,8 +284,8 @@ mod tests {
             (format!("4e487b71{}", z(32)), "Panic(0x0)"),
             (format!("4e487b71{}11", z(31)), "Panic(0x11)"),
             (format!("4e487b71{}1234", z(30)), "Panic(0x1234)"),
-            ("4e487b71".to_string(), "Panic(0x0)"), // len < 72 → code=0
-            (format!("4e487b71{}ff", z(10)), "Panic(0x0)"), // len 30 < 72
+            ("4e487b71".to_string(), "Panic(undecodable)"), // len < 72
+            (format!("4e487b71{}ff", z(10)), "Panic(undecodable)"), // len 30 < 72
             // Error(string): [sel][offset:32][len:32][data:N]
             (
                 format!(
@@ -329,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn parity_vs_python_oracle() {
+    fn classify_revert_corpus() {
         for (hex_str, expected) in parity_fixtures() {
             let bytes = hex::decode(&hex_str).unwrap_or_default();
             let label = classify_revert(&bytes);
@@ -357,6 +365,11 @@ mod tests {
             ),
             (
                 "4e487b71".to_string(),
+                RevertClass::PanicUndecodable,
+                "Panic(undecodable)",
+            ),
+            (
+                format!("4e487b71{}", z(32)),
                 RevertClass::Panic(U256::ZERO),
                 "Panic(0x0)",
             ),
@@ -503,6 +516,23 @@ mod tests {
     }
 
     #[test]
+    fn truncated_panic_payload_is_undecodable_not_panic_zero() {
+        assert_eq!(
+            RevertClass::classify(&[0x4e, 0x48, 0x7b, 0x71]),
+            RevertClass::PanicUndecodable
+        );
+        assert_eq!(
+            RevertClass::classify(&[0x4e, 0x48, 0x7b, 0x71, 0x00]),
+            RevertClass::PanicUndecodable
+        );
+        let full_zero = hex::decode(format!("4e487b71{}", "00".repeat(32))).unwrap_or_default();
+        assert_eq!(
+            RevertClass::classify(&full_zero),
+            RevertClass::Panic(U256::ZERO)
+        );
+    }
+
+    #[test]
     fn never_panics_on_malformed_input() {
         // A taxonomy must classify EVERY revert, even malformed ones.
         // Fuzz-ish: every prefix of a panic + a corrupted error-string must
@@ -517,11 +547,21 @@ mod tests {
             let bytes: Vec<u8> = (0..len)
                 .map(|i| ((rng_state >> (i % 8)) & 0xff) as u8)
                 .collect();
-            let _label = classify_revert(&bytes); // must not panic
+            let label = classify_revert(&bytes);
+            assert!(
+                !label.is_empty(),
+                "every malformed payload still classifies to a non-empty label"
+            );
         }
-        // Explicit malformed cases.
-        let _ = classify_revert(&[]);
-        let _ = classify_revert(&[0x4e, 0x48, 0x7b, 0x71]); // Panic, no code
-        let _ = classify_revert(&[0x08, 0xc3, 0x79, 0xa0]); // Error(string), no len
+        // Explicit malformed cases pin the taxonomy arms, not just no-panic.
+        assert_eq!(classify_revert(&[]), "empty");
+        assert_eq!(
+            classify_revert(&[0x4e, 0x48, 0x7b, 0x71]),
+            "Panic(undecodable)"
+        );
+        assert_eq!(
+            classify_revert(&[0x08, 0xc3, 0x79, 0xa0]),
+            "Error(string:undecodable)"
+        );
     }
 }

@@ -19,7 +19,7 @@ use crate::arb_engine::test_harness::{
 };
 use crate::arb_engine::{ArbitrageEngine, BlockMetadata, PathRegistrationError};
 use ::degenbot_pools::solve::{
-    HopType, PoolHop, ResolvedHop, ResolvedMixedPath, SolidlyHopState, SolvePathResult, INT128_MAX,
+    HopType, PoolHop, ResolvedHop, ResolvedMixedPath, SolidlyHopState, SolvePathResult,
 };
 use alloy::primitives::{aliases::U112, Address, U256};
 use degenbot_executor::compose_capability::{ComposeCapabilityKind, ComposeCapabilityRefusal};
@@ -92,7 +92,8 @@ fn resolve_unregistered(
         &degenbot_substrate::resolve::HopProjectionCache::new(),
         None,
         false,
-    );
+    )
+    .expect("test setup: every hop resolves");
     assert!(deficits.is_empty(), "test setup: every hop must resolve");
     resolved
 }
@@ -120,11 +121,8 @@ fn refused_registration(
 }
 
 /// The admission stance a `BotConfig` with `solve.admission_shed = false`
-/// packs — how a fixture states the TAKE-ALL arm.
-///
-/// The stance is the config field's, never the build's: the engine used to force
-/// shedding off in test builds, which left the shedding path with no
-/// in-crate coverage. A fixture that needs take-all asks for it here, and the
+/// packs — how a fixture states the TAKE-ALL arm. The stance comes from the
+/// config field; a fixture that needs take-all asks for it here, and the
 /// production default stays reachable (`retune.rs` drives both arms from a
 /// config).
 fn take_all_admission() -> bool {
@@ -227,11 +225,5 @@ mod solidly;
 
 pub(crate) mod test_keys;
 
-// =======================================================================
-// the fixture-driven clamp/merge/worker tests, moved here from
-// the deleted grab file's test island. They exercise the `SolveCycle`
-// clamp + merge surfaces through a real engine, so they live with the
-// engine-parity tests.
-// =======================================================================
 #[cfg(test)]
 mod clamp_merge_worker_tests;

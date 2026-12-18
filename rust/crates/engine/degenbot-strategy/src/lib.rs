@@ -74,6 +74,9 @@ pub mod settlement;
 pub mod strategy_kit;
 pub mod strategy_plane;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 // The strategy plane's shared selection surface and the concrete compositions
 // it selects. Root re-exports so a consumer names `degenbot_strategy::StrategyName`
 // rather than threading the module path.

@@ -50,7 +50,7 @@ fn balancer_weighted_refusal(refusal: weighted_read::CaptureRefusal) -> MissingH
 mod tests {
     #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::super::MissingHopReason;
-    use super::project_balancer_weighted;
+    use super::{balancer_weighted_refusal, project_balancer_weighted};
     use crate::{BotState, RegisterBalancerWeightedPoolParams};
     use alloy::primitives::{Address, U256};
     use degenbot_math::balancer::PowVersion;
@@ -141,10 +141,15 @@ mod tests {
 
     #[test]
     fn project_balancer_weighted_reason_qa() {
-        // QA of the reachable failure -> variant mapping.
-        // Unregistered pool: identity is checked FIRST in this arm ->
-        // MissingIdentity. MissingState (state absent, identity present) is
-        // not constructible: registration is atomic.
+        use degenbot_pools::families::balancer_weighted::CaptureRefusal;
+        assert_eq!(
+            balancer_weighted_refusal(CaptureRefusal::TooFewTokens),
+            MissingHopReason::TooFewTokens
+        );
+        assert_eq!(
+            balancer_weighted_refusal(CaptureRefusal::UnknownVariant),
+            MissingHopReason::UnknownVariant
+        );
         let core = BotState::new();
         let reason = project_balancer_weighted(&core, &bw_ref(999_999, true)).unwrap_err();
         assert_eq!(reason, MissingHopReason::MissingIdentity);

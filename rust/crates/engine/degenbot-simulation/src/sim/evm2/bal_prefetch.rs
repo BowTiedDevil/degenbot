@@ -279,16 +279,25 @@ fn seed_from_accounts(accounts: &[AccountChanges], plan: &BalPlan) -> BalSeed {
     seed
 }
 
-// The label tests drive the probe fixture surface (`ChainStub`), so they run
-// wherever that surface compiles - the same feature gate that owns it.
-#[cfg(all(test, feature = "probe-support"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe_support::chain_stub::ChainStub;
+    use alloy::providers::RootProvider;
+    use alloy::rpc::client::ClientBuilder;
+    use alloy::rpc::json_rpc::ErrorPayload;
+    use alloy::transports::mock::{Asserter, MockTransport};
+    use std::borrow::Cow;
+    use std::sync::Arc;
 
     /// One exact anchor hash; nothing is scripted at it, so the answer is
     /// whatever the fixture's failure mode is.
     const HASH: B256 = B256::repeat_byte(0xab);
+
+    fn provider_with(asserter: Asserter) -> AlloyProvider {
+        let client = ClientBuilder::default().transport(MockTransport::new(asserter), true);
+        let root = RootProvider::new(client);
+        AlloyProvider::from_provider(Arc::new(root))
+    }
 
     /// The transport arm names what the code OBSERVED: the request of the
     /// representation actually chosen failed to reach the node. That is not the
@@ -296,9 +305,8 @@ mod tests {
     #[tokio::test]
     #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn a_transport_failure_is_labelled_transport_not_rpc() {
-        let stub = ChainStub::serving();
-        stub.set_down(true);
-        let skip = fetch_bal_seed(&stub.provider(), HASH, &BalPlan::default())
+        // An empty mock queue answers every request with a transport error.
+        let skip = fetch_bal_seed(&provider_with(Asserter::new()), HASH, &BalPlan::default())
             .await
             .expect_err("a node answering nothing cannot serve a list");
         assert_eq!(skip.label(), "transport", "{skip:?}");
@@ -315,9 +323,15 @@ mod tests {
     #[tokio::test]
     #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn an_endpoint_serving_neither_method_is_labelled_unsupported() {
-        let stub = ChainStub::serving();
-        stub.set_bal_unsupported(true);
-        let skip = fetch_bal_seed(&stub.provider(), HASH, &BalPlan::default())
+        let asserter = Asserter::new();
+        for _ in 0..2 {
+            asserter.push_failure(ErrorPayload {
+                code: -32_601,
+                message: Cow::Borrowed("the method does not exist"),
+                data: None,
+            });
+        }
+        let skip = fetch_bal_seed(&provider_with(asserter), HASH, &BalPlan::default())
             .await
             .expect_err("neither representation is served");
         assert_eq!(skip.label(), "unsupported", "{skip:?}");

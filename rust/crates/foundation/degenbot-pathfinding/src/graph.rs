@@ -564,7 +564,8 @@ impl PathGraph {
         let mut degree: Vec<usize> = (0..node_count_u32).map(|i| self.adj_of(i).len()).collect();
         let mut removed = vec![false; n];
 
-        // Only degree-1 nodes /* and isolated degree-0 leftovers */ can start
+        // Only degree-1 nodes and isolated degree-0 leftovers can seed the
+        // peel.
         let mut queue: Vec<usize> = Vec::with_capacity(n / 8);
         for (i, &d) in degree.iter().enumerate() {
             if d <= 1 {
@@ -825,8 +826,8 @@ fn expect_u32(value: usize, what: &'static str) -> u32 {
 
 /// Pop the deepest walk frame and release the bundle it consumed.
 ///
-/// A free function because the calling scan holds a live `Ref<PathGraph>`
-/// borrow of `self.graph`, which rules out a `&mut self` method there.
+/// A free function because the calling scan holds `src: &PathGraph =
+/// self.graph.borrow()` across the loop, which rules out a `&mut self` method.
 fn pop_walk_frame(stack: &mut Vec<DfsFrame>, walk_bundles: &mut Vec<u32>, bundle_use: &mut [u32]) {
     stack.pop();
     if let Some(bundle) = walk_bundles.pop() {
@@ -870,11 +871,9 @@ impl<B: Borrow<PathGraph>> BundledSearch<B> {
         let src = graph.borrow();
 
         // Remap external start/end token IDs to compact indices. If EITHER
-        // boundary token is absent from the graph, no start->end path exists
-        // - yield nothing. `end` must NOT fall back to a synthetic index:
-        // remapping an absent end to compact index 0 made the DFS search for
-        // cycles ending at an unrelated token (compact 0), yielding
-        // non-closing paths that tripped the direction-resolution fail-stop.
+        // boundary token is absent from the graph, no start->end path exists:
+        // yield nothing rather than remapping the absent boundary to a
+        // synthetic index.
         let boundary = match (src.compact_index(start), src.compact_index(end)) {
             (Some(s), Some(e)) => Boundary::Present { start: s, end: e },
             _ => Boundary::Absent,
@@ -1646,11 +1645,8 @@ mod tests {
     fn test_absent_end_token_yields_no_paths() {
         // A boundary token that is NOT a node in the (filtered) graph - e.g. a
         // NATIVE/0x0 token with no connecting pool among the candidate edges -
-        // must yield NO paths. Regression: the old
-        // `compact_index(end).unwrap_or(0)` silently remapped an absent end to
-        // compact index 0, so a "WETH -> <absent-token>" search actually ran as
-        // a "<index-0> -> ..." search and emitted non-closing cycles that
-        // tripped the direction-resolution fail-stop on the live bot.
+        // yields NO paths: an absent boundary never remaps to a synthetic
+        // index.
         let graph = build_fixture_graph();
         // start present, end absent -> no paths.
         let paths = graph.find_paths(spec(WETH, 9999, 3, Some(3), true, None), None);

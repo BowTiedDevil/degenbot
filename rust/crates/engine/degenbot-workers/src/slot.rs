@@ -19,26 +19,156 @@ pub type UnitId = u64;
 /// is verified by the host, the table only sees the key).
 pub const MERGE_PIN_KEY: PinKey = 0;
 
+/// Why a pin claim is not a legal shape for its role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PinClaimError {
+    /// A pinnable role's claim carries no pin key.
+    #[error("pinnable-role claim carries no pin key")]
+    ClaimMissingKey,
+    /// A Merge claim does not carry the single merge pin key.
+    #[error("Merge pin claims must carry MERGE_PIN_KEY (exactly one merge pin)")]
+    MergeKeyMismatch,
+    /// A Solver claim carries the merge pin key, which is reserved for Merge.
+    #[error("the merge pin key is reserved for the Merge role")]
+    ReservedMergeKey,
+    /// A pooled (non-pinnable) role's claim carries a pin key.
+    #[error("a pooled-role claim must carry no pin key")]
+    UnexpectedPinKey,
+}
+
+/// One role's pin claim: the role and its pin key, or absent for a pooled role.
+///
+/// This is the one place the role/key agreement is validated, so the slot
+/// states and transition rows carry an already-valid claim instead of
+/// re-checking "does this role carry a key" in T1, T3 and T4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PinClaim {
+    role: WorkerRole,
+    key: Option<PinKey>,
+}
+
+impl PinClaim {
+    /// Validate and build one claim for `role` with `key`.
+    ///
+    /// # Errors
+    /// [`PinClaimError`] when the role/key shape is not legal.
+    pub const fn new(role: WorkerRole, key: Option<PinKey>) -> Result<Self, PinClaimError> {
+        match (role, key) {
+            (WorkerRole::Merge, Some(key)) if key == MERGE_PIN_KEY => Ok(Self {
+                role,
+                key: Some(key),
+            }),
+            (WorkerRole::Merge, _) => Err(PinClaimError::MergeKeyMismatch),
+            (WorkerRole::Solver, Some(key)) if key == MERGE_PIN_KEY => {
+                Err(PinClaimError::ReservedMergeKey)
+            }
+            (WorkerRole::Solver, Some(key)) => Ok(Self {
+                role,
+                key: Some(key),
+            }),
+            (WorkerRole::Solver, None) => Err(PinClaimError::ClaimMissingKey),
+            (role, None) => Ok(Self { role, key: None }),
+            (_, Some(_)) => Err(PinClaimError::UnexpectedPinKey),
+        }
+    }
+
+    /// The keyless claim for a statically pooled dispatcher role.
+    #[must_use]
+    pub(crate) const fn pooled(role: WorkerRole) -> Self {
+        Self { role, key: None }
+    }
+
+    /// The unique Merge claim (fixed key and role by construction).
+    #[must_use]
+    pub const fn merge() -> Self {
+        Self {
+            role: WorkerRole::Merge,
+            key: Some(MERGE_PIN_KEY),
+        }
+    }
+
+    /// The role this claim leases.
+    #[must_use]
+    pub const fn role(self) -> WorkerRole {
+        self.role
+    }
+
+    /// The claim's pin key, absent for a pooled role.
+    #[must_use]
+    pub const fn key(self) -> Option<PinKey> {
+        self.key
+    }
+
+    /// The total keyed form when this claim carries a pin key.
+    #[must_use]
+    pub const fn pinned(self) -> Option<PinnedClaim> {
+        match self.key {
+            Some(key) => Some(PinnedClaim {
+                role: self.role,
+                key,
+            }),
+            None => None,
+        }
+    }
+}
+
+/// A present pin: role + key, total by construction. Only pinnable roles with
+/// a validated key reach here, so `SlotState::Pinned` carries a total claim
+/// and no transition row re-checks key presence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PinnedClaim {
+    role: WorkerRole,
+    key: PinKey,
+}
+
+impl PinnedClaim {
+    /// Validate and build a keyed pin claim for `role`.
+    ///
+    /// # Errors
+    /// [`PinClaimError`] when `role` is pooled or the key is illegal.
+    pub const fn new(role: WorkerRole, key: PinKey) -> Result<Self, PinClaimError> {
+        match PinClaim::new(role, Some(key)) {
+            Ok(_) => Ok(Self { role, key }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The role this pin belongs to.
+    #[must_use]
+    pub const fn role(self) -> WorkerRole {
+        self.role
+    }
+
+    /// The pin's key.
+    #[must_use]
+    pub const fn key(self) -> PinKey {
+        self.key
+    }
+
+    /// The same claim in the optional-key form.
+    #[must_use]
+    pub const fn claim(self) -> PinClaim {
+        PinClaim {
+            role: self.role,
+            key: Some(self.key),
+        }
+    }
+}
+
 /// State of one worker slot (worker-fleet.md §3.2). `Cordoned` is a PROCESS-level
 /// posture, deliberately NOT a slot state — it gates transitions (worker-fleet.md §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SlotState {
     /// Parked; no lease; zero CPU.
     Idle,
-    /// Dispatch granted a unit of work (or a pin claim; `key` is the pin
-    /// key for pinnable roles).
-    Leased {
-        role: WorkerRole,
-        key: Option<PinKey>,
-    },
-    /// Executing the unit; `key` survives from the lease's pin claim.
-    Running {
-        role: WorkerRole,
-        key: Option<PinKey>,
-    },
+    /// Dispatch granted a role's unit under its claim (the claim carries the
+    /// pin key for pinnable roles and absence for pooled roles).
+    Leased { claim: PinClaim },
+    /// Executing the unit; the claim survives from the lease.
+    Running { claim: PinClaim },
     /// Steady lease held ACROSS cycles (Solver per bin, Merge exactly one);
-    /// warm arenas intact.
-    Pinned { role: WorkerRole, key: PinKey },
+    /// warm arenas intact. The carried claim is total: role + present key.
+    Pinned { claim: PinnedClaim },
     /// Finishing its in-flight unit under shed/cordon; takes nothing new.
     Draining { role: WorkerRole },
 }
@@ -49,14 +179,26 @@ impl SlotState {
     pub const fn role(self) -> Option<WorkerRole> {
         match self {
             Self::Idle => None,
-            Self::Leased { role, .. }
-            | Self::Running { role, .. }
-            | Self::Pinned { role, .. }
-            | Self::Draining { role } => Some(role),
+            Self::Leased { claim } | Self::Running { claim } => Some(claim.role()),
+            Self::Pinned { claim } => Some(claim.role()),
+            Self::Draining { role } => Some(role),
         }
     }
 
-    /// Whether this state holds an in-flight unit of work (T7's shed class).
+    /// The pin claim this state carries (the total pinned claim projected
+    /// into the optional-key form), or `None` for states with no lease.
+    #[must_use]
+    pub const fn claim(self) -> Option<PinClaim> {
+        match self {
+            Self::Leased { claim } | Self::Running { claim } => Some(claim),
+            Self::Pinned { claim } => Some(claim.claim()),
+            Self::Idle | Self::Draining { .. } => None,
+        }
+    }
+
+    /// Whether this state holds an in-flight unit of work. `Pinned` is
+    /// included, but the T7 shed transition accepts only `Running` and
+    /// `Leased`; `Pinned` is rejected with `NoLegalRow`.
     #[must_use]
     pub const fn holds_in_flight(self) -> bool {
         matches!(
@@ -69,12 +211,8 @@ impl SlotState {
 /// A transition attempt (worker-fleet.md §3.3 rows T1..T9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transition {
-    /// T1: dispatch granted a unit of work (or a pin claim; pinnable roles
-    /// must claim their key here).
-    Lease {
-        role: WorkerRole,
-        key: Option<PinKey>,
-    },
+    /// T1: dispatch granted a unit under a validated pin claim.
+    Lease { claim: PinClaim },
     /// T2/T6: the worker dequeues the unit / claims the pin (T2) or takes
     /// the next cycle's unit under an existing pin (T6 — same key by
     /// construction: the pin IS the key, host-dispatched).
@@ -128,15 +266,6 @@ pub enum RejectionReason {
     /// T9 outside an epoch boundary: mid-cycle pin mutation.
     #[error("pin release requires an epoch boundary (T9)")]
     MidCyclePin,
-    /// T3: a completed Solver walk carries no pin key.
-    #[error("Solver completion carries no pin key (T3)")]
-    MissingPinKey,
-    /// T1: a pinnable role's lease claim carried no pin key.
-    #[error("pinnable-role lease claim carries no pin key (T1)")]
-    ClaimMissingKey,
-    /// T1: a Merge claim does not carry the single merge pin key.
-    #[error("Merge pin claims must carry MERGE_PIN_KEY (T1/T4: exactly one merge pin)")]
-    MergeKeyMismatch,
     /// The from/transition pair is off the table's end (worker-fleet.md §3.3 illegal list:
     /// `Idle → Running`, mid-unit `Running → Idle` for pinned roles,
     /// re-keying a pin without T9, `Draining → Leased`, ...).
@@ -174,69 +303,56 @@ pub fn transition(
     };
 
     match (from, t) {
-        // T1: Idle → Leased(r) — dispatchable ∧ capacity ∧ posture admits.
-        (SlotState::Idle, Transition::Lease { role, key }) => {
-            if let Some(reason) = posture_guards_role(role) {
+        // T1: Idle → Leased(claim) — posture admits; the claim's role/key
+        // shape was validated at construction. Capacity and dispatchability
+        // are dispatcher bookkeeping, not checked here.
+        (SlotState::Idle, Transition::Lease { claim }) => {
+            if let Some(reason) = posture_guards_role(claim.role()) {
                 return reject(reason);
             }
-            if role.is_pinnable() && key.is_none() {
-                return reject(RejectionReason::ClaimMissingKey);
-            }
-            if role == WorkerRole::Merge && key != Some(MERGE_PIN_KEY) {
-                return reject(RejectionReason::MergeKeyMismatch);
-            }
-            Ok(SlotState::Leased { role, key })
+            Ok(SlotState::Leased { claim })
         }
-        // T2: Leased(r) → Running(r, unit); the claim key carries through.
+        // T2: Leased(claim) → Running(claim); the claim carries through.
         // No posture re-check: the posture gates INTAKE (T1) and sheds
         // mid-cycle (T7). A grant admitted before a cordon ALWAYS starts
         // and completes — rejecting Start here would strand the Leased
         // slot (no exit but the shed) and trip the loud stranded-pipe
         // abort (prod flap-window regression, unit 1316).
-        (SlotState::Leased { role, key }, Transition::Start { .. }) => {
-            Ok(SlotState::Running { role, key })
-        }
-        // T6 (same Start constructor): Pinned(r, k) → Running(r, k) — the
+        (SlotState::Leased { claim }, Transition::Start { .. }) => Ok(SlotState::Running { claim }),
+        // T6 (same Start constructor): Pinned(claim) → Running(claim) — the
         // pin IS the key, the host only dispatches that key here. No
         // posture re-check (cordon never sheds a pin; the continuation
         // runs — worker-fleet.md §6: cited pins are cycle-critical work).
-        (SlotState::Pinned { role, key }, Transition::Start { .. }) => Ok(SlotState::Running {
-            role,
-            key: Some(key),
+        (SlotState::Pinned { claim }, Transition::Start { .. }) => Ok(SlotState::Running {
+            claim: claim.claim(),
         }),
-        // T3/T4: unit complete; pinnable roles convert to a warm pin.
-        (SlotState::Running { role, key }, Transition::CompleteToPinned) => {
-            match role {
-                WorkerRole::Solver => match key {
-                    Some(k) => Ok(SlotState::Pinned { role, key: k }),
-                    None => reject(RejectionReason::MissingPinKey),
-                },
-                // T4: exactly one merge pin, at THE merge key. The pipe-drain
-                // handoff verification is host bookkeeping (worker-fleet.md §3.3 T4).
-                WorkerRole::Merge => Ok(SlotState::Pinned {
-                    role,
-                    key: MERGE_PIN_KEY,
-                }),
-                _ => reject(RejectionReason::NoLegalRow),
-            }
-        }
+        // T3/T4: unit complete; a keyed claim converts to its warm pin.
+        // A validated claim is keyed exactly for the pinnable roles, so the
+        // pinning split is structural; pooled claims reject as NoLegalRow.
+        (SlotState::Running { claim }, Transition::CompleteToPinned) => match claim.pinned() {
+            Some(claim) => Ok(SlotState::Pinned { claim }),
+            None => reject(RejectionReason::NoLegalRow),
+        },
         // T5 + T8 (one arm — identical bodies, distinct semantics):
         // T5: pooled roles complete back to the idle set; T8: a drained
         // in-flight unit finishes — nothing taken, slot returns to Idle.
         (
             SlotState::Running {
-                role: WorkerRole::SimDriver | WorkerRole::Resolve | WorkerRole::PoolStateUpdater,
-                ..
+                claim:
+                    PinClaim {
+                        role:
+                            WorkerRole::SimDriver | WorkerRole::Resolve | WorkerRole::PoolStateUpdater,
+                        ..
+                    },
             },
             Transition::CompleteToIdle,
         )
         | (SlotState::Draining { .. }, Transition::DrainComplete) => Ok(SlotState::Idle),
         // T7: cordon onset / resize mid-cycle — the unit always completes,
         // so draining takes nothing new.
-        (
-            SlotState::Running { role, .. } | SlotState::Leased { role, .. },
-            Transition::BeginDraining,
-        ) => Ok(SlotState::Draining { role }),
+        (SlotState::Running { claim } | SlotState::Leased { claim }, Transition::BeginDraining) => {
+            Ok(SlotState::Draining { role: claim.role() })
+        }
         // T9: explicit rebalance — epoch boundary only, never mid-cycle.
         (SlotState::Pinned { .. }, Transition::ReleasePin) => {
             if ctx.at_epoch_boundary {
@@ -255,6 +371,14 @@ pub fn transition(
 mod tests {
     use super::*;
     use crate::role::ALL_ROLES;
+
+    fn claim(role: WorkerRole, key: Option<PinKey>) -> PinClaim {
+        PinClaim::new(role, key).expect("valid test claim")
+    }
+
+    fn pinned_claim(role: WorkerRole, key: PinKey) -> PinnedClaim {
+        PinnedClaim::new(role, key).expect("valid test pinned claim")
+    }
 
     const ADMITS: TransitionContext = TransitionContext {
         at_epoch_boundary: false,
@@ -282,13 +406,17 @@ mod tests {
         ] {
             let to = transition(
                 SlotState::Idle,
-                Transition::Lease { role, key: None },
+                Transition::Lease {
+                    claim: claim(role, None),
+                },
                 ADMITS,
             )
             .expect("T1 pooled lease");
             assert_eq!(
                 to,
-                SlotState::Leased { role, key: None },
+                SlotState::Leased {
+                    claim: claim(role, None)
+                },
                 "T1 must lease pooled roles"
             );
         }
@@ -299,8 +427,7 @@ mod tests {
         let solver = transition(
             SlotState::Idle,
             Transition::Lease {
-                role: WorkerRole::Solver,
-                key: Some(2),
+                claim: claim(WorkerRole::Solver, Some(2)),
             },
             ADMITS,
         )
@@ -308,15 +435,13 @@ mod tests {
         assert_eq!(
             solver,
             SlotState::Leased {
-                role: WorkerRole::Solver,
-                key: Some(2)
+                claim: claim(WorkerRole::Solver, Some(2))
             }
         );
         let merge = transition(
             SlotState::Idle,
             Transition::Lease {
-                role: WorkerRole::Merge,
-                key: Some(MERGE_PIN_KEY),
+                claim: claim(WorkerRole::Merge, Some(MERGE_PIN_KEY)),
             },
             ADMITS,
         )
@@ -324,35 +449,32 @@ mod tests {
         assert_eq!(
             merge,
             SlotState::Leased {
-                role: WorkerRole::Merge,
-                key: Some(MERGE_PIN_KEY)
+                claim: claim(WorkerRole::Merge, Some(MERGE_PIN_KEY))
             }
         );
     }
 
     #[test]
-    fn t1_rejects_keyless_pinnable_claims_and_bad_merge_keys() {
-        let missing = transition(
-            SlotState::Idle,
-            Transition::Lease {
-                role: WorkerRole::Solver,
-                key: None,
-            },
-            ADMITS,
-        )
-        .expect_err("pin claim must carry its key");
-        assert_eq!(missing.reason, RejectionReason::ClaimMissingKey);
-
-        let wrong = transition(
-            SlotState::Idle,
-            Transition::Lease {
-                role: WorkerRole::Merge,
-                key: Some(9),
-            },
-            ADMITS,
-        )
-        .expect_err("merge claims must carry MERGE_PIN_KEY");
-        assert_eq!(wrong.reason, RejectionReason::MergeKeyMismatch);
+    fn pin_claim_construction_rejects_keyless_and_mis_keyed_claims() {
+        assert_eq!(
+            PinClaim::new(WorkerRole::Solver, None).expect_err("pin claim must carry its key"),
+            PinClaimError::ClaimMissingKey
+        );
+        assert_eq!(
+            PinClaim::new(WorkerRole::Merge, Some(9))
+                .expect_err("merge claims must carry MERGE_PIN_KEY"),
+            PinClaimError::MergeKeyMismatch
+        );
+        assert_eq!(
+            PinClaim::new(WorkerRole::Solver, Some(MERGE_PIN_KEY))
+                .expect_err("the merge key is reserved for the Merge role"),
+            PinClaimError::ReservedMergeKey
+        );
+        assert_eq!(
+            PinClaim::new(WorkerRole::SimDriver, Some(2))
+                .expect_err("a pooled claim carries no pin key"),
+            PinClaimError::UnexpectedPinKey
+        );
     }
 
     #[test]
@@ -364,7 +486,9 @@ mod tests {
         ] {
             let rejected = transition(
                 SlotState::Idle,
-                Transition::Lease { role, key: None },
+                Transition::Lease {
+                    claim: claim(role, None),
+                },
                 BLOCKS,
             )
             .expect_err("cordon blocks deferrable intake");
@@ -379,9 +503,15 @@ mod tests {
             (WorkerRole::Merge, Some(MERGE_PIN_KEY)),
             (WorkerRole::Submitter, None),
         ] {
-            transition(SlotState::Idle, Transition::Lease { role, key }, BLOCKS)
-                .map(|_| ())
-                .expect("role leases through cordon");
+            transition(
+                SlotState::Idle,
+                Transition::Lease {
+                    claim: claim(role, key),
+                },
+                BLOCKS,
+            )
+            .map(|_| ())
+            .expect("role leases through cordon");
         }
     }
 
@@ -389,8 +519,7 @@ mod tests {
     fn t2_leased_starts_running_preserving_the_claim_key() {
         let running = transition(
             SlotState::Leased {
-                role: WorkerRole::SimDriver,
-                key: None,
+                claim: claim(WorkerRole::SimDriver, None),
             },
             Transition::Start { unit: 7 },
             ADMITS,
@@ -399,15 +528,13 @@ mod tests {
         assert_eq!(
             running,
             SlotState::Running {
-                role: WorkerRole::SimDriver,
-                key: None
+                claim: claim(WorkerRole::SimDriver, None)
             }
         );
 
         let pinned_walk = transition(
             SlotState::Leased {
-                role: WorkerRole::Solver,
-                key: Some(3),
+                claim: claim(WorkerRole::Solver, Some(3)),
             },
             Transition::Start { unit: 11 },
             ADMITS,
@@ -416,8 +543,7 @@ mod tests {
         assert_eq!(
             pinned_walk,
             SlotState::Running {
-                role: WorkerRole::Solver,
-                key: Some(3)
+                claim: claim(WorkerRole::Solver, Some(3))
             },
             "T2 must preserve the claimed pin key into Running"
         );
@@ -432,8 +558,7 @@ mod tests {
         // PostureBlocksIntake → stranded intake receipt pipe → abort).
         let running = transition(
             SlotState::Leased {
-                role: WorkerRole::Registrar,
-                key: None,
+                claim: claim(WorkerRole::Registrar, None),
             },
             Transition::Start { unit: 1 },
             BLOCKS,
@@ -442,8 +567,7 @@ mod tests {
         assert_eq!(
             running,
             SlotState::Running {
-                role: WorkerRole::Registrar,
-                key: None
+                claim: claim(WorkerRole::Registrar, None)
             }
         );
     }
@@ -452,8 +576,7 @@ mod tests {
     fn t3_solver_walk_pins_to_its_bin_key() {
         let pinned = transition(
             SlotState::Running {
-                role: WorkerRole::Solver,
-                key: Some(5),
+                claim: claim(WorkerRole::Solver, Some(5)),
             },
             Transition::CompleteToPinned,
             ADMITS,
@@ -462,32 +585,31 @@ mod tests {
         assert_eq!(
             pinned,
             SlotState::Pinned {
-                role: WorkerRole::Solver,
-                key: 5
+                claim: pinned_claim(WorkerRole::Solver, 5)
             }
         );
     }
 
     #[test]
-    fn t3_rejects_a_keyless_solver_completion() {
-        let rejected = transition(
-            SlotState::Running {
-                role: WorkerRole::Solver,
-                key: None,
-            },
-            Transition::CompleteToPinned,
-            ADMITS,
-        )
-        .expect_err("T3 requires a pin key");
-        assert_eq!(rejected.reason, RejectionReason::MissingPinKey);
+    fn a_keyless_solver_claim_is_unrepresentable() {
+        // A Solver claim can only be built with a real bin key (the merge key
+        // reserved for Merge), so T3's completion needs no key re-check.
+        assert_eq!(
+            PinClaim::new(WorkerRole::Solver, None).expect_err("T3 claim needs its key"),
+            PinClaimError::ClaimMissingKey
+        );
+        assert_eq!(
+            PinClaim::new(WorkerRole::Solver, Some(MERGE_PIN_KEY))
+                .expect_err("a Solver claim never shares the merge key"),
+            PinClaimError::ReservedMergeKey
+        );
     }
 
     #[test]
     fn t4_merge_pins_to_the_single_merge_key() {
         let pinned = transition(
             SlotState::Running {
-                role: WorkerRole::Merge,
-                key: Some(MERGE_PIN_KEY),
+                claim: claim(WorkerRole::Merge, Some(MERGE_PIN_KEY)),
             },
             Transition::CompleteToPinned,
             ADMITS,
@@ -496,8 +618,7 @@ mod tests {
         assert_eq!(
             pinned,
             SlotState::Pinned {
-                role: WorkerRole::Merge,
-                key: MERGE_PIN_KEY
+                claim: pinned_claim(WorkerRole::Merge, MERGE_PIN_KEY)
             }
         );
     }
@@ -512,7 +633,9 @@ mod tests {
             WorkerRole::Registrar,
         ] {
             let rejected = transition(
-                SlotState::Running { role, key: None },
+                SlotState::Running {
+                    claim: claim(role, None),
+                },
                 Transition::CompleteToPinned,
                 ADMITS,
             )
@@ -529,7 +652,9 @@ mod tests {
             WorkerRole::PoolStateUpdater,
         ] {
             let idle = transition(
-                SlotState::Running { role, key: None },
+                SlotState::Running {
+                    claim: claim(role, None),
+                },
                 Transition::CompleteToIdle,
                 ADMITS,
             )
@@ -551,7 +676,9 @@ mod tests {
             (WorkerRole::Merge, Some(MERGE_PIN_KEY)),
         ] {
             let rejected = transition(
-                SlotState::Running { role, key },
+                SlotState::Running {
+                    claim: claim(role, key),
+                },
                 Transition::CompleteToIdle,
                 ADMITS,
             )
@@ -564,8 +691,7 @@ mod tests {
     fn t6_pinned_slots_take_the_next_cycle_unit_same_key() {
         let running = transition(
             SlotState::Pinned {
-                role: WorkerRole::Solver,
-                key: 5,
+                claim: pinned_claim(WorkerRole::Solver, 5),
             },
             Transition::Start { unit: 42 },
             ADMITS,
@@ -574,43 +700,61 @@ mod tests {
         assert_eq!(
             running,
             SlotState::Running {
-                role: WorkerRole::Solver,
-                key: Some(5)
+                claim: claim(WorkerRole::Solver, Some(5))
             },
             "T6 keeps the pin key: the pin IS the key"
         );
     }
 
     #[test]
-    fn t6_is_blocked_by_cordon_for_deferrable_pins() {
-        // Declared-deferrable pins (future roles) must not re-enter Running
-        // under cordon; the v1 pins are cordon-invariant classes.
-        let fake_deferrable_pin_ctx = BLOCKS;
-        let rejected = transition(
-            SlotState::Pinned {
-                role: WorkerRole::Solver,
-                key: 1,
-            },
-            Transition::Start { unit: 2 },
-            fake_deferrable_pin_ctx,
-        );
-        // v1 pin classes are Never: T6 admits them even under cordon.
-        assert!(
-            rejected.is_ok(),
-            "Solver pin continuation is cordon-invariant"
-        );
+    #[expect(clippy::panic)] // the failure message carries role and rejection
+    fn t6_admits_every_v1_pinnable_role_under_cordon() {
+        // No v1 role is both pinnable and deferrable, so T6 has no posture
+        // guard; a future role that becomes both trips this assert and needs
+        // the T6 cordon row that this test names.
+        for role in ALL_ROLES.into_iter().filter(|role| role.is_pinnable()) {
+            assert_ne!(
+                role.cordon_class(),
+                CordonClass::Deferrable,
+                "{role:?} is both pinnable and deferrable; T6 needs a cordon guard"
+            );
+            let key = if role == WorkerRole::Merge {
+                MERGE_PIN_KEY
+            } else {
+                1
+            };
+            let running = transition(
+                SlotState::Pinned {
+                    claim: pinned_claim(role, key),
+                },
+                Transition::Start { unit: 2 },
+                BLOCKS,
+            )
+            .unwrap_or_else(|rejected| {
+                panic!("{role:?} pin continuation rejected under cordon: {rejected:?}")
+            });
+            assert_eq!(
+                running,
+                SlotState::Running {
+                    claim: claim(role, Some(key)),
+                },
+                "{role:?} pin continuation keeps its key under cordon"
+            );
+        }
     }
 
     #[test]
     fn t7_running_units_drain_under_cordon() {
-        for role in [
-            WorkerRole::SimDriver,
-            WorkerRole::Solver,
-            WorkerRole::Merge,
-            WorkerRole::PoolStateUpdater,
+        for (role, key) in [
+            (WorkerRole::SimDriver, None),
+            (WorkerRole::Solver, Some(1)),
+            (WorkerRole::Merge, Some(MERGE_PIN_KEY)),
+            (WorkerRole::PoolStateUpdater, None),
         ] {
             let draining = transition(
-                SlotState::Running { role, key: None },
+                SlotState::Running {
+                    claim: claim(role, key),
+                },
                 Transition::BeginDraining,
                 ADMITS,
             )
@@ -638,8 +782,7 @@ mod tests {
         for t in [
             Transition::Start { unit: 1 },
             Transition::Lease {
-                role: WorkerRole::SimDriver,
-                key: None,
+                claim: claim(WorkerRole::SimDriver, None),
             },
         ] {
             let rejected = transition(
@@ -658,8 +801,7 @@ mod tests {
     fn t9_pin_release_is_epoch_boundary_only() {
         let ok = transition(
             SlotState::Pinned {
-                role: WorkerRole::Solver,
-                key: 5,
+                claim: pinned_claim(WorkerRole::Solver, 5),
             },
             Transition::ReleasePin,
             admits(true),
@@ -669,8 +811,7 @@ mod tests {
 
         let rejected = transition(
             SlotState::Pinned {
-                role: WorkerRole::Solver,
-                key: 5,
+                claim: pinned_claim(WorkerRole::Solver, 5),
             },
             Transition::ReleasePin,
             admits(false),
@@ -686,8 +827,7 @@ mod tests {
         // other move from Pinned must go through Start (T6) or ReleasePin.
         let rejected = transition(
             SlotState::Pinned {
-                role: WorkerRole::Solver,
-                key: 1,
+                claim: pinned_claim(WorkerRole::Solver, 1),
             },
             Transition::CompleteToPinned,
             ADMITS,
@@ -738,8 +878,7 @@ mod tests {
         ] {
             let rejected = transition(
                 SlotState::Pinned {
-                    role: WorkerRole::Merge,
-                    key: MERGE_PIN_KEY,
+                    claim: pinned_claim(WorkerRole::Merge, MERGE_PIN_KEY),
                 },
                 t,
                 admits(true),
@@ -753,23 +892,34 @@ mod tests {
     fn role_and_in_flight_projections_agree() {
         assert_eq!(SlotState::Idle.role(), None);
         for role in ALL_ROLES {
-            for state in [
-                SlotState::Leased { role, key: None },
-                SlotState::Running { role, key: None },
-                SlotState::Pinned { role, key: 0 },
+            let (key, pinned_state) = match role {
+                WorkerRole::Solver => (Some(1), Some(pinned_claim(role, 1))),
+                WorkerRole::Merge => (Some(MERGE_PIN_KEY), Some(pinned_claim(role, MERGE_PIN_KEY))),
+                _ => (None, None),
+            };
+            let mut states = vec![
+                SlotState::Leased {
+                    claim: claim(role, key),
+                },
+                SlotState::Running {
+                    claim: claim(role, key),
+                },
                 SlotState::Draining { role },
-            ] {
+            ];
+            if let Some(claim) = pinned_state {
+                states.push(SlotState::Pinned { claim });
+            }
+            for state in states {
                 assert_eq!(state.role(), Some(role));
             }
         }
         assert!(SlotState::Running {
-            role: WorkerRole::Solver,
-            key: None
+            claim: claim(WorkerRole::Solver, Some(1)),
         }
         .holds_in_flight());
         assert!(!SlotState::Idle.holds_in_flight());
         assert!(!SlotState::Draining {
-            role: WorkerRole::Solver
+            role: WorkerRole::Solver,
         }
         .holds_in_flight());
     }

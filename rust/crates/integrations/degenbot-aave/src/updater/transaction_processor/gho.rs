@@ -10,7 +10,10 @@ use std::collections::{HashMap, HashSet};
 use alloy::primitives::{Address, U256};
 use alloy::rpc::types::Log;
 
+use crate::updater::operations_parser::ParseError;
+
 use super::decode::{extract_pool_amount_word0, topic_to_address};
+use super::ProcessTxError;
 
 // ── the GHO-discount-lookup machinery ─────────────────────────────────────
 
@@ -45,8 +48,7 @@ pub struct GhoDiscountContext<'a> {
     /// address → the discount percent (basis points) in effect at the tx's
     /// start. Users not in the map default to 0 (no discount).
     discounts: &'a HashMap<Address, U256>,
-    /// Users with a `DEFICIT_CREATED` event in this tx (the bad-debt set —
-    /// `_is_bad_debt_liquidation`).
+    /// Users with a `DEFICIT_CREATED` event in this tx (the bad-debt set).
     bad_debt_users: HashSet<Address>,
     /// The GHO vToken address (the `is_gho` discriminator). `None` when the
     /// market has no GHO asset.
@@ -64,12 +66,17 @@ impl<'a> GhoDiscountContext<'a> {
     /// same signature names the same user but is another market's discount or
     /// write-off, never this one's.
     #[must_use]
+    /// # Errors
+    ///
+    /// [`ProcessTxError`] when a `DISCOUNT_PERCENT_UPDATED` log carries no
+    /// `logIndex` or its data word is truncated: its effective position is
+    /// unknown, never log 0.
     pub fn new(
         tx_logs: &[&Log],
         discounts: &'a HashMap<Address, U256>,
         gho_vtoken_address: Option<Address>,
         pool_address: Address,
-    ) -> Self {
+    ) -> Result<Self, ProcessTxError> {
         use degenbot_decoders::aave_event_decoder::{
             AAVE_DEFICIT_CREATED_TOPIC, AAVE_DISCOUNT_PERCENT_UPDATED_TOPIC,
         };
@@ -87,11 +94,14 @@ impl<'a> GhoDiscountContext<'a> {
                 // DiscountPercentUpdated(user indexed, oldDiscountPercent).
                 // topics[1] = the user; data word 0 = the OLD discount.
                 let user = topic_to_address(topics[1]);
-                let old_discount = extract_pool_amount_word0(log);
+                let old_discount = extract_pool_amount_word0(log)?;
+                let log_index = log.log_index.ok_or(ParseError::MissingLogIndex {
+                    emitter: log.address(),
+                })?;
                 updates_by_log_index
                     .entry(user)
                     .or_default()
-                    .push((log.log_index.unwrap_or(0), old_discount));
+                    .push((log_index, old_discount));
             } else if topics[0] == AAVE_DEFICIT_CREATED_TOPIC
                 && log.address() == pool_address
                 && topics.len() >= 2
@@ -106,12 +116,12 @@ impl<'a> GhoDiscountContext<'a> {
         for v in updates_by_log_index.values_mut() {
             v.sort_by_key(|(idx, _)| *idx);
         }
-        Self {
+        Ok(Self {
             updates_by_log_index,
             discounts,
             bad_debt_users,
             gho_vtoken_address,
-        }
+        })
     }
 
     /// `true` if the GHO discount mechanism is active at `vtoken_rev` (V1/V2/V3).
@@ -134,7 +144,7 @@ impl<'a> GhoDiscountContext<'a> {
     }
 
     /// The most-recent `DISCOUNT_PERCENT_UPDATED` before `log_index`, else the
-    /// `default`. Mirrors `TransactionContext::get_effective_discount_at_log_index`.
+    /// `default`.
     #[must_use]
     fn get_effective_discount_at_log_index(
         &self,
@@ -157,7 +167,7 @@ impl<'a> GhoDiscountContext<'a> {
     }
 
     /// `true` if `user` has a `DEFICIT_CREATED` event in this tx (the bad-debt
-    /// signal). Mirrors `_is_bad_debt_liquidation`.
+    /// signal).
     #[must_use]
     pub fn is_bad_debt(&self, user: Address) -> bool {
         self.bad_debt_users.contains(&user)
@@ -175,6 +185,7 @@ impl<'a> GhoDiscountContext<'a> {
 /// logs, what it refuses to read from another deployment's, and the bad-debt
 /// verdict `DEFICIT_CREATED` answers.
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "complete fixture contexts construct")]
 mod tests {
     use super::*;
 
@@ -182,8 +193,6 @@ mod tests {
 
     use crate::updater::transaction_processor::tests::{fixture_pool, make_log, topic_of};
 
-    /// The market's GHO vToken for the discount-context fixtures: the contract
-    /// that reports a user's discount.
     /// The market's GHO vToken for the discount-context fixtures: the contract
     /// that reports a user's discount.
     fn fixture_gho_vtoken() -> Address {
@@ -239,7 +248,8 @@ mod tests {
         let discounts = HashMap::new();
         let user = Address::from([0x42; 20]);
         let logs: Vec<&Log> = Vec::new();
-        let ctx = GhoDiscountContext::new(&logs, &discounts, None, fixture_pool());
+        let ctx = GhoDiscountContext::new(&logs, &discounts, None, fixture_pool())
+            .expect("empty log scan constructs");
         // V1 (discount supported): default is 0 (no entry in discounts map).
         assert_eq!(ctx.effective_discount(user, 0, 1), U256::ZERO);
         // V4 (no discount support): always 0.
@@ -260,7 +270,8 @@ mod tests {
             &discounts,
             Some(fixture_gho_vtoken()),
             fixture_pool(),
-        );
+        )
+        .expect("snapshot context constructs");
         assert_eq!(ctx.effective_discount(user, 50, 2), U256::from(3_000u64));
     }
 
@@ -279,7 +290,8 @@ mod tests {
             &discounts,
             Some(fixture_gho_vtoken()),
             fixture_pool(),
-        );
+        )
+        .expect("update context constructs");
         // Before log1 (idx=10): default (5000).
         assert_eq!(ctx.effective_discount(user, 5, 2), U256::from(5_000u64));
         // After log1 but before log2 (idx 20): the OLD value of log1 = 1000.
@@ -298,7 +310,8 @@ mod tests {
         let other_deficit = make_deficit_created_log(7, other);
         let logs: Vec<&Log> = vec![&deficit_log, &other_deficit];
         let discounts = HashMap::new();
-        let ctx = GhoDiscountContext::new(&logs, &discounts, None, fixture_pool());
+        let ctx = GhoDiscountContext::new(&logs, &discounts, None, fixture_pool())
+            .expect("deficit context constructs");
         assert!(
             ctx.is_bad_debt(user),
             "user with DEFICIT_CREATED is bad debt"
@@ -318,7 +331,8 @@ mod tests {
         let gho_vtoken = Address::from([0xAB; 20]);
         let discounts = HashMap::new();
         let logs: Vec<&Log> = Vec::new();
-        let ctx = GhoDiscountContext::new(&logs, &discounts, Some(gho_vtoken), fixture_pool());
+        let ctx = GhoDiscountContext::new(&logs, &discounts, Some(gho_vtoken), fixture_pool())
+            .expect("vtoken context constructs");
         assert!(ctx.is_gho_vtoken(gho_vtoken));
         assert!(!ctx.is_gho_vtoken(Address::from([0xCD; 20])));
     }
@@ -396,15 +410,38 @@ mod tests {
         let discounts: HashMap<Address, U256> =
             [(user(), U256::from(snapshot))].into_iter().collect();
         let refs: Vec<&Log> = logs.iter().collect();
-        let context = GhoDiscountContext::new(&refs, &discounts, Some(gho_vtoken()), pool());
+        let context = GhoDiscountContext::new(&refs, &discounts, Some(gho_vtoken()), pool())
+            .expect("fixture context constructs");
         context.effective_discount(user(), at_log_index, 1)
     }
 
     fn is_bad_debt(logs: &[Log]) -> bool {
         let discounts: HashMap<Address, U256> = HashMap::new();
         let refs: Vec<&Log> = logs.iter().collect();
-        let context = GhoDiscountContext::new(&refs, &discounts, Some(gho_vtoken()), pool());
+        let context = GhoDiscountContext::new(&refs, &discounts, Some(gho_vtoken()), pool())
+            .expect("fixture context constructs");
         context.is_bad_debt(user())
+    }
+
+    /// A discount update whose log carries no index cannot be placed relative to
+    /// the transaction's events; it refuses rather than defaulting to log 0.
+    #[test]
+    fn a_discount_update_without_a_log_index_is_refused() {
+        let mut log = discount_update(10, gho_vtoken(), 200);
+        log.log_index = None;
+        let discounts: HashMap<Address, U256> = [(user(), U256::from(50u64))].into_iter().collect();
+        let refs: Vec<&Log> = vec![&log];
+        let error = GhoDiscountContext::new(&refs, &discounts, Some(gho_vtoken()), pool())
+            .expect_err("a position-less update refuses");
+        assert!(
+            matches!(
+                error,
+                ProcessTxError::Parse(
+                    crate::updater::operations_parser::ParseError::MissingLogIndex { .. }
+                )
+            ),
+            "got {error:?}"
+        );
     }
 
     /// Control: the GHO vToken's own `DiscountPercentUpdated` is the market's

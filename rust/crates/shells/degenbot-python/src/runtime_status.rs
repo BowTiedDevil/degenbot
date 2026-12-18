@@ -5,8 +5,8 @@
 //! runs (the projected budget: seats and shares), and who is executing
 //! (the worker census rows, with the lane-to-thread binding per
 //! resource). Sourced from the construction-stamped boot (the pure plan
-//! function re-derives it), else the live default-profile projection
-//! ("fleet_booted" names the view).
+//! function re-derives it), else the live default-profile projection; an
+//! un-booted process emits a present-but-empty budget plus `fleet_booted`.
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;

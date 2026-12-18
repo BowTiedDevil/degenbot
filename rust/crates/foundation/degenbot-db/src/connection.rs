@@ -39,21 +39,6 @@
 //! file mid-heal keeps seeing the OLD inode until its next open (deliberate;
 //! the swap is crash-safe by ADR-011).
 //!
-//! # Why `query_only` follows the schema step (not precedes it)
-//!
-//! The "before the schema step" ordering covers the three concurrency PRAGMAs
-//! (`WAL/busy_timeout/synchronous`) and nothing else; those run first. The
-//! `query_only=on` step is set AFTER `ensure_schema_at_open` returns, because
-//! the fresh-standalone branch applies the embedded DDL
-//! (`CREATE TABLE IF NOT EXISTS ...`) and the heal branch reopens a rebuilt
-//! file — writes that `query_only=on` would block.
-//!
-//! `query_only` is applied to the FINAL connection (the one the heal reopened
-//! on the Rust-owned file), so the guarantee holds in the form that
-//! matters: **after `open()` returns, every read connection is read-only.**
-//! The pinned (`auto_heal = false`) `LegacyAlembic` branch writes nothing,
-//! so its practical effect is identical to setting `query_only` first.
-
 //! # The typed boundary
 //!
 //! A production caller gets typed reads and typed identities out of
@@ -129,9 +114,9 @@ impl DegenbotDb {
     /// ([`Self::open`] / [`Self::open_in_memory`]) stay read-only; this is the
     /// explicit opt-in writer path used by the Aave writer substrate
     /// ([`crate::write`]) + the `PyO3` seam's write-through path. Called on a
-    /// read handle, the writer methods ([`crate::write::DegenbotDb`]
-    /// `get_or_create_*` / `process_*`) fail at the `SQLite` layer
-    /// (`attempt to write a readonly database`).
+    /// read handle, the writer methods (`crate::write`'s `get_or_create_*` /
+    /// `apply_*_on_conn`) fail at the `SQLite` layer (`attempt to write a
+    /// readonly database`).
     ///
     /// # Errors
     ///

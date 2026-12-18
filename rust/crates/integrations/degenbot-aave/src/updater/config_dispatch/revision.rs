@@ -55,6 +55,41 @@ pub(super) const POOL_CONFIGURATOR_PROXY_ID: [u8; 32] = {
     id
 };
 
+/// The two proxy components this market tracks. The id predicate, the
+/// contract name, and the revision fn ride this one enum so the ownership
+/// census and the dispatch matcher cannot disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TrackedProxy {
+    Pool,
+    PoolConfigurator,
+}
+
+impl TrackedProxy {
+    pub(super) fn from_id(id: &alloy::primitives::B256) -> Option<Self> {
+        if id.as_slice() == POOL_PROXY_ID {
+            Some(Self::Pool)
+        } else if id.as_slice() == POOL_CONFIGURATOR_PROXY_ID {
+            Some(Self::PoolConfigurator)
+        } else {
+            None
+        }
+    }
+
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Pool => "POOL",
+            Self::PoolConfigurator => "POOL_CONFIGURATOR",
+        }
+    }
+
+    pub(super) const fn revision_fn(self) -> &'static str {
+        match self {
+            Self::Pool => "POOL_REVISION()",
+            Self::PoolConfigurator => "CONFIGURATOR_REVISION()",
+        }
+    }
+}
+
 /// The result of matching a `ProxyCreated` event's id against the two known
 /// proxy ids — the resolved contract name + address (the proxy address) + the
 /// RPC-fetched revision.
@@ -68,7 +103,8 @@ pub(crate) struct ProxyCreationResolution {
 ///
 /// 1. The event's `proxy_address` (the emitter) is matched against existing
 ///    `aave_v3_assets.a_token` first, then `v_token`. If neither matches,
-///    returns `Err`("Unreachable code path").
+///    returns a `DecodeShape` refusal naming the emitting proxy as neither the
+///    market's aToken nor its vToken.
 /// 2. The new implementation's revision is RPC'd (`ATOKEN_REVISION()` for
 ///    aToken / `DEBT_TOKEN_REVISION()` for vToken) at `block_number`.
 /// 3. For a vToken upgrade, the GHO-discount-deprecation fires when the
@@ -94,8 +130,7 @@ pub(super) async fn resolve_upgraded(
             .lookup_asset_row("v_token", &proxy_str)?;
         let Some(row) = v_asset else {
             return Err(ConfigDispatchError::DecodeShape(format!(
-                "Upgraded: proxy {proxy_str} is neither a known aToken nor vToken \
-                 (Python: 'Unreachable code path')"
+                "Upgraded: proxy {proxy_str} is neither a known aToken nor vToken"
             )));
         };
         (row.id, false)
@@ -178,13 +213,10 @@ pub(crate) async fn match_proxy_id(
     proxy_address: &Address,
     implementation_address: &Address,
 ) -> Result<Option<ProxyCreationResolution>, ConfigDispatchError> {
-    let (name, rev_fn) = if id.as_slice() == POOL_PROXY_ID {
-        ("POOL", "POOL_REVISION()")
-    } else if id.as_slice() == POOL_CONFIGURATOR_PROXY_ID {
-        ("POOL_CONFIGURATOR", "CONFIGURATOR_REVISION()")
-    } else {
+    let Some(proxy) = TrackedProxy::from_id(id) else {
         return Ok(None);
     };
+    let (name, rev_fn) = (proxy.name(), proxy.revision_fn());
     let revision = memo.read(reads, implementation_address, rev_fn).await?;
     Ok(Some(ProxyCreationResolution {
         name: name.to_string(),

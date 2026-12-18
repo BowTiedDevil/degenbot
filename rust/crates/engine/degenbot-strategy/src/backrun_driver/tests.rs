@@ -17,7 +17,7 @@ use degenbot_db::fixture::FixtureDb;
 use degenbot_rpc::provider::{AlloyProvider, DEFAULT_MAX_RETRIES};
 use degenbot_submission::dispatcher::Dispatcher;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 use super::driver_loop::{
     advance_priced_head, decode_predecessor, journal_reentry_outcome, nonce_lane_evidence,
@@ -30,44 +30,45 @@ use super::node_capability::NodeCapability;
 use crate::frame_pipeline::{bid_submission_target, build_broadcast_relays};
 use degenbot_substrate::driver_spawn::{DriverStart, DriverStopRefusal, StopLatch};
 
-/// The `(decision, reason)` buckets the installed frame-decision port recorded.
-/// The substrate's port is process-global and installs once, so every assertion
-/// is a presence claim: frames from other tests in this binary may add entries.
-static FRAME_DECISIONS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// The active test window's `(decision, reason)` sink. The substrate port
+/// installs once per process; this fixture hands each traced window its own
+/// fresh sink under the trace slot, so assertions describe that window alone.
+type FrameDecisionCapture = Arc<Mutex<Vec<(String, String)>>>;
+static ACTIVE_FRAME_DECISIONS: Mutex<Option<FrameDecisionCapture>> = Mutex::new(None);
+static FRAME_DECISION_PORT: Once = Once::new();
 
 fn capture_frame_decision(decision: &str, reason: &str) {
-    FRAME_DECISIONS
+    let sink = ACTIVE_FRAME_DECISIONS
         .lock()
-        .expect("the frame-decision capture is never poisoned")
-        .push((decision.to_string(), reason.to_string()));
+        .expect("the active frame-decision sink is never poisoned")
+        .clone();
+    if let Some(sink) = sink {
+        sink.lock()
+            .expect("the frame-decision capture is never poisoned")
+            .push((decision.to_string(), reason.to_string()));
+    }
 }
 
-/// Install the frame-decision capture (once per process: a later call is the
-/// substrate's no-op, so every test that drives a frame calls it first).
+/// Install the frame-decision port once per process; each traced window then
+/// routes the port's callback into its own fixture-owned sink.
 fn install_frame_decision_capture() {
-    degenbot_substrate::telemetry_port::register(Some(
-        degenbot_substrate::telemetry_port::PipelineInstruments {
-            set_quarantined_pools: |_| {},
-            observe_state_lock_wait: |_, _, _| {},
-            observe_state_lock_hold: |_, _, _| {},
-            count_log_received: || {},
-            observe_log_decode: |_| {},
-            count_log_decoded: || {},
-            count_log_undecoded: || {},
-            count_log_apply_missed: || {},
-            observe_state_apply: |_| {},
-            count_log_applied: || {},
-            count_backrun_frame: capture_frame_decision,
-        },
-    ));
-}
-
-/// The frame-decision buckets the capture has recorded.
-fn frame_decisions() -> Vec<(String, String)> {
-    FRAME_DECISIONS
-        .lock()
-        .expect("the frame-decision capture is never poisoned")
-        .clone()
+    FRAME_DECISION_PORT.call_once(|| {
+        degenbot_substrate::telemetry_port::register(Some(
+            degenbot_substrate::telemetry_port::PipelineInstruments {
+                set_quarantined_pools: |_| {},
+                observe_state_lock_wait: |_, _, _| {},
+                observe_state_lock_hold: |_, _, _| {},
+                count_log_received: || {},
+                observe_log_decode: |_| {},
+                count_log_decoded: || {},
+                count_log_undecoded: || {},
+                count_log_apply_missed: || {},
+                observe_state_apply: |_| {},
+                count_log_applied: || {},
+                count_backrun_frame: capture_frame_decision,
+            },
+        ));
+    });
 }
 
 fn counted(decision: &str, reason: ObserveReason) -> (String, String) {
@@ -236,6 +237,129 @@ async fn loop_end_boot(
     .await
 }
 
+/// A method-dispatching HTTP node double for boot tests: chain binding, a
+/// block number, and a full header carrying a real `baseFeePerGas`, so the
+/// live pricing policy accepts the fixture head.
+async fn boot_provider() -> Arc<AlloyProvider> {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    fn answer(request: &serde_json::Value) -> serde_json::Value {
+        let id = request
+            .get("id")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let method = request
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        match method {
+            "eth_chainId" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": "0x1"}),
+            "eth_blockNumber" => {
+                serde_json::json!({"jsonrpc": "2.0", "id": id, "result": "0x1406f40"})
+            }
+            "eth_getBlockByNumber" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "number": "0x1406f40",
+                    "hash": format!("0x{}", "11".repeat(32)),
+                    "parentHash": format!("0x{}", "00".repeat(32)),
+                    "sha3Uncles": format!("0x{}", "cc".repeat(32)),
+                    "miner": format!("0x{}", "dd".repeat(20)),
+                    "stateRoot": format!("0x{}", "ee".repeat(32)),
+                    "transactionsRoot": format!("0x{}", "12".repeat(32)),
+                    "receiptsRoot": format!("0x{}", "23".repeat(32)),
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "difficulty": "0x0",
+                    "gasLimit": "0x1c9c380",
+                    "gasUsed": "0x5208",
+                    "timestamp": "0x0",
+                    "extraData": "0x",
+                    "mixHash": format!("0x{}", "22".repeat(32)),
+                    "nonce": "0x0000000000000000",
+                    "baseFeePerGas": "0x3b9aca00",
+                    "transactions": [],
+                    "uncles": []
+                }
+            }),
+            other => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32_000,
+                    "message": format!("boot fixture node does not serve {other}")
+                }
+            }),
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback boot fixture listener");
+    let addr = listener.local_addr().expect("the fixture listener address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0u8; 4096];
+                let Ok(n) = stream.read(&mut chunk) else {
+                    break None;
+                };
+                if n == 0 {
+                    break None;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_length {
+                let mut chunk = [0u8; 4096];
+                let Ok(n) = stream.read(&mut chunk) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body = &buf[header_end..(header_end + content_length).min(buf.len())];
+            let request: serde_json::Value =
+                serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+            let response = match &request {
+                serde_json::Value::Array(batch) => {
+                    serde_json::Value::Array(batch.iter().map(answer).collect())
+                }
+                single => answer(single),
+            };
+            let body = serde_json::to_string(&response).expect("a JSON-RPC response serializes");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    let url = format!("http://{addr}");
+    Arc::new(
+        AlloyProvider::new(&url, DEFAULT_MAX_RETRIES)
+            .await
+            .expect("the loopback boot fixture provider builds"),
+    )
+}
+
 /// The same offline boot for one caller-chosen ecosystem and facet edit, so a
 /// boot-path test (the key-file panics) names its own facet row without a
 /// second fixture.
@@ -249,20 +373,7 @@ async fn boot_with(
     let dir = tempfile::tempdir().expect("temp dir");
     let db_path = dir.path().join("connectors.db");
     degenbot_db::create_new_database(&db_path).expect("fresh database");
-    let provider = Arc::new(
-        degenbot_rpc::offline::OfflineProvider::from_json_str(
-            &serde_json::json!({
-                "chain_id": 1u64,
-                "block_number": 21_000_000u64,
-                "timestamp": 0u64,
-                "calls": {},
-                "code": {},
-            })
-            .to_string(),
-        )
-        .expect("valid offline JSON")
-        .as_alloy_provider(),
-    );
+    let provider = boot_provider().await;
     let mut config = degenbot_config::BotConfig::default();
     edit(&mut config);
     let resources = crate::backrun_driver::resolve_backrun_boot(
@@ -875,7 +986,8 @@ fn predecessor_failure_classes_route_by_evidence_not_by_death() {
 /// and re-arms on a same-nonce replacement.
 #[test]
 fn predecessor_malformed_parks_with_guard_content_and_rearms_on_replacement() {
-    let (dir, path) = temp_journal("predecessor-malformed");
+    let journal = temp_journal("predecessor-malformed");
+    let path = journal.path();
     let mut journal = QuarantineJournal::open(&path).expect("open");
     let mut q = Quarantine::new();
     let f = parked(76);
@@ -915,7 +1027,6 @@ fn predecessor_malformed_parks_with_guard_content_and_rearms_on_replacement() {
         },
         "a replaced predecessor re-arms"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A hashless (or zero-hash) node tx object is a broken shape: no hash is
@@ -941,10 +1052,9 @@ fn hashless_predecessor_never_enters_guard_content() {
 }
 
 /// One prefix rule at the hydration doors: a node field that carries a second
-/// `0x` is not the value it resembles. `trim_start_matches("0x")` stripped EVERY
-/// repeat, so `0x0x14` hydrated as nonce 20 and a `0x0x`-spelled `hash` became
-/// the predecessor's content identity — a shape no node returns, read as truth
-/// and carried into the guard and the replays it licenses.
+/// `0x` is not a quantity and refuses. A `0x0x14` spelling must never hydrate
+/// as nonce 20, and a `0x0x`-spelled `hash` must never become the predecessor's
+/// content identity.
 #[test]
 fn a_second_prefix_is_not_a_predecessor_field() {
     for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
@@ -997,9 +1107,9 @@ fn a_second_prefix_is_not_a_predecessor_field() {
 
 #[test]
 fn nonce_lane_failure_is_no_evidence_never_max() {
-    // D1 pin: a failed read must not fabricate u64::MAX consumption
-    // for every tracked frame of the sender - it is no evidence; the
-    // caller skips the tick and every frame holds.
+    // A failed read is no evidence: it must not fabricate u64::MAX
+    // consumption for every tracked frame of the sender; the caller skips the
+    // tick and every frame holds.
     assert!(nonce_lane_evidence::<()>(Err(())).is_none());
     assert!(
         nonce_lane_evidence::<()>(Ok(serde_json::json!(
@@ -1058,14 +1168,14 @@ fn predecessor_hydration_failure_routes_transient_through_the_fold() {
     assert_eq!(decoded.nonce, 10);
     assert_eq!(decoded.gas_limit, 21_000);
 
-    let (dir, path) = temp_journal("hydration-failure");
+    let journal = temp_journal("hydration-failure");
+    let path = journal.path();
     let mut journal = QuarantineJournal::open(&path).expect("open");
     let mut q = Quarantine::new();
     let f = parked(72);
     route_failed_hydration(&f, &mut q, Some(&mut journal));
     assert!(q.is_tracked(f.hash()));
     assert_eq!(resolve_count(&path), 0, "a transient writes no resolve");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The empty-body family at the predecessor value door: `"value": ""` (and
@@ -1176,7 +1286,8 @@ fn unhydratable_predecessor_suppresses_pool_pred_and_keeps_the_frontier() {
 /// journal line; the fold still shows the frame parked.
 #[test]
 fn consecutive_identical_gap_parks_write_one_journal_line() {
-    let (dir, path) = temp_journal("gap-dedup");
+    let journal = temp_journal("gap-dedup");
+    let path = journal.path();
     let mut journal = QuarantineJournal::open(&path).expect("open");
     let f = parked(75);
     let record = ParkRecord::new(
@@ -1202,59 +1313,57 @@ fn consecutive_identical_gap_parks_write_one_journal_line() {
         ),
         "a consecutive identical re-park is folded"
     );
-    let raw = std::fs::read_to_string(&path).expect("raw");
-    assert_eq!(
-        raw.lines()
-            .filter(|line| line.contains("\"kind\":\"park\""))
-            .count(),
-        1,
-        "exactly one park line"
-    );
+    assert_eq!(park_line_count(&path), 1, "exactly one park line");
     let read = crate::gap_quarantine_journal::read_pending(&path).expect("read");
     assert_eq!(
         read.pending.len(),
         1,
         "the fold still shows the frame parked"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The feed loop and the quarantine rescue re-entry hand `run_frame` the
-/// same runtime surfaces: both call sites share one argument list, so a
-/// signature drift on either side is a compile error.
-#[test]
-fn feed_loop_and_rescue_reentry_share_run_frame_surface() {
-    let _ = run_frame;
-    assert!(
-        FEED_PREFIX.is_empty(),
-        "the feed path replays with an empty predecessor prefix"
-    );
+struct TempJournal {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
 }
 
-fn temp_journal(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+impl TempJournal {
+    fn path(&self) -> std::path::PathBuf {
+        self.path.clone()
+    }
+}
+
+impl Drop for TempJournal {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn temp_journal(tag: &str) -> TempJournal {
     let dir = std::env::temp_dir().join(format!(
         "degenbot-knobs-reentry-{}-{tag}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let path = dir.join(crate::gap_quarantine_journal::JOURNAL_FILE_NAME);
-    (dir, path)
+    TempJournal { dir, path }
+}
+
+fn journal_kind_count(path: &std::path::Path, kind: &str) -> usize {
+    std::fs::read_to_string(path).map_or(0, |raw| {
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event["kind"].as_str() == Some(kind))
+            .count()
+    })
 }
 
 fn park_line_count(path: &std::path::Path) -> usize {
-    std::fs::read_to_string(path).map_or(0, |raw| {
-        raw.lines()
-            .filter(|line| line.contains("\"kind\":\"park\""))
-            .count()
-    })
+    journal_kind_count(path, "park")
 }
 
 fn resolve_count(path: &std::path::Path) -> usize {
-    std::fs::read_to_string(path).map_or(0, |raw| {
-        raw.lines()
-            .filter(|line| line.contains("\"kind\":\"resolve\""))
-            .count()
-    })
+    journal_kind_count(path, "resolve")
 }
 
 fn parked(hash_byte: u8) -> ParkedFrame {
@@ -1286,7 +1395,8 @@ fn parked(hash_byte: u8) -> ParkedFrame {
 /// no resolve, so the boot fold reloads it alive.
 #[test]
 fn transient_reentry_failure_reparks_and_leaves_no_resolve() {
-    let (dir, path) = temp_journal("transient");
+    let journal = temp_journal("transient");
+    let path = journal.path();
     let mut journal = QuarantineJournal::open(&path).expect("open");
     let mut q = Quarantine::new();
     let f = parked(61);
@@ -1301,15 +1411,14 @@ fn transient_reentry_failure_reparks_and_leaves_no_resolve() {
         0,
         "a transient failure writes no resolve"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// P2: a gap-pending re-entry already re-parked the frame and wrote the
 /// fresh park; the router adds no resolve and no duplicate.
 #[test]
 fn gap_pending_reentry_does_not_resolve_or_duplicate() {
-    let (dir, path) = temp_journal("gap-pending");
+    let journal = temp_journal("gap-pending");
+    let path = journal.path();
     let mut journal = QuarantineJournal::open(&path).expect("open");
     let mut q = Quarantine::new();
     let f = parked(62);
@@ -1317,15 +1426,14 @@ fn gap_pending_reentry_does_not_resolve_or_duplicate() {
 
     assert_eq!(q.len(), 0, "run_frame already re-parked; no duplicate");
     assert_eq!(resolve_count(&path), 0, "the fresh park is its own truth");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// P2b: a blocked bid re-parked the frame and wrote its park inside the pass;
 /// the router neither resolves it nor pushes a duplicate.
 #[test]
 fn blocked_reentry_does_not_resolve_or_duplicate() {
-    let (dir, path) = temp_journal("blocked");
+    let journal = temp_journal("blocked");
+    let path = journal.path();
     let mut journal = QuarantineJournal::open(&path).expect("open");
     let mut q = Quarantine::new();
     let f = parked(65);
@@ -1337,8 +1445,6 @@ fn blocked_reentry_does_not_resolve_or_duplicate() {
         0,
         "a blocked bid never resolves the frame"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A blocked bid parks at the frame's own nonce — a zero-width gap, because the
@@ -1348,7 +1454,8 @@ fn blocked_reentry_does_not_resolve_or_duplicate() {
 /// caller's classification.
 #[test]
 fn a_blocked_bid_parks_at_the_frontier_and_reenters_on_the_next_pass() {
-    let (dir, path) = temp_journal("blocked-park");
+    let journal = temp_journal("blocked-park");
+    let path = journal.path();
     let mut journal = QuarantineJournal::open(&path).expect("open");
     let mut q = Quarantine::new();
     let f = parked(66);
@@ -1403,14 +1510,13 @@ fn a_blocked_bid_parks_at_the_frontier_and_reenters_on_the_next_pass() {
         q.poll(f.from(), ev.nonce + 1, &[])[0].1,
         QuarantineDecision::NonceConsumed
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// P3: a terminal re-entry writes exactly one resolve and never re-parks.
 #[test]
 fn terminal_reentry_writes_exactly_one_resolve() {
-    let (dir, path) = temp_journal("terminal");
+    let journal = temp_journal("terminal");
+    let path = journal.path();
     let mut journal = QuarantineJournal::open(&path).expect("open");
     let mut q = Quarantine::new();
     let f = parked(63);
@@ -1418,15 +1524,13 @@ fn terminal_reentry_writes_exactly_one_resolve() {
 
     assert_eq!(q.len(), 0, "a terminal outcome never re-parks");
     assert_eq!(resolve_count(&path), 1, "exactly one resolve");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A hosted lane's journal lands under its namespace; the standalone
 /// single-strategy knobs keeps the process-global root (strict parity).
 #[test]
 fn lane_root_scopes_the_quarantine_journal() {
-    let lane = std::path::PathBuf::from("/var/state/backrun");
+    let lane = std::path::PathBuf::from("/test-fixture/state/backrun");
     let hosted = quarantine_journal_path(Some(&lane)).expect("lane journal path");
     assert_eq!(
         hosted,
@@ -1639,9 +1743,9 @@ async fn a_configured_chain_loads_its_own_connector_rows() {
     assert_eq!(strategy.registry().registered_pool_count(), 1);
 }
 
-/// The defect this fixes: a 8453 session pointed at a database that holds only
-/// chain-1 rows must refuse and NAME 8453. Reading chain 1's rows here is a
-/// silent, well-formed, wrong-chain boot.
+/// A session's connector index is keyed by its own chain: a 8453 session
+/// pointed at a database that holds only chain-1 rows must refuse and NAME
+/// 8453. Reading chain 1's rows here is a silent, well-formed, wrong-chain boot.
 #[tokio::test]
 
 async fn a_foreign_chain_database_refuses_and_names_the_chain() {
@@ -1751,8 +1855,11 @@ fn join_over_node(chain_id: u64, served_chain_id: u64) -> super::BackrunNodeJoin
     use alloy::rpc::client::ClientBuilder;
     use alloy::transports::mock::{Asserter, MockTransport};
 
+    // Generous pool: the boot's own read count is not the fixture contract, and
+    // a second guard or retry must not exhaust the mock transport.
+    const CHAIN_ID_READ_POOL: usize = 64;
     let asserter = Asserter::new();
-    for _ in 0..2 {
+    for _ in 0..CHAIN_ID_READ_POOL {
         asserter.push_success(&format!("0x{served_chain_id:x}"));
     }
     let client = ClientBuilder::default().transport(MockTransport::new(asserter), true);
@@ -1878,61 +1985,15 @@ impl super::node_capability::NodeCapability for RecordingCapability {
 /// An IPC node on a real unix socket: it answers `eth_chainId` and
 /// `eth_callMany` and nothing else. A mock transport would prove nothing
 /// here, because the transport is the subject.
-///
-/// The client frames its requests as bare JSON values with no delimiter, so
-/// the responder parses each buffer as soon as it holds one complete value
-/// rather than waiting for a line that never comes.
 fn ipc_node(dir: &std::path::Path, chain_id: u64) -> std::path::PathBuf {
-    use std::io::{Read, Write};
-
-    let path = dir.join("node.ipc");
-    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind the IPC socket");
     let served = format!("0x{chain_id:x}");
-    std::thread::spawn(move || {
-        while let Ok((mut stream, _)) = listener.accept() {
-            let served = served.clone();
-            std::thread::spawn(move || {
-                let mut pending = String::new();
-                let mut chunk = [0_u8; 512];
-                loop {
-                    let Ok(read) = stream.read(&mut chunk) else {
-                        return;
-                    };
-                    if read == 0 {
-                        return;
-                    }
-                    pending.push_str(&String::from_utf8_lossy(&chunk[..read]));
-                    loop {
-                        let Ok(request) = serde_json::from_str::<serde_json::Value>(pending.trim())
-                        else {
-                            break;
-                        };
-                        pending.clear();
-                        let id = request
-                            .get("id")
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null);
-                        let method = request
-                            .get("method")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let result = match method.as_str() {
-                            "eth_chainId" => serde_json::json!(served),
-                            "eth_callMany" => {
-                                serde_json::json!([{"success": true, "returnData": "0x"}])
-                            }
-                            _ => serde_json::Value::Null,
-                        };
-                        let response =
-                            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result});
-                        if write!(stream, "{response}").is_err() || stream.flush().is_err() {
-                            return;
-                        }
-                    }
-                }
-            });
-        }
+    let (path, _log) = crate::test_support::recording_ipc_node(dir, move |method, _params| {
+        let result = match method {
+            "eth_chainId" => serde_json::json!(served.as_str()),
+            "eth_callMany" => serde_json::json!([{"success": true, "returnData": "0x"}]),
+            _ => serde_json::Value::Null,
+        };
+        Ok(result)
     });
     path
 }
@@ -2252,8 +2313,7 @@ fn pricing_cfg() -> crate::backrun::BackrunConfig {
 }
 
 /// A failed block read prices NOTHING: no priced head exists, so no bid can
-/// carry a fee the chain never proved. The 30-gwei default that stood here was
-/// the bug - it priced a bid at a fee that read failed to produce.
+/// carry a fee the chain never proved.
 #[tokio::test]
 async fn a_failed_block_read_never_prices_a_bid() {
     let reader = FakeFeeReader::new(Ok(7), Err(String::from("rpc timeout")));
@@ -2286,20 +2346,19 @@ async fn missing_block_is_no_price_never_block_zero() {
     );
 }
 
-/// A block that carries no base fee proves itself pre-EIP-1559 (a
-/// post-London header always carries one) and prices ONLY at the explicit
-/// legacy policy: `300_000` gas x (30 gwei next base fee + 2 gwei priority).
+/// A block whose header carries no base fee is refused by name, never priced
+/// at the invented 30-gwei legacy constant.
 #[tokio::test]
-async fn a_proven_legacy_block_prices_at_the_policy_constant() {
-    let cfg = pricing_cfg();
+async fn an_absent_base_fee_block_is_refused_not_priced_at_legacy() {
     let reader = FakeFeeReader::new(Ok(7), Ok(BaseFeeAnswer::MissingBaseFee));
 
-    let priced = priced_head_at(&reader, 7, HeadEvidence::Unread)
+    let error = priced_head_at(&reader, 7, HeadEvidence::Unread)
         .await
-        .expect("a proven legacy block prices at the explicit policy");
-
-    assert_eq!(priced.base_fee_next, LEGACY_NEXT_BASE_FEE_WEI);
-    assert_eq!(wallet_gas_cost(priced, &cfg), 9_600_000_000_000_000);
+        .expect_err("a header with no base fee prices nothing");
+    assert_eq!(
+        error,
+        super::BackrunBootError::WalletGasPriceMissingBaseFee(7)
+    );
 }
 
 /// The bid's `base_fee_next` is the priced head's own value: one `*12/10`
@@ -2488,11 +2547,10 @@ async fn a_full_head_prices_at_one_point_two_times_the_header_fee_without_a_refe
     );
 }
 
-/// A full header that carries no base fee proves itself pre-EIP-1559, so the
-/// explicit legacy policy prices it — still with no read.
+/// A full header that carries no base fee refuses rather than pricing at the
+/// legacy constant, still with no extra read.
 #[tokio::test]
-async fn a_proven_legacy_head_uses_the_legacy_fee_policy() {
-    let cfg = pricing_cfg();
+async fn a_head_without_a_base_fee_refuses_the_price() {
     let reader = FakeFeeReader::new(Ok(42), Err(String::from("must not read")));
     let head = Head::new(
         anchor(42),
@@ -2504,16 +2562,17 @@ async fn a_proven_legacy_head_uses_the_legacy_fee_policy() {
         }),
     );
 
-    let priced = priced_head_for_head(&reader, &head)
+    let error = priced_head_for_head(&reader, &head)
         .await
-        .expect("a proven legacy header prices at the explicit policy");
-
-    assert_eq!(priced.base_fee_next, LEGACY_NEXT_BASE_FEE_WEI);
-    assert_eq!(wallet_gas_cost(priced, &cfg), 9_600_000_000_000_000);
+        .expect_err("a fee-less header prices nothing");
+    assert_eq!(
+        error,
+        super::BackrunBootError::WalletGasPriceMissingBaseFee(42)
+    );
     assert_eq!(
         reader.asked(),
         None,
-        "the proven legacy state is the header's own evidence"
+        "the header's own fee-less evidence needs no read"
     );
     assert_eq!(
         head_evidence(head.metadata()),
@@ -2690,26 +2749,72 @@ mod aave_admission {
     /// guard is acquired before the reinstall and held through drive and read.
     static TRACE_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// Restores the previous process config when the traced window closes and
+    /// detaches the window's private frame-decision sink.
+    struct TracedConfigGuard {
+        _slot: tokio::sync::MutexGuard<'static, ()>,
+        previous: Arc<degenbot_config::BotConfig>,
+        decisions: FrameDecisionCapture,
+    }
+
+    impl TracedConfigGuard {
+        fn decisions(&self) -> Vec<(String, String)> {
+            self.decisions
+                .lock()
+                .expect("the frame-decision capture is never poisoned")
+                .clone()
+        }
+    }
+
+    impl Drop for TracedConfigGuard {
+        fn drop(&mut self) {
+            *ACTIVE_FRAME_DECISIONS
+                .lock()
+                .expect("the active frame-decision sink is never poisoned") = None;
+            let _ = degenbot_config::holder::reinstall_for_tests(Arc::clone(&self.previous));
+        }
+    }
+
     /// The capture the arms assert over: one self-installed trace file per
-    /// test, with events keyed by the frame's hash. Owns [`TRACE_SLOT`] for
-    /// the caller's full traced window.
-    async fn traced(name: &str) -> (tokio::sync::MutexGuard<'static, ()>, std::path::PathBuf) {
+    /// test, with events keyed by the frame's hash and one private
+    /// frame-decision sink. Owns [`TRACE_SLOT`] for the caller's full traced
+    /// window and restores the prior config on drop.
+    async fn traced(name: &str) -> (TracedConfigGuard, std::path::PathBuf) {
         let slot = TRACE_SLOT.lock().await;
+        let previous = Arc::clone(degenbot_config::holder::config_arc());
         let path = std::env::temp_dir().join(format!("m26b-{name}-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut boot = degenbot_config::BotConfig::default();
         boot.logging.trace_jsonl = Some(path.clone());
         let _ = degenbot_config::holder::reinstall_for_tests(Arc::new(boot));
-        (slot, path)
+        install_frame_decision_capture();
+        let decisions: FrameDecisionCapture = Arc::new(Mutex::new(Vec::new()));
+        *ACTIVE_FRAME_DECISIONS
+            .lock()
+            .expect("the active frame-decision sink is never poisoned") =
+            Some(Arc::clone(&decisions));
+        (
+            TracedConfigGuard {
+                _slot: slot,
+                previous,
+                decisions,
+            },
+            path,
+        )
     }
 
     fn frame_events(path: &std::path::Path, ev: &PendingTx) -> Vec<serde_json::Value> {
-        let hash = alloy::hex::encode(ev.hash);
+        let expected = ev.hash.to_string();
         std::fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|event| event.to_string().contains(&hash))
+            .filter(|event| {
+                event["hash"].as_str() == Some(expected.as_str())
+                    || event["tx"]
+                        .as_str()
+                        .is_some_and(|tx| tx.eq_ignore_ascii_case(&expected))
+            })
             .collect()
     }
 
@@ -2901,7 +3006,6 @@ mod aave_admission {
     /// work-admission seam — before any pipeline stage reads state.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_gated_unhealthy_frame_ends_aave_work_refused_before_pipeline_state_reads() {
-        install_frame_decision_capture();
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("aave.db");
         create_new_database(&path).expect("fresh database");
@@ -2911,7 +3015,7 @@ mod aave_admission {
                 .expect("read handle"),
         );
         let provider = offline();
-        let (_trace_slot, trace) = traced("unhealthy").await;
+        let (trace_guard, trace) = traced("unhealthy").await;
         let ev = frame(0x11);
 
         let declared = vec![String::from("5")];
@@ -2969,10 +3073,11 @@ mod aave_admission {
                 .any(|event| event["kind"] == "frame" || event["kind"] == "stages"),
             "no pipeline stage ran or read state before the refusal: {events:?}"
         );
-        let decisions = frame_decisions();
-        assert!(
-            decisions.contains(&counted("observe", ObserveReason::AaveWorkRefused)),
-            "the refusal is one frame-funnel bucket like every other exit: {decisions:?}"
+        let decisions = trace_guard.decisions();
+        assert_eq!(
+            decisions,
+            vec![counted("observe", ObserveReason::AaveWorkRefused)],
+            "the refusal is the window's one frame-funnel bucket: {decisions:?}"
         );
     }
 
@@ -2980,9 +3085,8 @@ mod aave_admission {
     /// through the same frame funnel as every other exit: one counter bucket.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_zero_gas_frame_exits_through_the_frame_funnel() {
-        install_frame_decision_capture();
         let provider = offline();
-        let (_trace_slot, trace) = traced("zero-gas").await;
+        let (trace_guard, trace) = traced("zero-gas").await;
         let mut ev = frame(0x44);
         ev.gas = 0;
         let mut rt = MarketContext::new(
@@ -3013,10 +3117,34 @@ mod aave_admission {
                 .any(|event| event["kind"] == "malformed_transaction" && event["zero_gas"] == true),
             "the reject states its own class and the measured gas: {events:?}"
         );
-        let decisions = frame_decisions();
-        assert!(
-            decisions.contains(&counted("observe", ObserveReason::MalformedTransaction)),
-            "the reject is one frame-funnel bucket like every other exit: {decisions:?}"
+        let decisions = trace_guard.decisions();
+        assert_eq!(
+            decisions,
+            vec![counted("observe", ObserveReason::MalformedTransaction)],
+            "the reject is the window's one frame-funnel bucket: {decisions:?}"
+        );
+    }
+
+    /// Each traced fixture owns its own frame-decision sink: a second window
+    /// never sees the first window's buckets, so assertions are exact window
+    /// claims rather than process-history presence claims.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn frame_decision_windows_are_isolated_per_traced_fixture() {
+        let (first_guard, _first_path) = traced("decision-first").await;
+        let pipeline = degenbot_substrate::telemetry_port::pipeline().expect("capture installed");
+        pipeline.count_backrun_frame("observe", "first");
+        assert_eq!(
+            first_guard.decisions(),
+            vec![(String::from("observe"), String::from("first"))]
+        );
+        drop(first_guard);
+
+        let (second_guard, _second_path) = traced("decision-second").await;
+        pipeline.count_backrun_frame("observe", "second");
+        assert_eq!(
+            second_guard.decisions(),
+            vec![(String::from("observe"), String::from("second"))],
+            "the second window sees only its own frame decisions"
         );
     }
 
@@ -3079,9 +3207,9 @@ mod aave_admission {
             Some(pinned_head),
             "the work unit anchors on its admitted pin, not the loop head: {stages}"
         );
-        assert!(
-            (pinned_head - chain_head).abs() <= 2,
-            "the pin's anchor is the admission's observation: {stages}"
+        assert_eq!(
+            pinned_head, chain_head,
+            "the pin's anchor is the admission's exact observation: {stages}"
         );
         assert_eq!(
             stages["aave"]["snapshot_blocks"][0].as_i64(),

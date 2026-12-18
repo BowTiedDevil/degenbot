@@ -11,9 +11,8 @@ use super::{DbError, OptionalExtension};
 /// Returns [`DbError::Decode`] if the string is not a valid decimal
 /// `U256`.
 pub(super) fn parse_decimal_u256(s: &str) -> Result<alloy::primitives::U256, DbError> {
-    // One strict decimal read (degenbot_core::hex_utils): an empty or
-    // whitespace-only body refuses — ruint reads "" as zero — and a 0x prefix
-    // is not a decimal spelling.
+    // One strict decimal body read (see
+    // `degenbot_core::hex_utils::parse_decimal_body`).
     degenbot_core::hex_utils::parse_decimal_body::<alloy::primitives::U256>(s)
         .map_err(|e| DbError::Decode(format!("bad decimal U256 {s:?}: {e}")))
 }
@@ -46,8 +45,7 @@ mod tests {
             );
         }
         assert!(parse_decimal_u256("42").is_ok());
-        // The door never trimmed: a padded cell refused before the strict reader
-        // landed and must refuse again.
+        // The door never trims: a padded cell refuses.
         for text in [" 42 ", " 42", "42 ", "\t42"] {
             assert!(
                 parse_decimal_u256(text).is_err(),

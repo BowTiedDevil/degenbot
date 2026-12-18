@@ -289,8 +289,6 @@ fn dex_identity(variant: &str) -> Option<PyDexIdentity> {
     presets.get(lower.as_str()).cloned()
 }
 
-/// Register the `dex_identity` free function + the `PyDexIdentity` class on
-/// the `degenbot._ffi.dex_identity` submodule.
 /// The `degenbot._ffi.dex_identity` Python submodule (declarative
 /// `#[pymodule]`), carrying the DEX-identity preset lookup. The parent module
 /// registers the submodule itself and its

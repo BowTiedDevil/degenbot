@@ -33,13 +33,8 @@ fi
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 if ! uv run --no-sync ruff format --check -- "$@"; then
-
-  # Name the repair: ruff lists the files, and this line turns the list into the
-
-  # command that fixes them, so a red commit costs one attempt instead of three.
-
+  # Name the repair: ruff lists the files, and this line turns the list into
+  # the command that fixes them, so a red commit costs one attempt instead of three.
   printf 'fix: uv run --no-sync ruff format %s\n' "$*" >&2
-
   exit 1
-
 fi

@@ -1,17 +1,11 @@
 //! Integer Möbius transformation solver for EVM-exact arbitrage.
 //!
-//! This is the **single** Möbius recurrence module — the f64 recurrence
-//! (`mobius.rs`), the f64-seed-then-integer-refine path, and the f64 V3
-//! tick-range solvers have all been removed. Every path composes to
-//! `l(x) = K·x / (M + N·x)` via the U512 2×2 matrix recurrence below, and the
-//! closed-form optimal input lives in [`crate::solve::mobius_int_anchor`].
+//! Every path composes to `l(x) = K·x / (M + N·x)` via the U512 2×2 matrix
+//! recurrence below, and the closed-form optimal input lives in
+//! [`crate::solve::mobius_int_anchor`].
 //!
-//! The per-hop swap primitive — `IntHopState`, `IntHopState::swap`, and
-//! `int_simulate_path` — has been extracted into the standalone
-//! [`degenbot_math::v2`] leaf crate (a pool-specific, value-only concern, not
-//! a solver/arbitrage concern). This module imports `IntHopState` from there
-//! and composes it into the Möbius recurrence + `IntMobiusCoefficients` that
-//! stay here.
+//! This module imports `IntHopState` from [`degenbot_math::v2`] and composes
+//! it into the Möbius recurrence + `IntMobiusCoefficients` here.
 //!
 //! Simulation uses EVM-exact integer arithmetic — the same as the on-chain
 //! Uniswap V2/V3 contracts:
@@ -34,9 +28,6 @@ use degenbot_math::v2::IntHopState;
 // ---------------------------------------------------------------------------
 
 /// Errors that can occur during Möbius optimization.
-///
-/// Owned by the gen-3 U512 solver module (this is the single recurrence
-/// home; the former gen-1 `mobius.rs` is deleted).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum MobiusError {
@@ -154,14 +145,18 @@ pub fn compute_int_mobius_coefficients(
 // items compile under `cfg(test)` only. A production consumer that needs the
 // bound (rather than only the tests that assert it) drops the cfg.
 
-/// `⌈numer / denom⌉` over `U512`. Every call site guards `denom` non-zero.
+/// `⌈numer / denom⌉` over `U512`; `None` for a zero divisor, so callers
+/// must handle the zero-denominator case instead of relying on a doc comment.
 #[cfg(test)]
-fn ceil_div(numer: U512, denom: U512) -> U512 {
+fn ceil_div(numer: U512, denom: U512) -> Option<U512> {
+    if denom.is_zero() {
+        return None;
+    }
     let quotient = numer / denom;
     if (numer % denom).is_zero() {
-        quotient
+        Some(quotient)
     } else {
-        quotient + U512::from(1u64)
+        Some(quotient + U512::from(1u64))
     }
 }
 
@@ -174,10 +169,7 @@ fn scaled_hop_rate(acc: U512, hop: &IntHopState) -> Option<U512> {
     let rate_numer = U512::from(hop.gamma_numer).checked_mul(U512::from(hop.reserve_out))?;
     let numer = rate_numer.checked_mul(acc)?;
     let denom = U512::from(hop.fee_denom).checked_mul(U512::from(hop.reserve_in))?;
-    if denom.is_zero() {
-        return None;
-    }
-    Some(ceil_div(numer, denom))
+    ceil_div(numer, denom)
 }
 
 /// Bound the anchor-only solve's residual on this path, in wei: the
@@ -318,12 +310,17 @@ pub(crate) fn floor_jog_bound(hops: &[IntHopState]) -> U256 {
         return U256::MAX;
     }
     let anchor_slack = if composed_rate > scale {
-        ceil_div(composed_rate - scale, scale)
+        let Some(slack) = ceil_div(composed_rate - scale, scale) else {
+            return U256::MAX;
+        };
+        slack
     } else {
         U512::ZERO
     };
 
-    let bound = ceil_div(sum + anchor_slack * scale, scale);
+    let Some(bound) = ceil_div(sum + anchor_slack * scale, scale) else {
+        return U256::MAX;
+    };
     if bound > ceiling {
         return U256::MAX;
     }

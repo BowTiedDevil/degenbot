@@ -3,8 +3,8 @@
 //! EVM slot words.
 //!
 //! Parallel to [`super::v3_storage_slots`] but for the **PancakeSwap V3 fork**,
-//! which has a DIFFERENT storage layout than canonical Uniswap V3 (surfaced by
-//! the Tier-3 pancake oracle,):
+//! which has a DIFFERENT storage layout than canonical Uniswap V3 (identified
+//! through the Tier-3 pancake oracle):
 //!
 //! ```text
 //!                    Uniswap V3   PancakeSwap V3
@@ -25,16 +25,17 @@
 //! The Uniswap `v3_storage_slots` encoders (liquidity@4, ticks@5, tickBitmap@6,
 //! one-word slot0) would therefore MISREAD a PancakeSwap pool.
 //!
-//! ## Production sync note
+//! ## Test and oracle surface
 //!
 //! Production V3 pool state is advanced from on-chain **events** (the Swap
 //! events decoded by `degenbot_decoders::v3_pancakeswap_swap_decoder`) and
 //! initial seeding uses ABI `slot0()`/`liquidity()` `eth_call`s — neither reads
 //! raw storage slots, so live sync is correct for pancake pools regardless of
-//! layout. These fork-aware encoders exist for the (a) Tier-3 oracle seeding
-//! path, and (b) any direct slot-based seed/serve a standalone consumer or a
-//! future serving seam performs on a pancake pool — which MUST use this fork
-//! layout, never the Uniswap constants.
+//! layout, and production reads only the slot constants through
+//! `ConcentratedLiquiditySlotLayout` accessors. These fork-aware encoders serve
+//! the Tier-3 oracle tests and any standalone consumer that directly seeds or
+//! reads slot words on a pancake pool; such a caller MUST use this fork layout,
+//! never the Uniswap constants.
 
 use alloy::primitives::{keccak256, U256};
 

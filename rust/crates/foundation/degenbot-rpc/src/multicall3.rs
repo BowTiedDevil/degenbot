@@ -29,8 +29,7 @@ use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::errors::{ProviderError, ProviderResult};
 
 /// The canonical Multicall3 deployed address (same on every supported chain —
-/// pre-deployed via CREATE2 at the chain's first block). Hardcoding matches the
-/// convention used in the settlement-arbitrage strategy crate's dispatch tests.
+/// pre-deployed via CREATE2 at the chain's first block).
 pub const MULTICALL3_ADDRESS: Address = address!("cA11bde05977b3631167028862bE2a173976CA11");
 
 /// The canonical `aggregate3` signature — a Multicall3 `Call3` is
@@ -68,10 +67,10 @@ pub const TRY_AGGREGATE_SIGNATURE: &[u8] = b"tryAggregate(bool,(address,bytes)[]
 ///
 /// The Multicall2-patented batch primitive: same sub-call fan-out and the SAME
 /// `(bool,bytes)[]` return shape as `aggregate3`, so [`decode_aggregate3_results`]
-/// decodes it unchanged. Some nodes carry a Multicall2 deployment at
-/// [`MULTICALL3_ADDRESS`] (no `aggregate3` there) — callers degrade to this
-/// selector before giving up on batching. A test pins it to the derived hash of
-/// [`TRY_AGGREGATE_SIGNATURE`].
+/// decodes it unchanged. It is an encoding primitive for recording modes such
+/// as the capture BatchMode, not a read-fallback step: `multicall3_batch` falls
+/// from `aggregate3` straight to one `eth_call` per sub-call. A test pins it
+/// to the derived hash of [`TRY_AGGREGATE_SIGNATURE`].
 pub const TRY_AGGREGATE_SELECTOR: [u8; 4] = [0xbc, 0xe3, 0x8b, 0xd7];
 
 /// The canonical `tryAggregate` selector, derived from
@@ -287,7 +286,7 @@ pub async fn multicall3_batch(
         .await
         {
             Ok(rows) => results.extend(rows.into_iter().map(MulticallOutcome::from)),
-            Err(_) => {
+            Err(error) if degradable_batch_error(&error) => {
                 for (target, calldata) in chunk {
                     results.push(classify_sub_call(
                         transport
@@ -296,6 +295,7 @@ pub async fn multicall3_batch(
                     )?);
                 }
             }
+            Err(error) => return Err(error),
         }
     }
     Ok(results)
@@ -342,7 +342,7 @@ async fn multicall3_chunk(
     .await
     {
         Ok(rows) => Ok(rows.into_iter().map(MulticallOutcome::from).collect()),
-        Err(_) => {
+        Err(error) if degradable_batch_error(&error) => {
             let mut results = Vec::with_capacity(chunk.len());
             for (target, calldata) in chunk {
                 results.push(classify_sub_call(
@@ -353,7 +353,22 @@ async fn multicall3_chunk(
             }
             Ok(results)
         }
+        Err(error) => Err(error),
     }
+}
+
+/// Whether a failed batch leg is a degradation candidate (no Multicall3 on the
+/// chain, a malformed aggregate return, or the aggregate call reverting) rather
+/// than a transport/outage fault. A rate limit, timeout, connection failure, or
+/// exhausted retry budget propagates instead of multiplying requests through
+/// the sequential fallback.
+fn degradable_batch_error(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::ExecutionReverted { .. }
+            | ProviderError::DecodingError { .. }
+            | ProviderError::InvalidResponse { .. }
+    )
 }
 
 /// A read transport BOUND to one exact block: every call names the snapshot's
@@ -432,37 +447,42 @@ pub async fn multicall3_batch_pinned(
     Ok(results)
 }
 
+/// The one sub-call outcome rule: a revert is [`MulticallOutcome::Reverted`]
+/// (payload empty — a provider revert carries its reason in the error message,
+/// not as return data), and every other failure propagates as the transport
+/// fault it is. Shared by the number-addressed and hash-pinned ladders.
+fn classify_sub_call_result<E>(
+    result: Result<Bytes, E>,
+    is_revert: impl FnOnce(&E) -> bool,
+) -> Result<MulticallOutcome, E> {
+    match result {
+        Ok(return_data) => Ok(MulticallOutcome::Returned(return_data)),
+        Err(error) if is_revert(&error) => Ok(MulticallOutcome::Reverted(Bytes::new())),
+        Err(error) => Err(error),
+    }
+}
+
 /// The pinned twin of [`classify_sub_call`]: a revert is an outcome, every other
 /// failure (including a lost capability) is the transport fault it is.
 fn classify_pinned_sub_call(
     result: Result<Bytes, ExactReadError>,
 ) -> Result<MulticallOutcome, ExactReadError> {
-    match result {
-        Ok(return_data) => Ok(MulticallOutcome::Returned(return_data)),
-        Err(ExactReadError::Failed {
-            cause: ProviderError::ExecutionReverted { .. },
-            ..
-        }) => Ok(MulticallOutcome::Reverted(Bytes::new())),
-        Err(error) => Err(error),
-    }
+    classify_sub_call_result(result, |error| {
+        matches!(
+            error,
+            ExactReadError::Failed {
+                cause: ProviderError::ExecutionReverted { .. },
+                ..
+            }
+        )
+    })
 }
 
-/// Name one sequential sub-call's result: a revert is: a revert is
-/// [`MulticallOutcome::Reverted`] (payload empty — a provider revert carries its
-/// reason in the error message, not as return data), and every other failure
-/// propagates as the transport fault it is.
-///
-/// This classification is the module's whole point: with it deleted, an
-/// exhausted retry budget or a dropped connection reads exactly like a revert,
-/// and every consumer downstream reconciles an outage as chain state.
+/// Name one sequential sub-call's result through the shared classification rule.
 fn classify_sub_call(result: ProviderResult<Bytes>) -> ProviderResult<MulticallOutcome> {
-    match result {
-        Ok(return_data) => Ok(MulticallOutcome::Returned(return_data)),
-        Err(ProviderError::ExecutionReverted { .. }) => {
-            Ok(MulticallOutcome::Reverted(Bytes::new()))
-        }
-        Err(error) => Err(error),
-    }
+    classify_sub_call_result(result, |error| {
+        matches!(error, ProviderError::ExecutionReverted { .. })
+    })
 }
 
 #[cfg(test)]
@@ -799,8 +819,27 @@ mod tests {
         let outcome = multicall3_batch(&transport, &calls, None).await;
 
         assert!(
-            matches!(&outcome, Err(ProviderError::Timeout { .. })),
-            "a fallback transport fault must stay a fault, got {outcome:?}"
+            matches!(&outcome, Err(ProviderError::ConnectionFailed { .. })),
+            "a batch transport fault must propagate without the sequential fan-out, got {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_batch_propagates_without_sequential_fanout() {
+        let (live, live_data) = sub_call(0x22);
+        let calls = vec![(live, live_data)];
+        let transport = Scripted {
+            batch: Err(ProviderError::RateLimited {
+                message: "slow down".into(),
+            }),
+            answers: vec![(live, Ok(Bytes::from(vec![0x2a])))],
+        };
+
+        let outcome = multicall3_batch(&transport, &calls, None).await;
+
+        assert!(
+            matches!(&outcome, Err(ProviderError::RateLimited { .. })),
+            "a rate-limited batch must not degrade into extra sequential calls, got {outcome:?}"
         );
     }
 

@@ -2,9 +2,10 @@
 //!
 //! Pure-Rust crate depending on `degenbot-core` (errors, runtime,
 //! `address_utils`), `degenbot-abi` (`abi_types`, `signature_parser`, `encoder`,
-//! `decoder`), `degenbot-db` (only the injected read-evidence seam its
-//! observation adapter implements), `alloy` (RPC primitives/provider),
-//! `tokio`, and `futures-util`. **No `pyo3`** — the Python-facing wrappers live
+//! `decoder`), `degenbot-db` (the injected read-evidence seam its observation
+//! adapter implements), `degenbot-math`, `degenbot-pools`, `degenbot-config`,
+//! `degenbot-eventhub`, `alloy`, `tokio`, `futures-util`, `tokio-tungstenite`,
+//! `tower`, and `serde`. **No `pyo3`** — the Python-facing wrappers live
 //! in the root `degenbot_rs` crate (`provider_py`, `contract_py`,
 //! `subscription_py`, `async_provider`, `async_contract`).
 //!
@@ -66,6 +67,7 @@ pub mod multicall3;
 pub mod observation;
 pub mod offline;
 pub mod pending_tx_stream;
+pub mod pending_tx_wire;
 pub mod provider;
 mod rate_limit;
 pub mod read_evidence;

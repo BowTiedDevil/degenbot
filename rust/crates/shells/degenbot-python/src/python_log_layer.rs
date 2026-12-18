@@ -25,7 +25,7 @@
 //! that region returned. When the region is a driver boot inside a test, the
 //! write then belongs to whatever test is capturing at that moment, and a
 //! pure-stdout contract sees a `WARN [driver_boot] ...` line it never emitted
-//! (VTGI4B: an engine boot's chain-binding warning prefixed the feature-lane
+//! (an engine boot's chain-binding warning prefixed the feature-lane
 //! inventory test's generated filter).
 //!
 //! [`log_scope`] is the cure: a bounded region runs as one record scope, and
@@ -100,6 +100,9 @@ struct PythonLogLayerState {
     dropped: AtomicU64,
     /// Set to `true` to signal the drainer thread to shut down.
     shutdown: AtomicBool,
+    /// The drainer thread handle, taken and joined by `shutdown_log_drainer`
+    /// so shutdown returns only after the final flush attempt.
+    drainer: std::sync::Mutex<Option<thread::JoinHandle<()>>>,
     /// Monotonic id source for record scopes.
     next_scope: AtomicU64,
     /// The record scopes still open in this process. A record whose scope is
@@ -114,6 +117,21 @@ struct PythonLogLayerState {
 // thread outside every scope is unscoped and takes the plain drainer path.
 thread_local! {
     static CURRENT_SCOPE: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Calls to `log_scope` that ran without an installed bridge layer. A missing
+/// dependency is counted and warned, never silently treated as scoped.
+static UNSCOPED_SCOPE_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Run a scope body when no bridge layer is installed, counting and warning the
+/// degradation so an unscoped boot is observable.
+fn run_unscoped<T>(body: impl FnOnce() -> T) -> T {
+    let count = UNSCOPED_SCOPE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::warn!(
+        unscoped_scope_calls = count,
+        "log_scope called without an installed Python log layer; records run unscoped"
+    );
+    body()
 }
 
 /// The current thread's record scope id, if it is inside one.
@@ -209,7 +227,7 @@ impl PythonLogLayerState {
 /// under GIL starvation, after the boot's test) and is written into whatever
 /// capture is current then: a `WARN [driver_boot] chain binding unverified`
 /// line from an earlier test's engine boot prefixed
-/// `test_feature_lane_inventory.py`'s pure-stdout contract (VTGI4B).
+/// `test_feature_lane_inventory.py`'s pure-stdout contract.
 ///
 /// The caller must already hold the GIL: closing forwards records to Python
 /// `logging` and runs the console barrier. Every driver boot that opens a scope
@@ -218,7 +236,7 @@ impl PythonLogLayerState {
 /// runs `body` unwrapped.
 pub fn log_scope<T>(body: impl FnOnce() -> T) -> T {
     let Some(state) = GLOBAL_LAYER_STATE.get() else {
-        return body();
+        return run_unscoped(body);
     };
     let id = state.open_scope();
     let previous = current_scope();
@@ -271,6 +289,7 @@ impl PythonLogLayer {
             queue: ArrayQueue::new(CONSOLE_QUEUE_CAPACITY),
             dropped: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
+            drainer: std::sync::Mutex::new(None),
             next_scope: AtomicU64::new(0),
             live_scopes: RwLock::new(BTreeSet::new()),
         });
@@ -285,10 +304,14 @@ impl PythonLogLayer {
             binding: "pinned",
         });
         #[expect(clippy::expect_used)] // invariant-guarded (documented)
-        let _drainer = thread::Builder::new()
+        let drainer = thread::Builder::new()
             .name("rust-log-drainer".into())
             .spawn(move || drainer_loop(drainer_state))
             .expect("spawn rust-log-drainer thread");
+        *state
+            .drainer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(drainer);
         Self { state }
     }
 }
@@ -390,7 +413,7 @@ pub(crate) fn resolve_otlp_endpoint(
             .and_then(|v| v.as_str())
             .map(str::to_owned),
         Err(e) => {
-            tracing::warn!(%e, path = %path.display(), "user config.toml failed to parse - otel.endpoint ignored");
+            tracing::warn!(%e, path = %path.display(), "user config.toml failed to parse - telemetry.jaeger_endpoint ignored");
             None
         }
     }
@@ -399,9 +422,10 @@ pub(crate) fn resolve_otlp_endpoint(
 /// Read the `[failure_policy]` override table from the user config file
 /// (ADR-040 D3): `kind` or `kind.reason` → action string. Malformed FILE →
 /// no overrides (warn + continue, matching the config helpers' fail-open
-/// rule); an INVALID key/action (a table that parses but names an unknown
-/// bucket or action) is a boot error — the bail path panics loudly at the
-/// mgr call site after logging.
+/// rule). Shape errors in the table (non-table/non-string entries) are
+/// `Err`; bucket/action names are validated by
+/// `degenbot_bot::failure_policy::install_overrides` at the pymodule import
+/// seam, which logs and exits the process on an invalid override.
 #[cfg(feature = "bot")]
 pub(crate) fn read_failure_policy_overrides(
     config_file: Option<&std::path::Path>,
@@ -586,15 +610,14 @@ fn drainer_loop(state: Arc<PythonLogLayerState>) {
 
 /// Forward a batch of records to Python logging via ONE `Python::attach`.
 ///
-/// `try_attach`, not `attach`: this is a plain OS thread, and nothing joins it
-/// (`shutdown_log_drainer` only raises the shutdown flag), so a flush can be in
-/// flight while `CPython` finalizes — e.g. a driver shell that raises and exits
-/// immediately. `PyGILState_Ensure` during finalization mints an auto
-/// thread-state that shutdown then destroys, and the release aborts the whole
-/// process with "`PyGILState_Release`: auto-releasing thread-state, but no
-/// thread-state for this thread". Dropping the tail batch when the interpreter
-/// is shutting down is the correct trade at process exit (pyo3 documents
-/// `try_attach` for exactly this case).
+/// `try_attach`, not `attach`: `shutdown_log_drainer` joins this thread, so
+/// the final flush can still be in flight while `CPython` finalizes — e.g. a
+/// driver shell that raises and exits immediately. `PyGILState_Ensure` during
+/// finalization mints an auto thread-state that shutdown then destroys, and the
+/// release aborts the whole process with "`PyGILState_Release`: auto-releasing
+/// thread-state, but no thread-state for this thread". Dropping the tail batch
+/// when the interpreter is shutting down is the correct trade at process exit
+/// (pyo3 documents `try_attach` for exactly this case).
 fn flush_batch_to_python(state: &PythonLogLayerState, records: &[PythonLogRecord]) {
     let _ = Python::try_attach(|py| {
         forward_records(state, py, records);
@@ -677,18 +700,31 @@ fn drain_python_console(py: Python<'_>) {
     let _ = module.call_method0("flush_console_log");
 }
 
-/// `PyO3` function: signal the drainer thread to shut down and flush
-/// remaining records.
+/// `PyO3` function: signal the drainer thread to shut down, wait for its
+/// final flush attempt, and flush telemetry.
 ///
-/// This is idempotent: calling it multiple times is safe. The drainer
-/// thread is not joined — it exits on its own after the shutdown flag +
-/// final flush.
+/// This is idempotent: calling it multiple times is safe (the handle is taken
+/// once). The caller holds the GIL, so the join runs with the GIL released;
+/// otherwise a drainer parked in `try_attach` for its tail flush could never
+/// finish while shutdown waited on it.
 #[pyfunction]
-pub fn shutdown_log_drainer() {
+pub fn shutdown_log_drainer(py: Python<'_>) {
     // The layer is installed as a global subscriber; to find its state,
     // we use a global static.
     if let Some(state) = GLOBAL_LAYER_STATE.get() {
         state.shutdown.store(true, Ordering::Release);
+        let handle = state
+            .drainer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            if handle.thread().id() != thread::current().id() {
+                py.detach(move || {
+                    let _ = handle.join();
+                });
+            }
+        }
     }
     flush_telemetry();
     // kill the OTel provider after the flush (None-safe when the
@@ -929,9 +965,10 @@ pub fn init_logging_subscriber() {
         {
             // OTel OTLP span layer. Import-time env gate (same
             // rationale as DEGENBOT_HOTPATH): the pymodule init is the one
-            // justified implicit call site. Layered third on the base
-            // registry; the provider lives in OTEL_PROVIDER for
-            // `shutdown_log_drainer` flush/kill.
+            // justified implicit call site. Layered at the BOTTOM of the base
+            // registry (the SDK layer can only layer onto the bare Registry;
+            // fmt and the Python slot sit above it); the provider lives in
+            // OTEL_PROVIDER for `shutdown_log_drainer` flush/kill.
             //
             // Dev default: ON whenever the `otel` feature is
             // compiled (dev builds only — release wheels carry zero OTel
@@ -1038,10 +1075,9 @@ where
     }
 }
 
-// clippy --all-targets gate: this test module uses unwrap; the
-// feature-gated otel test's expect calls carry their own targeted
-// #[expect(clippy::expect_used)] so the module attribute stays fulfilled
-// in default (no-otel) builds too.
+// clippy --all-targets gate: this test module uses unwrap; tests that use
+// expect carry their own targeted #[expect(clippy::expect_used)] so the
+// module attribute stays fulfilled in default (no-otel) builds too.
 #[expect(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
@@ -1073,8 +1109,13 @@ mod tests {
 
     fn run_with_default_filter<R>(f: impl FnOnce() -> R) -> (R, Vec<(String, Level)>) {
         let capture = Capture::default();
+        let default = degenbot_core::telemetry::resolve_filters_with_rust_log(
+            degenbot_core::telemetry::CONSOLE_WIRING_DEFAULT_PYTHON,
+            None,
+        )
+        .console;
         let subscriber = Registry::default()
-            .with(console_env_filter())
+            .with(EnvFilter::new(default))
             .with(capture.clone());
         let ret = tracing::dispatcher::with_default(&tracing::Dispatch::new(subscriber), f);
         let records = capture.0.lock().unwrap().clone();
@@ -1105,6 +1146,7 @@ mod tests {
             queue: ArrayQueue::new(queue_len),
             dropped: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
+            drainer: std::sync::Mutex::new(None),
             next_scope: AtomicU64::new(0),
             live_scopes: RwLock::new(BTreeSet::new()),
         }
@@ -1119,9 +1161,48 @@ mod tests {
         }
     }
 
+    /// The layer stores its drainer handle and a shutdown join actually waits
+    /// for the drainer thread to exit, so shutdown returning means the final
+    /// flush attempt finished.
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "the test asserts the constructed layer stores its drainer and that the thread exits on shutdown"
+    )]
+    fn shutdown_joins_the_stored_drainer_handle() {
+        let layer = PythonLogLayer::new();
+        let state = Arc::clone(&layer.state);
+        state.shutdown.store(true, Ordering::Release);
+        let handle = state
+            .drainer
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the drainer handle is stored at construction");
+        handle.join().expect("the drainer exits after shutdown");
+        assert!(state.drainer.lock().unwrap().is_none());
+    }
+
+    /// A missing bridge layer is a counted, warned degradation, not a silent
+    /// benign default.
+    #[test]
+    fn an_absent_bridge_layer_counts_unscoped_scopes() {
+        let before = UNSCOPED_SCOPE_CALLS.load(Ordering::Relaxed);
+        let ran = run_unscoped(|| 7);
+        assert_eq!(
+            ran, 7,
+            "the body still runs while the degradation is counted"
+        );
+        assert_eq!(
+            UNSCOPED_SCOPE_CALLS.load(Ordering::Relaxed),
+            before + 1,
+            "the unscoped scope call is counted"
+        );
+    }
+
     /// A record scope is live from open until retired, and a record pushed
     /// under a retired scope is not delivered — the drop that keeps a finished
-    /// boot's line out of a capture installed after it (VTGI4B).
+    /// boot's line out of a capture installed after it.
     #[test]
     fn a_retired_scope_refuses_its_records_and_leaves_unscoped_records_alone() {
         let state = test_state(4);
@@ -1148,17 +1229,10 @@ mod tests {
             "retiring one scope must not refuse another scope's records"
         );
     }
-    /// The "`OTel`" layer composes onto the base logging
-    /// registry (`EnvFilter` + fmt + the Python slot) and receives spans
-    /// without a "`Python::attach"-capable` drainer thread. A "Capture"
-    /// stand-in plays the Python slot (the real drainer needs the
-    /// interpreter); this also proves both layers live in one registry.
-    /// The global slot is per-process and no other lib test sets one,
-    /// so this test owns it deterministically (repo convention).
-    // Targeted expect (fulfilled when the otel feature is on): the global
-    /// subscriber slot and the exporter/provider plumbing only fail on
-    /// programmer error, so the test asserts loudly rather than propagating.
-    #[expect(clippy::expect_used)]
+    #[expect(
+        clippy::expect_used,
+        reason = "the global subscriber slot and exporter plumbing only fail on programmer error"
+    )]
     #[cfg(feature = "otel")]
     #[test]
     fn otel_layer_composes_into_the_base_registry() {

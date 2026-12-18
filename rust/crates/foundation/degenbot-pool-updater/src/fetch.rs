@@ -1,5 +1,5 @@
 //! Typed async fetcher wrappers + decode-to-row-input mapping for the
-//! Rust-owned pool-updater chunk loop .
+//! Rust-owned pool-updater chunk loop.
 //!
 //! These wrap [`degenbot_rpc::provider::LogFetcher::fetch_logs_chunked`]
 //! and the `degenbot-decoders` leaves (the `PoolCreated` decoders from
@@ -81,9 +81,9 @@ impl PoolFamily {
                 ConcentratedLiquidityVariant::UniswapV3 => Some(Self::V3),
                 ConcentratedLiquidityVariant::UniswapV4 => Some(Self::V4),
             },
-            // The decode station carries neither a balance-vector creation
-            // event nor an LBPair decode leaf: both LAG the taxonomy.
-            Identity::BalanceVector { .. } | Identity::BinnedLiquidity { .. } => None,
+            // The decode station carries no balance-vector creation event: it
+            // LAGs the taxonomy.
+            Identity::BalanceVector { .. } => None,
         }
     }
 
@@ -159,10 +159,27 @@ pub async fn fetch_pool_created_logs(
 ) -> ProviderResult<Vec<DecodedPoolCreated>> {
     let topic0 = family.topic0();
     let logs = fetch_logs(fetcher, from_block, to_block, Some(factory_address), topic0).await?;
-    Ok(logs
-        .iter()
-        .filter_map(|log| decode_pool_created_log(log, family))
-        .collect())
+    decode_created_logs(&logs, family)
+}
+
+/// Decode every fetched creation log, refusing a log that matched the topic
+/// filter but does not decode for the requested family. A malformed creation
+/// event is not an absent pool: dropping it would let the pool's later
+/// liquidity events land on an unknown row with no error to attribute.
+fn decode_created_logs(
+    logs: &[Log],
+    family: PoolFamily,
+) -> ProviderResult<Vec<DecodedPoolCreated>> {
+    logs.iter()
+        .map(|log| {
+            decode_pool_created_log(log, family).ok_or_else(|| ProviderError::DecodingError {
+                message: format!(
+                    "pool-creation log at block {:?} index {:?} did not decode for family {family:?}",
+                    log.block_number, log.log_index
+                ),
+            })
+        })
+        .collect()
 }
 
 /// Spec-aware `PoolCreated`/`Initialize` fetch: like
@@ -189,10 +206,7 @@ pub async fn fetch_pool_created_logs_for_spec(
         spec.event_topic,
     )
     .await?;
-    Ok(logs
-        .iter()
-        .filter_map(|log| decode_pool_created_log(log, spec.family))
-        .collect())
+    decode_created_logs(&logs, spec.family)
 }
 
 alloy::sol! {
@@ -423,19 +437,17 @@ pub async fn fetch_v4_liquidity_logs(
 
 // ── pool-address-preserving variants ─────────────────────────
 //
-// Task 1's `fetch_v3/v4_liquidity_logs` flatten away the per-pool grouping
-// the chunk loop needs: V3 Mint/Burn events are emitted by individual pool
-// contracts (the log emitter = the pool address) + V4 `ModifyLiquidity`
-// events carry the `PoolId` in topic1 (all emitted by the singleton
-// `PoolManager`). `main`'s liquidity path groups by pool + per-pool calls
-// `apply_v*_liquidity_updates(..., pool_address, events)` with an in-scope
-// filter (V3: the pool's `exchange_id` must be in `exchanges_to_update`;
-// V4: per-PoolManager is already per-exchange-scoped). The variants below
-// preserve the pool discriminator so 3c's chunk loop can do the same.
+// The per-pool variants preserve the pool discriminator the chunk loop needs:
+// V3 Mint/Burn events are emitted by individual pool contracts (the log emitter
+// = the pool address) + V4 `ModifyLiquidity` events carry the `PoolId` in
+// topic1 (all emitted by the singleton `PoolManager`). The chunk loop groups by
+// pool and calls `apply_v*_liquidity_updates(..., pool_address, events)` with
+// an in-scope filter (V3: the pool's `exchange_id` must be in
+// `exchanges_to_update`; V4: per-PoolManager is already per-exchange-scoped).
 
 /// Like [`decode_v3_liquidity_log`] but preserves the emitting pool address
 /// (V3 Mint/Burn events are emitted BY the pool contract — the log emitter
-/// IS the pool address the apply step needs). Pure (no RPC)..
+/// IS the pool address the apply step needs). Pure (no RPC).
 ///
 /// `main`'s `get_v3_liquidity_events` returns a `{pool_address: [events]}`
 /// dict — this decode is the building block for that grouping.
@@ -909,6 +921,22 @@ mod tests {
     }
 
     #[test]
+    fn a_creation_log_that_fails_to_decode_is_refused_not_dropped() {
+        let log = make_log(
+            Address::repeat_byte(0xfa),
+            vec![V3_POOL_CREATED_TOPIC],
+            vec![0u8; 8],
+            100,
+            0,
+        );
+        let error = decode_created_logs(&[log], PoolFamily::V3).unwrap_err();
+        assert!(
+            matches!(error, ProviderError::DecodingError { .. }),
+            "an undecodable creation log must refuse, got {error:?}"
+        );
+    }
+
+    #[test]
     fn decode_pool_created_log_wrong_family_returns_none() {
         // A V3 topic fed to the V2 family → must not decode.
         let log = make_log(
@@ -1209,6 +1237,31 @@ mod tests {
             transport.calls().is_empty(),
             "the refusal happens before any eth_call",
         );
+    }
+
+    #[test]
+    fn a_v2_spec_missing_its_constant_fee_refuses_pool_creation() {
+        let factory = Address::from([0x1f; 20]);
+        let mut spec = aerodrome_v3_spec(factory);
+        spec.name = "uniswap_v2".to_string();
+        spec.family = PoolFamily::V2;
+        spec.event_topic = V2_PAIR_CREATED_TOPIC;
+        spec.v2_fee_token = None;
+        spec.rpc_fee_call = None;
+        let transport = FeeTransport::answer(vec![]);
+        let event = DecodedPoolCreated::V2(V2PairCreatedEvent {
+            factory_address: factory,
+            token0: Address::from([0x11; 20]),
+            token1: Address::from([0x22; 20]),
+            pool_address: Address::from([0x99; 20]),
+        });
+        let error =
+            run_block_on(map_pool_creations(&transport, &spec, vec![event], 100)).unwrap_err();
+        assert!(
+            matches!(error, ProviderError::DecodingError { .. }),
+            "a V2 spec without its fee must refuse, got {error:?}"
+        );
+        assert!(transport.calls().is_empty());
     }
 
     #[test]
@@ -1720,8 +1773,7 @@ mod taxonomy_tests {
     //! this station does not decode.
     use super::PoolFamily;
     use degenbot_pools::{
-        BalanceVectorVariant, BinnedLiquidityVariant, ConcentratedLiquidityVariant, Identity,
-        ReservePairVariant,
+        BalanceVectorVariant, ConcentratedLiquidityVariant, Identity, ReservePairVariant,
     };
 
     fn reserve_pair(variant: ReservePairVariant) -> Identity {
@@ -1777,14 +1829,6 @@ mod taxonomy_tests {
         assert_eq!(
             PoolFamily::from_identity(&balance_vector(BalanceVectorVariant::BalancerStable)),
             None,
-        );
-        assert_eq!(
-            PoolFamily::from_identity(&Identity::BinnedLiquidity {
-                variant: BinnedLiquidityVariant::Lfj,
-                dex: None,
-            }),
-            None,
-            "no LBPair decode leaf yet: binned liquidity must lag, not guess",
         );
     }
 }

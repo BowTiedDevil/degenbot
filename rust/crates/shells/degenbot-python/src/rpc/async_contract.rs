@@ -90,7 +90,7 @@ impl PyAsyncContract {
     ///     `block_number`: Optional block number to query
     ///
     /// Returns:
-    ///     List of results, where each result is a list of decoded return values
+    ///     List of results in call order, where each result is a list of decoded return values
     #[pyo3(signature = (calls, block_number=None))]
     fn batch_call<'py>(
         &self,
@@ -102,24 +102,31 @@ impl PyAsyncContract {
 
         future_into_py(py, async move {
             let mut set = tokio::task::JoinSet::new();
-            for (func_sig, args) in calls {
+            for (index, (func_sig, args)) in calls.into_iter().enumerate() {
                 let contract = Arc::clone(&contract);
                 set.spawn(async move {
-                    contract
+                    let result = contract
                         .call(&func_sig, &args, block_number)
                         .await
-                        .map_err(Into::<PyErr>::into)
+                        .map_err(Into::<PyErr>::into);
+                    (index, result)
                 });
             }
 
+            // JoinSet yields in completion order; the caller's positional
+            // contract is call order, so reassemble by the spawned index.
             let mut results = Vec::with_capacity(set.len());
             while let Some(task_result) = set.join_next().await {
-                let call_result = task_result.map_err(|e| {
+                let (index, call_result) = task_result.map_err(|e| {
                     pyo3::exceptions::PyRuntimeError::new_err(format!("Task panicked: {e}"))
                 })?;
-                results.push(call_result);
+                results.push((index, call_result));
             }
-            results.into_iter().collect::<Result<Vec<_>, _>>()
+            results.sort_by_key(|(index, _)| *index);
+            results
+                .into_iter()
+                .map(|(_, call_result)| call_result)
+                .collect::<Result<Vec<_>, _>>()
         })
     }
 

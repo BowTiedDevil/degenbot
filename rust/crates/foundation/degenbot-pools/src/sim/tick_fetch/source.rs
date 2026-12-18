@@ -84,13 +84,22 @@ impl From<&V3PoolIdentity> for TickWordKey {
     }
 }
 
-impl From<&V4PoolIdentity> for TickWordKey {
-    fn from(identity: &V4PoolIdentity) -> Self {
-        Self::V4 {
-            state_view: identity.state_view,
+/// A V4 pool whose registration carried no deployed `StateView` has no chain
+/// read key: building one would fabricate a zero-address read target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the V4 pool identity carries no deployed StateView")]
+pub struct MissingV4StateView;
+
+impl TryFrom<&V4PoolIdentity> for TickWordKey {
+    type Error = MissingV4StateView;
+
+    fn try_from(identity: &V4PoolIdentity) -> Result<Self, Self::Error> {
+        let state_view = identity.state_view.ok_or(MissingV4StateView)?;
+        Ok(Self::V4 {
+            state_view,
             pool_id: identity.pool_id,
             tick_spacing: identity.pool_key.tick_spacing,
-        }
+        })
     }
 }
 
@@ -135,6 +144,14 @@ impl FetchedTickWord {
             ticks,
             bitmap: None,
         }
+    }
+
+    /// The full-word bitmap provenance, `None` for a miss-path backfill. A
+    /// verification consumer must refuse `None` instead of defaulting to an
+    /// all-zero bitmap.
+    #[must_use]
+    pub fn bitmap_provenance(&self) -> Option<U256> {
+        self.bitmap
     }
 }
 

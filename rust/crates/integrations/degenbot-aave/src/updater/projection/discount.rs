@@ -17,11 +17,11 @@ pub enum DiscountPath {
     NoGhoToken,
     /// The vToken's revision is unresolved: the pre-pass has nothing to read.
     UnresolvedRevision,
-    /// Path #1: the user's settled row answers the transaction-start discount.
+    /// The user's settled row answers the transaction-start discount.
     Settled(i64),
-    /// Path #3: the vToken's revision is at or past the deprecation revision.
+    /// The vToken's revision is at or past the deprecation revision.
     Deprecated,
-    /// Path #2: the transaction-start discount must be read from the chain.
+    /// The transaction-start discount must be read from the chain.
     ChainRead,
 }
 

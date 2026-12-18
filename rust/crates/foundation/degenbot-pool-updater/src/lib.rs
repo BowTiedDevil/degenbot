@@ -1,4 +1,4 @@
-//! Pure-Rust pool-updater chunk-loop RPC + decode bridge .
+//! Pure-Rust pool-updater chunk-loop RPC + decode bridge.
 //!
 //! This crate is the typed async glue between three existing core crates:
 //! - [`degenbot_rpc`] (`AlloyProvider` + `LogFilter` + `fetch_logs_chunked`)
@@ -8,23 +8,22 @@
 //! - [`degenbot_db`] (`V2/V3/V4PoolRowInput` + `LiquidityDelta`) for
 //!   the row-input types the chunk-loop writers consume.
 //!
-//! The fetcher wrappers here are the foundation for The chunk loop (the
-//! the shared pipeline): they expose the chunk loop's exact needs
-//! as a typed async API (`fetch_pool_created_logs` + per-family
-//! `fetch_*_liquidity_logs`) returning decoder-native structs (for pool
-//! creation) and the workspace's one [`LiquidityDelta`] (for liquidity), so the
-//! chunk loop never touches raw `alloy::Log`s itself.
+//! The fetcher wrappers expose the chunk loop's needs as a typed async API
+//! (`fetch_pool_created_logs` + per-family `fetch_*_liquidity_logs`) returning
+//! decoder-native structs (for pool creation) and the workspace's one
+//! [`LiquidityDelta`] (for liquidity), so the chunk loop never touches raw
+//! `alloy::Log`s itself.
 //!
-//! The `PoolCreated` decoders themselves live in `degenbot-decoders`
+//! The `PoolCreated` decoders live in `degenbot-decoders`
 //! (`pool_created_decoder`) — pure alloy-only leaves (this crate wraps them;
 //! it does not re-implement decode logic). The decoder-struct →
 //! `V*PoolRowInput` mapping (which carries the `fee_denominator`/`kind`
-//! DB-specific concerns the leaf correctly avoids) is deferred to Task
-//! the chunk loop's shared pipeline (the chunk loop is the natural owner — it
-//! knows the `exchange_id`/`chain_id`/`fee_denominator` context per batch).
+//! DB-specific concerns the leaf avoids) is owned by the chunk loop's shared
+//! pipeline, which knows the `exchange_id`/`chain_id`/`fee_denominator`
+//! context per batch.
 //!
-//! No `pyo3` (enforced by `just check-no-pyo3-in-cores`). The `PyO3` seam will
-//! live in `degenbot-python` (a later task).
+//! No `pyo3` (enforced by `just check-no-pyo3-in-cores`). The `PyO3` seam lives
+//! in `degenbot-python`.
 
 pub mod boot_gap;
 pub mod chain_sync;

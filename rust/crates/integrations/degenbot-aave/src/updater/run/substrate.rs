@@ -37,7 +37,10 @@
 //! [`ChunkSubstrate::buffer_reserve_data_update`] and flush as ONE sorted
 //! multi-row `UPDATE ... FROM (VALUES ...)` at end-of-chunk (no mid-chunk
 //! reader of those columns; the golden ledger replays the statement). The
-//! buffer is dropped with the struct on rollback.
+//! buffer is dropped with the struct on rollback. The no-mid-chunk-read rule is
+//! enforced by the source scan
+//! `no_chunk_scoped_sql_reads_the_deferred_reserve_columns` in this module's
+//! tests, so a new read of those columns inside the chunk scope fails there.
 
 use std::collections::{HashMap, HashSet};
 
@@ -55,8 +58,8 @@ use crate::updater::operations_parser::addr_to_hex;
 /// constant; the bundled SQLite's `SQLITE_MAX_VARIABLE_NUMBER`).
 const SQLITE_MAX_VARIABLES: usize = 32_766;
 
-/// Which position table a cache key refers to (a `Hash`-capable mirror of
-/// [`ScaledTokenPosition`], which the substrate fns take).
+/// Which position table a cache key refers to; carries the `table()` /
+/// `name()` string spellings alongside [`ScaledTokenPosition`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum PositionTable {
     /// `aave_v3_collateral_positions`.
@@ -114,9 +117,8 @@ const FRESH_POSITION_STATE: PositionState = (U256::ZERO, None);
 /// `parse_decimal_u256` shape — same error text).
 fn parse_decimal_u256(s: &str) -> Result<U256, DbError> {
     // One strict decimal BODY read (degenbot_core::hex_utils::parse_decimal_body):
-    // the substrate cell is read VERBATIM — the baseline `U256::from_str_radix(s,
-    // 10)` never trimmed, so a padded cell still refuses — and a digit-free body
-    // refuses, which ruint answered as zero.
+    // the substrate cell is read VERBATIM — a padded cell refuses, and a
+    // digit-free body refuses rather than reading as zero.
     degenbot_core::hex_utils::parse_decimal_body::<U256>(s)
         .map_err(|e| DbError::Decode(format!("bad decimal U256 {s:?}: {e}")))
 }
@@ -203,12 +205,6 @@ pub struct ChunkSubstrate {
     /// The CHUNK-START contract revisions by role name, captured before the
     /// seed's interning.
     seed_contract_revisions: HashMap<String, Option<u32>>,
-    /// Whether this substrate is an in-crate fixture seed whose market was
-    /// loaded whole: a miss then states the market's own absence instead of a
-    /// seed hole. Production seeds ([`super::seed::ChunkSeed::load`]) never set
-    /// it, so a real resolution miss still refuses.
-    #[cfg(test)]
-    pub(crate) fixture_complete: bool,
     /// The deferred `ReserveDataUpdated` writes: asset id → the LAST event's
     /// `(liquidity_rate, variable_borrow_rate, liquidity_index,
     /// variable_borrow_index, block)`. Flushed as one sorted multi-row
@@ -240,8 +236,6 @@ impl ChunkSubstrate {
             reserves_by_token: HashMap::new(),
             seed_asset_revisions: HashMap::new(),
             seed_contract_revisions: HashMap::new(),
-            #[cfg(test)]
-            fixture_complete: false,
             reserve_data_updates: HashMap::new(),
         }
     }
@@ -272,7 +266,15 @@ impl ChunkSubstrate {
         for role in reads.contract_roles(market_id)? {
             self.contract_addresses
                 .insert((market_id, role.name.clone()), role.address);
-            let revision = role.revision.map(|v| u32::try_from(v).unwrap_or(0));
+            let revision = match role.revision {
+                Some(value) => Some(u32::try_from(value).map_err(|_| {
+                    DbError::Decode(format!(
+                        "aave_v3_contracts role {} revision {value} does not fit u32",
+                        role.name
+                    ))
+                })?),
+                None => None,
+            };
             self.seed_contract_revisions
                 .insert(role.name.clone(), revision);
             self.contract_revisions
@@ -304,10 +306,12 @@ impl ChunkSubstrate {
     /// initializes, so resolution names ids the database already holds
     /// (ADR-105 D4: interning is synchronous and outside the chunk transaction).
     ///
-    /// The interned reserve is deliberately NOT indexed as an address
-    /// resolution can see: a configuration event that precedes the reserve's own
-    /// `ReserveInitialized` in the same transaction still observes the reserve
-    /// as absent, exactly as it did before the row existed.
+    /// The interned reserve's asset row is deliberately NOT indexed in
+    /// `assets_by_address` or `assets_by_id`: an asset lookup with this market
+    /// id still observes the reserve as absent until its `ReserveInitialized`
+    /// event projects the row. Both token legs ARE registered in
+    /// `reserves_by_token`, so the scaled-leg lookup resolves an interned
+    /// aToken/vToken as this market's leg before that event.
     ///
     /// # Errors
     ///
@@ -318,7 +322,6 @@ impl ChunkSubstrate {
         chain_id: i64,
         reserves: &[super::seed::ReserveFacts],
     ) -> Result<(), DbError> {
-        let mut linked_gho = false;
         for facts in reserves {
             let mut ids = [0_i64; 3];
             let tokens = [facts.underlying, facts.a_token, facts.v_token];
@@ -335,23 +338,19 @@ impl ChunkSubstrate {
             }
             let [underlying_id, a_token_id, v_token_id] = ids;
             let underlying_str = addr_to_hex(facts.underlying);
-            let gho_link_token_id = self
-                .gho
-                .as_ref()
-                .filter(|gho| gho.gho_token_address.eq_ignore_ascii_case(&underlying_str))
-                .map(|gho| gho.id);
+            // Interning must not link the GHO row ahead of the reserve's own
+            // `ReserveInitialized` event: the transaction-start snapshot must
+            // still see the pre-link state, and the event's apply/projection
+            // owns the link.
             let asset_id = reads.intern_reserve(ReserveIdentity {
                 market_id: self.market_id,
                 underlying_id,
                 a_token_id,
-                a_token_revision: facts.a_token_revision,
+                a_token_revision: i64::from(facts.a_token_revision),
                 v_token_id,
-                v_token_revision: facts.v_token_revision,
-                gho_link_token_id,
+                v_token_revision: i64::from(facts.v_token_revision),
+                gho_link_token_id: None,
             })?;
-            if gho_link_token_id.is_some() {
-                linked_gho = true;
-            }
             self.reserves_by_underlying_id
                 .insert(underlying_id, asset_id);
             self.reserves_by_token.insert(
@@ -370,9 +369,6 @@ impl ChunkSubstrate {
                     asset_id,
                 },
             );
-        }
-        if linked_gho {
-            self.gho = reads.gho_asset(self.chain_id)?;
         }
         Ok(())
     }
@@ -603,10 +599,6 @@ impl ChunkSubstrate {
             .assets_by_address
             .get(&(kind, token_address.to_string()))
         else {
-            #[cfg(test)]
-            if self.fixture_complete {
-                return Ok(None);
-            }
             return Err(IncompleteChunkSeed::new(
                 self.market_id,
                 SeedEntity::Asset {
@@ -661,7 +653,7 @@ impl ChunkSubstrate {
     /// A user the seed interned but the chunk has not yet named resolves here
     /// into the created row (the zero-default projection the resolution's own
     /// get-or-create established), so a later transaction's reads see the row
-    /// exactly as the SQL write would have left it.
+    /// the write persisted.
     ///
     /// # Errors
     ///
@@ -703,8 +695,6 @@ impl ChunkSubstrate {
     ) -> Result<Option<UserProjection>, IncompleteChunkSeed> {
         match self.users.get(&(self.market_id, address.to_string())) {
             Some(user) => Ok(*user),
-            #[cfg(test)]
-            None if self.fixture_complete => Ok(None),
             None => Err(IncompleteChunkSeed::user(self.market_id, address)),
         }
     }
@@ -765,10 +755,18 @@ impl ChunkSubstrate {
     /// The mutable projection of one user row addressed by id (the
     /// configuration effects carry settled ids rather than addresses). A row the
     /// seed interned but the chunk has not named yet projects at its created
-    /// defaults.
-    fn user_projection_mut(&mut self, user_id: i64) -> Option<&mut UserProjection> {
-        let key = self.users_by_id.get(&user_id)?.clone();
-        let entry = self.users.get_mut(&key)?;
+    /// defaults. An id the seed never interned refuses instead of dropping the
+    /// write.
+    fn user_projection_mut(
+        &mut self,
+        user_id: i64,
+    ) -> Result<&mut UserProjection, IncompleteChunkSeed> {
+        let key = self.users_by_id.get(&user_id).cloned().ok_or_else(|| {
+            IncompleteChunkSeed::new(self.market_id, SeedEntity::UserAddress { user_id })
+        })?;
+        let entry = self.users.get_mut(&key).ok_or_else(|| {
+            IncompleteChunkSeed::new(self.market_id, SeedEntity::UserAddress { user_id })
+        })?;
         if entry.is_none() {
             *entry = Some(UserProjection {
                 id: user_id,
@@ -776,25 +774,37 @@ impl ChunkSubstrate {
                 stk_aave_balance: None,
             });
         }
-        entry.as_mut()
+        entry.as_mut().ok_or_else(|| {
+            IncompleteChunkSeed::new(self.market_id, SeedEntity::UserAddress { user_id })
+        })
     }
 
     /// Project one `stk_aave_balance` write addressed by row id.
+    ///
+    /// # Errors
+    ///
+    /// [`IncompleteChunkSeed`] when the id is not a seeded user.
     pub(crate) fn record_user_stk_aave_balance_by_id(
         &mut self,
         user_id: i64,
         balance: Option<U256>,
-    ) {
-        if let Some(user) = self.user_projection_mut(user_id) {
-            user.stk_aave_balance = balance;
-        }
+    ) -> Result<(), IncompleteChunkSeed> {
+        self.user_projection_mut(user_id)?.stk_aave_balance = balance;
+        Ok(())
     }
 
     /// Project one user write addressed by row id.
-    pub(crate) fn record_user_gho_discount_by_id(&mut self, user_id: i64, gho_discount: i64) {
-        if let Some(user) = self.user_projection_mut(user_id) {
-            user.gho_discount = gho_discount;
-        }
+    ///
+    /// # Errors
+    ///
+    /// [`IncompleteChunkSeed`] when the id is not a seeded user.
+    pub(crate) fn record_user_gho_discount_by_id(
+        &mut self,
+        user_id: i64,
+        gho_discount: i64,
+    ) -> Result<(), IncompleteChunkSeed> {
+        self.user_projection_mut(user_id)?.gho_discount = gho_discount;
+        Ok(())
     }
 
     /// Project one `stk_aave_balance` write addressed by row id, with the
@@ -803,25 +813,24 @@ impl ChunkSubstrate {
     ///
     /// # Errors
     ///
-    /// [`DbError::Decode`] when a leg leaves the `U256` domain.
+    /// [`ProjectionError::IncompleteSeed`] when the id is not a seeded user,
+    /// or [`ProjectionError::Substrate`] when a leg leaves the `U256` domain.
     pub(crate) fn project_stk_aave_leg(
         &mut self,
         user_id: i64,
         amount: U256,
         side: StkAaveLeg,
-    ) -> Result<(), DbError> {
-        let Some(user) = self.user_projection_mut(user_id) else {
-            return Ok(());
-        };
+    ) -> Result<(), crate::updater::projection::ProjectionError> {
+        let user = self.user_projection_mut(user_id)?;
         let balance = user.stk_aave_balance.unwrap_or(U256::ZERO);
         user.stk_aave_balance = Some(match side {
             StkAaveLeg::From => balance.checked_sub(amount).ok_or_else(|| {
-                DbError::Decode(format!(
+                crate::updater::projection::ProjectionError::Substrate(format!(
                     "stk_aave_balance underflow on Transfer from-leg: {balance} - {amount} (user_id={user_id})"
                 ))
             })?,
             StkAaveLeg::To => balance.checked_add(amount).ok_or_else(|| {
-                DbError::Decode(format!(
+                crate::updater::projection::ProjectionError::Substrate(format!(
                     "stk_aave_balance overflow on Transfer to-leg: {balance} + {amount} (user_id={user_id})"
                 ))
             })?,
@@ -890,6 +899,27 @@ impl ChunkSubstrate {
                 },
             )),
         }
+    }
+
+    /// Test-only: resolve the debt position id for a captured
+    /// `(user, v_token)` through the seeded identity tables.
+    #[cfg(test)]
+    pub(crate) fn debt_position_id_for_test(
+        &self,
+        user: alloy::primitives::Address,
+        v_token: alloy::primitives::Address,
+    ) -> Option<i64> {
+        let key = (self.market_id, addr_to_hex(user));
+        let user_id = match self.users.get(&key) {
+            Some(Some(projection)) => projection.id,
+            _ => *self.interned_users.get(&key)?,
+        };
+        let (PositionTable::Debt, asset_id) = self.scaled_leg(&addr_to_hex(v_token))? else {
+            return None;
+        };
+        self.positions_by_key
+            .get(&(PositionTable::Debt, user_id, asset_id))
+            .copied()
     }
 
     /// A position's projected state, refusing when the seed never resolved it.
@@ -969,9 +999,9 @@ impl ChunkSubstrate {
         );
     }
 
-    /// The `apply_reserve_used_as_collateral_on_conn` cache shell: map hit →
-    /// the inline flag UPDATE (the substrate's exact SQL text, zero probes);
-    /// miss → the substrate fn (probe + UPDATE-or-INSERT) → record.
+    /// Apply a reserve-used-as-collateral flag: on a cached id the flag is
+    /// updated through the apply's inline path; otherwise the substrate write
+    /// probes and updates-or-inserts, then the id is recorded in the cache.
     ///
     /// # Errors
     ///
@@ -1018,8 +1048,7 @@ impl ChunkSubstrate {
 
     /// Drop every address index pointing at `asset_id` (the
     /// `ReserveInitialized` re-bind — a re-initialized reserve's OLD token
-    /// addresses must stop resolving after the row re-points its token ids,
-    /// exactly as the SQL JOIN would).
+    /// addresses must stop resolving after the row re-points its token ids).
     fn unindex_asset(&mut self, asset_id: i64) {
         self.assets_by_address.retain(|_, v| *v != Some(asset_id));
     }
@@ -1064,8 +1093,8 @@ impl ChunkSubstrate {
         };
         let row = AssetRow {
             id: asset_id,
-            a_token_revision: u32::try_from(reserve.facts.a_token_revision).unwrap_or(0),
-            v_token_revision: u32::try_from(reserve.facts.v_token_revision).unwrap_or(0),
+            a_token_revision: reserve.facts.a_token_revision,
+            v_token_revision: reserve.facts.v_token_revision,
             underlying_token_address: addr_to_hex(reserve.facts.underlying),
             a_token_address: addr_to_hex(reserve.facts.a_token),
             v_token_address: addr_to_hex(reserve.facts.v_token),
@@ -1131,13 +1160,20 @@ impl ChunkSubstrate {
     /// The `Upgraded` apply's overlay bump: the revision columns changed in
     /// place (addresses unchanged — the address indexes keep pointing at the
     /// row id, so every lookup sees the fresh revision).
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when the revision does not fit `u32`.
     pub(crate) fn record_asset_revision(
         &mut self,
         asset_id: i64,
         is_a_token: bool,
         new_revision: i64,
-    ) {
-        let revision = u32::try_from(new_revision).unwrap_or(0);
+    ) -> Result<(), DbError> {
+        let revision = u32::try_from(new_revision).map_err(|_| {
+            DbError::Decode(format!(
+                "Upgraded revision {new_revision} for asset id={asset_id} does not fit u32"
+            ))
+        })?;
         if let Some(row) = self.assets_by_id.get_mut(&asset_id) {
             if is_a_token {
                 row.a_token_revision = revision;
@@ -1145,6 +1181,7 @@ impl ChunkSubstrate {
                 row.v_token_revision = revision;
             }
         }
+        Ok(())
     }
 
     /// The generation a revision-changing effect is about to replace: the
@@ -1211,8 +1248,8 @@ impl ChunkSubstrate {
 
     /// The `ReserveDataUpdated` apply's existence probe: the single-row
     /// UPDATE's `updated == 0 → DbError::MissingRow` contract, checked at
-    /// `buffer` time so the error surfaces at the failing event (byte-parity
-    /// with the single-row UPDATE's own rollback semantics).
+    /// `buffer` time so the error surfaces at the failing event instead of at
+    /// flush.
     ///
     /// # Errors
     ///
@@ -1236,6 +1273,10 @@ impl ChunkSubstrate {
 
     /// Buffer one `ReserveDataUpdated` write (later events on the same asset
     /// overwrite earlier ones — the flush writes each asset's LAST values).
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when the block number does not fit the signed
+    /// `INTEGER` column.
     pub(crate) fn buffer_reserve_data_update(
         &mut self,
         asset_id: i64,
@@ -1244,7 +1285,12 @@ impl ChunkSubstrate {
         liquidity_index: U256,
         variable_borrow_index: U256,
         block_number: u64,
-    ) {
+    ) -> Result<(), DbError> {
+        let block = i64::try_from(block_number).map_err(|_| {
+            DbError::Decode(format!(
+                "ReserveDataUpdated block number {block_number} for asset id={asset_id} does not fit i64"
+            ))
+        })?;
         self.reserve_data_updates.insert(
             asset_id,
             (
@@ -1252,9 +1298,10 @@ impl ChunkSubstrate {
                 variable_borrow_rate,
                 liquidity_index,
                 variable_borrow_index,
-                i64::try_from(block_number).unwrap_or(i64::MAX),
+                block,
             ),
         );
+        Ok(())
     }
 
     /// Flush the buffered `ReserveDataUpdated` writes as ONE sorted multi-row
@@ -1324,33 +1371,47 @@ impl ChunkSubstrate {
     /// and the GHO discount token its own series; an address outside this census
     /// is not a token this market tracks, so a receipt log it emits is out of
     /// scope rather than a question for the database.
-    pub(crate) fn market_token_census(&self) -> HashMap<Address, TokenType> {
+    pub(crate) fn market_token_census(&self) -> Result<HashMap<Address, TokenType>, DbError> {
         let mut census: HashMap<Address, TokenType> = HashMap::new();
         for asset in self.assets_by_id.values() {
-            if let Ok(address) = asset.a_token_address.parse() {
-                census.insert(address, TokenType::Atoken);
-            }
-            if let Ok(address) = asset.v_token_address.parse() {
-                census.insert(address, TokenType::Vtoken);
-            }
+            let a_token = asset.a_token_address.parse::<Address>().map_err(|error| {
+                DbError::Decode(format!(
+                    "asset id={} a_token_address {:?} is not an address: {error}",
+                    asset.id, asset.a_token_address
+                ))
+            })?;
+            let v_token = asset.v_token_address.parse::<Address>().map_err(|error| {
+                DbError::Decode(format!(
+                    "asset id={} v_token_address {:?} is not an address: {error}",
+                    asset.id, asset.v_token_address
+                ))
+            })?;
+            census.insert(a_token, TokenType::Atoken);
+            census.insert(v_token, TokenType::Vtoken);
         }
         for reserve in self.reserves.values() {
             census.insert(reserve.facts.a_token, TokenType::Atoken);
             census.insert(reserve.facts.v_token, TokenType::Vtoken);
         }
         if let Some(gho) = &self.gho {
-            if let Some(address) = gho.v_token_address.as_ref().and_then(|a| a.parse().ok()) {
+            if let Some(raw) = gho.v_token_address.as_deref() {
+                let address = raw.parse::<Address>().map_err(|error| {
+                    DbError::Decode(format!(
+                        "aave_gho_tokens.v_token_address {raw:?} is not an address: {error}"
+                    ))
+                })?;
                 census.insert(address, TokenType::Vtoken);
             }
-            if let Some(address) = gho
-                .v_gho_discount_token
-                .as_ref()
-                .and_then(|a| a.parse().ok())
-            {
+            if let Some(raw) = gho.v_gho_discount_token.as_deref() {
+                let address = raw.parse::<Address>().map_err(|error| {
+                    DbError::Decode(format!(
+                        "aave_gho_tokens.v_gho_discount_token {raw:?} is not an address: {error}"
+                    ))
+                })?;
                 census.insert(address, TokenType::GhoDiscount);
             }
         }
-        census
+        Ok(census)
     }
 
     /// Whether the cache holds prefetched asset rows: when it does, the market's
@@ -1392,8 +1453,6 @@ impl ChunkSubstrate {
             .get(&(self.market_id, contract_name.to_string()))
         {
             Some(revision) => Ok(*revision),
-            #[cfg(test)]
-            None if self.fixture_complete => Ok(None),
             None => Err(IncompleteChunkSeed::new(
                 self.market_id,
                 SeedEntity::Contract {
@@ -1418,8 +1477,6 @@ impl ChunkSubstrate {
             .get(&(self.market_id, name.to_string()))
         {
             Some(address) => Ok(Some(address.clone())),
-            #[cfg(test)]
-            None if self.fixture_complete => Ok(None),
             None => Err(IncompleteChunkSeed::new(
                 self.market_id,
                 SeedEntity::Contract {
@@ -1437,30 +1494,49 @@ impl ChunkSubstrate {
     }
 
     /// The `ContractRevisionUpdated` apply's overlay write.
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when the revision does not fit `u32`.
     pub(crate) fn record_contract_revision(
         &mut self,
         market_id: i64,
         contract_name: &str,
         new_revision: i64,
-    ) {
-        self.contract_revisions.insert(
-            (market_id, contract_name.to_string()),
-            Some(u32::try_from(new_revision).unwrap_or(0)),
-        );
+    ) -> Result<(), DbError> {
+        let revision = u32::try_from(new_revision).map_err(|_| {
+            DbError::Decode(format!(
+                "contract role {contract_name} revision {new_revision} does not fit u32"
+            ))
+        })?;
+        self.contract_revisions
+            .insert((market_id, contract_name.to_string()), Some(revision));
+        Ok(())
     }
 
     /// A mid-chunk contract INSERT's overlay write (a name the cache hasn't
     /// seen gets the event's revision; a seen name keeps its cached value — the
     /// substrate INSERT would have hit the UNIQUE constraint first).
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when a stated revision does not fit `u32`.
     pub(crate) fn record_contract_insert(
         &mut self,
         market_id: i64,
         contract_name: &str,
         revision: Option<i64>,
-    ) {
+    ) -> Result<(), DbError> {
+        let revision = match revision {
+            Some(value) => Some(u32::try_from(value).map_err(|_| {
+                DbError::Decode(format!(
+                    "contract role {contract_name} revision {value} does not fit u32"
+                ))
+            })?),
+            None => None,
+        };
         self.contract_revisions
             .entry((market_id, contract_name.to_string()))
-            .or_insert_with(|| revision.map(|v| u32::try_from(v).unwrap_or(0)));
+            .or_insert(revision);
+        Ok(())
     }
 
     /// The chain's GHO row as the resolution read position holds it.
@@ -1476,6 +1552,33 @@ impl ChunkSubstrate {
         if let Some(gho) = self.gho.as_mut() {
             mutate(gho);
         }
+    }
+
+    /// Observe the generation the substrate's projected committed/chunk rows
+    /// carry for one entity, when the view has not observed it yet. A reserve
+    /// created in this chunk (`ReserveInitialized`) gains an asset row after
+    /// chunk seeding, so this fills that entity without overwriting a seed or
+    /// activation observation the view already holds.
+    pub(crate) fn observe_unobserved_generation(
+        &self,
+        view: &mut crate::projection::ProjectionView,
+        entity: crate::projection::GenerationEntity,
+    ) {
+        use crate::projection::{GenerationEntity, GenerationRef, ScaledTokenPosition};
+        if view.generation(entity).is_some() {
+            return;
+        }
+        let GenerationEntity::ScaledToken { asset_id, position } = entity else {
+            return;
+        };
+        let Some(row) = self.assets_by_id.get(&asset_id) else {
+            return;
+        };
+        let revision = match position {
+            ScaledTokenPosition::Collateral => row.a_token_revision,
+            ScaledTokenPosition::Debt => row.v_token_revision,
+        };
+        view.observe_generation(GenerationRef::new(entity, revision));
     }
 
     /// Observe the sealed generations a chunk starts from (ADR-105 D6): every
@@ -1642,13 +1745,129 @@ mod tests {
             parse_decimal_u256("77").unwrap(),
             alloy::primitives::U256::from(77u64)
         );
-        // The baseline was `U256::from_str_radix(s, 10)`, which never trimmed:
-        // a padded cell refused and must again.
+        // The cell is read verbatim: a padded cell refuses.
         for text in [" 77 ", " 77", "77 ", "\t77"] {
             assert!(
                 parse_decimal_u256(text).is_err(),
                 "decimal cell {text:?} must refuse a padded body"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod substrate_refusal_tests {
+    use super::*;
+
+    /// Deterministic enforcement of the deferred-write invariant: no
+    /// production source under `src/updater` may SELECT the reserve columns
+    /// that the end-of-chunk flush owns. Test modules are excluded at their
+    /// `#[cfg(test)]` fence.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
+    fn no_chunk_scoped_sql_reads_the_deferred_reserve_columns() {
+        fn collect_rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let entries = std::fs::read_dir(dir).expect("updater source directory");
+            for entry in entries {
+                let entry = entry.expect("directory entry");
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_rust_files(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let columns = [
+            "liquidity_index",
+            "borrow_index",
+            "liquidity_rate",
+            "borrow_rate",
+        ];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/updater");
+        let mut files = Vec::new();
+        collect_rust_files(&root, &mut files);
+        let mut offenders = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("updater source file");
+            let production = text.split("#[cfg(test)]").next().unwrap_or_default();
+            let lines: Vec<&str> = production.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                if line.trim_start().starts_with("//") || !line.contains("SELECT") {
+                    continue;
+                }
+                let window = lines[index..lines.len().min(index + 10)].join(" ");
+                if columns.iter().any(|column| window.contains(column)) {
+                    offenders.push(format!("{}:{}: {}", file.display(), index + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "mid-chunk SQL reads the deferred ReserveDataUpdated columns: {offenders:?}"
+        );
+    }
+
+    /// A seed miss refuses; the removed fixture-complete bypass cannot turn a
+    /// missing row into an ordinary absence.
+    #[test]
+    fn a_missing_asset_seed_refuses_instead_of_returning_absent() {
+        let substrate = ChunkSubstrate::lazy(1);
+        assert!(matches!(
+            substrate.lookup_asset_row("a_token", "0xdead"),
+            Err(IncompleteChunkSeed { .. })
+        ));
+    }
+
+    /// Revision and block numbers beyond their column domains refuse instead of
+    /// clamping to zero or i64::MAX.
+    #[test]
+    fn lossy_revision_and_block_projections_refuse() {
+        let mut substrate = ChunkSubstrate::lazy(1);
+        assert!(matches!(
+            substrate.record_asset_revision(1, true, i64::MAX),
+            Err(DbError::Decode(_))
+        ));
+        assert!(matches!(
+            substrate.record_contract_revision(1, "POOL", i64::MAX),
+            Err(DbError::Decode(_))
+        ));
+        assert!(matches!(
+            substrate.record_contract_insert(1, "POOL", Some(i64::MAX)),
+            Err(DbError::Decode(_))
+        ));
+        assert!(matches!(
+            substrate.buffer_reserve_data_update(
+                1,
+                U256::ZERO,
+                U256::ZERO,
+                U256::ZERO,
+                U256::ZERO,
+                u64::MAX,
+            ),
+            Err(DbError::Decode(_))
+        ));
+    }
+
+    /// A user projection write for an unseeded id refuses instead of dropping
+    /// the write silently.
+    #[test]
+    fn an_unknown_user_projection_write_refuses() {
+        let mut substrate = ChunkSubstrate::lazy(1);
+        assert!(matches!(
+            substrate.record_user_stk_aave_balance_by_id(99, Some(U256::ONE)),
+            Err(IncompleteChunkSeed { .. })
+        ));
+        assert!(matches!(
+            substrate.record_user_gho_discount_by_id(99, 10),
+            Err(IncompleteChunkSeed { .. })
+        ));
+        assert!(matches!(
+            substrate.project_stk_aave_leg(99, U256::ONE, StkAaveLeg::To),
+            Err(crate::updater::projection::ProjectionError::IncompleteSeed(
+                _
+            ))
+        ));
     }
 }

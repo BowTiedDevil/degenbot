@@ -195,7 +195,7 @@ class UniswapV3SwapQuoter(DoorSwapQuoter):
         amount0_delta = result.amount0_delta
         amount1_delta = result.amount1_delta
         # The verdict is the seam's (`specified_met`); the payload amounts are
-        # the read's own end amounts, never a re-derivation from the deltas.
+        # the read's deltas.
         if not result.specified_met:
             raise IncompleteSwap(
                 amount_in=amount0_delta if zero_for_one else amount1_delta,

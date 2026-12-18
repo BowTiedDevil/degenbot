@@ -1,13 +1,6 @@
 //! Declarative multi-hop fixture runner.
 //!
-//! The pre-`declarative` fixtures each hand-assembled a `PathInfo`, hand-
-//! derived the per-hop amount chain, hand-wired the funding buffers and pool
-//! approvals, and asserted only `executed(n)` — so every new grammar family
-//! cost ~50 lines of near-identical, easy-to-get-wrong plumbing and proved
-//! the encoder didn't *revert*, not that its amounts were *right*.
-//!
-//! This module collapses that plumbing into one line. Feed
-//! [`Harness::run_chain`] an ordered list of [`Hop`]s (a protocol tag + src/
+//! Feed [`Harness::run_chain`] an ordered list of [`Hop`]s (a protocol tag + src/
 //! dst token + the pool) and `optimal_input`; it:
 //!
 //! - forward-traverses the hops via the same amount math the harness already
@@ -26,9 +19,9 @@
 //! amounts actually moved the expected WETH, not merely that the payload
 //! didn't revert. A family is then one table row (a few pool lines + one
 //! `run_chain` call + one [`assert_profitable`] line) instead of a hand-
-//! written test. `assert_profitable` is deliberately tolerant of ±1-wei
-//! per-hop rounding (`getAmountIn` round-up, terminal V2 calc recompute) but
-//! will catch a silently-wrong amount by orders of magnitude.
+//! written test. `assert_profitable` allows a wei budget of one per hop for
+//! rounding (`getAmountIn` round-up, terminal V2 calc recompute) and fails any
+//! larger divergence, so a silently-wrong amount still fails loudly.
 //!
 //! # Capital is the posture's, never the runner's
 //!
@@ -67,7 +60,10 @@
 //! ([`FixtureCapital::self_fund_declared`]) and refuses to guess an amount from
 //! the bytes or the hop list; the production and zero-balance arms need no
 //! guess because neither installs anything.
-#![expect(clippy::cast_possible_wrap)]
+#![expect(
+    clippy::cast_possible_wrap,
+    reason = "fixture token amounts and per-hop outputs are bounded below i128::MAX; the profit and balance deltas are reported as i128"
+)]
 
 use alloy::primitives::{Address, U256};
 
@@ -76,6 +72,7 @@ use degenbot_execution::{CapitalRequirement, HopInfo, PathInfo, V2HopInfo, V3Hop
 use degenbot_executor::composers::{
     encode_cmd_stream, encode_cmd_stream_capital, ComposerInputs, EncodeOptions, EncodeRequest,
 };
+use degenbot_executor::encoders::EncoderError;
 use degenbot_executor::grammar_ledger::{FundingSource, InitialCapital, InsolventZeroCapital};
 use degenbot_executor::grammar_shape::{derive_all_v2_detailed, derive_shape_detailed, Derive};
 
@@ -196,12 +193,12 @@ impl HopPool {
             }),
             HopPool::V4(p) => HopInfo::V4(V4HopInfo {
                 pool_manager_address: pool_manager,
-                pool_id_hex: "0x0".into(),
+                pool_id_hex: p.pool_id.to_string(),
                 currency0_address: p.currency0,
                 currency1_address: p.currency1,
                 fee: p.fee,
                 tick_spacing: p.tick_spacing,
-                hook_address: Address::ZERO,
+                hook_address: p.hook_address,
                 zfo: self.zfo(src),
             }),
         }
@@ -300,6 +297,9 @@ pub enum ChainError {
     InsolventZeroCapital(InsolventZeroCapital),
     /// No composer produces this shape (a routine no-path, not a verdict).
     Declined,
+    /// A validated Plan could not be represented on the command wire: a real
+    /// encoder failure, kept distinct from a routine no-path decline.
+    EncodingFailed(EncoderError),
 }
 
 impl std::fmt::Display for ChainError {
@@ -313,6 +313,12 @@ impl std::fmt::Display for ChainError {
                 deficit.required, deficit.asset, deficit.available
             ),
             Self::Declined => f.write_str("the composer has no producer for this shape"),
+            Self::EncodingFailed(error) => {
+                write!(
+                    f,
+                    "the composer could not encode the validated plan: {error}"
+                )
+            }
         }
     }
 }
@@ -660,11 +666,23 @@ impl Harness {
         } else {
             derive_shape_detailed(&request.path, &inputs)
         };
+        Self::decline_from_derive(derive)
+    }
+
+    /// Classify a detailed derive outcome into the fixture's typed error: a real
+    /// encoder failure and a validator rejection are NEVER folded into the routine
+    /// no-path `Declined`.
+    fn decline_from_derive(derive: Derive) -> ChainError {
         match derive {
             Derive::InsolventZeroCapital(deficit) => ChainError::InsolventZeroCapital(deficit),
-            // A `Rejected` derivation is fatal inside the intake itself (ADR-030)
-            // and can never be observed from here.
-            _ => ChainError::Declined,
+            Derive::EncodingFailed(error) => ChainError::EncodingFailed(error),
+            Derive::Declined => ChainError::Declined,
+            Derive::Rejected(error) => ChainError::Setup(format!(
+                "the encoder produced a Plan the ledger validator rejected: {error:?}"
+            )),
+            Derive::Encoded(_) => ChainError::Setup(
+                "the encode seam declined but detailed derivation produced bytes".to_owned(),
+            ),
         }
     }
 
@@ -979,9 +997,9 @@ impl Harness {
 
     /// Build the production `PathInfo`, forward-traversed `hop_outputs`, and
     /// `consumed_inputs = [optimal_input, hop_outputs[0], …]` for a hop chain —
-    /// everything the derivations/composers need, exposed publicly for the
-    /// ShapeClass derivation spike to drive raw payloads. Uses the same
-    /// amount math as [`Self::run_chain`].
+    /// everything the derivations/composers need, exposed so a caller driving a
+    /// raw payload derives the same path and amounts. Uses the same amount math
+    /// as [`Self::run_chain`].
     pub fn path_and_amounts(
         &mut self,
         hops: &[Hop],
@@ -997,8 +1015,7 @@ impl Harness {
 
     /// Like [`Self::run_chain`] but drives an **explicit** payload instead of
     /// re-encoding via the production composer, under the `Production` posture.
-    /// Used by the ShapeClass derivation spike to inject rule-driven bytes into
-    /// the runtime matrix; `payload` is the raw `execute()` command stream.
+    /// `payload` is the raw `execute()` command stream.
     ///
     /// # Errors
     ///
@@ -1072,11 +1089,16 @@ impl Harness {
     }
 }
 
+/// The rounding budget for a chain result: one wei per hop (the `getAmountIn`
+/// round-up and terminal V2 recompute each lose at most a wei).
+fn rounding_tolerance(result: &ChainResult) -> i128 {
+    i128::try_from(result.hop_outputs.len()).unwrap_or(i128::MAX)
+}
+
 /// Assert a [`ChainResult`] is a genuine profitable execution: it reached every
 /// pool, the measured WETH delta is positive, and it matches the predicted
-/// profit within a small tolerance (covering ±1-wei per-hop rounding so a
-/// legitimate path isn't flaky, while a silently-wrong amount — off by orders
-/// of magnitude — still fails loudly).
+/// profit within the per-hop wei rounding budget (so a legitimate path isn't
+/// flaky, while a silently-wrong amount still fails loudly).
 #[track_caller]
 pub fn assert_profitable(result: &ChainResult, expected_swaps: usize, label: &str) {
     assert!(
@@ -1088,9 +1110,7 @@ pub fn assert_profitable(result: &ChainResult, expected_swaps: usize, label: &st
         result.actual_weth_delta > 0,
         "[{label}] expected a profitable (positive) WETH delta, got {result:?}"
     );
-    // Tolerance: 0.1% of the predicted magnitude, floored at 64 wei — plenty to
-    // absorb ±1-wei-per-hop rounding without masking a real mis-encoding.
-    let tol = (result.predicted_profit.abs() / 1000).max(64);
+    let tol = rounding_tolerance(result);
     assert!(
         (result.actual_weth_delta - result.predicted_profit).abs() <= tol,
         "[{label}] measured WETH delta {} diverges from predicted {} (tol {}): {:?}",
@@ -1105,8 +1125,8 @@ pub fn assert_profitable(result: &ChainResult, expected_swaps: usize, label: &st
 /// `capture = ProfitCapture::Erc6909` encode axis): the path executed, the measured
 /// PoolManager ERC6909 WETH delta — the **contract-computed** side of the
 /// profit assertion, read via `PM.balanceOf(executor, weth)` — is positive
-/// and matches the predicted profit within the same 0.1% tolerance as
-/// [`assert_profitable`] (±1-wei-per-hop rounding), and the profit did NOT
+/// and matches the predicted profit within the same per-hop wei rounding
+/// budget as [`assert_profitable`], and the profit did NOT
 /// also remain in the executor's custody WETH (a capture that regressed to
 /// custody, or a double count, would leave the WETH delta ≈ the profit).
 ///
@@ -1124,7 +1144,7 @@ pub fn assert_erc6909_capture(result: &ChainResult, expected_swaps: usize, label
         result.erc6909_delta > 0,
         "[{label}] expected an ERC6909 vault capture (positive PM balance delta), got {result:?}"
     );
-    let tol = (result.predicted_profit.abs() / 1000).max(64);
+    let tol = rounding_tolerance(result);
     assert!(
         (result.erc6909_delta - result.predicted_profit).abs() <= tol,
         "[{label}] ERC6909 delta {} diverges from predicted {} (tol {}): {:?}",
@@ -1195,6 +1215,25 @@ pub fn assert_zero_capital(result: &ChainResult, label: &str) {
 mod tests {
     use super::*;
     use degenbot_executor::grammar_ledger::{Bribe, ProfitCapture};
+
+    /// An encoder failure is its own typed error, never the routine
+    /// `Declined` the fixture author would read as a no-path.
+    #[test]
+    fn an_encoding_failed_derive_is_a_typed_refusal_not_declined() {
+        let error =
+            Harness::decline_from_derive(Derive::EncodingFailed(EncoderError::AddressTableFull));
+        assert!(
+            matches!(
+                error,
+                ChainError::EncodingFailed(EncoderError::AddressTableFull)
+            ),
+            "expected the encoding failure to survive, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("could not encode"),
+            "the rendering names the encoder failure: {error}"
+        );
+    }
 
     /// The fixture's mode→axes projection is the live binding's, read off ONE
     /// posture: both capital axes move together, and every non-capital axis the
@@ -1282,11 +1321,11 @@ mod tests {
             );
         }
 
-        // A zero denominator is `0` for the owner, so it is `0` for both seams —
-        // the reference arithmetic never divides.
+        // A zero denominator is a DEGENERATE POOL refusal at all three seams —
+        // never a legitimate zero quote.
         assert_eq!(
             v2_swap_exact_in(U256::ZERO, u(5), U256::ZERO, 3, 1000),
-            Ok(U256::ZERO)
+            Err(HopSwapError::DegeneratePool)
         );
         assert_eq!(
             crate::investigation::hop_oracle::v2_swap_amount_out(
@@ -1295,13 +1334,13 @@ mod tests {
                 u(5),
                 (997, 1000)
             ),
-            Ok(U256::ZERO),
-            "the oracle seam carries the owner's zero-denominator answer"
+            Err(HopSwapError::DegeneratePool),
+            "the oracle seam carries the owner's zero-denominator refusal"
         );
         assert_eq!(
             HopPool::v2_amt_out(0, 5, 0, (997, 1000)),
-            Ok(0),
-            "the harness seam carries the owner's zero-denominator answer"
+            Err(HopSwapError::DegeneratePool),
+            "the harness seam carries the owner's zero-denominator refusal"
         );
 
         // A `uint256`-overflowing intermediate is the on-chain `SafeMath` revert:

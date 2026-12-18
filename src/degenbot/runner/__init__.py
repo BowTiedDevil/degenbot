@@ -6,8 +6,8 @@ and dispatch orchestration — never pool/engine state (ADR-003: ``Bot`` is the
 single Rust state owner; ADR-006: ``Bot`` is the per-chain orchestrator, this
 package is its deployment cockpit).
 
-The package presents one face: the driver cockpit. Public surface (what this
-module re-exports):
+The package presents one face: the driver cockpit. ``__all__`` is the root
+re-export surface:
 
 - :class:`BotRunner` — the operator verbs over one session
   (``start / run / enqueue_path / trigger_discovery / shutdown``).
@@ -17,19 +17,18 @@ module re-exports):
   (:meth:`Session.for_test`).
 - :class:`InjectedActors` / :class:`ResolvedSessionActors` — the optional
   construction inputs and the one resolved collaborator record a session
-  carries (the gate they are converted through, :class:`SessionConstructionGate`,
-  is imported by its own module path).
+  carries.
 - :class:`ActivationGateRefused` — the activation gate's boot refusal.
 - :class:`ArbitrageConfig` — the unified frozen config (``build``).
 - The build family (``build_paths`` / ``ConstructionContext`` /
-  ``BuildPathsOptions``) and the CLI arg parser (:mod:`degenbot.runner.cli`).
-  The crawl itself is the ENGINE's, behind its crate-root door
-  (``degenbot_bot::crawl``): this package resolves the configuration and renders
-  the engine's fold.
+  ``BuildPathsOptions``).
 
-Everything else — ``_consume`` / ``_dispatch`` / ``_render`` / ``identity`` and
-the rest — is imported by its own module path; the root re-exports only the
-surface above.
+The CLI arg parser lives in :mod:`degenbot.runner.cli` by its own module path
+and is not re-exported here. The crawl itself is the ENGINE's, behind its
+crate-root door (``degenbot_bot::crawl``): this package resolves the
+configuration and renders the engine's fold. Everything else — ``_consume`` /
+``_dispatch`` / ``_render`` / ``identity`` and the rest — is imported by its
+own module path.
 """
 
 from degenbot.runner._actors import ActivationGateRefused

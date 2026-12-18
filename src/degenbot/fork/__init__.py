@@ -468,13 +468,11 @@ class AnvilFork:
         self.close()
 
     def __del__(self) -> None:
-        """Drop the rust core handle on instance finalization (best-effort).
+        """Best-effort finalization; :meth:`close` is the canonical lifecycle primitive.
 
-        The rust-side `Drop` (`AnvilInstance::drop`) kills the spawned
-        anvil subprocess; Python's GC handles `_FFIAnvilFork` cleanup. The
-        explicit :meth:`close` is the canonical lifecycle primitive —
-        `__del__` factories no-defensive cleanup because alloy's
-        `AnvilInstance` already implements `Drop` correctly.
+        The rust-side `Drop` (`AnvilInstance::drop`) kills the spawned anvil
+        subprocess and Python's GC handles `_FFIAnvilFork` cleanup, so
+        `__del__` forgoes defensive cleanup rather than duplicating `close`.
         """
 
     # ------------------------------------------------------------------

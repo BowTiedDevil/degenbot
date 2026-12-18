@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from degenbot.pathfinding import PoolKind
 from degenbot.runner.build_paths import (
     _parse_permutation_filter,
@@ -79,6 +81,11 @@ class TestPermutation:
             [PoolKind.V3],
         ]
         assert set(config["pool_kinds"]) == {PoolKind.V3, PoolKind.V4}
+
+    def test_a_filter_outside_the_crawl_depth_window_is_refused(self) -> None:
+        for perms in ({"V2"}, {"V2-V3-V4-V2"}):
+            with pytest.raises(ValueError, match="depth window"):
+                _parse_permutation_filter(perms)
 
     def test_without_a_filter_every_family_is_allowed(self) -> None:
         config = _config(None)

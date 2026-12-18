@@ -1,22 +1,19 @@
-//! The evm2 port of the engine's cross-block warm cache
-//! (`sim::evm::warm_code_cache`).
+//! The engine's cross-block warm cache.
 //!
-//! Same staleness line and TTL semantics as the revm-side original: only the
-//! immutable rows are cached — contract `AccountInfo` (existence + code hash,
-//! EOA rows never: their nonce/balance mutate every block) and `Bytecode`
-//! keyed by code hash — while storage and block hashes forward untouched.
+//! Only immutable rows are cached — contract `AccountInfo` (existence + code
+//! hash; EOA rows never: their nonce/balance mutate every block) and `Bytecode`
+//! keyed by code hash — while storage and block hashes forward untouched. The
+//! TTL is a safety net, not the primary correctness mechanism: in the bot's
+//! domain every cached contract is immutable.
 //!
-//! One structural difference is forced by evm2's DB seam: the original
-//! implements revm's shared `DatabaseRef` (revm's `CacheDB` wraps a shared
-//! ref); evm2's `CacheDB` composes over the mutable `Database` trait
-//! (objectified as `DynDatabase`), so this port implements `Database` — the
-//! `RwLock` already provided the interior mutability.
+//! evm2's `CacheDB` composes over the mutable `Database` trait (objectified as
+//! `DynDatabase`), so this cache implements `Database`; the `RwLock` provides
+//! the interior mutability.
 //!
-//! The lab counters (`sim::sim_metrics`) live on this seam for the same reason
-//! they lived on the original's: every call reaching the fallback is BY
-//! DEFINITION a `CacheDB` miss, so the forward is the cold fetch. A fresh
-//! entry served here is the cross-block reuse signal, and the latency split
-//! separates an in-process serve from an RPC-reached one.
+//! The lab counters (`sim::sim_metrics`) live on this seam: every call reaching
+//! the fallback is BY DEFINITION a `CacheDB` miss, so the forward is the cold
+//! fetch. A fresh entry served here is the cross-block reuse signal, and the
+//! latency split separates an in-process serve from an RPC-reached one.
 
 use alloy::primitives::map::{AddressHashMap, B256HashMap};
 use alloy::primitives::{Address, B256, KECCAK256_EMPTY};
@@ -37,10 +34,9 @@ use crate::sim::hot_slots::HotSlotStore;
 use crate::sim::sim_metrics;
 use crate::sim::storage_memo::{ReadAnchor, StorageMemo, StorageMemoCache};
 
-/// The default per-entry TTL in blocks — the same safety-net value as the
-/// revm-side original (≈ 1 day of mainnet blocks). A safety net, not the
-/// primary correctness mechanism: in the bot's domain every cached contract
-/// is immutable.
+/// The default per-entry TTL in blocks (≈ 1 day of mainnet blocks). A safety
+/// net, not the primary correctness mechanism: in the bot's domain every cached
+/// contract is immutable.
 pub const WARM_CODE_CACHE_TTL_BLOCKS: u64 = 10_000;
 
 /// The development opt-in that lets the dispatch fan-out read candidate storage
@@ -144,12 +140,10 @@ impl DeltaDispatchConfig {
     /// current word.
     ///
     /// Fixed, measured, and deliberately NOT an operator knob. Eight is the
-    /// largest threshold the retention and round-coalesced replay probes
-    /// measured, and the live candidate re-read gap distributions put p99 at or
-    /// below it (`logs/bal_delta_rounds_result.md`,
-    /// `logs/bal_live_ab_v2_result.md`); a smaller window converted the same or
-    /// more reads for fewer saved entries, and nothing larger was measured.
-    /// The library default stays
+    /// largest idle window the retention and round-coalesced replay probes
+    /// exercise (`tests/bal_retention.rs`, `tests/bal_delta_rounds.rs`); a
+    /// smaller window converted the same or more reads for fewer saved entries,
+    /// and nothing larger is measured. The library default stays
     /// [`Retention::Unbounded`](crate::sim::evm2::delta_snapshot::Retention) for
     /// any caller constructing its own cache or driver.
     pub const DEVELOPMENT_IDLE_BLOCKS: u64 = 8;
@@ -172,15 +166,16 @@ pub enum FanOutStorage {
 
 /// Why a fan-out's storage selection resolved the way it did — the closed label
 /// set the diagnostic line and the metric labels share.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageSelectionOutcome {
     /// The opt-in is off: the legacy path, and no BAL request was made.
     Disabled,
     /// The exact head settled ready: the delta generation answers.
     Ready,
     /// The exact head did not settle ready (settled cold, or its preparation
-    /// was abandoned); the legacy lane answers and the label says why.
-    Cold(&'static str),
+    /// was abandoned); the legacy lane answers and the label says why. The
+    /// typed `HeadCold` is the one source of the label (never a copied string).
+    Cold(crate::sim::evm2::head_lifecycle::HeadCold),
     /// The head's lineage could not be read, so no head was delivered.
     LineageUnreadable,
     /// The opt-in is ON, but no ambient runtime could drive the selection, so no
@@ -206,10 +201,10 @@ impl StorageSelectionOutcome {
     /// The reason label a legacy fallback reports, and `None` when no fallback
     /// happened.
     #[must_use]
-    pub const fn reason(&self) -> Option<&'static str> {
+    pub fn reason(&self) -> Option<&'static str> {
         match self {
             Self::Disabled | Self::Ready => None,
-            Self::Cold(reason) => Some(reason),
+            Self::Cold(reason) => Some(reason.label()),
             Self::LineageUnreadable => Some("lineage-unreadable"),
             Self::RuntimeUnavailable => Some("runtime-unavailable"),
         }
@@ -344,7 +339,7 @@ pub async fn select_dispatch_storage(
         Some(reason) => DispatchStorageSelection {
             anchor,
             storage: FanOutStorage::Legacy,
-            outcome: StorageSelectionOutcome::Cold(reason.label()),
+            outcome: StorageSelectionOutcome::Cold(reason.clone()),
             wait,
         },
     }
@@ -352,13 +347,10 @@ pub async fn select_dispatch_storage(
 
 /// The cross-block persistent inner state — bytecode + account-existence
 /// maps, each entry tagged with the read anchor it was loaded at for per-entry
-/// TTL expiry and for the same-height reorg fence. Same ownership shape as the
-/// original: held behind `Arc<RwLock<...>>` by the engine owner, cloned into
-/// each per-block wrapper value.
+/// TTL expiry and for the same-height reorg fence. Held behind
+/// `Arc<RwLock<...>>` by the engine owner, cloned into each per-block wrapper
+/// value.
 pub struct WarmCodeCacheInner {
-    /// `(loaded_anchor, AccountInfo)` per address. `None` (no-account) IS
-    /// cached (existence-negative) — saves the cold read on the
-    /// balanceOf-to-fresh-address case.
     accounts: AddressHashMap<(ReadAnchor, Option<AccountInfo>)>,
     /// `(loaded_anchor, Bytecode)` per `code_hash` (immutable by hash).
     bytecode: B256HashMap<(ReadAnchor, Bytecode)>,
@@ -570,8 +562,10 @@ impl WarmCodeCacheInner {
     /// The storage memo for the read anchor `anchor` — the SAME memo for every
     /// fan-out at that anchor, a fresh one as soon as the anchor moves, changes
     /// its block (a same-height reorg), or loses its hash (see
-    /// [`StorageMemoCache`]). Takes `&self`: callers hold this inner behind the
-    /// engine's `RwLock` read guard.
+    /// [`StorageMemoCache`]). A caller holding an earlier `Arc<StorageMemo>`
+    /// across an anchor move keeps reading that retired anchor's memo; hold a
+    /// memo only for the anchor it was minted for. Takes `&self`: callers hold
+    /// this inner behind the engine's `RwLock` read guard.
     #[must_use]
     pub fn storage_memo_for(&self, anchor: ReadAnchor) -> Arc<StorageMemo> {
         self.storage_memo.for_anchor(anchor)
@@ -630,8 +624,6 @@ where
         self.anchor
     }
 
-    /// The number of cold reads the fallback has served — the parity gate's
-    /// cache-effectiveness probe.
     #[cfg(test)]
     pub fn inner(&self) -> &Db {
         &self.db
@@ -644,10 +636,9 @@ where
 {
     type Error = Db::Error;
 
-    /// Serve from the warm cache if the entry is fresh; else forward + cache
-    /// the result (existence-negative `None` IS cached). EOA rows are NEVER
-    /// cached — an EOA's nonce + balance mutate every block and the warm
-    /// layer is cross-block.
+    /// Serve a contract account from the warm cache if fresh; else forward and
+    /// cache the contract row. EOA rows are NEVER cached — an EOA's nonce +
+    /// balance mutate every block and the warm layer is cross-block.
     fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
         {
             let guard = self.cache.read();
@@ -674,8 +665,8 @@ where
     }
 
     /// Serve bytecode from the warm cache if fresh; else forward + cache.
-    /// Defensive like the original: a fallback whose `get_account` eager-loads
-    /// code (the RPC adapter's shape) never reaches this.
+    /// Defensive: a fallback whose `get_account` eager-loads code (the RPC
+    /// adapter's shape) never reaches this.
     fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
         {
             let guard = self.cache.read();
@@ -688,10 +679,15 @@ where
         let (code, dur) = sim_metrics::timed(|| self.db.get_code_by_hash(code_hash));
         sim_metrics::record_code(dur);
         let code = code?;
-        let mut guard = self.cache.write();
-        guard
-            .bytecode
-            .insert(*code_hash, (self.anchor, code.clone()));
+        // An empty bytecode is only the legitimate code of the EMPTY code hash.
+        // Any other hash answering empty is an unserved/mis-served row: do not
+        // memoize it as an immutable EOA-shaped fact for the whole TTL.
+        if !code.is_empty() || *code_hash == KECCAK256_EMPTY {
+            let mut guard = self.cache.write();
+            guard
+                .bytecode
+                .insert(*code_hash, (self.anchor, code.clone()));
+        }
         Ok(code)
     }
 
@@ -814,6 +810,42 @@ mod tests {
         );
     }
 
+    /// An empty bytecode answer for a NON-empty code hash is never memoized as
+    /// an immutable cross-block row; the empty code hash's empty answer is.
+    #[test]
+    fn empty_bytecode_for_a_nonempty_hash_is_not_memoized() {
+        let inner = WarmCodeCacheInner::shared_default();
+        let nonempty = B256::repeat_byte(0x44);
+        assert_ne!(nonempty, KECCAK256_EMPTY);
+
+        let mut first =
+            WarmCodeCache::with_owner(inner.clone(), unresolved(100), CountingDb::new(None));
+        assert!(first.get_code_by_hash(&nonempty).unwrap().is_empty());
+        let mut second = WarmCodeCache::with_owner(inner, unresolved(101), CountingDb::new(None));
+        assert!(second.get_code_by_hash(&nonempty).unwrap().is_empty());
+        assert_eq!(
+            second.inner().code_calls.get(),
+            1,
+            "the empty answer for a non-empty hash was not served from the cache"
+        );
+
+        let empty_inner = WarmCodeCacheInner::shared_default();
+        let mut third =
+            WarmCodeCache::with_owner(empty_inner.clone(), unresolved(100), CountingDb::new(None));
+        assert!(third.get_code_by_hash(&KECCAK256_EMPTY).unwrap().is_empty());
+        let mut fourth =
+            WarmCodeCache::with_owner(empty_inner, unresolved(101), CountingDb::new(None));
+        assert!(fourth
+            .get_code_by_hash(&KECCAK256_EMPTY)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            fourth.inner().code_calls.get(),
+            0,
+            "the empty code hash's empty bytecode is a legitimate cached row"
+        );
+    }
+
     #[test]
     fn storage_always_forwards() {
         let inner = WarmCodeCacheInner::shared_default();
@@ -908,11 +940,6 @@ mod tests {
     /// constant is the whole selection, so an operator has nothing to set.
     #[test]
     fn the_development_driver_reads_a_fixed_eight_block_idle_window_at_the_default_fold_depth() {
-        assert_eq!(
-            DeltaDispatchConfig::DEVELOPMENT_IDLE_BLOCKS,
-            8,
-            "the measured window is eight idle blocks"
-        );
         let inner =
             WarmCodeCacheInner::shared_with_delta_dispatch(DeltaDispatchConfig::development());
         let provider = forbidden_provider();
@@ -922,8 +949,8 @@ mod tests {
             .expect("the opt-in is on");
         assert_eq!(
             driver.retention(),
-            Retention::IdleBlocks(DeltaDispatchConfig::DEVELOPMENT_IDLE_BLOCKS),
-            "an unread carried entry must expire instead of living for the session"
+            Retention::IdleBlocks(8),
+            "the measured development window is eight idle blocks at the driver"
         );
         assert_eq!(
             driver.max_depth(),

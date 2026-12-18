@@ -42,7 +42,9 @@ def derive_rate_and_precision_multipliers(
 
     # Errors
 
-    Returns `ValueError` if `precision_multipliers` is not a `list[int]`.
+    Returns `TypeError` if `precision_multipliers` is present but not a
+    `list`; returns `ValueError` if a list item is not an `int` or a
+    `token_decimals` entry does not fit `u8`.
     """
 
 def stableswap_get_d(
@@ -53,7 +55,9 @@ def stableswap_get_d(
 
     # Errors
 
-    Returns `OverflowError` on uint256 overflow; `ValueError` ("Not converged") after 255 iterations.
+    Returns `ValueError` on any curve-math failure: `"OVERFLOW"` on uint256
+    overflow, `"Not converged"` after 255 iterations, `"Index out of bounds"`,
+    or `"Unsafe value"`; invalid Python arguments also raise `ValueError`.
     """
 
 def stableswap_get_y(
@@ -72,7 +76,10 @@ def stableswap_get_y(
 
     # Errors
 
-    Returns `ValueError` ("Index out of bounds") if `i == j` or out of range; "Not converged" after 255 iterations; `OverflowError` on overflow.
+    Returns `ValueError` on any curve-math failure: `"Index out of bounds"` if
+    `i == j` or out of range, `"Not converged"` after 255 iterations,
+    `"OVERFLOW"` on overflow, or `"Unsafe value"`; invalid Python arguments
+    also raise `ValueError`.
     """
 
 def stableswap_get_y_d(
@@ -89,7 +96,10 @@ def stableswap_get_y_d(
 
     # Errors
 
-    Returns `ValueError` ("Index out of bounds") if `i >= n_coins`; "Not converged" after 255 iterations; `OverflowError` on overflow.
+    Returns `ValueError` on any curve-math failure: `"Index out of bounds"` if
+    `i >= n_coins`, `"Not converged"` after 255 iterations, `"OVERFLOW"` on
+    overflow, or `"Unsafe value"`; invalid Python arguments also raise
+    `ValueError`.
     """
 
 def stableswap_newton_y(
@@ -106,7 +116,10 @@ def stableswap_newton_y(
 
     # Errors
 
-    Returns `ValueError` ("Unsafe value") on an A/gamma/D/frac safety-assertion failure; "Not converged" after 255 iterations; `OverflowError` on overflow.
+    Returns `ValueError` on any curve-math failure: `"Unsafe value"` on an
+    A/gamma/D/frac safety-assertion failure, `"Not converged"` after 255
+    iterations, `"OVERFLOW"` on overflow, or `"Index out of bounds"`; invalid
+    Python arguments also raise `ValueError`.
     """
 
 def stableswap_reduction_coefficient(x: Any, fee_gamma: Any, n_coins: Any) -> Any:
@@ -115,7 +128,8 @@ def stableswap_reduction_coefficient(x: Any, fee_gamma: Any, n_coins: Any) -> An
 
     # Errors
 
-    Returns `OverflowError` on uint256 overflow.
+    Returns `ValueError` ("OVERFLOW") on uint256 overflow; invalid Python
+    arguments also raise `ValueError`.
     """
 
 __all__ = [

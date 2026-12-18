@@ -39,16 +39,14 @@
 //! # Strictness
 //!
 //! Unknown RPC methods and malformed params are answered with JSON-RPC
-//! FAILURE payloads, never defaults: every served method is named in the
-//! dispatch, and there is no catch-all arm that silently classifies an
-//! unrecognized surface as something it is not. The served set is exactly the
-//! surfaces the driven code reads: `eth_chainId`, `eth_blockNumber`,
-//! `eth_getLogs`, `eth_call`, `eth_getStorageAt`, `eth_getBlockByNumber`, and
-//! `eth_getTransactionReceipt` — `eth_getStorageAt` answers real state (see
-//! [`ScratchDriver::seed_slots`]), which is a served read, not a fallback.
-//! `eth_call` and `eth_getStorageAt` block tags beyond the served head are
-//! refused (a read of state the generator has not driven must not masquerade
-//! as empty state).
+//! FAILURE payloads, never defaults: the served set is exactly the
+//! [`SERVED_METHODS`] table (the surfaces the driven code reads), the dispatch
+//! matches its enum exhaustively, and there is no catch-all arm that silently
+//! classifies an unrecognized surface as something it is not. `eth_getStorageAt`
+//! answers real state (see [`ScratchDriver::seed_slots`]), which is a served
+//! read, not a fallback. `eth_call` and `eth_getStorageAt` block tags beyond the
+//! served head are refused (a read of state the generator has not driven must
+//! not masquerade as empty state).
 
 use std::sync::Arc;
 
@@ -66,6 +64,40 @@ use parking_lot::Mutex;
 use serde_json::Value;
 
 use crate::oracle::{self, FixtureEvm, Output, TxSpec, Verdict};
+
+/// One served JSON-RPC method: the dispatch table's key and the exhaustive
+/// match below share this enum, so adding a method cannot leave the -32601
+/// surface list stale.
+#[derive(Clone, Copy)]
+enum ServedMethod {
+    ChainId,
+    BlockNumber,
+    GetLogs,
+    Call,
+    GetStorageAt,
+    GetBlockByNumber,
+    GetTransactionReceipt,
+}
+
+const SERVED_METHODS: [(&str, ServedMethod); 7] = [
+    ("eth_chainId", ServedMethod::ChainId),
+    ("eth_blockNumber", ServedMethod::BlockNumber),
+    ("eth_getLogs", ServedMethod::GetLogs),
+    ("eth_call", ServedMethod::Call),
+    ("eth_getStorageAt", ServedMethod::GetStorageAt),
+    ("eth_getBlockByNumber", ServedMethod::GetBlockByNumber),
+    (
+        "eth_getTransactionReceipt",
+        ServedMethod::GetTransactionReceipt,
+    ),
+];
+
+fn served_method(name: &str) -> Option<ServedMethod> {
+    SERVED_METHODS
+        .iter()
+        .find(|(method, _)| *method == name)
+        .map(|(_, served)| *served)
+}
 
 pub mod actor;
 
@@ -133,28 +165,31 @@ impl ScratchChain {
     }
 
     fn serve(&self, req: &SerializedRequest) -> Response {
-        let payload = match req.method() {
-            "eth_chainId" => {
+        let payload = match served_method(req.method()) {
+            Some(ServedMethod::ChainId) => {
                 let inner = self.0.lock();
                 success_payload_value(&Value::String(hex_quantity(inner.chain_id)))
             }
-            "eth_blockNumber" => {
+            Some(ServedMethod::BlockNumber) => {
                 let inner = self.0.lock();
                 success_payload_value(&Value::String(hex_quantity(inner.head)))
             }
-            "eth_getLogs" => self.serve_get_logs(req),
-            "eth_call" => self.serve_eth_call(req),
-            "eth_getStorageAt" => self.serve_eth_get_storage_at(req),
-            "eth_getBlockByNumber" => self.serve_get_block_by_number(req),
-            "eth_getTransactionReceipt" => self.serve_get_transaction_receipt(req),
-            other => failure_payload(
-                -32601,
-                &format!(
-                    "scratch chain serves eth_chainId/eth_blockNumber/eth_getLogs/eth_call/\
-                     eth_getStorageAt/eth_getBlockByNumber/eth_getTransactionReceipt only, \
-                     got {other:?}"
-                ),
-            ),
+            Some(ServedMethod::GetLogs) => self.serve_get_logs(req),
+            Some(ServedMethod::Call) => self.serve_eth_call(req),
+            Some(ServedMethod::GetStorageAt) => self.serve_eth_get_storage_at(req),
+            Some(ServedMethod::GetBlockByNumber) => self.serve_get_block_by_number(req),
+            Some(ServedMethod::GetTransactionReceipt) => self.serve_get_transaction_receipt(req),
+            None => {
+                let served = SERVED_METHODS
+                    .iter()
+                    .map(|(method, _)| *method)
+                    .collect::<Vec<_>>()
+                    .join("/");
+                failure_payload(
+                    -32601,
+                    &format!("scratch chain serves {served} only, got {:?}", req.method()),
+                )
+            }
         };
         Response {
             id: req.id().clone(),
@@ -194,11 +229,6 @@ impl ScratchChain {
 
         let inner = self.0.lock();
         let head = inner.head;
-        if to_block == u64::MAX || to_block > head {
-            // `latest` and any tag past the head clamp to the head — the
-            // ledger never carries logs beyond it (a beyond-head answer would
-            // have to invent state).
-        }
         let effective_to = to_block.min(head);
         if from_block > effective_to {
             let logs: Vec<Value> = Vec::new();
@@ -667,7 +697,12 @@ impl ScratchDriver {
     ///
     /// Returns the revert data / halt reason verbatim.
     pub fn call_view(&mut self, to: Address, data: Bytes, gas: u64) -> Result<Bytes, String> {
-        oracle::call_bytes(&mut self.evm, to, data, gas).map_err(Into::into)
+        // Run the view on a THROWAWAY EVM over the published snapshot: a
+        // state-mutating target cannot leave writes in the driver's overlay
+        // that a later frame would publish (the fixture read-only contract).
+        let snapshot = self.evm.engine().overlay_db().cache.clone();
+        let mut view = throwaway_evm(&snapshot);
+        oracle::call_bytes(&mut view, to, data, gas).map_err(Into::into)
     }
 
     /// State one account's storage slots in the published state, outside any
@@ -861,8 +896,6 @@ fn throwaway_evm(snapshot: &Cache) -> FixtureEvm {
 // ── request parsing (strict: every malformed shape is a JSON-RPC error,
 // never a default) ────────────────────────────────────────────────
 
-/// Parse a block tag: minimal-hex quantity, decimal string, `latest`, or
-/// `earliest` (0). Anything else is refused.
 /// Why a JSON-RPC block id could not be served.
 #[derive(Debug, PartialEq, Eq)]
 enum BlockIdError {
@@ -900,6 +933,8 @@ fn parse_block_id(id: &Value, head: u64) -> Result<u64, BlockIdError> {
     parse_block_tag(id).map_err(BlockIdError::Malformed)
 }
 
+/// Parse a block tag: minimal-hex quantity, decimal string, `latest`, or
+/// `earliest` (0). Anything else is refused.
 fn parse_block_tag(tag: &Value) -> Result<u64, String> {
     let Value::String(s) = tag else {
         return Err(format!("block tag {tag} must be a string"));
@@ -1324,11 +1359,11 @@ pub(crate) fn layout_refusal(what: &str, announced: usize, emitted: usize) -> Re
 /// then the topic words, `PUSH1 len; PUSH1 0; LOGn; STOP; <data>` — the LOGn
 /// stack convention (μs[0] = offset on top, topics deepest).
 ///
-/// Topic order is as-produced: the emitter serves its topics in the order
-/// the oracle corpus was recorded with, and the committed pin test
-/// `log_emitter_initcode_is_exact_stack_order` locks that order. Consumers
-/// must treat recorded emitter topics as as-produced — a future order
-/// change is a corpus regen decision, not a silent fix.
+/// Topics are pushed in the caller's slice order; EVM `LOGn` reads the stack
+/// slots downward from the size word, so the last-pushed topic is topic0 and a
+/// multi-topic emission is reversed relative to the caller's order. The
+/// committed pin test `log_emitter_initcode_is_exact_stack_order` exercises one
+/// topic only and cannot observe that reversal.
 ///
 /// # Errors
 ///
@@ -1478,8 +1513,7 @@ mod tests {
     }
 
     /// The empty-body family at the block-tag door: `"0x"` (and the other
-    /// empty spellings) refuse instead of resolving to block 0 — the coerce
-    /// `if hex.is_empty() { "0" }` used to read the bare prefix as block 0.
+    /// empty spellings) refuse instead of resolving to block 0.
     #[test]
     fn the_block_tag_door_refuses_empty_bodies_in_every_spelling() {
         for text in ["", "  ", "0x", "0X", "0x  ", " 0X "] {
@@ -1651,9 +1685,7 @@ mod tests {
         let driver = ScratchDriver::new(1, 1000, 1_700_000_000);
         let chain = driver.chain();
         let account = Address::from([0x5a; 20]);
-        // The door never trimmed the wire text: a padded slot refused before the
-        // strict reader landed and must refuse again, so the comment above about
-        // reading the RAW slot is true of padding too.
+        // The door reads the wire text verbatim: a padded slot refuses.
         for slot in ["", "  ", "0x", "0X", " 0x0 ", " 0 "] {
             let request = alloy::rpc::json_rpc::Request::new(
                 "eth_getStorageAt",
@@ -1670,6 +1702,10 @@ mod tests {
     }
 
     /// The height a ceiling tag answers, read through the served surface.
+    #[expect(
+        clippy::panic,
+        reason = "a ceiling tag the served surface refuses is a harness defect"
+    )]
     fn tag_height(chain: &ScratchChain, tag: &str) -> u64 {
         let request = alloy::rpc::json_rpc::Request::new(
             "eth_getBlockByNumber",
@@ -1679,7 +1715,7 @@ mod tests {
         let served =
             chain.serve_get_block_by_number(&SerializedRequest::try_from(request).unwrap());
         let ResponsePayload::Success(raw) = served else {
-            return 0;
+            panic!("eth_getBlockByNumber({tag:?}) was refused");
         };
         let body: Value = serde_json::from_str(raw.get()).unwrap();
         let number = body["number"].as_str().unwrap_or_default();

@@ -38,7 +38,7 @@
 //! the hook at all (`HopGasProfile::Measured`). A refused re-quote carries no
 //! gas, so the floor keeps the hookless row and the honest under-prediction.
 //!
-//! # F2 — the leg's re-quote also MEASURES its charge
+//! # The leg's re-quote also MEASURES its charge
 //!
 //! When the leg's pool carries its charge in its HOOK — keyed at the
 //! `DYNAMIC_FEE_FLAG` sentinel, or keyed at zero with an amount-modifying hook
@@ -163,7 +163,7 @@ pub struct HookedLegQuote {
     /// The leg's output amount in the output currency's base units — exact by
     /// construction (the chain's own answer).
     pub amount_out: U256,
-    /// F2: the charge this leg takes, when the leg's pool carries its charge in
+    /// The charge this leg takes, when the leg's pool carries its charge in
     /// its hook and the tier could measure it (the quote's output against the
     /// same walk with the hook neutered). `None` — a static-fee or hookless
     /// pool, a twin the frame could not run, or a walk with nothing to take a
@@ -444,11 +444,13 @@ impl HookedLegPlan {
         &self.legs
     }
 
-    /// F2: the charge the re-quote measured for `hop` — `None` when the leg was
-    /// not re-quoted, the tier answered
-    /// [`Unavailable`](HookedLegAnswer::Unavailable), or the pool's charge is
-    /// its key's fee (a static-fee or hookless pool has no hook-carried charge
-    /// to record).
+    /// The charge reading staged for `hop`, if any: `Some(reading)` for an
+    /// exact quote that carried one and for a refused re-quote; `None` when the
+    /// leg was not re-quoted, the tier answered
+    /// [`Unavailable`](HookedLegAnswer::Unavailable), or the quote measured no
+    /// hook-carried charge. Whether a pool's charge is hook-carried is the
+    /// caller's filter ([`commit_hook_fees`], [`Self::requires_charge_commit`]),
+    /// not this method's.
     #[must_use]
     pub fn fee_reading(&self, hop: usize) -> Option<degenbot_pools::HookFeeReading> {
         self.stages.iter().find_map(|&(i, stage)| match stage {
@@ -458,7 +460,7 @@ impl HookedLegPlan {
         })
     }
 
-    /// F2: every `(hop, leg, reading)` the plan measured — the commit's facts.
+    /// Every `(hop, leg, reading)` the plan measured — the commit's facts.
     #[must_use]
     pub fn fee_readings(&self) -> Vec<(usize, &HookedLeg, degenbot_pools::HookFeeReading)> {
         self.legs
@@ -614,7 +616,7 @@ pub fn hooked_leg_facts(
     facts
 }
 
-/// F2: commit every charge the plan measured into the search tier's
+/// Commit every charge the plan measured into the search tier's
 /// per-direction record, stamped with the anchor block it was measured at.
 ///
 /// Returns how many pools' records the write changed. A leg whose pool carries
@@ -803,12 +805,11 @@ mod tests {
         }
     }
 
-    /// WGRVKK-F04: the re-quote door hands the tier ONE borrowed request and
-    /// nothing else — the seam's whole engine surface. A tier that wanted the
-    /// clamp's `BotState` lease has nothing in the request to reach it with, and
-    /// rustc enforces the exact signature here: widening the door back to an
-    /// ambient pair of arguments (or to a receiver that could ferry a state
-    /// handle) stops this coercion from compiling.
+    /// The re-quote door hands the tier ONE borrowed request and nothing else —
+    /// the seam's whole engine surface. A tier that wanted the clamp's
+    /// `BotState` lease has nothing in the request to reach it with. This
+    /// coercion pins this implementation's exact signature; the no-state
+    /// seam-wide pin is the `compile_fail` doctests on `LegQuoteRequest`.
     #[test]
     fn the_requote_door_hands_the_tier_one_read_only_request() {
         struct WindowTier;
@@ -1230,7 +1231,7 @@ mod tests {
             Caveats, HookFeeReading, HookFeeRecord, PoolTickCoverage, RegisterV4PoolParams,
         };
 
-        const MEASURED_PIPS: u32 = 14_922;
+        const MEASURED_PIPS: i32 = 14_922;
         const MEASURED_GAS: u64 = 213_000;
 
         struct Measuring;
@@ -1265,7 +1266,13 @@ mod tests {
                 liquidity: 1_000_000,
                 tick: 0,
                 coverage: PoolTickCoverage::Tracked,
-                ..Default::default()
+                state_view: alloy::primitives::Address::ZERO,
+                protocol_fee: 0,
+                tick_data: hashbrown::HashMap::new(),
+                update_block: 0,
+                tick_data_block: None,
+                fetcher: None,
+                known_bitmap_words: Vec::new(),
             })
             .expect("test setup: hooked V4 registration");
         let pools = [MixedPoolRef {

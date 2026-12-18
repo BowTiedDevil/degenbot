@@ -1,14 +1,12 @@
-//! ADR-107 D10 build/verify leg — the matched pre-cutover/post-cutover crawl
-//! admission replay.
+//! Crawl admission replay over the offline fixture.
 //!
-//! Same candidates, same offline fixture, two binaries. Per candidate it prints
-//! the receipt's answering stage, its stage-split length, the `VerifyLifecycle`
-//! claim / completion counts, and the registered-path count, so the old
-//! (build + verify + register) and new (refuse before verify, then answer from
-//! the pool fact) behaviours are numbers rather than prose.
-//!
-//! Every fixture is defined here from helpers present at both commits, so the
-//! same source runs on both binaries.
+//! Per candidate it prints the receipt's answering stage, its stage-split
+//! length, the `VerifyLifecycle` claim / completion counts, and the
+//! registered-path count, asserting the current admission contract: a fresh
+//! solve-only candidate builds and verifies, while a re-sighting refuses before
+//! verify and answers from the pool fact. Expectation defaults encode the
+//! current contract; the `DEGENBOT_CRAWL_EXPECT_*` environment variables
+//! override them for a comparison run.
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
 
 use super::*;
@@ -150,7 +148,10 @@ async fn crawl_admission_replay_solve_only_family() {
         "re-sighting stage count (1 = answered by the pool fact)"
     );
     assert_eq!(
-        usize::from(format!("{:?}", resight.outcome).starts_with("Registered")),
+        usize::from(matches!(
+            resight.outcome,
+            RegistrationUnitOutcome::Registered { .. }
+        )),
         env_usize("DEGENBOT_CRAWL_EXPECT_RESIGHT_REGISTERED_ANY"),
         "re-sighting registration"
     );

@@ -21,7 +21,7 @@ from __future__ import annotations
 from fractions import Fraction
 from typing import TYPE_CHECKING, cast
 
-from degenbot.types.price_ladder import PriceLadder
+from degenbot.types.price_ladder import PriceLadder, reserve_pair_absolute_rate
 
 if TYPE_CHECKING:
     from degenbot.erc20 import Erc20Token, NativeToken
@@ -129,8 +129,8 @@ class UniswapV2PoolCalc(PriceLadder):
 
         """
         reserves = cast("UniswapV2PoolState", state)
-        return (
-            Fraction(reserves.reserves_token1, reserves.reserves_token0)
-            if token == self._token1
-            else Fraction(reserves.reserves_token0, reserves.reserves_token1)
+        return reserve_pair_absolute_rate(
+            token_is_token1=token == self._token1,
+            reserves_token0=reserves.reserves_token0,
+            reserves_token1=reserves.reserves_token1,
         )

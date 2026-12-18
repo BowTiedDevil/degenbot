@@ -12,7 +12,7 @@
 // Misuse here is fatal by design: a missing fixture must stop the test/example
 // with a recovery hint, and decode failures are equally unrecoverable. The
 // panic-family lints are opted out file-wide instead of threading Results
-// through 8 example/test call sites (matches the diagnostic-bin convention).
+// through the example/test call sites (matches the diagnostic-bin convention).
 #![expect(clippy::panic)]
 
 use std::io::Read;
@@ -31,28 +31,21 @@ pub fn read_fixture<P: AsRef<Path>>(path: P) -> String {
 }
 
 fn read_fixture_inner(path: &Path) -> String {
-    // 1. explicit .zst path (or .zst beside it, case 3) decodes in memory
-    if path.extension().is_some_and(|e| e == "zst") {
-        return decode_zst_file(path);
+    match read_fixture_source(path) {
+        Ok(content) => content,
+        Err(error) => {
+            let zst = zst_sibling(path);
+            panic!(
+                "capture fixture missing: neither {} nor {} present ({}); decode with \
+                 `zstd -d -f {} -o {}`, or regenerate the capture (the pools `concentrated_liquidity_cache_lab_goldens` suite owns the recipe)",
+                path.display(),
+                zst.display(),
+                error,
+                zst.display(),
+                path.display(),
+            );
+        }
     }
-    // 2. readable plain file wins (regenerated captures, or repo without packaging)
-    if let Ok(content) = std::fs::read_to_string(path) {
-        return content;
-    }
-    // 3. packaged sibling
-    let zst = zst_sibling(path);
-    if zst.exists() {
-        return decode_zst_file(&zst);
-    }
-    // 4. nothing found
-    panic!(
-        "capture fixture missing: neither {} nor {} present; decode with \
-         `zstd -d -f {} -o {}`, or regenerate the capture (the pools `concentrated_liquidity_cache_lab_goldens` suite owns the recipe)",
-        path.display(),
-        zst.display(),
-        zst.display(),
-        path.display(),
-    );
 }
 
 /// The committed-fixture path for `file_name` (relative to this crate's
@@ -321,6 +314,12 @@ fn write_bytes_atomic_checked(
 }
 
 fn try_read_fixture(path: &Path) -> std::io::Result<String> {
+    read_fixture_source(path)
+}
+
+/// The one fixture-resolution ladder: explicit `.zst`, readable plain file,
+/// then the `.zst` sibling.
+fn read_fixture_source(path: &Path) -> std::io::Result<String> {
     if path.extension().is_some_and(|extension| extension == "zst") {
         return try_decode_zst_file(path);
     }
@@ -342,10 +341,6 @@ fn zst_sibling(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".zst");
     PathBuf::from(s)
-}
-
-fn decode_zst_file(path: &Path) -> String {
-    try_decode_zst_file(path).unwrap_or_else(|e| panic!("cannot decode {}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -373,10 +368,28 @@ mod additions_tests {
     }
 
     #[test]
-    fn load_rows_reads_the_committed_corpus_through_the_zst_sibling() {
-        // The packaged corpus: transparent .zst sibling resolution + rows.
-        let rows = load_rows(fixture_path("heavy_mixed_solve_captures.jsonl"));
-        assert!(!rows.is_empty(), "the committed corpus must load rows");
+    #[expect(clippy::unwrap_used)]
+    fn load_rows_reads_a_fixture_through_its_zst_sibling() {
+        let dir = tempfile::Builder::new()
+            .prefix("load_rows_zst")
+            .tempdir()
+            .unwrap();
+        let plain = dir.path().join("cap.jsonl");
+        let mut encoder = zstd::stream::write::Encoder::new(
+            std::fs::File::create(zst_sibling(&plain)).unwrap(),
+            3,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut encoder, b"{\"a\":1}\n{\"b\":2}\n").unwrap();
+        encoder.finish().unwrap();
+        assert!(
+            !plain.exists(),
+            "no plain shadow exists; resolution must use the .zst sibling"
+        );
+        let loaded = load_rows(&plain);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0]["a"], 1);
+        assert_eq!(loaded[1]["b"], 2);
     }
 }
 

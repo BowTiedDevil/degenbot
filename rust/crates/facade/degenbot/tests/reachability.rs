@@ -82,10 +82,6 @@ const INTENTIONALLY_NOT_STANDALONE: &[(&str, &str)] = &[
         "cli",
         "ADR-051 console facade; standalone consumers depend on degenbot-cli directly.",
     ),
-    (
-        "cli_core",
-        "ADR-051 console-semantics crate; the degenbot-cli facade depends on it directly.",
-    ),
 ];
 
 /// Walk `dir` recursively for `.rs` files.

@@ -34,15 +34,11 @@
 //! production test in `run::recovery` proves the invariant through the real
 //! commit and reseed path.
 
-use alloy::primitives::B256;
-use degenbot_core::canonical_head::{ChainAnchor, LogRef, TxRef};
+use degenbot_core::canonical_head::ChainAnchor;
 
 use super::configuration::ConfigurationEffect;
-use super::decode::decode_effect;
-use super::{
-    CanonicalDelta, DeltaEffect, GenerationActivation, GenerationEntity, GenerationRef,
-    ProjectionError,
-};
+use super::decode::{decode_effect, parse_generation, parse_position, split_delta_encoding};
+use super::{CanonicalDelta, DeltaEffect, ProjectionError};
 
 /// One retained delta row: the market whose journal holds it, the exact frame
 /// block it was stored under, and the versioned encoding.
@@ -80,10 +76,9 @@ impl CanonicalDelta {
         let bad = || ProjectionError::DeltaEncoding {
             encoding: encoding.to_string(),
         };
-        let (position, rest) = encoding.split_once(" generation ").ok_or_else(bad)?;
-        let source = position_of(position, row.frame, encoding)?;
-        let (generation_text, effect_text) = rest.split_once(" effect=").ok_or_else(bad)?;
-        let generation = generation_of(generation_text, row.frame, encoding)?;
+        let (position, generation_text, effect_text) = split_delta_encoding(encoding)?;
+        let source = parse_position(position, encoding)?.into_log_ref(row.frame, encoding)?;
+        let generation = parse_generation(generation_text, row.frame, encoding)?;
         let effect = decode_effect(effect_text, source, row.market_id)?;
         require_market(&effect, row.market_id)?;
         let delta = Self::new(source, generation, effect);
@@ -94,142 +89,21 @@ impl CanonicalDelta {
     }
 }
 
-/// The exact position an encoding prefix states, proved against the retained
-/// frame's own block identity.
-fn position_of(
-    position: &str,
-    frame: ChainAnchor,
-    encoding: &str,
-) -> Result<LogRef, ProjectionError> {
-    let stated = split_position(position, encoding)?;
-    if stated.chain != frame.chain_id()
-        || stated.number != frame.number()
-        || stated.block_hash != frame.hash()
-    {
-        return Err(ProjectionError::DeltaSource {
-            encoding: encoding.to_string(),
-            frame: format!(
-                "{}/{}/{}",
-                frame.chain_id(),
-                frame.number(),
-                alloy::hex::encode(frame.hash())
-            ),
-        });
-    }
-    let tx = TxRef::new(frame, stated.tx_hash, stated.tx_index).map_err(|_| {
-        ProjectionError::DeltaEncoding {
-            encoding: encoding.to_string(),
-        }
-    })?;
-    Ok(LogRef::new(tx, stated.log_index))
+/// Whether an effect body states a market id, and which one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffectMarket {
+    /// The effect body names the market it belongs to.
+    Stated(i64),
+    /// The effect vocabulary has no market field for this variant; the
+    /// journal's market is the only scope it can be filed under.
+    NotApplicable,
 }
 
-/// The generation relationship an encoding states.
-fn generation_of(
-    text: &str,
-    frame: ChainAnchor,
-    encoding: &str,
-) -> Result<Option<GenerationRef>, ProjectionError> {
-    if text == "none" {
-        return Ok(None);
-    }
-    let bad = || ProjectionError::DeltaEncoding {
-        encoding: encoding.to_string(),
-    };
-    let (entity_text, rest) = text.split_once(" activated=").ok_or_else(bad)?;
-    let (activation_text, revision_text) = rest.split_once(" revision=").ok_or_else(bad)?;
-    let entity = GenerationEntity::decode(entity_text)?;
-    let revision = match revision_text {
-        "none" => None,
-        value => Some(value.parse::<u32>().map_err(|_| bad())?),
-    };
-    let activation = match activation_text {
-        "seed" => GenerationActivation::Seed,
-        position => {
-            let stated = split_position(position, encoding)?;
-            if stated.chain != frame.chain_id()
-                || stated.number != frame.number()
-                || stated.block_hash != frame.hash()
-            {
-                return Err(ProjectionError::DeltaGeneration {
-                    generation: text.to_string(),
-                    frame: format!(
-                        "{}/{}/{}",
-                        frame.chain_id(),
-                        frame.number(),
-                        alloy::hex::encode(frame.hash())
-                    ),
-                });
-            }
-            let tx = TxRef::new(frame, stated.tx_hash, stated.tx_index).map_err(|_| {
-                ProjectionError::DeltaEncoding {
-                    encoding: encoding.to_string(),
-                }
-            })?;
-            GenerationActivation::Event(LogRef::new(tx, stated.log_index))
-        }
-    };
-    Ok(Some(GenerationRef::restored(entity, activation, revision)))
-}
-
-/// One position's parsed text: the block identity, the transaction identity,
-/// and the block-wide log index.
-#[derive(Debug, Clone, Copy)]
-struct PositionText {
-    chain: u64,
-    number: u64,
-    block_hash: B256,
-    tx_hash: B256,
-    tx_index: u64,
-    log_index: u64,
-}
-
-/// Split `chain/number/block_hash/tx_hash/tx_index/log_index` into its parts,
-/// refusing any other shape.
-fn split_position(text: &str, encoding: &str) -> Result<PositionText, ProjectionError> {
-    let bad = || ProjectionError::DeltaEncoding {
-        encoding: encoding.to_string(),
-    };
-    let mut parts = text.split('/');
-    let chain = parse_u64(parts.next().ok_or_else(bad)?).ok_or_else(bad)?;
-    let number = parse_u64(parts.next().ok_or_else(bad)?).ok_or_else(bad)?;
-    let block_hash = parse_hash(parts.next().ok_or_else(bad)?).ok_or_else(bad)?;
-    let tx_hash = parse_hash(parts.next().ok_or_else(bad)?).ok_or_else(bad)?;
-    let tx_index = parse_u64(parts.next().ok_or_else(bad)?).ok_or_else(bad)?;
-    let log_index = parse_u64(parts.next().ok_or_else(bad)?).ok_or_else(bad)?;
-    if parts.next().is_some() {
-        return Err(bad());
-    }
-    Ok(PositionText {
-        chain,
-        number,
-        block_hash,
-        tx_hash,
-        tx_index,
-        log_index,
-    })
-}
-
-fn parse_u64(text: &str) -> Option<u64> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
-/// One unprefixed 32-byte hex hash, as the encoding writes hashes.
-fn parse_hash(text: &str) -> Option<B256> {
-    if text.len() != 64 {
-        return None;
-    }
-    let bytes = alloy::hex::decode(text).ok()?;
-    <[u8; 32]>::try_from(bytes.as_slice()).ok().map(B256::from)
-}
-
-/// The market an effect body states, when it states one.
-fn effect_market(effect: &DeltaEffect) -> Option<i64> {
+/// The market an effect body states, classified exhaustively so a new effect
+/// variant must decide whether it carries a market id.
+fn effect_market(effect: &DeltaEffect) -> EffectMarket {
     match effect {
-        DeltaEffect::Configuration(
+        DeltaEffect::Configuration(config) => match config {
             ConfigurationEffect::EModeCategoryAdded { market_id, .. }
             | ConfigurationEffect::PriceOracleUpdated { market_id, .. }
             | ConfigurationEffect::ReserveInitialized { market_id, .. }
@@ -237,19 +111,36 @@ fn effect_market(effect: &DeltaEffect) -> Option<i64> {
             | ConfigurationEffect::PoolDataProviderUpdated { market_id, .. }
             | ConfigurationEffect::ContractInserted { market_id, .. }
             | ConfigurationEffect::ContractAddressChanged { market_id, .. }
-            | ConfigurationEffect::Upgraded { market_id, .. },
-        ) => Some(*market_id),
-        _ => None,
+            | ConfigurationEffect::Upgraded { market_id, .. } => EffectMarket::Stated(*market_id),
+            ConfigurationEffect::CollateralConfigurationChanged { .. }
+            | ConfigurationEffect::EModeAssetCategoryChanged { .. }
+            | ConfigurationEffect::AssetCollateralInEModeChanged { .. }
+            | ConfigurationEffect::ReserveUsedAsCollateral { .. }
+            | ConfigurationEffect::UserEModeSet { .. }
+            | ConfigurationEffect::AssetSourceUpdated { .. }
+            | ConfigurationEffect::ReserveDataUpdated { .. }
+            | ConfigurationEffect::GhoDiscountPercentUpdated { .. }
+            | ConfigurationEffect::GhoDiscountRateStrategyUpdated { .. }
+            | ConfigurationEffect::GhoDiscountTokenUpdated { .. }
+            | ConfigurationEffect::StkAaveTransfer { .. }
+            | ConfigurationEffect::RewardsClaimed { .. } => EffectMarket::NotApplicable,
+        },
+        DeltaEffect::ScaledBalance { .. }
+        | DeltaEffect::ScaledTransfer { .. }
+        | DeltaEffect::DebtPositionReset { .. }
+        | DeltaEffect::GhoRefreshDiscount { .. }
+        | DeltaEffect::StkAaveBalanceObserved { .. }
+        | DeltaEffect::GhoDiscountRefreshed { .. } => EffectMarket::NotApplicable,
     }
 }
 
 fn require_market(effect: &DeltaEffect, market_id: i64) -> Result<(), ProjectionError> {
     match effect_market(effect) {
-        Some(stated) if stated != market_id => Err(ProjectionError::DeltaMarket {
+        EffectMarket::Stated(stated) if stated != market_id => Err(ProjectionError::DeltaMarket {
             market: market_id,
             stated,
         }),
-        _ => Ok(()),
+        EffectMarket::Stated(_) | EffectMarket::NotApplicable => Ok(()),
     }
 }
 

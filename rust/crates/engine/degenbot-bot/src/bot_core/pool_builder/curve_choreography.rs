@@ -49,8 +49,15 @@ pub struct CurveCoinDiscovery {
     pub balances: Vec<U256>,
     /// The detected coin getter prototype (`None` if no coins were found).
     pub coin_prototype: Option<CurvePrototype>,
-    /// The detected balance getter prototype (`None` if no coins were found).
+    /// The detected balance getter prototype (`None` when no balances getter
+    /// answered). Detected independently from the coin getter: a pool may
+    /// expose `coins(uint256)` with `balances(int128)`.
     pub balance_prototype: Option<CurvePrototype>,
+    /// True when enumeration stopped on an unreadable answer (a decode or
+    /// provider failure), so the result may be a partial pool rather than a
+    /// complete enumeration terminated by a zero address or an out-of-range
+    /// revert.
+    pub truncated: bool,
 }
 
 /// Immutable pool parameters (`A`, `fee`, `admin_fee`) — required, not
@@ -136,6 +143,28 @@ async fn read_opt<C: SolCall>(
     io.read(to, call, block).await.ok()
 }
 
+/// A read answer classified for enumeration: an EVM revert is the contract's
+/// own "no value here", while a transport/decode failure is an unreadable
+/// answer the result must flag as truncation.
+enum ProbeRead<T> {
+    Value(T),
+    Revert,
+    Failure,
+}
+
+async fn probe_read<C: SolCall>(
+    io: &impl ContractRead,
+    to: Address,
+    call: C,
+    block: Option<u64>,
+) -> ProbeRead<C::Return> {
+    match io.read(to, call, block).await {
+        Ok(value) => ProbeRead::Value(value),
+        Err(ProviderError::ExecutionReverted { .. }) => ProbeRead::Revert,
+        Err(_) => ProbeRead::Failure,
+    }
+}
+
 /// Tolerance-aware declared-shape word read (`decimals()` behind a prototype
 /// list): revert/decode → `None`.
 async fn declared_uint_opt(
@@ -161,37 +190,70 @@ pub async fn discover_curve_coins(
     const MAX_COINS: u8 = 8;
     let mut token_addresses: Vec<Address> = Vec::new();
     let mut balances: Vec<U256> = Vec::new();
-    let mut prototype: Option<CurvePrototype> = None;
+    let mut coin_prototype: Option<CurvePrototype> = None;
+    let mut balance_prototype: Option<CurvePrototype> = None;
+    let mut truncated = false;
 
     for i in 0..MAX_COINS {
-        // Determine the getter prototype on the first successful coin read.
-        if prototype.is_none() {
-            match discover_curve_prototype(io, pool, i, block).await {
-                Some(p) => prototype = Some(p),
-                None => break,
+        // Determine the coin-getter prototype on the first successful coin read.
+        if coin_prototype.is_none() {
+            let (prototype, failed) = discover_curve_prototype(io, pool, i, block).await;
+            match prototype {
+                Some(p) => coin_prototype = Some(p),
+                None => {
+                    truncated |= failed;
+                    break;
+                }
             }
         }
-        // `prototype` is Some here (we would have broken above otherwise).
-        let Some(p) = prototype else { break };
+        // `coin_prototype` is Some here (we would have broken above otherwise).
+        let Some(p) = coin_prototype else { break };
 
         // Read the coin address at index `i` (zero address → stop).
-        match read_curve_coin(io, pool, p, i, block).await {
-            Some(addr) if !addr.is_zero() => token_addresses.push(addr),
-            _ => break,
-        }
+        let coin = match read_curve_coin(io, pool, p, i, block).await {
+            ProbeRead::Value(addr) if !addr.is_zero() => addr,
+            ProbeRead::Value(_) | ProbeRead::Revert => break,
+            ProbeRead::Failure => {
+                truncated = true;
+                break;
+            }
+        };
 
-        // Read the balance for the just-appended coin.
-        match read_curve_balance(io, pool, p, i, block).await {
-            Some(balance) => balances.push(balance),
-            _ => break,
+        // Detect the balance getter independently: a pool may answer
+        // `coins(uint256)` while `balances(uint256)` reverts and only
+        // `balances(int128)` answers.
+        if balance_prototype.is_none() {
+            let (prototype, failed) = discover_curve_balance_prototype(io, pool, i, block).await;
+            match prototype {
+                Some(bp) => balance_prototype = Some(bp),
+                None => {
+                    truncated |= failed;
+                    break;
+                }
+            }
+        }
+        let Some(bp) = balance_prototype else { break };
+
+        // The coin is a found token even if its balance read fails: keep it in
+        // the list so a missing balance surfaces as the N-vs-N mismatch the
+        // builder refuses rather than silently shrinking the pool.
+        token_addresses.push(coin);
+        match read_curve_balance(io, pool, bp, i, block).await {
+            ProbeRead::Value(balance) => balances.push(balance),
+            ProbeRead::Revert => break,
+            ProbeRead::Failure => {
+                truncated = true;
+                break;
+            }
         }
     }
 
     CurveCoinDiscovery {
         token_addresses,
         balances,
-        coin_prototype: prototype,
-        balance_prototype: prototype,
+        coin_prototype,
+        balance_prototype,
+        truncated,
     }
 }
 
@@ -203,22 +265,63 @@ async fn discover_curve_prototype(
     pool: Address,
     i: u8,
     block: Option<u64>,
-) -> Option<CurvePrototype> {
-    let uint_probe = read_opt(io, pool, ICurvePool::coinsCall { i: U256::from(i) }, block).await;
-    if uint_probe.is_some_and(|addr| !addr.is_zero()) {
-        return Some(CurvePrototype::Uint256);
+) -> (Option<CurvePrototype>, bool) {
+    let mut failed = false;
+    match probe_read(io, pool, ICurvePool::coinsCall { i: U256::from(i) }, block).await {
+        ProbeRead::Value(addr) if !addr.is_zero() => {
+            return (Some(CurvePrototype::Uint256), false);
+        }
+        ProbeRead::Value(_) | ProbeRead::Revert => {}
+        ProbeRead::Failure => failed = true,
     }
-    let int128_probe = read_opt(
+    match probe_read(
         io,
         pool,
         ICurvePoolInt128::coinsCall { i: i128::from(i) },
         block,
     )
-    .await;
-    if int128_probe.is_some_and(|addr| !addr.is_zero()) {
-        return Some(CurvePrototype::Int128);
+    .await
+    {
+        ProbeRead::Value(addr) if !addr.is_zero() => (Some(CurvePrototype::Int128), false),
+        ProbeRead::Value(_) | ProbeRead::Revert => (None, failed),
+        ProbeRead::Failure => (None, failed),
     }
-    None
+}
+
+/// Determine which balance-getter prototype works by attempting a read of
+/// balance index `i` under both `balances(uint256)` and `balances(int128)`.
+/// Returns the first prototype that answers, or `None` if neither does.
+async fn discover_curve_balance_prototype(
+    io: &impl ContractRead,
+    pool: Address,
+    i: u8,
+    block: Option<u64>,
+) -> (Option<CurvePrototype>, bool) {
+    let mut failed = false;
+    match probe_read(
+        io,
+        pool,
+        ICurvePool::balancesCall { i: U256::from(i) },
+        block,
+    )
+    .await
+    {
+        ProbeRead::Value(_) => return (Some(CurvePrototype::Uint256), false),
+        ProbeRead::Revert => {}
+        ProbeRead::Failure => failed = true,
+    }
+    match probe_read(
+        io,
+        pool,
+        ICurvePoolInt128::balancesCall { i: i128::from(i) },
+        block,
+    )
+    .await
+    {
+        ProbeRead::Value(_) => (Some(CurvePrototype::Int128), false),
+        ProbeRead::Revert => (None, failed),
+        ProbeRead::Failure => (None, failed),
+    }
 }
 
 /// Read `coins(i)` under the given prototype; `None` on revert/decode failure.
@@ -228,13 +331,13 @@ async fn read_curve_coin(
     prototype: CurvePrototype,
     i: u8,
     block: Option<u64>,
-) -> Option<Address> {
+) -> ProbeRead<Address> {
     match prototype {
         CurvePrototype::Uint256 => {
-            read_opt(io, pool, ICurvePool::coinsCall { i: U256::from(i) }, block).await
+            probe_read(io, pool, ICurvePool::coinsCall { i: U256::from(i) }, block).await
         }
         CurvePrototype::Int128 => {
-            read_opt(
+            probe_read(
                 io,
                 pool,
                 ICurvePoolInt128::coinsCall { i: i128::from(i) },
@@ -252,10 +355,10 @@ async fn read_curve_balance(
     prototype: CurvePrototype,
     i: u8,
     block: Option<u64>,
-) -> Option<U256> {
+) -> ProbeRead<U256> {
     match prototype {
         CurvePrototype::Uint256 => {
-            read_opt(
+            probe_read(
                 io,
                 pool,
                 ICurvePool::balancesCall { i: U256::from(i) },
@@ -264,7 +367,7 @@ async fn read_curve_balance(
             .await
         }
         CurvePrototype::Int128 => {
-            read_opt(
+            probe_read(
                 io,
                 pool,
                 ICurvePoolInt128::balancesCall { i: i128::from(i) },
@@ -517,6 +620,7 @@ pub async fn detect_curve_metapool(
     registry_addresses: &[Address],
     block: Option<u64>,
 ) -> CurveMetapoolDetection {
+    let mut positive_without_underlying: Option<CurveMetapoolDetection> = None;
     for registry in registry_addresses {
         let Some(is_meta) =
             read_opt(io, *registry, ICurveRegistry::is_metaCall { pool }, block).await
@@ -542,7 +646,17 @@ pub async fn detect_curve_metapool(
             // Filter out trailing zero addresses (the contract returns a
             // fixed `address[8]`).
             Some(arr) => arr.into_iter().take_while(|a| !a.is_zero()).collect(),
-            None => continue,
+            None => {
+                // A confirmed metapool is never downgraded to a plain pool
+                // because a later read failed: keep the positive
+                // classification and try any later registry for the details.
+                positive_without_underlying.get_or_insert(CurveMetapoolDetection {
+                    is_meta: true,
+                    base_pool_address,
+                    tokens_underlying: None,
+                });
+                continue;
+            }
         };
 
         return CurveMetapoolDetection {
@@ -552,11 +666,12 @@ pub async fn detect_curve_metapool(
         };
     }
 
-    CurveMetapoolDetection {
+    // fact-fallback: no registry confirmed a metapool, so the plain-pool verdict states absence of a positive classification, not a measurement
+    positive_without_underlying.unwrap_or(CurveMetapoolDetection {
         is_meta: false,
         base_pool_address: None,
         tokens_underlying: None,
-    }
+    })
 }
 
 /// Resolve the base pool address, trying `base_pool()` on the pool, then

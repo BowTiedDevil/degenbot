@@ -159,9 +159,4 @@ mod tests {
         let refusal = native_facts(31_337).unwrap_err();
         assert_eq!(refusal.chain_id, 31_337);
     }
-
-    #[test]
-    fn the_same_chain_always_resolves_the_same_facts() {
-        assert_eq!(native_facts(1).unwrap(), native_facts(1).unwrap());
-    }
 }

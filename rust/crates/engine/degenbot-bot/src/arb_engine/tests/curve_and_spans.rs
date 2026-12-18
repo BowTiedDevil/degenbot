@@ -5,10 +5,6 @@ use degenbot_pools::{
     YVariant,
 };
 
-/// The window the streaming-delivery test watches for a fast batch before it
-/// releases the parked slow path: a watchdog, never an ordering assertion.
-const FAST_BATCH_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(2);
-
 // -----------------------------------------------------------------------
 // Curve stableswap solve branch
 // -----------------------------------------------------------------------
@@ -289,7 +285,13 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SpanParentCapture 
         id: &tracing::span::Id,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        let parent = SPAN_STACK.with(|st| st.borrow().last().copied());
+        let parent = if attrs.is_root() {
+            None
+        } else if let Some(parent) = attrs.parent() {
+            Some(parent.into_u64())
+        } else {
+            SPAN_STACK.with(|st| st.borrow().last().copied())
+        };
         let spans = std::sync::Arc::clone(&self.spans);
         let name = attrs.metadata().name().to_string();
         spans
@@ -306,22 +308,17 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SpanParentCapture 
         });
     }
 }
-/// Follow-up (trace f06ea422 / block 25900244): the old
-/// two-acquisition gate let a concurrent dirty marker land BETWEEN the
-/// probe and the take - the solve then did real work (1518 affected
-/// paths) through the no-span branch, orphaning its phase spans under
-/// `degenbot.epoch` and escaping the `solve_duration` histogram. The gate and
-/// the work now share ONE mutex acquisition (dirt marking needs the same
-/// mutex, so probe and take cannot disagree). Invariant under test:
-/// every fanout span's parent is an arb.solve span (a fanout implies
-/// real affected paths; real work must have taken the span branch).
+/// The gate and the work share one mutex acquisition, so a concurrent dirty
+/// marker can never land between the probe and the take and send real work
+/// through the no-span branch. Invariant under test: every fanout span's
+/// parent is an arb.solve span (a fanout implies real affected paths; real
+/// work must have taken the span branch).
 ///
-/// DEFAULT-GATE VISIBLE (no otel cfg) - reviewer flag on 2f22fa575: the
-/// race class must not live behind an optional feature.
+/// The capture runs in the default gate (no otel cfg): the parenting race
+/// class must not live behind an optional feature.
 ///
-/// The metrics half of the harm (`solve_duration` sample + `solves_executed`
-/// count) is structural now: counting happens on the same span-branch as
-/// parenting, so there is no code path that does work without either.
+/// The metrics half is structural: `solve_duration` counting happens on the
+/// same span-branch as parenting, so no code path does work without either.
 #[test]
 #[expect(clippy::expect_used)]
 #[expect(clippy::too_many_lines)]
@@ -374,68 +371,27 @@ fn solve_cycle_race_marks_dirty_work_with_solve_span() {
         pool_ids.push(a);
     }
     let engine = Arc::new(parking_lot::Mutex::new(engine));
-    // Seed every path dirty up front: the fanout assertions below need
-    // at least one solve cycle, and the marker thread's 50us cadence is
-    // best-effort — a slow CI runner can starve it for the whole 200
-    // solve loop, leaving the engine clean and the fixture vacuous (CI
-    // panic: "fixture must produce phase spans"). Pre-seeding makes the
-    // first solve deterministically dirty while the marker thread
-    // continues to exercise the probe<->take race window.
-    // the seeds + marker ride the SHARED epoch ledger; the drain
-    // consumes take_keys per cycle (deterministically dirty on the first
-    // solve; the marker thread keeps landing NEW dirt in later cycles).
+    // Seed every path dirty in the shared epoch ledger: one solve cycle over
+    // the taken keys is deterministically dirty with no marker-thread cadence
+    // to starve under CI.
     let marker_delta = std::sync::Arc::new(degenbot_substrate::EpochDelta::new(0u64));
-    {
-        for pid in &pool_ids {
-            marker_delta.record_affected(HopType::V2, *pid, 0u64);
-        }
+    for pid in &pool_ids {
+        marker_delta.record_affected(HopType::V2, *pid, 0u64);
     }
-    // Marker thread: continuously re-marks a tracked V2 pool dirty -
-    // under the old gate these landings are exactly the probe<->take
-    // window; under the single-acquisition gate they can only be seen by
-    // the take itself.
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let starter = Arc::new(std::sync::Barrier::new(2));
-    let marker_stop = Arc::clone(&stop);
-    let marker_delta_thread = std::sync::Arc::clone(&marker_delta);
-    let bar0 = Arc::clone(&starter);
-    let marker = std::thread::spawn(move || {
-        bar0.wait();
-        let mut rot = 0usize;
-        while !marker_stop.load(std::sync::atomic::Ordering::Relaxed) {
-            // the marker records into the shared epoch ledger —
-            // the delta IS what the drain takes (no engine-local intake
-            // remains, so the retired probe<->take window cannot exist).
-            marker_delta_thread.record_affected(HopType::V2, pool_ids[rot % 8], 0u64);
-            rot = rot.wrapping_add(1);
-            // Bounded pace: enough iterations to hit any probe<->take
-            // window the old gate exposed, without spinning hot and
-            // perturbing the timing-sensitive detached-cycle neighbors.
-            std::thread::sleep(std::time::Duration::from_micros(50));
-        }
-    });
     let handle = EngineStages::new(
         std::sync::Arc::clone(&engine),
         std::sync::Arc::new(degenbot_substrate::EpochDelta::new(0u64)),
     );
-    starter.wait();
     let block = 5000u64;
     tracing::subscriber::with_default(subscriber, || {
-        for i in 0..200 {
-            // Drain the ledger the way the settle drain does: take
-            // keys, solve exactly what the take returned.
-            let keys = marker_delta.take_keys();
-            if !keys.is_empty() {
-                handle.run_solve_cycle(
-                    crate::arb_engine::test_harness::cycle_ticket(&keys),
-                    block + i,
-                    &BlockMetadata::default(),
-                );
-            }
-        }
+        let keys = marker_delta.take_keys();
+        assert!(!keys.is_empty(), "fixture seeds affected keys");
+        handle.run_solve_cycle(
+            crate::arb_engine::test_harness::cycle_ticket(&keys),
+            block,
+            &BlockMetadata::default(),
+        );
     });
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    marker.join().expect("marker thread");
     let spans = log
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -451,7 +407,7 @@ fn solve_cycle_race_marks_dirty_work_with_solve_span() {
         .collect();
     assert!(
         !fanouts.is_empty(),
-        "fixture must produce phase spans (marker thread keeps the engine dirty)"
+        "fixture must produce phase spans (seeded dirty paths)"
     );
     let orphaned: Vec<_> = fanouts
         .iter()
@@ -464,18 +420,12 @@ fn solve_cycle_race_marks_dirty_work_with_solve_span() {
         fanouts.len()
     );
 }
-/// (flips the trace-91a4a776 pin): the tombstone finalize must
-/// NOT run a solve cycle. Trace 91a4a776's inner `solve_dirty` — and the
-/// span gate later added around it — both retired: the finalize
-/// is dispatched tombstone-driven and executed by the drainer while the
-/// SUCCESSOR block's burst is still being applied, so its solve consumed
-/// the successor's first-dirt under the dead block's identity (traces
-/// ab13f75f: finalize(83) solved 1,755 paths of 84's dirt; 98f7cf52 and
-/// the fresh census: 2/20 blocks with the degenerate pattern). The
-/// boundary is now bookkeeping-only: the guarded transition advances the
-/// block cursor (`BlockCursor::finalize`) and emits the terminal
-/// publish; dirt stays unconsumed for the pump's drained-settle gate. RED
-/// while `finalize_block` still called `solve_dirty`.
+/// The tombstone finalize is bookkeeping-only: a boundary carries a height
+/// but no identity, so when the drainer runs it while the successor block's
+/// burst is still being applied, the guarded transition only advances the
+/// block cursor (`BlockCursor::finalize`) and emits the terminal publish.
+/// It runs no solve cycle and consumes no dirt; dirt stays unconsumed for the
+/// pump's drained-settle gate.
 #[test]
 #[expect(clippy::expect_used)]
 fn finalize_block_consumes_no_dirt_and_emits_no_solve() {
@@ -483,12 +433,12 @@ fn finalize_block_consumes_no_dirt_and_emits_no_solve() {
     use std::collections::HashSet;
     use std::sync::Arc;
     use tracing_subscriber::layer::SubscriberExt;
-    let mut oracle = crate::arb_engine::tests::test_keys::DirtyKeys::new();
     let capture = SpanParentCapture::default();
     let log = Arc::clone(&capture.spans);
     let subscriber = tracing_subscriber::registry().with(capture);
-    // Real pools + path so the finalize solve does genuine fan-out work
-    // (mirrors the tombstone-adjacent dirt crossing the burst boundary).
+    // Real pools + path plus unconsumed dirt in the engine's epoch ledger:
+    // the ledger is non-empty across the tombstone boundary, and finalize
+    // must not consume it.
     let mut engine = ArbitrageEngine::new();
     let a = engine.register_v2_pool(
         Address::from([0x21u8; 20]),
@@ -518,14 +468,12 @@ fn finalize_block_consumes_no_dirt_and_emits_no_solve() {
         ],
     )
     .expect("path registers");
-    oracle.insert(a, HopType::V2);
+    let delta = Arc::new(degenbot_substrate::EpochDelta::new(0u64));
+    delta.record_affected(HopType::V2, a, 0);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     set_result_channel(&mut engine, tx);
     let engine_state = Arc::new(parking_lot::Mutex::new(engine));
-    let _handle = EngineStages::new(
-        Arc::clone(&engine_state),
-        Arc::new(degenbot_substrate::EpochDelta::new(0u64)),
-    );
+    let _handle = EngineStages::new(Arc::clone(&engine_state), Arc::clone(&delta));
     tracing::subscriber::with_default(subscriber, || {
         finalize_for_test(&mut engine_state.lock(), 5, &BlockMetadata::default());
     });
@@ -554,9 +502,10 @@ fn finalize_block_consumes_no_dirt_and_emits_no_solve() {
         phase_spans.is_empty(),
         "finalize must emit no solve-phase spans; got {phase_spans:?}"
     );
-    // unconsumed dirt lives in the DRAIN-SEAM epoch ledger now —
-    // the engine has no local dirty intake to probe; finalize consumed no
-    // keys (the coordinator's has_dirty/ledger tests pin that contract).
+    assert!(
+        !delta.is_empty(),
+        "finalize must leave the seeded dirt unconsumed"
+    );
     // Boundary bookkeeping advanced under the same guard.
     {
         let engine = engine_state.lock();
@@ -861,6 +810,9 @@ fn a_latched_divergent_ride_makes_a_real_epoch_refuse() {
     use degenbot_config::BotConfigLoader;
     use hashbrown::HashSet;
     use std::sync::Arc;
+    // Scoped latch cleanup: an assertion panic cannot leak the refusal into
+    // every later test in this binary.
+    let _cleanup = crate::arb_engine::boot_stamp::RefusedRideGuard::enter();
     let mut engine = ArbitrageEngine::new();
     let a = engine.register_v2_pool(
         Address::from([0x11u8; 20]),
@@ -919,9 +871,6 @@ fn a_latched_divergent_ride_makes_a_real_epoch_refuse() {
         &engine.registry,
         &mut engine.delivery,
     );
-    // Clear the process latch before asserting: a leaked latch would fail
-    // every later test in this binary.
-    crate::arb_engine::boot_stamp::reset_refused_ride();
     assert_eq!(
         outcome.arm.label(),
         "refused",
@@ -1168,7 +1117,8 @@ fn tokio_executor_merges_fast_paths_while_slow_path_solves() {
     // (which tolerates the single-seat ordering). Mirror the <2-core
     // self-skip channel.
     let tier_quota =
-        degenbot_workers::budget::detected_quota_cpus(&degenbot_config::FleetConfig::default());
+        degenbot_workers::budget::detected_quota_cpus(&degenbot_config::FleetConfig::default())
+            .expect("quota detection");
     if degenbot_workers::budget::FleetBudget::derive(
         tier_quota,
         &degenbot_workers::budget::BudgetOverrides::default(),
@@ -1314,8 +1264,23 @@ fn tokio_executor_merges_fast_paths_while_slow_path_solves() {
 #[test]
 #[expect(clippy::too_many_lines)]
 fn streaming_delivery_emits_fast_result_while_slow_path_solves() {
+    use crate::arb_engine::path_cost_ledger::PathCost;
     if std::thread::available_parallelism().is_ok_and(|n| n.get() < 2) {
         eprintln!("skipping: streaming-delivery test requires >=2 cores");
+        return;
+    }
+    let tier_quota =
+        degenbot_workers::budget::detected_quota_cpus(&degenbot_config::FleetConfig::default())
+            .expect("quota detection");
+    if degenbot_workers::budget::FleetBudget::derive(
+        tier_quota,
+        &degenbot_workers::budget::BudgetOverrides::default(),
+    )
+    .is_err()
+    {
+        eprintln!(
+            "skipping: the fleet resolves this host to the serial tier — one solve seat cannot interleave"
+        );
         return;
     }
     let mut engine = ArbitrageEngine::new();
@@ -1363,6 +1328,13 @@ fn streaming_delivery_emits_fast_result_while_slow_path_solves() {
     // fast path's batch lands), so the interleave is an ordering fact.
     let slow_pid = path_ids[0];
     let fast_pids: Vec<u64> = path_ids[1..].to_vec();
+    // Pin LPT placement deterministically: a huge measured sims cost on the
+    // slow path sorts it first into its own bin, leaving at least one other
+    // bin for the fast paths regardless of HashSet order.
+    engine
+        .cycle
+        .path_cost_history
+        .record(slow_pid, PathCost::new(u64::MAX - 1, 0));
     let released = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let released_for_hook = std::sync::Arc::clone(&released);
     engine.cycle.test_solve_delay = Some(std::sync::Arc::new(move |pid: u64| {
@@ -1398,28 +1370,32 @@ fn streaming_delivery_emits_fast_result_while_slow_path_solves() {
     // Payer: drain the channel from THIS thread while the solve THREAD holds the
     // engine Mutex. The slow path is parked until this loop releases it, so what
     // landed while it was parked is an ordering fact, not a duration.
-    let mut saw_fast_batch = false;
-    // A watchdog, not an ordering assertion: a fast batch that never arrives
-    // inside this window leaves the ordering unobserved (the post-join fallback
-    // below still decides the verdict) instead of parking the test.
-    let watchdog = std::time::Instant::now() + FAST_BATCH_WATCHDOG;
-    while std::time::Instant::now() < watchdog {
-        while let Ok(batch) = crate::arb_engine::test_harness::expect_batch(result_rx.try_recv()) {
-            let has_fast = batch
-                .fresh
-                .iter()
-                .chain(batch.updated.iter())
-                .any(|(id, _)| fast_pids.contains(id));
-            if has_fast {
-                saw_fast_batch = true;
-                break;
+    // Await the streaming drain's completion fact on the result channel
+    // itself: a fast path's batch must arrive BEFORE the slow path is
+    // released, so there is no timed ordering fallback after the join. The
+    // timeout is only a deadlock guard.
+    let saw_fast_batch = degenbot_core::runtime::get_runtime().block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let batch = result_rx
+                    .recv()
+                    .await
+                    .expect("the result stream stays open while the slow path solves");
+                let batch = crate::arb_engine::test_harness::expect_batch(Ok(batch))
+                    .expect("a result batch arm");
+                if batch
+                    .fresh
+                    .iter()
+                    .chain(batch.updated.iter())
+                    .any(|(id, _)| fast_pids.contains(id))
+                {
+                    return true;
+                }
             }
-        }
-        if saw_fast_batch {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+        })
+        .await
+        .expect("a fast-path batch arrived while the slow path was parked")
+    });
     {
         let (flag, changed) = &*released;
         *flag
@@ -1429,9 +1405,13 @@ fn streaming_delivery_emits_fast_result_while_slow_path_solves() {
     }
     let engine = joiner.join().unwrap();
     // drained bookkeeping: every path above threshold is in `delivered`.
-    assert_eq!(engine.delivery.delivered.len(), 3, "all paths in delivered");
+    assert_eq!(
+        engine.delivery.delivered_count(),
+        3,
+        "all paths in delivered"
+    );
     assert!(
-            saw_fast_batch || !result_rx.is_empty(),
+            saw_fast_batch,
             "a fast path's batch must arrive on the channel while the slow path \\\n             is still solving (flag on); saw_fast_batch = {saw_fast_batch}"
         );
 }

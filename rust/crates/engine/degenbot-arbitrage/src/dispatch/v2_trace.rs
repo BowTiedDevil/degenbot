@@ -1,5 +1,5 @@
-//! The V2-calc reserves probe: the env-gated diagnostic that logs every V2
-//! hop's packed `getReserves()` word from the session's settled view
+//! The V2-calc reserves probe: the env-gated diagnostic that logs the path's
+//! first V2 hop's packed `getReserves()` word from the session's settled view
 //! immediately before a candidate path's sim.
 //!
 //! [`v2_calc_trace`] hangs off the fan-out's per-candidate loop
@@ -11,12 +11,12 @@ use degenbot_execution::HopInfo;
 use crate::SimulatePath;
 
 /// `the V2-calc probe` env-gated diagnostic: immediately before each
-/// candidate path's sim, read every V2 hop's reserves word from the session's
-/// settled view and log the decoded `reserve0`/`reserve1` plus the hop's token
-/// orientation. `_v2_get_amount_out` (`V2_SWAP_CALC`, cmd 0x21) reads exactly
-/// this word via `getReserves()`, so the logged values are the ground truth
-/// for what the sim's V2 output is computed from. This closes the
-/// observability gap for the path-11354 V3-V2-V3 1-wei under-delivery: a
+/// candidate path's sim, read the first V2 hop's reserves word from the
+/// session's settled view and log the decoded `reserve0`/`reserve1` plus the
+/// hop's token orientation. The loop stops at the first V2 hop, so a
+/// multi-V2-hop path logs only that hop. `_v2_get_amount_out` (`V2_SWAP_CALC`,
+/// cmd 0x21) reads exactly this word via `getReserves()`, so the logged values
+/// are the ground truth for what the sim's V2 output is computed from: a
 /// reserves word that no on-chain block holds (synthetic / cached-intra-block /
 /// polluted) surfaces here even though every DB layer below the `CacheDB`
 /// forwards on-chain state.
@@ -35,7 +35,7 @@ pub(super) fn v2_calc_trace(
     v2_calc_trace_body(&mut session, sim_path);
 }
 
-/// The session verb the probe needs (both engines expose it over the same
+/// The session verb the probe needs (the evm2 session exposes it over its
 /// slot table).
 trait V2ReservesReader {
     /// The engine's read-error type.
@@ -57,8 +57,8 @@ impl V2ReservesReader for degenbot_simulation::sim::evm2::session::Evm2SimSessio
     }
 }
 
-/// The probe body, generic over either engine's session (both expose
-/// `read_v2_reserves` over the same slot table).
+/// The probe body, generic over a session exposing `read_v2_reserves` over
+/// its slot table.
 fn v2_calc_trace_body<S: V2ReservesReader>(session: &mut S, sim_path: &SimulatePath) {
     for hop in &sim_path.path_info.hops {
         if let HopInfo::V2(v2) = hop {

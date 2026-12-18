@@ -1,30 +1,27 @@
 //! The path cost ledger: the solve cycle's single owner of per-path cost
-//! accounting (commits 2-3 of PR C4).
+//! accounting.
 //!
-//! [`PathCostLedger`] absorbs the live sinks that `lane_walk::solve_one_path`'s
-//! fan-out used to touch one by one:
+//! [`PathCostLedger`] absorbs the live sinks the lane walk touches:
 //!
 //! - the pipeline instruments (`observe_per_path_solve_duration` /
 //!   `observe_per_path_gate_duration`),
-//! - the K-slowest retention (a `BinaryHeap` of [`PathTimeRecord`] — the
-//!   former ten-slot positional tuple, now a named struct),
+//! - the K-slowest retention (a `BinaryHeap` of [`PathTimeRecord`]),
 //! - the two heavy-path capture hooks (`capture` / `capture_mixed`),
-//! - the next-cycle LPT cost history ([`PathCostHistory`]).
+//! - the next-cycle LPT cost history ([`PathCostHistory`]),
+//! - the dense-word one-shot alert policy and its once-per-process latch.
 //!
 //! The lane walk makes ONE [`PathCostLedger::record`] call; the fan-out lives
 //! here. The tracing span attributes (`path.us` / `path.sims` / `path.pieces`
 //! / `gate.us` / `path.profit`) stay on the span — those are tracing, not
 //! ledger state, and are recorded by the walk.
 //!
-//! It also owns the next-cycle bin-packing cost history (commit 3): the LPT
+//! [`PathCostHistory`] carries the next-cycle bin-packing cost history: the LPT
 //! carry-over the walk writes per path via [`PathCostLedger::record`] and the
-//! bin packer reads once per cycle as a typed [`CostSnapshot`]. The old raw
+//! bin packer reads once per cycle as a typed [`CostSnapshot`]. The raw
 //! per-path maps and the `lock().clone()` snapshot idiom live behind
-//! [`PathCostHistory::record`] / [`PathCostHistory::snapshot`].
-//!
-//! It also owns the Q3-DENSE one-shot alert (commit 4 of PR C4): the walk
-//! reports each path's dense-word counter on the outcome, and the alert
-//! policy plus its once-per-process latch live HERE beside the other sinks.
+//! [`PathCostHistory::record`] / [`PathCostHistory::snapshot`]. The walk reports
+//! each path's dense-word counter on the outcome, and the alert policy plus its
+//! once-per-process latch live HERE beside the other sinks.
 
 use super::solver_capture::HeavyPathCapture;
 use super::HashMap;

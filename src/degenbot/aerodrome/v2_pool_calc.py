@@ -8,27 +8,25 @@ product, with the hypothetical arm over the Rust swap-simulation door) — no
 runtime `if self._stable` dispatch in hot paths. The pricing verbs come from
 `PriceLadder`; the reserve-ratio leaf is below, shared by both species (the
 invariant does not change the reserve relation a price reads).
-
-Two calculation strategies:
-- Volatile: standard constant-product (x*y=k)
-- Stable: Solidly stable invariant (x^3*y + y^3*x >= k)
 """
 
 from __future__ import annotations
 
-from fractions import Fraction
+from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, cast
 
-from degenbot.types.price_ladder import PriceLadder
+from degenbot.types.price_ladder import PriceLadder, reserve_pair_absolute_rate
 
 if TYPE_CHECKING:
+    from fractions import Fraction
+
     from degenbot.aerodrome.types import AerodromeV2PoolState
     from degenbot.aerodrome.v2_pool_quoter import AerodromeV2SwapQuoter
     from degenbot.erc20 import Erc20Token, NativeToken
     from degenbot.types.abstract import AbstractPoolState
 
 
-class AerodromeV2PoolCalc(PriceLadder):
+class AerodromeV2PoolCalc(PriceLadder, ABC):
     """Calculation methods for Aerodrome V2 pools.
 
     The swap verbs delegate to the per-species quoter the concrete pool builds;
@@ -40,32 +38,33 @@ class AerodromeV2PoolCalc(PriceLadder):
     _token1: Erc20Token | NativeToken
     _fee: Fraction
 
-    # Read-only views provided by the concrete pool class in the MRO (see
-    # UniswapV2PoolCalc for the rationale).
+    # Read-only views provided by the concrete pool class in the MRO are
+    # abstract: a class that misses one refuses at class creation instead of
+    # failing only when a price verb touches it.
     @property
+    @abstractmethod
     def reserves_token0(self) -> int:
         """Current token0 reserve (concrete pool provides)."""
-        raise NotImplementedError
 
     @property
+    @abstractmethod
     def reserves_token1(self) -> int:
         """Current token1 reserve (concrete pool provides)."""
-        raise NotImplementedError
 
     @property
+    @abstractmethod
     def state(self) -> AerodromeV2PoolState:
         """The pool's current state (concrete pool provides)."""
-        raise NotImplementedError
 
     @property
+    @abstractmethod
     def update_block(self) -> int:
         """Block of the last state update (concrete pool provides)."""
-        raise NotImplementedError
 
     @property
+    @abstractmethod
     def swap_quoter(self) -> AerodromeV2SwapQuoter:
         """The pool's swap quoter (concrete pool provides)."""
-        raise NotImplementedError
 
     def calculate_tokens_in_from_tokens_out(
         self,
@@ -111,8 +110,8 @@ class AerodromeV2PoolCalc(PriceLadder):
 
         """
         reserves = cast("AerodromeV2PoolState", state)
-        return (
-            Fraction(reserves.reserves_token1, reserves.reserves_token0)
-            if token == self._token1
-            else Fraction(reserves.reserves_token0, reserves.reserves_token1)
+        return reserve_pair_absolute_rate(
+            token_is_token1=token == self._token1,
+            reserves_token0=reserves.reserves_token0,
+            reserves_token1=reserves.reserves_token1,
         )

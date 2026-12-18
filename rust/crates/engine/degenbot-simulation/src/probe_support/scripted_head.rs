@@ -39,7 +39,8 @@ use crate::sim::ReadAnchor;
 
 use degenbot_core::canonical_head::ChainAnchor;
 
-/// The chain every scripted head belongs to: the fixtures never test \n/// cross-chain identity.
+/// The chain every scripted head belongs to: the fixtures never test
+/// cross-chain identity.
 pub const SCRIPTED_CHAIN: u64 = 1;
 
 /// A hash no scripted chain links to: the parent of a session's first head.

@@ -569,8 +569,8 @@ fn assert_health_stays_live_without_cursor_lag(
     let entry = entry(snapshot.entries(), exchange_id);
     assert_eq!(
         entry.health,
-        Health::Live,
-        "inherited cursor must not cause lag"
+        Health::Unknown,
+        "a status read with no chain observation cannot certify liveness or cursor lag"
     );
     assert_eq!(entry.record.as_ref().unwrap().observed_head, Some(10_000));
     assert_eq!(entry.record.as_ref().unwrap().cursor, Some(1));
@@ -590,7 +590,8 @@ fn pool_run_health_is_fence_and_heartbeat_based_and_never_cursor_lagging() {
     add_pool(&db, 30, chain, 30);
     add_cursor(&db, "pool", 30, 30, "ready", Some(50), Some(50));
 
-    // 30: active first Starting run with observed_head NULL, live fence.
+    // 30: active first Starting run with observed_head NULL, live fence:
+    // liveness is not certifiable without an observed head.
     let (_started, guard) = live_run(&db, chain, 30);
     let entry_30 = entry(
         read_exchange_status(&db, chain, None, RUN_MS + 100)
@@ -599,7 +600,7 @@ fn pool_run_health_is_fence_and_heartbeat_based_and_never_cursor_lagging() {
         30,
     )
     .clone();
-    assert_eq!(entry_30.health, Health::Live);
+    assert_eq!(entry_30.health, Health::Unknown);
     assert_eq!(
         entry_30.record.as_ref().unwrap().lifecycle,
         Lifecycle::Starting
@@ -621,7 +622,7 @@ fn pool_run_health_is_fence_and_heartbeat_based_and_never_cursor_lagging() {
     let (started_31, guard_31) = live_run(&db, chain, 31);
     assert_health_stays_live_without_cursor_lag(&db, chain, 31, &started_31, guard_31);
 
-    // 32: NULL registry cursor still live.
+    // 32: NULL registry cursor cannot certify liveness.
     let (_started_32, guard_32) = live_run(&db, chain, 32);
     let entry_32 = entry(
         read_exchange_status(&db, chain, None, RUN_MS + 100)
@@ -631,7 +632,7 @@ fn pool_run_health_is_fence_and_heartbeat_based_and_never_cursor_lagging() {
     )
     .clone();
     assert_eq!(entry_32.record.as_ref().unwrap().cursor, None);
-    assert_eq!(entry_32.health, Health::Live);
+    assert_eq!(entry_32.health, Health::Unknown);
     drop(guard_32);
 
     // 33: absent heartbeat -> Stale with no heartbeat age.

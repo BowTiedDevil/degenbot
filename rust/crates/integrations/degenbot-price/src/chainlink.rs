@@ -18,7 +18,7 @@
 //! [`AggregatorV3Interface`]: https://github.com/smartcontractkit/chainlink/blob/develop/contracts/src/v0.8/shared/interfaces/AggregatorV3Interface.sol
 
 use crate::decode::{as_int, as_u128, as_uint};
-use crate::error::{FeedDataReason, PriceError, PriceResult};
+use crate::error::{FeedDataReason, FreshnessReason, PriceError, PriceResult};
 use alloy::primitives::{Address, I256, U256};
 #[cfg(test)]
 use degenbot_abi::abi_types::type_::{AbiType, BitWidth};
@@ -35,12 +35,19 @@ const DECIMALS_SIG: &str = "decimals() returns (uint8)";
 const LATEST_ROUND_DATA_SIG: &str =
     "latestRoundData() returns (uint80,int256,uint256,uint256,uint80)";
 
+/// Maximum age, in seconds, of a Chainlink answer for it to be a current price
+/// at the queried block. The pinned reference aggregator (ETH/USD) publishes on
+/// a one-hour heartbeat; an answer older than one full heartbeat is stale.
+pub const MAX_ROUND_AGE_SECS: u64 = 3_600;
+
 /// A decoded Chainlink `latestRoundData()` return tuple — one field per
 /// [`AggregatorV3Interface`] slot.
 ///
-/// Every slot is retained as a named field: Chainlink callers gate on
-/// `started_at`/`updated_at` for staleness, and on `answered_in_round` to spot a
-/// carried-over answer.
+/// Every slot is retained as a named field. A `RoundData` reached through
+/// [`ChainlinkPriceFeed::latest_round_data`] is already a current,
+/// non-carried-over answer: the reader refuses a stale or future-dated
+/// `updated_at` and an `answered_in_round` behind `round_id` before returning
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoundData {
     /// `roundId` (`uint80`) — round identifier.
@@ -63,6 +70,7 @@ pub struct RoundData {
 #[derive(Clone)]
 pub struct ChainlinkPriceFeed {
     contract: Contract,
+    provider: Arc<AlloyProvider>,
     chain_id: Option<u64>,
 }
 
@@ -87,8 +95,12 @@ impl ChainlinkPriceFeed {
         provider: Arc<AlloyProvider>,
         chain_id: Option<u64>,
     ) -> PriceResult<Self> {
-        let contract = Contract::new(address, provider)?;
-        Ok(Self { contract, chain_id })
+        let contract = Contract::new(address, Arc::clone(&provider))?;
+        Ok(Self {
+            contract,
+            provider,
+            chain_id,
+        })
     }
 
     /// The aggregator contract address (checksummed via `Contract`).
@@ -125,35 +137,65 @@ impl ChainlinkPriceFeed {
         })
     }
 
-    /// Call `latestRoundData()` and return the decoded tuple.
+    /// Call `latestRoundData()` and return the decoded tuple — refusing a
+    /// round that is not a current answer at the queried block.
+    ///
+    /// A `None` block is resolved to the node's current block number and then
+    /// pinned for both the `eth_call` and the block-timestamp read, so the
+    /// freshness comparison is against the same block the round was read at.
     ///
     /// # Errors
     ///
-    /// [`PriceError`] on RPC failure or a tuple that does not match the
-    /// `(uint80,int256,uint256,uint256,uint80)` shape.
+    /// [`PriceError::Decode`] on a tuple that does not match the
+    /// `(uint80,int256,uint256,uint256,uint80)` shape,
+    /// [`PriceError::MissingBlock`] when the queried block is unavailable,
+    /// [`PriceError::NotCurrent`] when `updated_at` is future-dated or older
+    /// than [`MAX_ROUND_AGE_SECS`] or `answered_in_round < round_id`, and
+    /// [`PriceError`] on RPC failure.
     pub async fn latest_round_data(&self, block_number: Option<u64>) -> PriceResult<RoundData> {
+        let block_number = match block_number {
+            Some(number) => number,
+            None => self.provider.get_block_number().await?,
+        };
         let values = self
             .contract
-            .call_typed(LATEST_ROUND_DATA_SIG, &[], block_number)
+            .call_typed(LATEST_ROUND_DATA_SIG, &[], Some(block_number))
             .await?;
-        build_round_data(&values)
+        let round = build_round_data(&values)?;
+        let block_timestamp = self.block_timestamp(block_number).await?;
+        validate_current_round(self.address(), &round, block_timestamp)?;
+        Ok(round)
+    }
+
+    /// Read `block_number`'s timestamp from the provider.
+    async fn block_timestamp(&self, block_number: u64) -> PriceResult<u64> {
+        let block =
+            self.provider
+                .get_block(block_number)
+                .await?
+                .ok_or(PriceError::MissingBlock {
+                    block: block_number,
+                })?;
+        Ok(block.header.timestamp)
     }
 
     /// The decimal-corrected nominal price as a `U256` in whole units:
     /// `answer / 10**decimals`, truncated toward zero.
     ///
-    /// Fetches `decimals()` + `latestRoundData()` and divides the `int256`
-    /// answer by `10**decimals`. The division is integer truncation, so the
-    /// `[0,1)` fractional part is dropped — the feed reports the answer in its
-    /// own `decimals`, and this is the whole-unit face of it. A zero answer is
-    /// a zero price.
+    /// Fetches `decimals()` + a current `latestRoundData()` round and divides
+    /// the `int256` answer by `10**decimals`. The division is integer
+    /// truncation, so the `[0,1)` fractional part is dropped — the feed reports
+    /// the answer in its own `decimals`, and this is the whole-unit face of it.
+    /// A zero answer is a zero price.
     ///
     /// # Errors
     ///
     /// [`PriceError::FeedData`] — carrying the feed address, the answer, and
     /// the decimals — when the answer is negative or the feed's `decimals`
     /// cannot be scaled. Malformed feed data is never truncated into a zero
-    /// price. [`PriceError`] otherwise if either underlying call fails.
+    /// price. [`PriceError::NotCurrent`] when the round is stale,
+    /// future-dated, or carried over. [`PriceError`] otherwise if either
+    /// underlying call fails.
     ///
     /// # Note
     ///
@@ -206,6 +248,53 @@ fn build_round_data(values: &[AbiValue]) -> PriceResult<RoundData> {
         updated_at,
         answered_in_round,
     })
+}
+
+/// Refuse a round whose timing fields do not make it a current answer at
+/// `block_timestamp`.
+fn validate_current_round(
+    feed: Address,
+    round: &RoundData,
+    block_timestamp: u64,
+) -> PriceResult<()> {
+    if round.answered_in_round < round.round_id {
+        return Err(PriceError::NotCurrent {
+            feed,
+            reason: FreshnessReason::CarriedOver {
+                round_id: round.round_id,
+                answered_in_round: round.answered_in_round,
+            },
+        });
+    }
+    let updated_at = round.updated_at;
+    let updated_at_u64 = u64::try_from(updated_at).map_err(|_| PriceError::NotCurrent {
+        feed,
+        reason: FreshnessReason::Future {
+            updated_at,
+            block_timestamp,
+        },
+    })?;
+    if updated_at_u64 > block_timestamp {
+        return Err(PriceError::NotCurrent {
+            feed,
+            reason: FreshnessReason::Future {
+                updated_at,
+                block_timestamp,
+            },
+        });
+    }
+    let age_secs = block_timestamp - updated_at_u64;
+    if age_secs > MAX_ROUND_AGE_SECS {
+        return Err(PriceError::NotCurrent {
+            feed,
+            reason: FreshnessReason::Stale {
+                updated_at,
+                block_timestamp,
+                max_age_secs: MAX_ROUND_AGE_SECS,
+            },
+        });
+    }
+    Ok(())
 }
 
 /// The `int256` denominator `10**decimals` the correction divides by.
@@ -300,9 +389,9 @@ mod tests {
 
     fn round_values(answer: i64) -> Vec<AbiValue> {
         vec![
-            // roundId — a representative uint80 round id.
+            // roundId — a representative valid uint80 round id.
             AbiValue::Uint(
-                U256::from(1_105_516_854_423_834_546_834_523_887u128),
+                U256::from(1_105_516_854_423_834_546_834_523u128),
                 BitWidth::BITS_80,
             ),
             // answer — int256, in the feed's 8-decimal units.
@@ -313,7 +402,7 @@ mod tests {
             AbiValue::Uint(U256::from(17_000_000_050u64), BitWidth::BITS_256),
             // answeredInRound — uint80, equals roundId here.
             AbiValue::Uint(
-                U256::from(1_105_516_854_423_834_546_834_523_887u128),
+                U256::from(1_105_516_854_423_834_546_834_523u128),
                 BitWidth::BITS_80,
             ),
         ]
@@ -333,7 +422,7 @@ mod tests {
         let round = build_round_data(&decoded).expect("build RoundData");
 
         assert_eq!(round.answer, I256::try_from(answer).unwrap());
-        assert_eq!(round.round_id, 1_105_516_854_423_834_546_834_523_887u128);
+        assert_eq!(round.round_id, 1_105_516_854_423_834_546_834_523u128);
         assert_eq!(round.answered_in_round, round.round_id);
         assert_eq!(round.started_at, U256::from(17_000_000_000u64));
         assert_eq!(round.updated_at, U256::from(17_000_000_050u64));

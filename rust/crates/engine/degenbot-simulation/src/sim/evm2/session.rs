@@ -1,5 +1,5 @@
 //! The evm2 session — the settle verb + typed view reads over the shared
-//! per-block EVM, mirroring `sim::evm::session` (`SimSession`).
+//! per-block EVM.
 //!
 //! The isolation contract is the same shape stated in evm2's own verbs:
 //! [`Evm2SimSession::run`] is `transact` + `discard` — the run's writes
@@ -129,7 +129,7 @@ pub enum Evm2SimError {
 }
 
 impl Evm2SimError {
-    /// The refusing step's index (mirrors `SimError::step_index`).
+    /// The refusing step's index.
     #[must_use]
     pub fn step_index(&self) -> Option<usize> {
         match self {
@@ -144,8 +144,8 @@ impl Evm2SimError {
 /// account changes before the scratch was discarded).
 #[derive(Debug)]
 pub struct Evm2SimRun {
-    /// How the step ended (the engine-neutral verdict shared with the revm
-    /// session). A [`Evm2SimStep::ReadNativeBalance`] step always reports
+    /// How the step ended (the engine-neutral verdict). A
+    /// [`Evm2SimStep::ReadNativeBalance`] step always reports
     /// [`RunVerdict::Success`]: it executes no code and can neither revert nor
     /// halt.
     pub verdict: RunVerdict,
@@ -166,8 +166,8 @@ pub struct Evm2SimRun {
 }
 
 /// The capture a journaled sequence drains from its throwaway EVM's
-/// composite inspector (the settlement bundle's byproducts — the revm
-/// side's handle-drained trio plus the access list).
+/// composite inspector — the settlement bundle's byproducts plus the access
+/// list.
 #[derive(Debug, Default)]
 pub struct Evm2SequenceCapture {
     /// The call trace (revert attribution) — `None` under `Seam`, whose
@@ -189,8 +189,8 @@ pub struct Evm2SequenceCapture {
     /// capture mechanisms (a reverted frame's log is not committed, so it is
     /// not counted).
     pub log_count: usize,
-    /// The `log` hook invocation count (the revm-side `log_full_count`
-    /// analog): every firing, a reverted frame's included. `None` under
+    /// The `log` hook invocation count: every firing, a reverted frame's
+    /// included. `None` under
     /// `Seam`, whose state-layer capture has no hook to count — absent, not
     /// zero.
     pub log_hook_firings: Option<usize>,
@@ -240,8 +240,8 @@ const fn native_balance_run(balance: U256) -> Evm2SimRun {
     }
 }
 
-/// One step of a journaled sequence (the revm-side `SimStep` analog):
-/// `Transact` steps run bare; `Inspect` steps are the captured steps —
+/// One step of a journaled sequence: `Transact` steps run bare; `Inspect`
+/// steps are the captured steps —
 /// the settlement bundle's balance reads stay out of the execute()-only
 /// access list (ADR-019 D3). The capture MECHANISM an `Inspect` step uses
 /// is the runner's choice (see [`Evm2CaptureMode`]).
@@ -266,9 +266,9 @@ pub enum Evm2SimStep {
 /// dispatch is inspector-XOR-runner) and the capture is assembled
 /// post-hoc from the state layer: slots from the executed transaction's
 /// account changes (every slot loaded or written) and swaps from the
-/// result's journal-scoped committed logs. The `CallTrace` and the
-/// reverted-swaps diagnostic have no state-layer source; both come back
-/// empty (diagnostic-only per the disposition recorded in the spine task).
+/// result's journal-scoped committed logs. Seam collects no trace and no
+/// reverted swaps: both come back `None`, since there is no state-layer
+/// source for either.
 ///
 /// `Inspector` is the diagnostic mechanism: the composite capture
 /// inspector rides the step (`transact_with_inspector`), giving the full
@@ -281,8 +281,8 @@ pub enum Evm2CaptureMode {
     Inspector,
 }
 
-/// One journaled sequence's settled shape — the revm-side `SimSequence`
-/// analog: per-step results in order plus the accumulated writes.
+/// One journaled sequence's settled shape: per-step results in order plus
+/// the accumulated writes.
 #[derive(Debug)]
 pub struct Evm2SimSequence {
     /// The steps' results, in step order.
@@ -409,8 +409,8 @@ impl<'h, 'a> Evm2SimSession<'h, 'a> {
     }
 
     /// Run `steps` in order over ONE accumulating accepted overlay and
-    /// settle — the revm-side `SimSession::run_sequence` analog (journaled
-    /// accumulation across calls: a step sees every earlier step's writes).
+    /// settle — journaled accumulation across calls: a step sees every earlier
+    /// step's writes.
     ///
     /// The accumulation runs on a THROWAWAY EVM built per sequence over the
     /// shared EVM's own database handle: each step commits into the
@@ -419,8 +419,8 @@ impl<'h, 'a> Evm2SimSession<'h, 'a> {
     /// overlay included — drops when the sequence ends. The shared EVM's
     /// settled view never carries a sequence's writes into the next path
     /// (the same isolation contract `run` states). A step that reverts
-    /// still commits (a revert's nonce/gas effects persist, matching the
-    /// revm journal) and keeps the sequence running.
+    /// still commits (a revert's nonce/gas effects persist) and keeps the
+    /// sequence running.
     ///
     /// The synchronous driver of the shared accumulation
     /// `SequenceAccumulator` holds; [`Self::run_sequence_async`] is the
@@ -554,7 +554,7 @@ impl<'h, 'a> Evm2SimSession<'h, 'a> {
     }
 
     /// The V2 pair's packed `reserves` word, decoded through the shared slot
-    /// table (mirrors `SimSession::read_v2_reserves`).
+    /// table.
     ///
     /// # Errors
     ///
@@ -565,7 +565,7 @@ impl<'h, 'a> Evm2SimSession<'h, 'a> {
     }
 
     /// A concentrated-liquidity pool's `slot0` word, decoded through the
-    /// shared slot table (mirrors `SimSession::read_slot0`).
+    /// shared slot table.
     ///
     /// # Errors
     ///
@@ -701,8 +701,8 @@ impl SequenceAccumulator {
     /// Accept the step into the accumulating overlay and record what it settled:
     /// the writes it produced, the committed logs (and, in `Seam` mode, the
     /// swaps decoded from them), and the per-step result. A step that reverted
-    /// still commits — a revert's nonce/gas effects persist, matching the revm
-    /// journal — and keeps the sequence running.
+    /// still commits — a revert's nonce/gas effects persist — and keeps the
+    /// sequence running.
     fn accept(&mut self, captured: bool, executed: ExecutedTx<'_, '_, BaseEvmTypes>) {
         // The writes stream through a sink (`commit_with`) rather than
         // `account_changes`: the iterator's `impl Trait` over-captures the EVM
@@ -781,7 +781,7 @@ fn settle_capture(
                 swaps: drained.committed,
                 reverted_swaps: Some(drained.reverted),
                 log_count,
-                log_hook_firings: Some(drained.log_full_count),
+                log_hook_firings: drained.log_full_count,
                 access_list: inspected.take_access_list(),
             }
         }
@@ -838,13 +838,8 @@ async fn drive_sequence_async(
                 // A bare state read takes the fiber entrypoint too, so a cold
                 // account suspends the sequence rather than refusing for want of
                 // a transaction to suspend on.
-                let balance = read_native_balance_async(evm, account)
-                    .await
-                    .map_err(|source| Evm2SimError::Sequence {
-                        index,
-                        source: Box::new(source),
-                    })?;
-                acc.observe_balance(balance);
+                let balance = read_native_balance_async(evm, account).await;
+                observe_balance_result(index, balance, &mut acc)?;
                 continue;
             }
             Evm2SimStep::Transact(tx) => (tx, false),
@@ -856,10 +851,10 @@ async fn drive_sequence_async(
         let executed = match evm.transact_async(tx).await {
             Ok(executed) => executed,
             Err(err) => {
-                return Err(Evm2SimError::Sequence {
+                return Err(sequence_step_error(
                     index,
-                    source: Box::new(Evm2SimError::Transact(err.to_string())),
-                });
+                    Evm2SimError::Transact(err.to_string()),
+                ));
             }
         };
         acc.capture_slots(captured, &executed);
@@ -875,19 +870,33 @@ async fn drive_sequence_async(
 /// later read sees every earlier step's value movement. A database refusal is a
 /// step refusal like any other — the read produced no figure, and the caller
 /// must not receive a fabricated zero.
+fn sequence_step_error(index: usize, source: Evm2SimError) -> Evm2SimError {
+    Evm2SimError::Sequence {
+        index,
+        source: Box::new(source),
+    }
+}
+
+/// Record one native-balance read result for a step: both drivers share the
+/// step-index error mapping and the accumulator write, differing only in how the
+/// read itself is driven (sync vs async).
+fn observe_balance_result(
+    index: usize,
+    balance: Result<U256, Evm2SimError>,
+    acc: &mut SequenceAccumulator,
+) -> Result<(), Evm2SimError> {
+    acc.observe_balance(balance.map_err(|source| sequence_step_error(index, source))?);
+    Ok(())
+}
+
 fn observe_balance_step(
     seq_evm: &mut Evm<'_, BaseEvmTypes>,
     account: &Address,
     index: usize,
     acc: &mut SequenceAccumulator,
 ) -> Result<(), Evm2SimError> {
-    let balance =
-        read_native_balance(seq_evm, account).map_err(|source| Evm2SimError::Sequence {
-            index,
-            source: Box::new(source),
-        })?;
-    acc.observe_balance(balance);
-    Ok(())
+    let balance = read_native_balance(seq_evm, account);
+    observe_balance_result(index, balance, acc)
 }
 
 /// Map the evm2 result to the engine-neutral verdict.

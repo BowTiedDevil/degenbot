@@ -42,7 +42,7 @@ use degenbot_db::{ApplyLiquidityAtTick, BlockLog, LiquidityWriteSet, PoolUpdater
 use degenbot_math::concentrated_liquidity::liquidity_map::{
     ChainPosition, Feeder, LiquidityDelta, LiquidityMap,
 };
-use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
+use degenbot_rpc::chain_evidence::{resolve_anchor_at_for_chain, ChainEvidenceError};
 use degenbot_rpc::liquidity_verifier::LiquidityMap as ReadLiquidityMap;
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 use degenbot_rpc::tick_map_bootstrap::{fetch_tick_maps_with_progress, V3SnapshotReadProgress};
@@ -199,8 +199,8 @@ fn head_coordinate(
 ) -> Result<BlockCoordinate, AdapterError> {
     let number = bridged_block_on(provider.get_block_number())
         .map_err(|error| AdapterError::Other(format!("the head read failed: {error}")))?;
-    let anchor =
-        bridged_block_on(resolve_anchor_at(provider, number)).map_err(|error| match error {
+    let anchor = bridged_block_on(resolve_anchor_at_for_chain(provider, chain_id, number))
+        .map_err(|error| match error {
             ChainEvidenceError::Provider(provider) => {
                 AdapterError::Other(format!("the head read failed: {provider}"))
             }

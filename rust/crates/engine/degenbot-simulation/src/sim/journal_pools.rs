@@ -101,9 +101,9 @@ impl PoolFamilyTag {
                 ConcentratedLiquidityVariant::UniswapV3 => Some(Self::V3),
                 ConcentratedLiquidityVariant::UniswapV4 => Some(Self::V4PoolManager),
             },
-            // The extractor carries neither a balance-vector family nor a
-            // bin-layout descriptor: both LAG the taxonomy (D8).
-            Identity::BalanceVector { .. } | Identity::BinnedLiquidity { .. } => None,
+            // The extractor carries no balance-vector family: it LAGs the
+            // taxonomy (D8).
+            Identity::BalanceVector { .. } => None,
         }
     }
 }
@@ -204,8 +204,10 @@ pub enum PoolPostKind {
     /// no post-state to report: a V2 pair whose reserves word is absent from
     /// the settled journal (a frame that never reached the pair, or touched
     /// only another of its slots), a V4 `PoolManager` whose slots match no
-    /// known poolId, or an empty known set. Skipped upstream with
-    /// `observe reason="v4_unsupported"`, never guessed.
+    /// known poolId, or an empty known set. Never guessed: the terminal observe
+    /// reason is `family-unsupported` when the descriptor set names an
+    /// unsupported family, else `v4_unsupported` when the frame hit the V4
+    /// manager, else `no_candidate`.
     Unsupported,
 }
 
@@ -421,8 +423,8 @@ mod taxonomy_tests {
     //! extraction vocabulary deliberately does not admit.
     use super::{PoolFamily, PoolFamilyTag, V4PoolSet};
     use degenbot_pools::{
-        BalanceVectorVariant, BinnedLiquidityVariant, ConcentratedLiquiditySlotLayout,
-        ConcentratedLiquidityVariant, Identity, ReservePairVariant,
+        BalanceVectorVariant, ConcentratedLiquiditySlotLayout, ConcentratedLiquidityVariant,
+        Identity, ReservePairVariant,
     };
 
     fn reserve_pair(variant: ReservePairVariant) -> Identity {
@@ -499,14 +501,6 @@ mod taxonomy_tests {
         assert_eq!(
             PoolFamilyTag::from_identity(&balance_vector(BalanceVectorVariant::BalancerStable)),
             None,
-        );
-        assert_eq!(
-            PoolFamilyTag::from_identity(&Identity::BinnedLiquidity {
-                variant: BinnedLiquidityVariant::Lfj,
-                dex: None,
-            }),
-            None,
-            "no bin-layout descriptor yet: binned liquidity must lag, not guess",
         );
     }
 }

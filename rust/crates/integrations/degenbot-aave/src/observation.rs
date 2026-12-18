@@ -36,7 +36,6 @@ mod tests {
 
     use alloy::primitives::B256;
     use degenbot_db::read_session::ObservationProvider;
-    use degenbot_rpc::observation::observed_at_ms;
 
     use super::*;
     use crate::updater::test_chain::{ScriptedChain, TagAnswer};
@@ -51,6 +50,8 @@ mod tests {
     const COMMITTED: u64 = 150;
     /// A committed height the scripted chain serves no header for.
     const UNSERVED: u64 = COMMITTED + 500;
+    /// The fixed observation instant injected into fixtures and the adapter.
+    const OBSERVED_AT_MS: i64 = 1_700_000_000_000;
 
     fn block_on<F: Future>(future: F) -> F::Output {
         degenbot_core::runtime::get_runtime().block_on(future)
@@ -133,7 +134,7 @@ mod tests {
                     target_spec: None,
                     family: None,
                     pending_action_resolved: false,
-                    now_ms: observed_at_ms(),
+                    now_ms: OBSERVED_AT_MS,
                 },
             )
             .unwrap();
@@ -149,7 +150,7 @@ mod tests {
                     observed_head: Some(HEAD),
                     ..StatusUpdate::default()
                 },
-                observed_at_ms(),
+                OBSERVED_AT_MS,
             )
             .unwrap();
         drop(fence);
@@ -174,17 +175,15 @@ mod tests {
     #[test]
     fn observation_reports_the_head_pair_and_the_wall_clock_it_was_taken_at() {
         let chain = chain();
-        let provider = adapter(&chain);
-        let before = observed_at_ms();
+        let provider =
+            AlloyObservationProvider::with_clock(block_on(chain.provider()), OBSERVED_AT_MS);
         let facts = block_on(provider.observe()).unwrap();
-        let after = observed_at_ms();
 
         assert_eq!(facts.chain_head, HEAD);
         assert_eq!(facts.finalized, Some(WATERMARK));
-        assert!(
-            facts.observed_at_ms >= before && facts.observed_at_ms <= after,
-            "the observation is stamped at acquisition, got {} outside {before}..={after}",
-            facts.observed_at_ms
+        assert_eq!(
+            facts.observed_at_ms, OBSERVED_AT_MS,
+            "the observation is stamped with its injected acquisition instant"
         );
         let mut tags = positions(&chain);
         tags.sort();

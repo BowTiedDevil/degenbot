@@ -1,11 +1,9 @@
 //! The event surface this crate emits into the stage-machine runtime.
 //!
-//! `WsEvent` (the `block_pump`'s merged-stream enum) lived here in all but name
-//! since the bot-core extraction: a merged `newHeads` + `logs` stream whose log
-//! arm is now the structured [`PoolEvent`] `{ epoch, log_index, payload }`
-//! instead of a bare alloy `Log` — the emission shape ingestion promises to
-//! the runtime (and to any pure-Rust consumer that subscribes upstream of
-//! the stage machine).
+//! `WsEvent` is a merged `newHeads` + `logs` stream whose log arm is the
+//! structured [`PoolEvent`] `{ epoch, log_index, payload }` (not a bare alloy
+//! `Log`) — the emission shape ingestion promises to the runtime (and to any
+//! pure-Rust consumer that subscribes upstream of the stage machine).
 
 use alloy::primitives::B256;
 use alloy::rpc::types::Log;
@@ -19,11 +17,13 @@ use alloy::rpc::types::Log;
 /// same surface.
 #[derive(Clone, Debug)]
 pub struct PoolEvent {
-    /// The block epoch the event belongs to (its mined block number).
+    /// The block epoch the event belongs to (its mined block number), or
+    /// `None` when the delivery carried no block number — never folded into
+    /// block zero.
     /// The runtime's stage machine owns the *cursor* epoch semantics
     /// (reorg rewind bumps the sequence); a `removed: true` log's epoch is
     /// the block it unwinds.
-    pub epoch: u64,
+    pub epoch: Option<u64>,
     /// On-chain log index (`None` when the node omits it — pending-ish
     /// deliveries).
     pub log_index: Option<u64>,
@@ -36,7 +36,7 @@ impl PoolEvent {
     #[must_use]
     pub fn from_log(log: Log) -> Self {
         Self {
-            epoch: log.block_number.unwrap_or(0),
+            epoch: log.block_number,
             log_index: log.log_index,
             payload: log,
         }
@@ -73,4 +73,35 @@ pub enum IngestEvent {
     },
     /// A log event arrived from the logs subscription.
     Pool(PoolEvent),
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_without_a_block_number_has_no_epoch_instead_of_zero() {
+        let inner = alloy::primitives::Log::new_unchecked(
+            alloy::primitives::Address::ZERO,
+            Vec::new(),
+            alloy::primitives::Bytes::new(),
+        );
+        let log = Log {
+            inner,
+            block_hash: None,
+            block_number: None,
+            block_timestamp: None,
+            transaction_hash: None,
+            transaction_index: None,
+            log_index: None,
+            removed: false,
+        };
+        let event = PoolEvent::from_log(log);
+        assert_eq!(
+            event.epoch, None,
+            "an absent block number must not become block zero"
+        );
+        assert_eq!(event.log_index, None);
+    }
 }

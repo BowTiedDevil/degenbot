@@ -16,12 +16,13 @@ Key differences from Solidity:
 Two invariant implementations are provided:
 
 1. _calculate_invariant (monorepo version): Always rounds down. Uses D_P accumulation
-   (D^(n+1) / (n^n * P)). Robust for all balance configurations. Used by default.
+   (D^(n+1) / (n^n * P)). Retained only for the frozen snapshot parity row.
 
 2. _calculate_invariant_deployed (deployed contract version): Takes a round_up parameter.
    Uses P_D accumulation (n^n * P / D^(n-1)). Matches the deployed MetaStablePool and
    ComposableStablePool contracts exactly. Called with round_up=True for swaps (per the
-   deployed contract code) and round_up=False for joins/exits.
+   deployed contract code) and round_up=False for joins/exits. Every swap/join/exit/rate
+   helper below uses this deployed form as its one invariant.
 
 The difference between these implementations produces a small (~0.01%) discrepancy in
 swap amounts: the monorepo version is off by ~0.01% vs on-chain, while the deployed version
@@ -174,7 +175,7 @@ def _calculate_invariant_deployed(
     raise EVMRevertError(error=msg)
 
 
-def _calc_out_given_in(  # noqa: PLR0917
+def _calc_out_given_in(  # ruff: ignore[too-many-positional-arguments]
     amplification_parameter: int,
     balances: list[int],
     token_index_in: int,
@@ -192,25 +193,24 @@ def _calc_out_given_in(  # noqa: PLR0917
         The computed integer value.
 
     """
-    # Add tokenAmountIn to the input balance
-    balances[token_index_in] += token_amount_in
+    # Work on a copy: a revert inside the invariant solve must never leave the
+    # caller's balance vector mutated for later computations.
+    local_balances = balances.copy()
+    local_balances[token_index_in] += token_amount_in
 
     final_balance_out = _get_token_balance_given_invariant_and_all_other_balances(
         amplification_parameter,
-        balances,
+        local_balances,
         invariant,
         token_index_out,
     )
-
-    # Restore the balance (no checked arithmetic needed since we just added)
-    balances[token_index_in] -= token_amount_in
 
     # _getTokenBalanceGivenInvariantAndAllOtherBalances rounds up, so the balance out
     # is rounded down. We subtract 1 to compensate for the overall rounding direction.
     return balances[token_index_out] - final_balance_out - 1
 
 
-def _calc_in_given_out(  # noqa: PLR0917
+def _calc_in_given_out(  # ruff: ignore[too-many-positional-arguments]
     amplification_parameter: int,
     balances: list[int],
     token_index_in: int,
@@ -228,18 +228,17 @@ def _calc_in_given_out(  # noqa: PLR0917
         The computed integer value.
 
     """
-    # Subtract tokenAmountOut from the output balance
-    balances[token_index_out] -= token_amount_out
+    # Work on a copy: a revert inside the invariant solve must never leave the
+    # caller's balance vector mutated for later computations.
+    local_balances = balances.copy()
+    local_balances[token_index_out] -= token_amount_out
 
     final_balance_in = _get_token_balance_given_invariant_and_all_other_balances(
         amplification_parameter,
-        balances,
+        local_balances,
         invariant,
         token_index_in,
     )
-
-    # Restore the balance
-    balances[token_index_out] += token_amount_out
 
     # _getTokenBalanceGivenInvariantAndAllOtherBalances rounds up, so the balance in
     # is rounded up. We add 1 to compensate for the overall rounding direction.
@@ -305,7 +304,7 @@ def _get_token_balance_given_invariant_and_all_other_balances(
     raise EVMRevertError(error=msg)
 
 
-def _calc_bpt_out_given_exact_tokens_in(  # noqa: PLR0917
+def _calc_bpt_out_given_exact_tokens_in(  # ruff: ignore[too-many-positional-arguments]
     amp: int,
     balances: list[int],
     amounts_in: list[int],
@@ -351,7 +350,7 @@ def _calc_bpt_out_given_exact_tokens_in(  # noqa: PLR0917
         new_balances[i] = balances[i] + amount_in_without_fee
 
     # Get new invariant
-    new_invariant = _calculate_invariant(amp, new_balances)
+    new_invariant = _calculate_invariant_deployed(amp, new_balances, round_up=False)
     invariant_ratio = div_down(new_invariant, current_invariant)
 
     if invariant_ratio > ONE:
@@ -359,7 +358,7 @@ def _calc_bpt_out_given_exact_tokens_in(  # noqa: PLR0917
     return 0
 
 
-def _calc_token_in_given_exact_bpt_out(  # noqa: PLR0917
+def _calc_token_in_given_exact_bpt_out(  # ruff: ignore[too-many-positional-arguments]
     amp: int,
     balances: list[int],
     token_index: int,
@@ -400,7 +399,7 @@ def _calc_token_in_given_exact_bpt_out(  # noqa: PLR0917
     return non_taxable_amount + div_up(taxable_amount, ONE - swap_fee_percentage)
 
 
-def _calc_bpt_in_given_exact_tokens_out(  # noqa: PLR0917
+def _calc_bpt_in_given_exact_tokens_out(  # ruff: ignore[too-many-positional-arguments]
     amp: int,
     balances: list[int],
     amounts_out: list[int],
@@ -450,14 +449,14 @@ def _calc_bpt_in_given_exact_tokens_out(  # noqa: PLR0917
         new_balances[i] = balances[i] - amount_out_with_fee
 
     # Get current and new invariants
-    new_invariant = _calculate_invariant(amp, new_balances)
+    new_invariant = _calculate_invariant_deployed(amp, new_balances, round_up=False)
     invariant_ratio = div_down(new_invariant, current_invariant)
 
     # Return amountBPTIn
     return mul_up(bpt_total_supply, complement(invariant_ratio))
 
 
-def _calc_token_out_given_exact_bpt_in(  # noqa: PLR0917
+def _calc_token_out_given_exact_bpt_in(  # ruff: ignore[too-many-positional-arguments]
     amp: int,
     balances: list[int],
     token_index: int,
@@ -556,7 +555,7 @@ def _get_rate(
         The computed integer value.
 
     """
-    invariant = _calculate_invariant(amp, balances)
+    invariant = _calculate_invariant_deployed(amp, balances, round_up=False)
     return div_down(invariant, supply)
 
 
@@ -605,7 +604,7 @@ def _math_mul(a: int, b: int) -> int:
     return a * b
 
 
-def _math_div(a: int, b: int, round_up: bool) -> int:  # noqa: FBT001
+def _math_div(a: int, b: int, round_up: bool) -> int:  # ruff: ignore[boolean-type-hint-positional-argument]
     """Plain integer division with rounding direction, matching Solidity's Math.div.
 
     When round_up is True, rounds up (Math.divUp). When False, rounds down (Math.divDown).

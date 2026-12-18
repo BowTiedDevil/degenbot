@@ -2,10 +2,6 @@
 //! `call_end`/`create`/`create_end` frame as a tree of [`CallFrame`] — for
 //! post-run failure attribution + diagnostic rendering.
 //!
-//! Modeled on revm's built-in `TestInspector`
-//! (`revm-inspector/src/test_inspector.rs`) minus the per-opcode `Step`
-//! records (which `TracerEip3155` shows how to emit if later wanted).
-//!
 //! # The revert-attribution seam
 //!
 //! `call_end` receives the [`CallOutcome`] of the **deepest reverting frame**
@@ -148,12 +144,12 @@ pub struct CallFrame {
     pub outcome: FrameOutcome,
 }
 
-/// A captured call/create frame — the common shape `call`/`create` hooks
-/// produce. Kept as a flat `Vec` (LIFO-paired); the tree is reconstructed by
-/// [`CallTrace::frames`] in call order for rendering.
+/// The captured call frames in call order — the order their `call`/`create`
+/// hooks opened, regardless of when each bracket closed — so a parent precedes
+/// its children and each frame's `depth` indents it in the nested tree.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct CallTrace {
-    /// All frames in call order (LIFO-paired at their `call_end`).
+    /// Every closed frame; [`CallTrace`] owns the ordering contract.
     pub frames: Vec<CallFrame>,
 }
 
@@ -163,15 +159,14 @@ impl CallTrace {
     /// case (`call_end` with revert data) and the `Halt` case (e.g. `0xfe`
     /// INVALID, OOG) — a `Halt` has no revert data, so `reverting_frame_label`
     /// (`Revert`-only) returns `None` for it; this method returns the halting
-    /// frame so the strategy can attribute it (the bucket label for a Halt
-    /// is `classify_revert` on empty bytes → the `"empty"` bucket, parity
-    /// with the pre-inspector behavior).
+    /// frame so the strategy can attribute it (a Halt's bucket names its
+    /// stop reason, never the `"empty"` bucket a data-less revert lands in).
     #[must_use]
     pub fn failing_frame(&self) -> Option<&CallFrame> {
         self.frames
             .iter()
-            .rev()
-            .find(|f| !matches!(f.outcome, FrameOutcome::Success { .. }))
+            .filter(|f| !matches!(f.outcome, FrameOutcome::Success { .. }))
+            .max_by_key(|f| f.depth)
     }
 
     /// The deepest `Revert` frame in the trace — the frame that caused the
@@ -181,18 +176,16 @@ impl CallTrace {
     pub fn deepest_revert(&self) -> Option<&CallFrame> {
         self.frames
             .iter()
-            .rev()
-            .find(|f| matches!(f.outcome, FrameOutcome::Revert { .. }))
+            .filter(|f| matches!(f.outcome, FrameOutcome::Revert { .. }))
+            .max_by_key(|f| f.depth)
     }
 
-    /// Render the whole trace as an indented, chronological listing — one
-    /// line per frame, indented by call depth, showing target + selector +
-    /// outcome + gas. Frames are kept in call order (pushed at `call`;
-    /// `call_end` LIFO-pairs the outcome in place), so iterating in order and
-    /// indenting by `depth` reconstructs the full nested call sequence — e.g.
-    /// `execute() → v3c.swap → callback → v3a.swap → callback → V4_UNLOCK →
-    /// unlockCallback → swap → … Halt`. `#[must_use]` debug aid for the
-    /// `V4 dynamic swap Halt` attribution.
+    /// Render the whole trace as an indented, chronological listing of
+    /// [`CallTrace::frames`] — one line per frame, indented by call depth,
+    /// showing target + selector + outcome + gas — e.g. `execute() → v3c.swap
+    /// → callback → v3a.swap → callback → V4_UNLOCK → unlockCallback → swap →
+    /// … Halt`. `#[must_use]` debug aid for the `V4 dynamic swap Halt`
+    /// attribution.
     #[must_use]
     pub fn render_debug(&self) -> String {
         use FrameOutcome as FO;
@@ -243,18 +236,13 @@ impl CallTrace {
     /// reverting *frame*'s data — NOT the top-level bubble). Returns `None`
     /// if no frame reverted.
     ///
-    /// This is the prototype's `classify_revert`-fed-at-depth wiring (not yet
-    /// surfaced into `SimFailure` — that is a follow-on).
     #[must_use]
     pub fn reverting_frame_label(&self) -> Option<(&CallFrame, String)> {
-        self.deepest_revert().map(|f| {
-            let label = match &f.outcome {
-                FrameOutcome::Revert { data, .. } => {
-                    degenbot_decoders::revert::classify_revert(data)
-                }
-                _ => String::new(),
-            };
-            (f, label)
+        self.deepest_revert().and_then(|f| match &f.outcome {
+            FrameOutcome::Revert { data, .. } => {
+                Some((f, degenbot_decoders::revert::classify_revert(data)))
+            }
+            FrameOutcome::Success { .. } | FrameOutcome::Halt { .. } => None,
         })
     }
 }
@@ -265,6 +253,8 @@ impl CallTrace {
 pub struct FrameBracket {
     /// The frame's identity — its [`CallFrame`] once this bracket closes.
     pub call: FrameCall,
+    depth: usize,
+    slot: usize,
     tentative: Vec<CapturedSwap>,
 }
 
@@ -287,7 +277,7 @@ pub struct UnmatchedBracket;
 /// Everything one drain took off the frame stack, and what it left behind.
 #[derive(Clone, Debug, Default)]
 pub struct CaptureDrain {
-    /// The CLOSED frames, in call order. An open frame is never rendered as one.
+    /// The closed frames; an open frame stays in `open_frames`, never here.
     pub trace: CallTrace,
     /// Swaps from frames that closed with a success, plus every swap whose log
     /// fired outside any frame.
@@ -299,8 +289,9 @@ pub struct CaptureDrain {
     pub open_frames: Vec<FrameCall>,
     /// Every `log` hook invocation the run fired (non-swap and reverted-frame
     /// logs included) — the inspector's count, carried here so one drain is the
-    /// run's whole capture.
-    pub log_full_count: usize,
+    /// run's whole capture. `None` when the draining layer does not own the
+    /// hook count (a bare `FrameStack` drain), never a benign zero.
+    pub log_full_count: Option<usize>,
 }
 
 /// The frame nesting protocol, in one place: a stack of open brackets, each
@@ -315,7 +306,9 @@ pub struct CaptureDrain {
 #[derive(Debug, Default)]
 pub struct FrameStack {
     brackets: Vec<FrameBracket>,
-    closed: Vec<CallFrame>,
+    /// One slot per opened frame, reserved at open and resolved at close; an
+    /// open frame leaves `None` and is dropped on drain.
+    closed: Vec<Option<CallFrame>>,
     committed: Vec<CapturedSwap>,
     reverted: Vec<CapturedSwap>,
 }
@@ -323,8 +316,13 @@ pub struct FrameStack {
 impl FrameStack {
     /// Open a frame bracket.
     pub fn open(&mut self, call: FrameCall) {
+        let depth = self.brackets.len() + 1;
+        let slot = self.closed.len();
+        self.closed.push(None);
         self.brackets.push(FrameBracket {
             call,
+            depth,
+            slot,
             tentative: Vec::new(),
         });
     }
@@ -340,29 +338,34 @@ impl FrameStack {
 
     /// Close the innermost open frame with `outcome`: a success merges its staged
     /// swaps into the parent frame (or into the committed sink at the root), a
-    /// non-success moves them to the reverted sink, and the closed frame joins
-    /// the trace.
+    /// non-success moves them to the reverted sink, and the closed frame fills
+    /// its reserved trace slot.
     ///
     /// # Errors
     ///
     /// [`UnmatchedBracket`] when no frame is open — the end hook has no bracket
     /// to close, and the stack says so instead of dropping it.
     pub fn close(&mut self, outcome: FrameOutcome) -> Result<Closed, UnmatchedBracket> {
-        let Some(bracket) = self.brackets.pop() else {
+        let Some(FrameBracket {
+            call,
+            depth,
+            slot,
+            tentative,
+        }) = self.brackets.pop()
+        else {
             return Err(UnmatchedBracket);
         };
-        let depth = self.brackets.len() + 1;
-        let staged_swaps = bracket.tentative.len();
-        let frame = bracket.call.close(depth, outcome);
+        let staged_swaps = tentative.len();
+        let frame = call.close(depth, outcome);
         if matches!(frame.outcome, FrameOutcome::Success { .. }) {
             match self.brackets.last_mut() {
-                Some(parent) => parent.tentative.extend(bracket.tentative),
-                None => self.committed.extend(bracket.tentative),
+                Some(parent) => parent.tentative.extend(tentative),
+                None => self.committed.extend(tentative),
             }
         } else {
-            self.reverted.extend(bracket.tentative);
+            self.reverted.extend(tentative);
         }
-        self.closed.push(frame.clone());
+        self.closed[slot] = Some(frame.clone());
         Ok(Closed {
             frame,
             staged_swaps,
@@ -378,12 +381,15 @@ impl FrameStack {
         let brackets = std::mem::take(&mut self.brackets);
         CaptureDrain {
             trace: CallTrace {
-                frames: std::mem::take(&mut self.closed),
+                frames: std::mem::take(&mut self.closed)
+                    .into_iter()
+                    .flatten()
+                    .collect(),
             },
             committed: std::mem::take(&mut self.committed),
             reverted: std::mem::take(&mut self.reverted),
             open_frames: brackets.into_iter().map(|bracket| bracket.call).collect(),
-            log_full_count: 0,
+            log_full_count: None,
         }
     }
 
@@ -402,7 +408,8 @@ impl FrameStack {
     }
 }
 
-#[expect(clippy::unwrap_used)]
+// Test assertions fail loudly by panicking, matching the crate convention.
+#[expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,18 +535,93 @@ mod tests {
         assert!(rendered.ends_with('\n'), "{rendered}");
     }
 
+    /// A reverting child bubbles into its parent, so both frames close
+    /// non-Success; attribution still names the deepest frame that reverted,
+    /// not the outermost frame carrying the bubble.
+    #[test]
+    fn failing_frame_reports_the_deepest_reverting_child_when_the_parent_bubbles_the_revert() {
+        let mut stack = FrameStack::default();
+        stack.open(call(0xa1));
+        stack.open(call(0xa2));
+        assert!(stack.close(revert(&[0x02])).is_ok(), "the child reverts");
+        assert!(
+            stack.close(revert(&[0x01])).is_ok(),
+            "the parent bubbles the revert"
+        );
+        let trace = stack.drain().trace;
+        for (name, frame) in [
+            ("failing_frame", trace.failing_frame()),
+            ("deepest_revert", trace.deepest_revert()),
+        ] {
+            let frame = frame.unwrap_or_else(|| panic!("{name} finds the reverting frame"));
+            assert_eq!(frame.depth, 2, "{name} picks the deepest reverting child");
+            assert_eq!(
+                frame.target,
+                Address::repeat_byte(0xa2),
+                "{name} names the child target"
+            );
+        }
+    }
+
+    /// The reported frame is the reverting child even when its parent closed
+    /// with Success, so attribution never blames the enclosing frame.
+    #[test]
+    fn failing_frame_reports_the_reverting_child_under_a_successful_parent() {
+        let mut stack = FrameStack::default();
+        stack.open(call(0xa1));
+        stack.open(call(0xa2));
+        assert!(stack.close(revert(&[0x02])).is_ok(), "the child reverts");
+        assert!(stack.close(success()).is_ok(), "the parent succeeds");
+        let trace = stack.drain().trace;
+        let failing = trace.failing_frame().expect("a failing frame");
+        assert_eq!(failing.depth, 2);
+        assert_eq!(failing.target, Address::repeat_byte(0xa2));
+        let reverting = trace.deepest_revert().expect("a reverting frame");
+        assert_eq!(reverting.depth, 2);
+        assert_eq!(reverting.target, Address::repeat_byte(0xa2));
+    }
+
+    /// `render_debug` walks the trace in its documented call order, so a
+    /// parent line precedes the indented child lines it encloses.
+    #[test]
+    fn render_debug_lists_nested_frames_parent_before_child() {
+        let mut stack = FrameStack::default();
+        stack.open(call(0xaa));
+        stack.open(call(0xbb));
+        assert!(stack.close(revert(&[0xbb])).is_ok(), "the child reverts");
+        assert!(stack.close(success()).is_ok(), "the parent succeeds");
+        let rendered = stack.drain().trace.render_debug();
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 2, "{rendered}");
+        assert!(lines[0].starts_with("d1 "), "parent first: {rendered}");
+        assert!(lines[0].contains(":ok "), "parent outcome: {rendered}");
+        assert!(
+            lines[1].starts_with("  d2 "),
+            "child indented second: {rendered}"
+        );
+        assert!(lines[1].contains(":revert "), "child outcome: {rendered}");
+    }
+
     #[test]
     fn deepest_revert_picks_deepest_among_ordered_frames() {
+        let shallower = FrameCall {
+            caller: Address::ZERO,
+            target: Address::repeat_byte(0x20),
+            selector: [0u8; 4],
+            gas_limit: 0,
+            data: Bytes::new(),
+        }
+        .close(1, revert(&[0xa1]));
         let trace = CallTrace {
-            frames: vec![
-                revert_frame(&[0xa1]),
-                success_frame(),
-                revert_frame(&[0xb2]),
-            ],
+            frames: vec![revert_frame(&[0xb2]), success_frame(), shallower],
         };
         let label = trace.reverting_frame_label();
         assert!(label.is_some());
         let (frame, _label) = label.unwrap();
+        assert_eq!(
+            frame.depth, 2,
+            "the deeper revert wins over the later shallow one"
+        );
         assert_eq!(frame.outcome, revert(&[0xb2]));
     }
 

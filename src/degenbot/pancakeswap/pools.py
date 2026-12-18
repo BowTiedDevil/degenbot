@@ -12,6 +12,10 @@ from degenbot.uniswap.v3_liquidity_pool import UniswapV3Pool
 
 
 class PancakeswapV3Pool(UniswapV3Pool):
-    """PancakeswapV3Pool class."""
+    """Uniswap V3 pool with the PancakeSwap variant preset.
+
+    The `"pancakeswap"` variant selects the fork's fee, ABI, and init-hash
+    identity through the DexIdentity preset.
+    """
 
     variant: ClassVar[str | None] = "pancakeswap"

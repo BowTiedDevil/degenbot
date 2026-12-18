@@ -757,7 +757,8 @@ class TestV3PoolState:
         """
         core = Bot()
         seed_rows: dict[int, tuple[int, int, int]] = {
-            0: (1_000_000, 0, 100),
+            0: (1_000_000, 1_000_000, 100),
+            60: (1_000_000, -1_000_000, 100),
         }
         pool_id, _ = core.register_v3_pool(
             address=self.POOL_ADDR,

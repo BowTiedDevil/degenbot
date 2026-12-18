@@ -1,4 +1,4 @@
-"""EVM value validators (uint256, address, etc.)."""
+"""EVM integer value validators (int128, uint128, uint256)."""
 
 from typing import Annotated
 

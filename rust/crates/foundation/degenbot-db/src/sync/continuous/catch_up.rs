@@ -115,12 +115,13 @@ use crate::sync::continuous::writer::WriterError;
 use crate::sync::continuous::{
     AaveChunkApply, ContinuousDriver, RoundOutcome, StartupObservation, StopOutcome,
 };
-use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
+use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError, SyncField};
 use crate::sync::fence::{FenceIdentity, ProjectionWriterGuard};
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
 use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle, StopReason};
 use crate::sync::registry::{
-    ContinuousObservation, RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate,
+    lifecycle_at_lag, ContinuousObservation, RunOutcome, RunRecord, RunRegistry, RunStart,
+    StartedRun, StatusUpdate,
 };
 use crate::sync::tx;
 use crate::sync::ClosesRun;
@@ -921,7 +922,8 @@ impl CatchUpChunkTx<'_, '_> {
         check_fence(writer).map_err(ChunkCommitError::Sync)?;
         write_market_cursor(&transaction, &projection, market_id, expected, terminal)
             .map_err(ChunkCommitError::Sync)?;
-        let status = status_update(terminal).map_err(ChunkCommitError::Sync)?;
+        let observed_head = writer.startup.observation().chain_head();
+        let status = status_update(terminal, observed_head).map_err(ChunkCommitError::Sync)?;
         let records = RunRegistry::chunk_status_on(
             &transaction,
             &writer.holder.run,
@@ -1000,13 +1002,13 @@ pub(crate) fn read_market_cursor(
         .ok()
         .filter(|chain| *chain > 0)
         .ok_or_else(|| SyncError::Unknown {
-            field: "aave_v3_markets.chain_id",
+            field: SyncField::AaveMarketsChainId,
             value: chain_id.to_string(),
         })?;
     let height = height
         .map(|value| {
             u64::try_from(value).map_err(|_| SyncError::Unknown {
-                field: "aave_v3_markets.last_update_block",
+                field: SyncField::AaveMarketsLastUpdateBlock,
                 value: value.to_string(),
             })
         })
@@ -1014,7 +1016,7 @@ pub(crate) fn read_market_cursor(
     let hash = hash.as_deref().map(decode_hash).transpose()?;
     if hash.is_some_and(|hash| hash.is_zero()) {
         return Err(SyncError::Unknown {
-            field: "aave_v3_markets.last_update_block_hash",
+            field: SyncField::AaveMarketsLastUpdateBlockHash,
             value: format!("the zero hash names no block, for {}", projection.key()),
         });
     }
@@ -1033,12 +1035,12 @@ pub(crate) fn read_market_cursor(
 
 fn decode_hash(value: &str) -> Result<B256, SyncError> {
     let bytes = alloy::hex::decode(value).map_err(|_| SyncError::Unknown {
-        field: "aave_v3_markets.last_update_block_hash",
+        field: SyncField::AaveMarketsLastUpdateBlockHash,
         value: value.to_string(),
     })?;
     if bytes.len() != 32 {
         return Err(SyncError::Unknown {
-            field: "aave_v3_markets.last_update_block_hash",
+            field: SyncField::AaveMarketsLastUpdateBlockHash,
             value: value.to_string(),
         });
     }
@@ -1062,9 +1064,16 @@ pub(crate) fn refresh_mirror_on(
     Ok(())
 }
 
-fn status_update(terminal: ChainAnchor) -> Result<StatusUpdate, SyncError> {
+fn status_update(terminal: ChainAnchor, observed_head: i64) -> Result<StatusUpdate, SyncError> {
+    let terminal_height = i64::try_from(terminal.number()).map_err(|_| SyncError::Unknown {
+        field: SyncField::AaveMarketsLastUpdateBlock,
+        value: terminal.number().to_string(),
+    })?;
     Ok(StatusUpdate {
-        lifecycle: Some(Lifecycle::CatchingUp),
+        lifecycle: Some(lifecycle_at_lag(
+            observed_head.saturating_sub(terminal_height),
+        )),
+        observed_head: Some(observed_head),
         cursor: stored_height(Some(terminal.number()))?,
         cursor_hash: Some(alloy::hex::encode_prefixed(terminal.hash())),
         cursor_origin: Some(CursorOrigin::Forward),
@@ -1074,11 +1083,11 @@ fn status_update(terminal: ChainAnchor) -> Result<StatusUpdate, SyncError> {
 
 fn stored_height(height: Option<u64>) -> Result<Option<i64>, SyncError> {
     height
-        .map(|value| stored_column(value, "aave_v3_markets.last_update_block"))
+        .map(|value| stored_column(value, SyncField::AaveMarketsLastUpdateBlock))
         .transpose()
 }
 
-fn stored_column(value: u64, field: &'static str) -> Result<i64, SyncError> {
+fn stored_column(value: u64, field: SyncField) -> Result<i64, SyncError> {
     crate::integer_column::integer_column(value).map_err(|_| SyncError::Unknown {
         field,
         value: value.to_string(),
@@ -1106,7 +1115,7 @@ pub(crate) fn resumable_cursor(
         }),
         (CursorOrigin::Unknown, _, _) => Err(refused(projection, ChunkRefusal::ResetRequired)),
         (CursorOrigin::Continuous, height, hash) => Err(SyncError::Unknown {
-            field: "aave_v3_markets.cursor_origin",
+            field: SyncField::AaveMarketsCursorOrigin,
             value: format!(
                 "continuous: a catch-up chunk advances a forward claim, and the row holds \
                  height {height:?} and hash {hash:?}, for {}",
@@ -1216,7 +1225,7 @@ fn write_market_cursor(
         projection,
         market_id,
         &expected.claim(),
-        stored_column(terminal.number(), "aave_v3_markets.last_update_block")?,
+        stored_column(terminal.number(), SyncField::AaveMarketsLastUpdateBlock)?,
         terminal.hash(),
         CursorOrigin::Forward,
     )
@@ -1247,7 +1256,7 @@ pub(crate) fn write_market_claim(
             ":hash": alloy::hex::encode_prefixed(hash),
             ":expected_chain": expected
                 .chain
-                .map(|chain| stored_column(chain, "aave_v3_markets.chain_id"))
+                .map(|chain| stored_column(chain, SyncField::AaveMarketsChainId))
                 .transpose()?,
             ":expected_height": expected.height,
             ":expected_hash": expected.hash.clone(),

@@ -1,12 +1,11 @@
 //! Curve `get_dy` I/O orchestration.
 //!
-//! The Rust twin of the Python companion's `_resolve_calculation_inputs_via_io`
-//! (+ the metapool resolver). Given a pool's immutable `CurvePoolIdentity`,
-//! its current balances, and the stored I/O provider, it pre-resolves a
+//! The Rust counterpart of the Curve input resolution (including the
+//! metapool resolver). Given a pool's immutable `CurvePoolIdentity`, its
+//! current balances, and the stored I/O provider, it pre-resolves a
 //! [`DyCalculationInputs`] snapshot so the pure `degenbot_math::curve::calculate_dy`
 //! (which does no I/O) can run. This is what lets a swap path run with **no
-//! Python provider / cache / calculator in the graph** — the companion's
-//! orchestration is retired once the Rust entry (GW2) drives this.
+//! Python provider / cache / calculator in the graph**.
 //!
 //! The provider is `Option`: plain pools with no lending/metapool/crypto /
 //! live-admin need no I/O beyond balances, so a `None` provider still yields a
@@ -16,8 +15,8 @@
 
 use alloy::primitives::U256;
 use degenbot_math::curve::{
-    resolve_amp, resolve_ramping_a, ARampingParams, DyCalculationInputs, LendingRateStyle,
-    SwapStyle,
+    resolve_amp, resolve_ramping_a, ARampingParams, CurveSwapError, DyCalculationInputs,
+    LendingRateStyle, SwapStyle,
 };
 
 use crate::sim::curve_data_provider::{CurveDataProvider, CurveDataProviderError};
@@ -44,6 +43,9 @@ pub enum CurveInputsError {
     Swap(degenbot_math::curve::CurveSwapError),
     /// A length mismatch in zipped rate/balance/coin arrays.
     LengthMismatch(&'static str),
+    /// The provider returned metadata from inconsistent blocks:
+    /// `base_cache_updated` is ahead of the block timestamp.
+    InconsistentProviderMetadata,
     /// The requested pool isn't a registered Curve pool.
     UnknownPool(u64),
     /// `get_dy_underlying` on a pool with no base pool (a plain pool).
@@ -76,10 +78,8 @@ pub fn check_metapool_liquidity(
     meta_balances: &[U256],
     base_balances: &[U256],
 ) -> Result<(), CurveInputsError> {
-    if base_balances.iter().any(U256::is_zero) || meta_balances.iter().any(U256::is_zero) {
-        return Err(CurveInputsError::NoLiquidity);
-    }
-    Ok(())
+    check_pool_liquidity(base_balances)?;
+    check_pool_liquidity(meta_balances)
 }
 
 /// Reject a direct-pool swap when any balance is zero — the same contract
@@ -99,7 +99,7 @@ pub fn check_pool_liquidity(balances: &[U256]) -> Result<(), CurveInputsError> {
 
 /// Compute `xp = rate * balance // PRECISION` (strict-zip, matches the
 /// companion `_xp`).
-fn xp(rates: &[U256], balances: &[U256]) -> Result<Vec<U256>, CurveInputsError> {
+pub(crate) fn xp(rates: &[U256], balances: &[U256]) -> Result<Vec<U256>, CurveInputsError> {
     if rates.len() != balances.len() {
         return Err(CurveInputsError::LengthMismatch("rates/balances"));
     }
@@ -108,6 +108,59 @@ fn xp(rates: &[U256], balances: &[U256]) -> Result<Vec<U256>, CurveInputsError> 
         .zip(balances)
         .map(|(r, b)| *r * *b / PRECISION)
         .collect())
+}
+
+/// Build `ARampingParams` from the identity, refusing an `a_precision` that
+/// does not fit the math leaf's `u32` carrier rather than zeroing it.
+pub(crate) fn ramping_params(
+    identity: &CurvePoolIdentity,
+) -> Result<ARampingParams, CurveInputsError> {
+    let a_precision = u32::try_from(identity.a_precision)
+        .map_err(|_| CurveInputsError::Swap(CurveSwapError::Overflow))?;
+    Ok(ARampingParams {
+        a_coefficient: identity.a_coefficient,
+        initial_a_coefficient: identity.initial_a_coefficient,
+        future_a_coefficient: identity.future_a_coefficient,
+        initial_a_coefficient_time: identity.initial_a_coefficient_time,
+        future_a_coefficient_time: identity.future_a_coefficient_time,
+        create_timestamp: identity.create_timestamp,
+        a_precision,
+    })
+}
+
+/// Resolve the style-conditional dynamic-fee parameters. A field the active
+/// calculator reads must be present on the identity; the snapshot carriers
+/// for fields that calculator never reads are not consumed by the quote path.
+fn resolve_fee_inputs(
+    identity: &CurvePoolIdentity,
+    swap_style: SwapStyle,
+    metapool: bool,
+) -> Result<(U256, U256, U256, U256), CurveInputsError> {
+    let required = |value: Option<u64>, field: &'static str| -> Result<U256, CurveInputsError> {
+        value
+            .map(U256::from)
+            .ok_or(CurveInputsError::Swap(CurveSwapError::MissingValue(field)))
+    };
+    let carrier = |value: Option<u64>| value.map_or(U256::ZERO, U256::from);
+    let mut offpeg_fee_multiplier = carrier(identity.offpeg_fee_multiplier);
+    let mut fee_gamma = carrier(identity.fee_gamma);
+    let mut mid_fee = carrier(identity.mid_fee);
+    let mut out_fee = carrier(identity.out_fee);
+    if !metapool {
+        match swap_style {
+            SwapStyle::Crypto => {
+                fee_gamma = required(identity.fee_gamma, "fee_gamma")?;
+                mid_fee = required(identity.mid_fee, "mid_fee")?;
+                out_fee = required(identity.out_fee, "out_fee")?;
+            }
+            SwapStyle::LiveAdminDynamic | SwapStyle::LiveAdminDynamicPrecision => {
+                offpeg_fee_multiplier =
+                    required(identity.offpeg_fee_multiplier, "offpeg_fee_multiplier")?;
+            }
+            _ => {}
+        }
+    }
+    Ok((offpeg_fee_multiplier, fee_gamma, mid_fee, out_fee))
 }
 
 /// Resolve the lending rates: `rate_multipliers` directly for `NONE`, else a
@@ -155,8 +208,10 @@ fn resolve_metapool_base_rate(
         .ok()
         .zip(p.block_timestamp(block_number).ok());
     match cache_metadata {
-        // `saturating_add`: an observed state carries `base_cache_updated`
-        // ahead of `block_timestamp`, which must stay fresh, not wrap.
+        Some((updated, timestamp)) if updated > timestamp => {
+            Err(CurveInputsError::InconsistentProviderMetadata)
+        }
+        // valuation-saturating: a saturated expiry is beyond every u64 timestamp, so the cache is fresh
         Some((updated, timestamp)) if timestamp <= updated.saturating_add(BASE_CACHE_EXPIRES) => p
             .base_virtual_price(block_number)
             .map_err(CurveInputsError::Provider),
@@ -185,7 +240,10 @@ pub fn resolve_dy_inputs(
     block_number: u64,
     override_balances: Option<&[U256]>,
 ) -> Result<DyCalculationInputs, CurveInputsError> {
-    let pool_balances: &[U256] = override_balances.unwrap_or(balances);
+    let pool_balances: &[U256] = match override_balances {
+        Some(override_balances) => override_balances,
+        None => balances,
+    };
     if pool_balances.len() != identity.rate_multipliers.len() {
         return Err(CurveInputsError::LengthMismatch(
             "balances/rate_multipliers",
@@ -193,25 +251,22 @@ pub fn resolve_dy_inputs(
     }
 
     let block_timestamp = match provider {
-        Some(p) => p.block_timestamp(block_number).unwrap_or(0),
+        Some(p) => p
+            .block_timestamp(block_number)
+            .map_err(CurveInputsError::Provider)?,
+        None if identity.future_a_coefficient_time.is_some() => {
+            return Err(CurveInputsError::NoProvider("block_timestamp"));
+        }
+        // A non-ramping pool never reads this timestamp in
+        // `resolve_ramping_a`, and the pure calculator has no
+        // timestamp-dependent path.
         None => 0,
     };
 
     // Amplification: ramping A interpolation, then the YVariant0 A_PRECISION
     // divisor (mirrors the companion `_a` + `amp` resolution).
-    let raw_amp = resolve_ramping_a(
-        ARampingParams {
-            a_coefficient: identity.a_coefficient,
-            initial_a_coefficient: identity.initial_a_coefficient,
-            future_a_coefficient: identity.future_a_coefficient,
-            initial_a_coefficient_time: identity.initial_a_coefficient_time,
-            future_a_coefficient_time: identity.future_a_coefficient_time,
-            create_timestamp: identity.create_timestamp,
-            a_precision: u32::try_from(identity.a_precision).unwrap_or(0),
-        },
-        block_timestamp,
-    )
-    .map_err(CurveInputsError::Swap)?;
+    let raw_amp = resolve_ramping_a(ramping_params(identity)?, block_timestamp)
+        .map_err(CurveInputsError::Swap)?;
     let y_variant = identity.y_variant;
     let amp = resolve_amp(raw_amp, U256::from(identity.a_precision), y_variant);
 
@@ -220,6 +275,8 @@ pub fn resolve_dy_inputs(
 
     let swap_style = identity.swap_style;
     let metapool = identity.base_pool.is_some();
+    let (offpeg_fee_multiplier, fee_gamma, mid_fee, out_fee) =
+        resolve_fee_inputs(identity, swap_style, metapool)?;
 
     let mut inputs = DyCalculationInputs {
         precision: PRECISION,
@@ -229,10 +286,10 @@ pub fn resolve_dy_inputs(
         balances: pool_balances.to_vec(),
         rate_multipliers: identity.rate_multipliers.to_vec(),
         precision_multipliers: identity.precision_multipliers.to_vec(),
-        offpeg_fee_multiplier: U256::from(identity.offpeg_fee_multiplier.unwrap_or_default()),
-        fee_gamma: U256::from(identity.fee_gamma.unwrap_or_default()),
-        mid_fee: U256::from(identity.mid_fee.unwrap_or_default()),
-        out_fee: U256::from(identity.out_fee.unwrap_or_default()),
+        offpeg_fee_multiplier,
+        fee_gamma,
+        mid_fee,
+        out_fee,
         address: identity.address,
         resolved_rates: resolved_rates.clone(),
         xp: xp_v,
@@ -260,7 +317,13 @@ pub fn resolve_dy_inputs(
     if metapool {
         let p = provider.ok_or(CurveInputsError::NoProvider("metapool virtual_price"))?;
         inputs.virtual_price = Some(resolve_metapool_base_rate(p, block_number)?);
-        inputs.scaled_redemption_price = p.redemption_price(block_number).ok();
+        inputs.scaled_redemption_price = match p.redemption_price(block_number) {
+            Ok(price) => Some(price),
+            // A provider that does not support the read means "this curve has
+            // no redemption price"; a transport/length failure must abort.
+            Err(CurveDataProviderError::Unsupported) => None,
+            Err(error) => return Err(CurveInputsError::Provider(error)),
+        };
     }
 
     // Crypto d/gamma/price_scale.

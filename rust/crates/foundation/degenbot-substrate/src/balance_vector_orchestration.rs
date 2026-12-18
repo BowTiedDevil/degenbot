@@ -1,6 +1,6 @@
 //! Balance-vector structural family — `impl BotState` orchestration (`Curve` + `Balancer`).
 //!
-//! Carved out of `bot_core/mod.rs` (the `BotState` god-file). This module owns the balance-vector
+//! This module owns the balance-vector
 //! capability's LIVE-STATE surfaces — `Curve` and `Balancer` (weighted + stable) registration,
 //! the unified balance-apply row, the identity/state getters, and the metapool
 //! base-pool delegation port ([`BotCurveBasePoolPort`]) the Curve reads use.
@@ -53,9 +53,8 @@ impl BotState {
     ///
     /// [`RegisterRefusal::SpecViolation`] when the coin, balance, and
     /// rate-multiplier vectors disagree in length: an N-inconsistent pool has no
-    /// n-coin state to build. Curve has no admission floor beyond it (the
-    /// stableswap math stays Python-side at calc time, so there's no Rust
-    /// correctness floor to enforce yet).
+    /// n-coin state to build. Curve has no further admission floor beyond
+    /// vector-length agreement.
     pub fn register_curve_pool(
         &mut self,
         params: &RegisterCurvePoolParams,
@@ -86,20 +85,6 @@ impl BotState {
             .into_result()
     }
 
-    /// Apply a Curve `external_update` (new balances from an `Exchange` event)
-    /// by `pool_id` — the `PyLiquidityPool.apply_curve_balance_update` backing.
-    ///
-    /// Journals the prior balances (genesis-anchor V2-style discipline), then
-    /// lands the new balances + `update_block`. Returns the affected `pool_id`,
-    /// or `None` if not registered / not a Curve pool (silent no-op — don't
-    /// corrupt a V2/V3/V4 pool).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `balances.len()` doesn't match the registered pool's coin
-    /// count — a wiring/programming error (the builder always passes an
-    /// `Exchange`-decoded balance tuple of the right arity).
-    #[must_use]
     /// Apply a balance-vector update (a Curve `Exchange` event or a Balancer
     /// Vault `PoolBalanceChanged` event) keyed by the handle's `pool_id`,
     /// dispatching through `BalanceVectorPoolState::apply_balance_update`
@@ -113,6 +98,7 @@ impl BotState {
     /// (Curve / `BalancerWeighted` / `BalancerStable`); `None` otherwise (silent
     /// no-op — mirrors the per-family silent-no-op contract on a non-matching
     /// family, e.g. a V2 `pool_id`).
+    #[must_use]
     pub fn apply_balance_update_by_pool_id(
         &mut self,
         pool_id: u64,
@@ -264,9 +250,8 @@ impl BotState {
     /// (`pool_id`, vault, tokens, weights, `scaling_factors`, `swap_fee`,
     /// `pow_version`) + the registration `balances`/`update_block` are stored
     /// in a `BalancerWeightedPoolState` and seeded with a genesis reorg
-    /// journal delta. The Python `BalancerV2Pool` companion will
-    /// be built over a `PyLiquidityPool` handle that reads back through
-    /// [`Self::get_balancer_weighted_pool`].
+    /// journal delta. The Python Balancer companion reads this state back
+    /// through a `PyLiquidityPool` handle.
     ///
     /// # Errors
     ///
@@ -314,9 +299,8 @@ impl BotState {
     /// (`pool_id`, vault, tokens, amp, `scaling_factors`, `swap_fee`,
     /// `bpt_idx`, `invariant_version`) + the registration `balances`/
     /// `update_block` are stored in a `BalancerStablePoolState` and seeded
-    /// with a genesis reorg journal delta. The Python `BalancerV2StablePool`
-    /// companion will be built over a `PyLiquidityPool` handle
-    /// that reads back through [`Self::get_balancer_stable_pool`].
+    /// with a genesis reorg journal delta. The Python Balancer companion reads
+    /// this state back through a `PyLiquidityPool` handle.
     ///
     /// # Errors
     ///
@@ -387,6 +371,9 @@ fn curve_error_into_swap(e: CurveInputsError) -> CurveSwapError {
         CurveInputsError::Provider(_) => {
             CurveSwapError::MissingValue("base-pool provider fetch failed")
         }
+        CurveInputsError::InconsistentProviderMetadata => {
+            CurveSwapError::MissingValue("base-pool provider metadata inconsistent")
+        }
         CurveInputsError::NoLiquidity => CurveSwapError::MissingValue("base-pool has no liquidity"),
     }
 }
@@ -402,16 +389,30 @@ pub struct BotCurveBasePoolPort<'a> {
 }
 
 impl CurveBasePoolPort for BotCurveBasePoolPort<'_> {
-    fn token_count(&self) -> usize {
-        self.state
+    fn token_count(&self) -> Result<usize, CurveSwapError> {
+        let identity = self
+            .state
             .pool_slice::<degenbot_pools::CurvePoolIdentity>(self.base_id)
-            .map_or(0, degenbot_pools::CurvePoolIdentity::n_coins)
+            .ok_or_else(|| {
+                CurveSwapError::BasePoolDelegate(format!(
+                    "base pool {} is not registered in the state",
+                    self.base_id
+                ))
+            })?;
+        Ok(identity.n_coins())
     }
 
-    fn fee(&self) -> U256 {
-        self.state
+    fn fee(&self) -> Result<U256, CurveSwapError> {
+        let identity = self
+            .state
             .pool_slice::<degenbot_pools::CurvePoolIdentity>(self.base_id)
-            .map_or(U256::ZERO, |id| U256::from(id.fee))
+            .ok_or_else(|| {
+                CurveSwapError::BasePoolDelegate(format!(
+                    "base pool {} is not registered in the state",
+                    self.base_id
+                ))
+            })?;
+        Ok(U256::from(identity.fee))
     }
 
     fn calc_token_amount(&self, amounts: &[U256], block: u64) -> Result<U256, CurveSwapError> {

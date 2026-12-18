@@ -56,13 +56,7 @@ def is_curve_native_coin(address: str) -> bool:
 
 
 class DVariant(Enum):
-    """Which D-calculation formula to use in _get_d.
-
-    The original code had 5 address groups selecting different d_func and dp_func
-    pairs. Groups 1 and 3 both use variant_alpha dp but differ on d_func:
-    - Group 1: variant_alpha d + variant_alpha dp
-    - Group 3: standard d + variant_alpha dp
-    """
+    """Which D-calculation formula to use in _get_d."""
 
     STANDARD = 1  # calc_d + calc_dp
     VARIANT_ALPHA = 2  # calc_d_variant_alpha + calc_dp
@@ -73,13 +67,7 @@ class DVariant(Enum):
 
 
 class YVariant(Enum):
-    """Which Y-calculation formula to use in _get_y.
-
-    The original code had two overlapping address sets controlling independent
-    behaviours: Y_VARIANT_GROUP_0 (amp divisor) and Y_VARIANT_GROUP_1 (c/b formula).
-    Since Y_VARIANT_GROUP_0 ⊂ Y_VARIANT_GROUP_1, there are exactly 3 observed
-    combinations, yielding these variants:
-    """
+    """Which Y-calculation formula to use in _get_y."""
 
     STANDARD = 1  # amp WITH A_PRECISION divisor + standard c/b
     VARIANT_0 = 2  # amp WITHOUT A_PRECISION divisor + standard c/b
@@ -215,13 +203,7 @@ class BasePoolPort(Protocol):
 
 @dataclasses.dataclass(slots=True, frozen=True)
 class DyCalculationInputs:
-    """Pre-resolved data for a single dy calculation.
-
-    Constructed by CurveStableswapPool.get_dy() before delegating to the
-    injected DyCalculator. The calculator reads only from this object —
-    never from the pool directly. All I/O, cache lookups, and rate
-    resolution happen before this object is created.
-    """
+    """Pre-resolved inputs for a single dy calculation."""
 
     # ── Pool constants ──
     PRECISION: int

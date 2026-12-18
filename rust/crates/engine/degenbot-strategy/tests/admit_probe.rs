@@ -196,6 +196,9 @@ async fn live_v3_anchor_ingress_solves_production_chain() {
                         address: mid,
                         token0: m0,
                         token1: m1,
+                        variant: degenbot_pools::DexVariant::UniswapV2,
+                        factory: alloy::primitives::Address::ZERO,
+                        stable_swap: false,
                     },
                     state: V2State {
                         reserve0: u128::try_from(r0).unwrap(),

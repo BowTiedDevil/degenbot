@@ -307,19 +307,14 @@ fn quote_leg_shipped_memo(
     amount_in: U256,
     runner: Option<FrameInterpreterRunner>,
 ) -> (Option<U256>, u64) {
+    let read_anchor = ReadAnchor::unresolved(anchor.block);
     let counter = Arc::new(FrameRpcCounter::default());
-    let blocking = BlockingAsyncDb::new(AlloyAsyncDb::new(
-        provider,
-        ReadAnchor::unresolved(anchor.block),
-    ))
-    .expect("a multi-threaded runtime is ambient on the blocking pool");
+    let blocking = BlockingAsyncDb::new(AlloyAsyncDb::new(provider, read_anchor))
+        .expect("a multi-threaded runtime is ambient on the blocking pool");
     let cold = Evm2CountingFrameDb::new(blocking, Arc::clone(&counter));
-    let memoized = MemoizedStorage::new(cold, Arc::clone(memo));
-    let warm_db = WarmCodeCache::with_owner(
-        Arc::clone(warm),
-        ReadAnchor::unresolved(anchor.block),
-        memoized,
-    );
+    let memoized = MemoizedStorage::new(cold, Arc::clone(memo), read_anchor)
+        .expect("the benchmark memo matches the anchor");
+    let warm_db = WarmCodeCache::with_owner(Arc::clone(warm), read_anchor, memoized);
     let mut ext: MemoExt<'_> = CacheDB::new(Db::new(warm_db));
     // The production seam seeds the quote frame's null caller (see
     // `quote_leg_at_anchor`): an immutable row that must not cost an RPC.
@@ -761,7 +756,7 @@ fn requote_latency_envelope() {
         let pools = pools.clone();
         let (checked, differences) = rt.block_on(async move {
             tokio::task::spawn_blocking(move || {
-                let memo = Arc::new(StorageMemo::new());
+                let memo = Arc::new(StorageMemo::new(ReadAnchor::unresolved(anchor.block)));
                 let mut checked = 0usize;
                 let mut differences = Vec::new();
                 for pool in &pools {
@@ -829,7 +824,7 @@ fn requote_latency_envelope() {
     Report::of("pre-memo, interpret", &shipped_interp).print();
 
     // The shipped seam — a fresh scratch per quote, the block's memo shared.
-    let interp_memo = Arc::new(StorageMemo::new());
+    let interp_memo = Arc::new(StorageMemo::new(ReadAnchor::unresolved(anchor.block)));
     let cold_memo = burst_shipped_memo(
         &rt,
         &provider,
@@ -913,7 +908,7 @@ fn requote_latency_envelope() {
         Report::of("pre-memo + AOT", &shipped_aot).print();
 
         // The production shape: AOT + the block's anchor memo.
-        let aot_memo = Arc::new(StorageMemo::new());
+        let aot_memo = Arc::new(StorageMemo::new(ReadAnchor::unresolved(anchor.block)));
         let cold_aot_memo = burst_shipped_memo(
             &rt,
             &provider,

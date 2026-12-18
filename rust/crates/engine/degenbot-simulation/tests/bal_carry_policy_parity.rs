@@ -424,7 +424,7 @@ async fn read_control(hub: &ReadHub, identities: &[(u8, u64)]) -> Vec<Result<U25
 
 /// Drive one case through both owners and collect everything they report.
 async fn drive(case: &Case) -> Observed {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     script(case, &stub);
 
@@ -628,7 +628,7 @@ fn the_table_covers_every_transition_the_policy_distinguishes() {
 /// the installed handle.
 #[tokio::test]
 async fn a_repeated_advance_repeats_no_bal_request_on_either_owner() {
-    let control_stub = ChainStub::serving();
+    let control_stub = ChainStub::serving_unscripted();
     let control_provider = control_stub.provider();
     control_stub.serve_at(HEIGHT, address(RELEVANT), slot(1), 7);
     control_stub.serve_bal_at(block_hash(0xb1), bal_bytes(&[]));
@@ -647,7 +647,7 @@ async fn a_repeated_advance_repeats_no_bal_request_on_either_owner() {
         .advance_bal(child, parent, &[address(RELEVANT)])
         .await;
 
-    let delta_stub = ChainStub::serving();
+    let delta_stub = ChainStub::serving_unscripted();
     let delta_provider = delta_stub.provider();
     delta_stub.serve_at(HEIGHT, address(RELEVANT), slot(1), 7);
     delta_stub.serve_bal_at(block_hash(0xb1), bal_bytes(&[]));

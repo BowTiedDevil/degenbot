@@ -209,11 +209,13 @@ fn apply_configuration_effect(
                 category_id,
                 is_collateral,
             } => {
-                apply.apply_asset_collateral_in_emode_changed(
-                    *asset_id,
-                    *category_id,
-                    *is_collateral,
-                )?;
+                if *is_collateral && *category_id > 0 {
+                    apply.apply_asset_collateral_in_emode_changed(*asset_id, *category_id, true)?;
+                } else {
+                    // Removal is a real state change: clear the asset's e-mode
+                    // category rather than silently leaving the old binding.
+                    apply.apply_emode_asset_category_changed(*asset_id, 0)?;
+                }
                 report.asset_collateral_in_emode_changed += 1;
             }
             ConfigurationEffect::ReserveUsedAsCollateral {
@@ -236,7 +238,7 @@ fn apply_configuration_effect(
                 // A mid-chunk PRICE_ORACLE INSERT (the coldboot gap) is a new
                 // contract row — cache it (a pre-existing row keeps its cached
                 // revision; the upsert only rewrites the address).
-                substrate.record_contract_insert(*ev_market_id, "PRICE_ORACLE", None);
+                substrate.record_contract_insert(*ev_market_id, "PRICE_ORACLE", None)?;
                 report.price_oracle_updated += 1;
             }
             ConfigurationEffect::AssetSourceUpdated {
@@ -270,7 +272,7 @@ fn apply_configuration_effect(
                     *liquidity_index,
                     *variable_borrow_index,
                     *block_number,
-                );
+                )?;
                 report.reserve_data_updated += 1;
             }
             ConfigurationEffect::ReserveInitialized {
@@ -375,7 +377,7 @@ fn apply_configuration_effect(
                 // address indexes point at the row id — every lookup sees the
                 // fresh revision). The deprecation side effect cleared
                 // `aave_gho_tokens` — the cached GHO row is stale.
-                substrate.record_asset_revision(*asset_id, *is_a_token, *new_revision);
+                substrate.record_asset_revision(*asset_id, *is_a_token, *new_revision)?;
                 report.upgraded += 1;
             }
             ConfigurationEffect::ContractRevisionUpdated {
@@ -388,7 +390,7 @@ fn apply_configuration_effect(
                     contract_name,
                     *new_revision,
                 )?;
-                substrate.record_contract_revision(*ev_market_id, contract_name, *new_revision);
+                substrate.record_contract_revision(*ev_market_id, contract_name, *new_revision)?;
                 report.contract_revision_updated += 1;
             }
             ConfigurationEffect::PoolDataProviderUpdated {
@@ -401,7 +403,7 @@ fn apply_configuration_effect(
                     old_address.as_deref(),
                     new_address,
                 )?;
-                substrate.record_contract_insert(*ev_market_id, "POOL_DATA_PROVIDER", None);
+                substrate.record_contract_insert(*ev_market_id, "POOL_DATA_PROVIDER", None)?;
                 report.pool_data_provider_updated += 1;
             }
             ConfigurationEffect::ContractInserted {
@@ -428,11 +430,11 @@ fn apply_configuration_effect(
                         *revision,
                     )?;
                     if inserted {
-                        substrate.record_contract_insert(*ev_market_id, name, *revision);
+                        substrate.record_contract_insert(*ev_market_id, name, *revision)?;
                     }
                 } else {
                     apply.apply_contract_inserted(*ev_market_id, name, address, *revision)?;
-                    substrate.record_contract_insert(*ev_market_id, name, *revision);
+                    substrate.record_contract_insert(*ev_market_id, name, *revision)?;
                 }
                 report.contract_inserted += 1;
             }
@@ -833,19 +835,12 @@ mod tests {
     }
 
     #[test]
-    fn apply_canonical_deltas_rolls_back_on_injected_failure() {
+    fn apply_canonical_deltas_rolls_back_on_a_production_refusal() {
         // The Aave apply fns are idempotent get-or-create (check-existing then
-        // UPDATE-or-INSERT), so they never naturally hit a UNIQUE violation in
-        // single-connection flow. To inject a deterministic `Err` we enable
-        // SQLite FK enforcement on the test connection (SQLite defaults it
-        // OFF; `open_for_writes` doesn't toggle it) + send a
-        // `PriceOracleUpdated` event pointing at `market_id=9999` — the INSERT
-        // path of `apply_price_oracle_updated_on_conn` violates the
-        // `aave_v3_contracts.market_id → aave_v3_markets` FK + returns Err,
-        // which propagates via `?` → the caller drops the tx → rollback. FK
-        // enforcement is the production portable failure mode: the constraint
-        // fires wherever `aave_v3_markets` is FK-owned, regardless of the
-        // apply fns' idempotence.
+        // UPDATE-or-INSERT), so they never hit a UNIQUE violation in
+        // single-connection flow. A `GhoDiscountPercentUpdated` naming a missing
+        // user row refuses with the production `MissingRow` path, which
+        // propagates via `?` → the caller drops the tx → rollback.
         let db = fresh_db();
         // Seed the asset parent so the first delta's collateral-config apply
         // succeeds.
@@ -877,23 +872,22 @@ mod tests {
                 asset_id: 1,
                 config_bitmap: U256::ZERO, // succeeds: creates asset_config(1)
             },
-            ConfigurationEffect::PriceOracleUpdated {
-                market_id: 9999, // FAILS: FK violation on aave_v3_markets
-                new_oracle_address: "0xoracle".to_string(),
+            ConfigurationEffect::GhoDiscountPercentUpdated {
+                user_id: 999, // no such row → MissingRow
+                new_discount_percent: 50,
             },
         ];
 
-        let err = {
+        {
             let mut guard = db.lock();
-            // FK enforcement must be set OUTSIDE a transaction (SQLite quirk).
-            guard.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
             let tx = guard.transaction().unwrap();
             let result = apply_chunk(&tx, &configuration_deltas(&events));
-            assert!(result.is_err(), "the FK violation must surface as Err");
+            assert!(
+                result.is_err(),
+                "the missing-row refusal must surface as Err"
+            );
             drop(tx); // ← rollback (the `?` already returned).
-            result.err()
-        };
-        let _ = err;
+        }
 
         // The asset_config row that was written before the failure did NOT land
         // (whole-chunk revert).
@@ -949,6 +943,60 @@ mod tests {
             .unwrap()
         };
         assert_eq!(e_mode, 2);
+    }
+
+    /// Removing an asset from an e-mode collateral set clears its category
+    /// binding instead of leaving the old category behind as a silent no-op.
+    #[test]
+    fn apply_canonical_deltas_clears_emode_category_on_asset_collateral_removal() {
+        let db = fresh_db();
+        seed_asset_row(&db, 1);
+        let bind = vec![ConfigurationEffect::AssetCollateralInEModeChanged {
+            asset_id: 1,
+            category_id: 3,
+            is_collateral: true,
+        }];
+        {
+            let mut guard = db.lock();
+            let tx = guard.transaction().unwrap();
+            apply_chunk(&tx, &configuration_deltas(&bind)).unwrap();
+            tx.commit().unwrap();
+        }
+        let bound: Option<i64> = {
+            let conn = db.lock();
+            conn.query_row(
+                "SELECT e_mode_category_id FROM aave_v3_asset_configs WHERE asset_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(bound, Some(3), "the binding event sets the category");
+
+        let remove = vec![ConfigurationEffect::AssetCollateralInEModeChanged {
+            asset_id: 1,
+            category_id: 3,
+            is_collateral: false,
+        }];
+        {
+            let mut guard = db.lock();
+            let tx = guard.transaction().unwrap();
+            apply_chunk(&tx, &configuration_deltas(&remove)).unwrap();
+            tx.commit().unwrap();
+        }
+        let cleared: Option<i64> = {
+            let conn = db.lock();
+            conn.query_row(
+                "SELECT e_mode_category_id FROM aave_v3_asset_configs WHERE asset_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            cleared, None,
+            "removal clears the category binding instead of no-oping"
+        );
     }
 
     // ── the two direct-write Pool events ────────────────────────────
@@ -1955,9 +2003,34 @@ mod tests {
     fn apply_canonical_deltas_dispatches_rewards_claimed_noop() {
         let db = fresh_db();
         seed_aave_v3_user(&db, 1);
+        let table_counts = |db: &FixtureDb| -> Vec<(String, i64)> {
+            let conn = db.lock();
+            let names: Vec<String> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT name FROM sqlite_master WHERE type='table' \
+                         AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                    )
+                    .unwrap();
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+                rows.map(|row| row.unwrap()).collect()
+            };
+            names
+                .into_iter()
+                .map(|name| {
+                    let count: i64 = conn
+                        .query_row(&format!("SELECT COUNT(*) FROM \"{name}\""), [], |row| {
+                            row.get(0)
+                        })
+                        .unwrap();
+                    (name, count)
+                })
+                .collect()
+        };
+        let before = table_counts(&db);
 
         // The no-op RewardsClaimed variant — the apply dispatch records the
-        // count but writes nothing.
+        // count and writes nothing to the database.
         let events = vec![ConfigurationEffect::RewardsClaimed {
             user_id: 1,
             reward_token_id: 99,
@@ -1972,7 +2045,11 @@ mod tests {
             tx.commit().unwrap();
         }
 
-        // Stamp advances (the no-op still counts as a processed event in the chunk).
+        assert_eq!(
+            table_counts(&db),
+            before,
+            "the no-op writes no rows in any table"
+        );
     }
 
     #[test]
@@ -2483,9 +2560,9 @@ mod tests {
                 market_id: 1,
                 underlying_asset_id: reserve.underlying_id,
                 a_token_id: reserve.a_token_id,
-                a_token_revision: reserve.facts.a_token_revision,
+                a_token_revision: i64::from(reserve.facts.a_token_revision),
                 v_token_id: reserve.v_token_id,
-                v_token_revision: reserve.facts.v_token_revision,
+                v_token_revision: i64::from(reserve.facts.v_token_revision),
                 price_source: Some("0xoracle".to_string()),
                 gho_link_token_id: None,
             };

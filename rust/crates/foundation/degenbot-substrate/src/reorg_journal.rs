@@ -9,6 +9,27 @@
 
 use super::{BotState, JournalError, PoolEntry, ReorgPoolState};
 
+/// A pool whose bulk reorg restore was refused.
+#[derive(Debug)]
+pub struct RestoreAllError {
+    /// The pool whose restore refused.
+    pub pool_id: u64,
+    /// The journal's refusal.
+    pub error: JournalError,
+}
+
+impl std::fmt::Display for RestoreAllError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "restore refused for pool {}: {:?}",
+            self.pool_id, self.error
+        )
+    }
+}
+
+impl std::error::Error for RestoreAllError {}
+
 impl BotState {
     /// Restore **every** registered pool's state to just before `target`.
     ///
@@ -19,8 +40,16 @@ impl BotState {
     ///
     /// Pools with no journal delta at/after `target` are left as-is (idempotent
     /// a reorg touches only a subset of pools). Returns the count of pools
-    /// that were rolled back.
-    pub fn restore_all_pools_before_block(&mut self, target: u64) -> usize {
+    /// that were rolled back, or the first refused restore with its pool id.
+    ///
+    /// # Errors
+    /// [`RestoreAllError`] when a pool that needs rollback refuses
+    /// (`NoStatePriorToBlock`): a refused restore is never counted as a
+    /// successful no-op.
+    pub fn restore_all_pools_before_block(
+        &mut self,
+        target: u64,
+    ) -> Result<usize, RestoreAllError> {
         let pool_ids: Vec<u64> = self.pools.keys().collect();
         let mut restored = 0usize;
         for pool_id in pool_ids {
@@ -38,19 +67,18 @@ impl BotState {
                 continue;
             }
 
-            // Dispatch through the unified trait path. On `Ok`, the trait
-            // impl wrote the landed-at state into the struct's own fields; on
-            // `Err` (target at/before registration), skip the pool
-            // (idempotent — a reorg doesn't touch pools that didn't exist
-            // before the fork target).
-            let did_restore = self
-                .restore_pool_before_block(pool_id, target)
-                .is_some_and(|r| r.is_ok());
-            if did_restore {
-                restored += 1;
+            // Dispatch through the unified trait path; a genuine refusal is
+            // returned with the pool id instead of collapsing into "did not
+            // restore".
+            let Some(result) = self.restore_pool_before_block(pool_id, target) else {
+                continue;
+            };
+            match result {
+                Ok(()) => restored += 1,
+                Err(error) => return Err(RestoreAllError { pool_id, error }),
             }
         }
-        restored
+        Ok(restored)
     }
 
     /// Restore `pool_id`'s state to the landed-at state strictly before
@@ -152,43 +180,45 @@ impl BotState {
             // pool-not-found no-op path rather than a fail-stop.
             return true;
         };
-        match entry {
-            PoolEntry::V2(p) => {
-                p.1.journal
-                    .earliest_block()
-                    .is_some_and(|earliest| earliest < block)
-            }
-            // No genesis anchor — empty journal is the only too-deep case.
-            PoolEntry::V3(p) => !p.1.journal.is_empty(),
-            PoolEntry::V4(p) => !p.1.journal.is_empty(),
-            // Curve carries a genesis delta (mirror of V2) — a target at/before
-            // the genesis block is too-deep: `earliest < block`.
-            PoolEntry::Curve(p) => {
-                p.1.journal
-                    .earliest_block()
-                    .is_some_and(|earliest| earliest < block)
-            }
-            // Balancer weighted carries a genesis delta (mirror of V2/Curve).
-            // Same predicate: `earliest < block`.
-            PoolEntry::BalancerWeighted(p) => {
-                p.1.journal
-                    .earliest_block()
-                    .is_some_and(|earliest| earliest < block)
-            }
-            // Balancer stable carries a genesis delta (mirror of
-            // V2/Curve/BalancerWeighted). Same predicate: `earliest < block`.
-            PoolEntry::BalancerStable(p) => {
-                p.1.journal
-                    .earliest_block()
-                    .is_some_and(|earliest| earliest < block)
-            }
-            // Aerodrome carries a genesis delta (mirror of V2/Curve/Balancer)
-            // ADR-005 Aerodrome slice. Same predicate: `earliest < block`.
-            PoolEntry::AerodromeV2(p) => {
-                p.1.journal
-                    .earliest_block()
-                    .is_some_and(|earliest| earliest < block)
-            }
-        }
+        let journals = entry.as_reorg_state();
+        journals.is_none_or(|journal| journal.has_state_prior_to(block))
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
+mod tests {
+    use alloy::primitives::{aliases::U112, Address, B256};
+    use degenbot_core::fee::fee_ratio;
+
+    use super::*;
+    use crate::RegisterV2PoolParams;
+
+    #[test]
+    fn restore_all_propagates_a_refused_restore_instead_of_counting_zero() {
+        let mut core = BotState::new();
+        let address = Address::from([0x77u8; 20]);
+        let pool_id = core
+            .register_v2_pool(&RegisterV2PoolParams {
+                address,
+                token0: Address::from([0x01u8; 20]),
+                token1: Address::from([0x02u8; 20]),
+                reserve0: U112::from(1_000u64),
+                reserve1: U112::from(2_000u64),
+                fee_token0: fee_ratio(997, 1_000),
+                fee_token1: fee_ratio(997, 1_000),
+                factory: Address::ZERO,
+                deployer: Address::ZERO,
+                init_hash: B256::ZERO,
+                update_block: 10,
+                variant: degenbot_uniswap::dex_identity::DexVariant::UniswapV2,
+                stable_swap: false,
+            })
+            .expect("V2 registration");
+        let err = core
+            .restore_all_pools_before_block(10)
+            .expect_err("genesis-anchored restore at genesis must refuse");
+        assert_eq!(err.pool_id, pool_id);
+        assert_eq!(err.error, JournalError::NoStatePriorToBlock { block: 10 });
     }
 }

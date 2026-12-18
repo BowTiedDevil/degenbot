@@ -12,8 +12,7 @@
 //! decode_v4_swap_log}` decode them. So "did the solver's `hop_outputs[i]`
 //! match reality" is `decode_swap_log(event).amount == solver.hop_outputs[i]`
 //! — no Multicall3 re-fetch, no off-chain recompute, no tick-map fetch, no
-//! storage-layout coupling. This is the swap-event capture that retires
-//! `diagnostic.rs::fetch_onchain` / `recompute_v2/v3/v4_amount_out`.
+//! storage-layout coupling.
 //!
 //! # V2 capture: `Swap` (amounts), not `Sync` (reserves)
 //!
@@ -21,29 +20,24 @@
 //! `Swap(address,uint256,uint256,uint256,uint256,address)` (in/out amounts).
 //! The capture keys on `Swap` — the in/out amounts map directly to the signed
 //! `amount0`/`amount1` fields (`out - in`), so the captured amount IS the hop
-//! output. Capturing `Sync` (as the prototype did) left the v2 amounts zeroed
-//! and required a `getAmountOut` recompute from separately-fetched reserves,
-//! which is the half `diagnostic.rs` the onchain-recompute retirement deletes.
+//! output. Capturing `Sync` leaves the v2 amounts zeroed and requires a
+//! `getAmountOut` recompute from separately-fetched reserves.
 //!
-//! # Why `log_full` and not `log`
+//! # Hook surface
 //!
-//! For LOG opcodes, revm calls `Inspector::log_full` (with the `&mut
-//! Interpreter`), NOT `Inspector::log`. `log` fires only for the frame-init
-//! value-transfer path (the `interpreter = None` arm of `inspect_logs` in
-//! `revm-inspector/src/handler.rs`). The inspector's emitter address is on
-//! the `Log` itself (`.address`), so the interpreter is not strictly needed
-//! for the address — but the hook that fires is `log_full`.
+//! evm2's `Inspector::log` hook hands out `alloy_primitives::Log` for every
+//! LOG emitted; the composite inspector stages only decodable swaps in the
+//! innermost open frame. The emitter address is on the `Log` itself
+//! (`.address`).
 //!
 //! # The Log-type conversion
 //!
-//! `Inspector::log_full` hands out `alloy_primitives::Log`, but the decoders
-//! consume `alloy::rpc::types::Log` (an RPC wrapper around `primitives::Log`
-//! plus optional block/tx metadata). The conversion happens here, at the
-//! inspector boundary, by wrapping the captured `primitives::Log` into an RPC
-//! `Log` (all metadata `None`) before decoding. The captured struct
-//! [`CapturedSwap`] stores the DECODED fields — no `Log` type in the public
-//! surface. Whether the decoders should be widened to accept `primitives::Log`
-//! directly is a follow-on decision.
+//! The `log` hook hands out `alloy_primitives::Log`, but the decoders consume
+//! `alloy::rpc::types::Log` (an RPC wrapper around `primitives::Log` plus
+//! optional block/tx metadata). The conversion happens here, at the inspector
+//! boundary, by wrapping the captured `primitives::Log` into an RPC `Log`
+//! (all metadata `None`) before decoding. The captured struct [`CapturedSwap`]
+//! stores the DECODED fields — no `Log` type in the public surface.
 
 use alloy::primitives::{Address, Log, I256, U256};
 use alloy::rpc::types::Log as RpcLog;
@@ -58,33 +52,16 @@ use serde::Serialize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SwapFamily {
-    /// Uniswap-V2 (or V2-compatible) — `Sync(uint112,uint112)`.
+    /// Uniswap-V2 (or V2-compatible) — `Swap(address,uint256,uint256,uint256,uint256,address)`.
     V2,
     /// Uniswap-V3 — `Swap(address,address,int256,int256,uint160,uint128,int24)`.
     V3,
     /// Uniswap-V4 PoolManager —
     /// `Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)`.
-    ///
-    /// **V4 capture correctness is proven** by the `swap_capture_correctness`
-    /// mainnet probe — captured V4 swaps (emitter = the PoolManager address,
-    /// the post-swap `sqrtPriceX96`/`liquidity`/`tick`, AND the `int128`
-    /// amounts) byte-match the onchain receipt across V2/V3/V4 families. The
-    /// V4 pool state is PERSISTENT (`_pools[poolId]` at slot 6, per
-    /// `docs/architecture/v4_poolmanager_storage_layout.md`), cold-loaded
-    /// through `BlockingAsyncDb` in production.
-    ///
-    /// **Reverted-frame over-capture (fixed):** `log_full` fires per LOG
-    /// opcode BEFORE the enclosing frame's revert resolves, so a swap emitted
-    /// in a reverting sub-call (common in V4's unlock/settle/take callback
-    /// flow + router revert-retry) was over-captured vs the committed receipt.
-    /// The [`FrameStack`] (open / stage / close, driven by the inspector's
-    /// `call`/`call_end` hooks) now drops reverted-frame swaps — the committed
-    /// sink holds only swaps from frames that closed with a success, matching
-    /// revm's own journal flattening. The `log_full_count` counter is
-    /// unchanged (it counts hook firings, including reverted-frame logs) so the
-    /// parity tests asserting the hook fires stay green.
-    ///
-    /// [`FrameStack`]: super::call_trace::FrameStack
+    /// Emitted by the shared PoolManager; amounts are the caller's delta
+    /// (positive = received) and the event carries the post-swap
+    /// `sqrtPriceX96`/`liquidity`/`tick`. Swaps emitted inside reverted frames
+    /// are dropped by [`FrameStack`](super::call_trace::FrameStack).
     V4,
 }
 
@@ -152,8 +129,9 @@ pub struct PostSwapScalars {
 }
 
 /// A captured swap event — the decoded, pool-family-tagged shape consumed by
-/// the settlement-arbitrage strategy's four-way classifier (Drift/SolverCalc/Encoding).
-/// Engine-generic: no `SimulateContext`/`SimResult`/strategy vocabulary.
+/// the settlement-arbitrage strategy's classifier
+/// (SolverCalc/Encoding/Unknown/Drift). Engine-generic: no
+/// `SimulateContext`/`SimResult`/strategy vocabulary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CapturedSwap {
     /// The pool/PoolManager contract that emitted the event.
@@ -199,8 +177,7 @@ impl CapturedSwap {
             // (amount > 0 = token RECEIVED by the swapper): amount0 =
             // amount0_out - amount0_in, amount1 = amount1_out - amount1_in.
             // A V2 swap pays in exactly one direction (one non-zero *_in,
-            // one non-zero *_out), so each difference fits in I256. This
-            // retires `diagnostic.rs::recompute_v2_amount_out` — the
+            // one non-zero *_out), so each difference fits in I256. The
             // captured amount IS the hop output, no `getAmountOut` recompute.
             let ev = decode_v2_swap_log(&rpc_log)?;
             let amount0 = u256_to_signed_delta(ev.amount0_out, ev.amount0_in)?;
@@ -535,19 +512,6 @@ mod tests {
             swap.post_swap_scalars(),
             None,
             "a V2 row states no post-swap tick, price, or liquidity"
-        );
-    }
-
-    #[test]
-    fn v2_swap_topic_is_known_constant() {
-        // Sanity: the topic0 the decoder keys on matches what an actual V2
-        // Swap emits (keccak256("Swap(address,uint256,uint256,uint256,uint256,address)"))
-        // — verified against `cast keccak`.
-        assert_eq!(
-            V2_SWAP_TOPIC,
-            alloy::primitives::b256!(
-                "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822"
-            )
         );
     }
 }

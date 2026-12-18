@@ -267,11 +267,9 @@ impl ValuePolicy {
             let amount = amount.ok_or_else(|| DeclarationError::InvalidValuePolicy {
                 detail: format!("`{kind}` requires `{field}`"),
             })?;
-            // One strict decimal body read (degenbot_core::hex_utils): the
-            // declaration's amount is read VERBATIM — this door never trimmed,
-            // so a padded spelling still refuses — and a digit-free body
-            // refuses, which ruint answered as zero: the max/exact policy of
-            // zero the declaration never wrote.
+            // One strict decimal body read (see
+            // `degenbot_core::hex_utils::parse_decimal_body`): the amount is
+            // read verbatim and a digit-free body refuses.
             degenbot_core::hex_utils::parse_decimal_body::<U256>(amount).map_err(|_| {
                 DeclarationError::InvalidValuePolicy {
                     detail: format!("`{field}` is not a decimal u256: `{amount}`"),
@@ -1160,9 +1158,9 @@ mod value_policy_amount_tests {
     use super::ValuePolicy;
     use alloy::primitives::U256;
 
-    /// The declaration's amount door NEVER trimmed: `" 1 "` was refused before
-    /// the strict reader landed, and a trimmed read would accept the padding —
-    /// spelling a max/exact policy the declaration never wrote.
+    /// The declaration's amount door never trims: `" 1 "` is refused, so a
+    /// trimmed read cannot accept padding and spell a max/exact policy the
+    /// declaration never wrote.
     #[test]
     fn the_value_policy_amount_door_refuses_padded_bodies() {
         for amount in [" 1 ", " 1", "1 ", "\t1"] {

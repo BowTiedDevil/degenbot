@@ -13,12 +13,11 @@
 //! ## Supported RPCs
 //!
 //! Answers the read-only subset the offline lanes need: `eth_call`,
-//! `eth_getCode`, `eth_blockNumber`, `eth_getBlockByNumber`. Balance / storage /
-//! nonce / logs reads are refused rather than answered with a guess. The retired
-//! Python impl raised `NotImplementedError` for
-//! balance / storage / nonce / logs — those surface here as
-//! [`TransportErrorKind`] "method not found" (non-revert RPC error), preserving
-//! the "unsupported" contract without panicking.
+//! `eth_getCode`, `eth_getBalance`, `eth_blockNumber`, and
+//! `eth_getBlockByNumber`. Balance reads answer from the block's recorded
+//! `balances` map (an unrecorded address is an error naming it). Storage,
+//! nonce, and logs reads are refused as [`TransportErrorKind`] "method not
+//! found" (non-revert RPC error), never answered with a guess.
 //!
 //! ## Revert / unrecorded semantics
 //!
@@ -33,7 +32,8 @@
 //!   `eth_call` at an unrecorded block is an error.
 
 use alloy::consensus::Header as ConsensusHeader;
-use alloy::primitives::B256;
+use alloy::dyn_abi::{DynSolType, DynSolValue};
+use alloy::primitives::{Address, B256};
 use alloy::providers::{Provider, RootProvider};
 use alloy::rpc::client::RpcClient;
 use alloy::rpc::json_rpc::{
@@ -106,29 +106,38 @@ impl OfflineProvider {
     ///
     /// # Errors
     ///
-    /// Returns a [`serde_json::Error`] if the bytes are not valid recorded data.
+    /// Returns a [`serde_json::Error`] if the bytes are not valid recorded data,
+    /// or if a multi-block key is not a plain decimal block number.
     pub fn from_json_bytes(bytes: &[u8]) -> serde_json::Result<Self> {
         let data: RecordedData = serde_json::from_slice(bytes)?;
-        Ok(Self::from_recorded_data(data))
+        Self::from_recorded_data(data)
     }
 
     /// Parse recorded chain data from a JSON string.
     ///
     /// # Errors
     ///
-    /// Returns a [`serde_json::Error`] if the string is not valid recorded data.
+    /// Returns a [`serde_json::Error`] if the string is not valid recorded data,
+    /// or if a multi-block key is not a plain decimal block number.
     pub fn from_json_str(s: &str) -> serde_json::Result<Self> {
         let data: RecordedData = serde_json::from_str(s)?;
-        Ok(Self::from_recorded_data(data))
+        Self::from_recorded_data(data)
     }
 
-    fn from_recorded_data(data: RecordedData) -> Self {
+    fn from_recorded_data(data: RecordedData) -> serde_json::Result<Self> {
         let mut blocks: BTreeMap<u64, RecordedBlock> = BTreeMap::new();
         if let Some(b) = data.blocks {
             for (k, v) in b {
-                if let Ok(n) = k.parse::<u64>() {
-                    blocks.insert(n, v);
-                }
+                let n = k
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| n.to_string() == k)
+                    .ok_or_else(|| {
+                        <serde_json::Error as serde::de::Error>::custom(format!(
+                            "recorded block key {k:?} is not a plain decimal block number"
+                        ))
+                    })?;
+                blocks.insert(n, v);
             }
         } else if let Some(n) = data.block_number {
             // Single-block format: inline fields.
@@ -142,10 +151,15 @@ impl OfflineProvider {
                 },
             );
         }
-        Self {
+        if blocks.is_empty() {
+            return Err(<serde_json::Error as serde::de::Error>::custom(
+                "recorded data must contain at least one block",
+            ));
+        }
+        Ok(Self {
             chain_id: data.chain_id,
             blocks,
-        }
+        })
     }
 
     /// The chain ID this provider serves.
@@ -176,20 +190,20 @@ impl OfflineProvider {
         self.blocks.keys().copied().collect()
     }
 
-    /// Resolve a block tag (`"latest"`/`"pending"`/absent or a hex/decimal
+    /// Resolve a block tag (`"latest"`/`"earliest"`/absent or a hex/decimal
     /// block id) to a recorded block number. `None` if the requested block is
-    /// not recorded.
+    /// not recorded, or if the tag claims a state the offline recording cannot
+    /// know (`pending`/`finalized`/`safe`).
     fn resolve_block(&self, tag: Option<&serde_json::Value>) -> Option<u64> {
         match tag {
             None | Some(serde_json::Value::Null) => Some(self.latest_block()),
             Some(serde_json::Value::String(s)) => {
-                if s == "latest"
-                    || s == "pending"
-                    || s == "finalized"
-                    || s == "safe"
-                    || s == "earliest"
-                {
+                if s == "latest" || s == "pending" {
                     Some(self.latest_block())
+                } else if s == "earliest" {
+                    self.blocks.first_key_value().map(|(block, _)| *block)
+                } else if matches!(s.as_str(), "finalized" | "safe") {
+                    None
                 } else if let Some(hex) = s.strip_prefix("0x") {
                     u64::from_str_radix(hex, 16)
                         .ok()
@@ -210,13 +224,14 @@ impl OfflineProvider {
     /// Wrap this offline provider as a live [`AlloyProvider`] (no network).
     #[must_use]
     pub fn as_alloy_provider(self) -> AlloyProvider {
+        let chain_id = self.chain_id;
         let transport = OfflineTransport {
             data: Arc::new(self),
         };
         let client = RpcClient::new(transport, true);
         let root: RootProvider = RootProvider::new(client);
         let arc: Arc<dyn Provider<_>> = Arc::new(root);
-        AlloyProvider::from_provider(arc)
+        AlloyProvider::from_provider_pinned_chain(arc, chain_id)
     }
 }
 
@@ -345,11 +360,16 @@ impl OfflineTransport {
             .get(&block)
             .expect("resolve_block only returns recorded block numbers");
         let key = call_key(to, data);
-        match block_data.calls.get(&key) {
-            Some(Some(result)) => success(&format!("0x{result}")),
-            Some(None) => Err(revert(to, data)),
-            None => Err(unrecorded_call(to, data)),
+        if let Some(recorded) = block_data.calls.get(&key) {
+            return match recorded {
+                Some(result) => success(&format!("0x{result}")),
+                None => Err(revert(to, data)),
+            };
         }
+        if let Some(aggregate) = aggregate3_response(block_data, to, data) {
+            return aggregate;
+        }
+        Err(unrecorded_call(to, data))
     }
 
     fn get_block_by_number(
@@ -433,6 +453,86 @@ fn success_block(number: u64, timestamp: u64) -> Result<ResponsePayload, ErrorPa
     success(&block)
 }
 
+/// Decode a Multicall3 `aggregate3((address,bool,bytes)[])` request into its
+/// `(target, allowFailure, callData)` items, or `None` when `data` is not a
+/// well-formed `aggregate3` calldata.
+fn decode_aggregate3_calls(data: &str) -> Option<Vec<(Address, bool, Vec<u8>)>> {
+    let raw = degenbot_core::hex_utils::decode_hex(data).ok()?;
+    if raw.len() < 4 {
+        return None;
+    }
+    let (selector, args) = raw.split_at(4);
+    if selector != crate::multicall3::aggregate3_selector() {
+        return None;
+    }
+    let ty: DynSolType = "(address,bool,bytes)[]".parse().ok()?;
+    let DynSolValue::Array(items) = ty.abi_decode(args).ok()? else {
+        return None;
+    };
+    let mut calls = Vec::with_capacity(items.len());
+    for item in items {
+        let DynSolValue::Tuple(fields) = item else {
+            return None;
+        };
+        let [DynSolValue::Address(target), DynSolValue::Bool(allow_failure), DynSolValue::Bytes(call_data)] =
+            fields.as_slice()
+        else {
+            return None;
+        };
+        calls.push((*target, *allow_failure, call_data.clone()));
+    }
+    Some(calls)
+}
+
+/// Answer a Multicall3 `aggregate3` request from the block's recorded
+/// per-sub-call entries: a recorded revert becomes a `(false, "")` row under
+/// `allowFailure = true` (and reverts the whole aggregate otherwise), a
+/// recorded result becomes `(true, bytes)`, and an unrecorded sub-call stays
+/// the fixture-gap error the direct reader reports — never a synthesized
+/// revert. Returns `None` when this is not an `aggregate3` request to the
+/// canonical Multicall3 address.
+fn aggregate3_response(
+    block_data: &RecordedBlock,
+    to: &str,
+    data: &str,
+) -> Option<Result<ResponsePayload, ErrorPayload>> {
+    if address_utils::parse_address(to).ok() != Some(crate::multicall3::MULTICALL3_ADDRESS) {
+        return None;
+    }
+    let calls = decode_aggregate3_calls(data)?;
+    let mut rows: Vec<(bool, Vec<u8>)> = Vec::with_capacity(calls.len());
+    for (target, allow_failure, call_data) in calls {
+        let sub_key = call_key(
+            &target.to_checksum(None),
+            &format!("0x{}", alloy::hex::encode(&call_data)),
+        );
+        match block_data.calls.get(&sub_key) {
+            Some(Some(result)) => match degenbot_core::hex_utils::decode_hex(result) {
+                Ok(return_data) => rows.push((true, return_data)),
+                Err(err) => {
+                    return Some(Err(internal_err(format!(
+                        "offline: recorded result for {sub_key} is not valid hex: {err}"
+                    ))));
+                }
+            },
+            Some(None) if allow_failure => rows.push((false, Vec::new())),
+            Some(None) => return Some(Err(revert(to, data))),
+            None => return Some(Err(unrecorded_sub_call(&target, &call_data))),
+        }
+    }
+    let values: Vec<DynSolValue> = rows
+        .into_iter()
+        .map(|(success, return_data)| {
+            DynSolValue::Tuple(vec![
+                DynSolValue::Bool(success),
+                DynSolValue::Bytes(return_data),
+            ])
+        })
+        .collect();
+    let encoded = DynSolValue::Array(values).abi_encode();
+    Some(success(&format!("0x{}", alloy::hex::encode(encoded))))
+}
+
 /// Build the call-map key `"to_lower:0x<data_hex>"` matching the recorded
 /// fixture format (lowercase address and data hex, data prefixed with `0x`).
 fn call_key(to: &str, data: &str) -> String {
@@ -464,6 +564,13 @@ fn unrecorded_call(to: &str, data: &str) -> ErrorPayload {
     // Message deliberately omits "revert" so it is NOT misclassified as an
     // on-chain revert by AlloyProvider's revert marker check.
     internal_err(format!("offline: unrecorded call to {to} with data {data}"))
+}
+
+fn unrecorded_sub_call(target: &Address, data: &[u8]) -> ErrorPayload {
+    internal_err(format!(
+        "offline: unrecorded aggregate3 sub-call to {target} with data 0x{}",
+        alloy::hex::encode(data)
+    ))
 }
 
 fn block_not_recorded(block: u64) -> ErrorPayload {
@@ -516,7 +623,7 @@ fn revert_data(_to: &str, _data: &str) -> Option<Box<RawValue>> {
 #[expect(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use alloy::primitives::{address, U256};
+    use alloy::primitives::{address, Bytes, U256};
 
     /// A recorded single-block fixture in the same shape the Python
     /// `OfflineProvider` records/consumes.
@@ -558,6 +665,76 @@ mod tests {
         assert_eq!(p.chain_id(), 1);
         assert_eq!(p.block_numbers(), vec![24_945_920]);
         assert_eq!(p.latest_block(), 24_945_920);
+    }
+
+    #[test]
+    fn refuses_recorded_data_with_zero_blocks() {
+        for json in [
+            serde_json::json!({ "chain_id": 1, "blocks": {} }),
+            serde_json::json!({ "chain_id": 1 }),
+        ] {
+            let err = OfflineProvider::from_json_str(&json.to_string())
+                .expect_err("a provider with no recorded block is refused at construction");
+            assert!(
+                err.to_string().contains("at least one block"),
+                "the construction refusal names the missing block: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_a_multi_block_key_that_is_not_plain_decimal() {
+        let inner = serde_json::json!({
+            "timestamp": 100,
+            "calls": {},
+            "code": {},
+        });
+        for bad_key in ["0x2a", "0042", " 42", "forty-two"] {
+            let json = serde_json::json!({
+                "chain_id": 1,
+                "blocks": { bad_key: inner },
+            })
+            .to_string();
+            assert!(
+                OfflineProvider::from_json_str(&json).is_err(),
+                "block key {bad_key:?} must fail fixture load rather than be dropped"
+            );
+        }
+    }
+
+    /// Regression (SP-4): offline tags do not all collapse to latest;
+    /// earliest resolves the oldest recorded block and finality/pending tags
+    /// refuse a claim the recording cannot support.
+    #[test]
+    fn block_tags_resolve_earliest_and_refuse_unsupported_finality() {
+        let json = serde_json::json!({
+            "chain_id": 1,
+            "blocks": {
+                "100": { "timestamp": 1, "calls": {}, "code": {}, "balances": {} },
+                "200": { "timestamp": 2, "calls": {}, "code": {}, "balances": {} },
+            },
+        })
+        .to_string();
+        let p = OfflineProvider::from_json_str(&json).unwrap();
+        assert_eq!(
+            p.resolve_block(Some(&serde_json::json!("earliest"))),
+            Some(100)
+        );
+        assert_eq!(
+            p.resolve_block(Some(&serde_json::json!("latest"))),
+            Some(200)
+        );
+        assert_eq!(
+            p.resolve_block(Some(&serde_json::json!("pending"))),
+            Some(200)
+        );
+        for tag in ["finalized", "safe"] {
+            assert_eq!(
+                p.resolve_block(Some(&serde_json::json!(tag))),
+                None,
+                "{tag} claims a state the recording cannot know"
+            );
+        }
     }
 
     #[test]
@@ -697,6 +874,107 @@ mod tests {
         assert!(
             matches!(err, degenbot_core::errors::ProviderError::RpcError { .. }),
             "expected RpcError for unsupported method, got {err:?}"
+        );
+    }
+
+    fn aggregate_fixture(calls: HashMap<String, Option<String>>) -> OfflineProvider {
+        OfflineProvider::from_json_str(
+            &serde_json::json!({
+                "chain_id": 1,
+                "block_number": 100,
+                "timestamp": 1_700_000_000,
+                "calls": calls,
+                "code": { "0x00000000000000000000000000000000000000a1": "6080" },
+            })
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn eth_call_aggregate3_answers_from_recorded_per_subcall_entries() {
+        let token = address!("00000000000000000000000000000000000000a1");
+        let mut calls = HashMap::new();
+        calls.insert(
+            "0x00000000000000000000000000000000000000a1:0x06fdde03".to_string(),
+            Some("000000000000000000000000000000000000000000000000000000000000002a".to_string()),
+        );
+        calls.insert(
+            "0x00000000000000000000000000000000000000a1:0x95d89b41".to_string(),
+            None,
+        );
+        let provider = aggregate_fixture(calls).as_alloy_provider();
+        let calldata = crate::multicall3::encode_aggregate3(&[
+            (token, Bytes::from(vec![0x06, 0xfd, 0xde, 0x03])),
+            (token, Bytes::from(vec![0x95, 0xd8, 0x9b, 0x41])),
+        ])
+        .unwrap();
+        let returned = provider
+            .eth_call(&crate::multicall3::MULTICALL3_ADDRESS, calldata, None)
+            .await
+            .unwrap();
+        let rows = crate::multicall3::decode_aggregate3_results(&returned, 2).unwrap();
+        assert!(rows[0].success);
+        assert_eq!(
+            U256::from_be_slice(&rows[0].return_data),
+            U256::from(0x2au64)
+        );
+        assert!(!rows[1].success);
+        assert!(rows[1].return_data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn eth_call_aggregate3_unrecorded_sub_call_is_rpc_error_not_a_revert_row() {
+        let token = address!("00000000000000000000000000000000000000a1");
+        let provider = aggregate_fixture(HashMap::new()).as_alloy_provider();
+        let calldata = crate::multicall3::encode_aggregate3(&[(
+            token,
+            Bytes::from(vec![0x06, 0xfd, 0xde, 0x03]),
+        )])
+        .unwrap();
+        let err = provider
+            .eth_call(&crate::multicall3::MULTICALL3_ADDRESS, calldata, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, degenbot_core::errors::ProviderError::RpcError { .. }),
+            "an unrecorded sub-call must stay a fixture-gap RpcError, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn eth_call_aggregate3_recorded_revert_reverts_when_allow_failure_is_false() {
+        let token = address!("00000000000000000000000000000000000000a1");
+        let mut calls = HashMap::new();
+        calls.insert(
+            "0x00000000000000000000000000000000000000a1:0x95d89b41".to_string(),
+            None,
+        );
+        let provider = aggregate_fixture(calls).as_alloy_provider();
+        let params =
+            alloy::dyn_abi::DynSolValue::Tuple(vec![alloy::dyn_abi::DynSolValue::Array(vec![
+                alloy::dyn_abi::DynSolValue::Tuple(vec![
+                    alloy::dyn_abi::DynSolValue::Address(token),
+                    alloy::dyn_abi::DynSolValue::Bool(false),
+                    alloy::dyn_abi::DynSolValue::Bytes(vec![0x95, 0xd8, 0x9b, 0x41]),
+                ]),
+            ])]);
+        let mut calldata = crate::multicall3::aggregate3_selector().to_vec();
+        calldata.extend_from_slice(&params.abi_encode_params());
+        let err = provider
+            .eth_call(
+                &crate::multicall3::MULTICALL3_ADDRESS,
+                Bytes::from(calldata),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                degenbot_core::errors::ProviderError::ExecutionReverted { .. }
+            ),
+            "allowFailure = false must revert the whole aggregate, got {err:?}"
         );
     }
 }

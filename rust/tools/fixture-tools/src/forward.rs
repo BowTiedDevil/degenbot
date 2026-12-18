@@ -28,7 +28,7 @@ use alloy::rpc::json_rpc::{Request, RequestPacket, ResponsePacket, SerializedReq
 use alloy::transports::{BoxTransport, TransportError, TransportFut};
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_rpc::block_target::DEFAULT_REORG_HORIZON;
-use degenbot_rpc::chain_evidence::resolve_anchor_at;
+use degenbot_rpc::chain_evidence::resolve_anchor_at_for_chain;
 use degenbot_rpc::provider::AlloyProvider;
 use serde_json::Value;
 
@@ -297,9 +297,10 @@ fn historical_eth_call(req: &SerializedRequest, through: Option<u64>) -> bool {
 /// The node's refusal to resolve the height, as its own message.
 pub async fn forward_cursor_anchor(
     provider: &AlloyProvider,
+    chain_id: u64,
     height: u64,
 ) -> Result<ChainAnchor, String> {
-    resolve_anchor_at(provider, height)
+    resolve_anchor_at_for_chain(provider, chain_id, height)
         .await
         .map_err(|e| format!("cursor anchor {height}: {e}"))
 }

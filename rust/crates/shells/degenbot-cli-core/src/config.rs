@@ -1,8 +1,8 @@
-//! The `config` command arms: the read-only view of the operator file.
+//! The `config` command arms: the read-only views of the operator file plus
+//! the `set`/`unset` mutating arms.
 //!
 //! The console resolves its driver-domain values through the four-layer
-//! cascade, so "which value applies, and who supplied it" is the question an
-//! operator actually has. These arms answer it without ever writing:
+//! cascade.
 //!
 //! - `config show` lists what the operator FILE declares — the view an editor
 //!   and the mutating arms share, with no layer column.
@@ -12,10 +12,11 @@
 //!   complete inventory of the driver-domain surface.
 //! - `config path` prints the one file the mutating arms write (the
 //!   [`crate::context::CliContext::resolve_config_file`] contract).
+//! - `config set` and `config unset` write or remove a key in that file.
 //!
-//! The endpoint tables are per-chain, so a table entry renders as
-//! `nodes.ws[8453] = …`; an explicit `--node` fills a whole transport's slot
-//! for the session chain and renders unindexed as `nodes.ws = … (cli)`.
+//! The endpoint tables are per-chain, so a per-chain entry renders as
+//! `nodes.endpoints[8453] = …`; an explicit `--node` fills a whole transport's
+//! slot as `nodes.endpoints[<transport>] = … (cli)`.
 
 use degenbot_config::writer::{remove_entry, remove_key, write_entry_with_env, write_key_with_env};
 use degenbot_config::{
@@ -313,11 +314,11 @@ fn session_chain_id(ctx: &CliContext<'_>, resolved: bool, out: &mut Vec<ConfigVa
     }
 }
 
-/// One transport's endpoint surface: the explicit slot, then the loaded
-/// per-chain entries, each keeping the layer that supplied it.
-/// One line per chain that declares an ordered list, carrying that chain's
-/// winning layer. The list is the per-chain priority, so it renders as one
-/// value rather than one line per entry: the entry order IS the content.
+/// The endpoint surface: one line per CLI transport override (the explicit
+/// slot, source `Cli`), then one line per chain that declares an ordered list,
+/// carrying that chain's winning layer. The list is the per-chain priority, so
+/// it renders as one value rather than one line per entry: the entry order IS
+/// the content.
 fn nodes_endpoints(
     ctx: &CliContext<'_>,
     loaded: &LoadedConfig,

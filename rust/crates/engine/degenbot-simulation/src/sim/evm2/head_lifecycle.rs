@@ -112,9 +112,7 @@
 //! bound are the ones the cache already had, and the existing delta suites are
 //! the evidence. Dispatch integration, production relevance derivation, and any
 //! retention redesign remain separate workstreams — this seam ends at the view.
-//! The live measurement of the stages is `just bal-head-lifecycle-probe`; its
-//! report was removed in the stale-docs cleanup `9e8db621e` (recoverable from
-//! git history).
+//! The live measurement of the stages is `just bal-head-lifecycle-probe`.
 
 use std::sync::Arc;
 
@@ -1686,18 +1684,6 @@ mod tests {
         let installed_hub = driver.cache.for_anchor(installed);
         installed_hub.put(address, index, value(5));
 
-        // The degraded pose: the head the lifecycle holds settled at an anchor
-        // the cache has not installed a generation for.
-        driver.state.lock().current = Some(CurrentHead::Settled(SettledHead {
-            delivery: HeadDelivery {
-                anchor: named,
-                parent_hash: B256::new([0xcc; 32]),
-                seq: 1,
-            },
-            report: None,
-            attempt: ClaimAttempt::settled(1),
-        }));
-
         let view = driver.snapshot(named);
         assert!(
             !view.readiness.is_ready(),
@@ -1734,5 +1720,18 @@ mod tests {
             "a cold answer is minted per call, never installed"
         );
         assert_eq!(driver.installed(), Some(installed));
+
+        // The reachable variant of the cache/lifecycle split: a hub installed
+        // through `for_anchor` under a live driver is the installed generation,
+        // and a snapshot at that anchor serves it.
+        let named_hub = driver.cache.for_anchor(named);
+        named_hub.put(address, index, value(9));
+        let view = driver.snapshot(named);
+        assert_eq!(
+            view.hub.snapshot_value(address, index),
+            Some(value(9)),
+            "the installed generation serves its own value"
+        );
+        assert_eq!(driver.installed(), Some(named));
     }
 }

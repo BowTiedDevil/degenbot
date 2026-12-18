@@ -24,7 +24,7 @@ use crate::sync::continuous::{
     CheckpointRecord, ContinuousChunkEvidence, ContinuousWriter, EvidenceError, ObservationRound,
     StartingWriter,
 };
-use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
+use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError, SyncField};
 use crate::sync::registry::RunRegistry;
 use crate::sync::{
     ContinuousEligibility, CursorOrigin, Lifecycle, ProjectionWriterGuard, StopReason,
@@ -1440,7 +1440,7 @@ fn a_market_claim_with_an_unstorable_chain_is_refused() {
         matches!(
             error,
             SyncError::Unknown {
-                field: "aave_v3_markets.chain_id",
+                field: SyncField::AaveMarketsChainId,
                 ..
             }
         ),

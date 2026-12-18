@@ -13,13 +13,14 @@
 //! - The Python event loop periodically releases the `GIL` during I/O polling
 //! - `CPython`'s thread scheduler yields the `GIL` every check interval
 //!
-//! If attach fails because the interpreter is shutting down, `try_attach`
-//! returns None and we propagate a clear error.
+//! The module uses `Python::attach` only; it has no `try_attach` path and
+//! makes no shutdown-time non-blocking claim.
 
 use crate::ambient_runtime::future_into_py;
 use crate::conversion::cache::to_py_bytes;
 use crate::conversion::rpc_types::{
-    block_to_py_dict, json_to_py_with_hexbytes, log_to_py_dict, FieldSchema,
+    block_to_py_dict, json_to_py_with_hexbytes, log_to_py_dict, receipt_to_py_dict,
+    transaction_to_py_dict, FieldSchema,
 };
 use crate::prelude::*;
 use crate::provider::{AlloyProvider, LogFetcher};
@@ -329,16 +330,8 @@ impl PyAsyncAlloyProvider {
             tx.map_or_else(
                 || Ok(pyo3::Python::attach(|py| py.None().into_bound(py).unbind())),
                 |tx_typed| {
-                    // Core returns typed Transaction; serialize to JSON
-                    // at the FFI boundary for json_to_py_with_hexbytes.
-                    let tx_json = serde_json::to_value(&tx_typed).map_err(|e| {
-                        pyo3::exceptions::PyValueError::new_err(format!(
-                            "Failed to serialize transaction: {e}"
-                        ))
-                    })?;
                     Python::attach(|py| {
-                        json_to_py_with_hexbytes(py, tx_json, FieldSchema::TRANSACTION)
-                            .map(Bound::unbind)
+                        transaction_to_py_dict(py, &tx_typed).map(|dict| dict.into_any().unbind())
                     })
                 },
             )
@@ -363,16 +356,8 @@ impl PyAsyncAlloyProvider {
             receipt.map_or_else(
                 || Ok(pyo3::Python::attach(|py| py.None().into_bound(py).unbind())),
                 |receipt_typed| {
-                    // Core returns typed TransactionReceipt; serialize
-                    // to JSON at the FFI boundary for json_to_py_with_hexbytes.
-                    let receipt_json = serde_json::to_value(&receipt_typed).map_err(|e| {
-                        pyo3::exceptions::PyValueError::new_err(format!(
-                            "Failed to serialize transaction receipt: {e}"
-                        ))
-                    })?;
                     Python::attach(|py| {
-                        json_to_py_with_hexbytes(py, receipt_json, FieldSchema::RECEIPT)
-                            .map(Bound::unbind)
+                        receipt_to_py_dict(py, &receipt_typed).map(|dict| dict.into_any().unbind())
                     })
                 },
             )

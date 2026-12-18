@@ -49,23 +49,60 @@ impl RoleGaugeSample {
 
 type DashboardHook = fn(&[RoleGaugeSample]);
 
-static DASHBOARD_HOOK: OnceLock<DashboardHook> = OnceLock::new();
+/// The first-wins dashboard-hook owner: installation is a one-shot latch and
+/// export is a no-op until it is taken. Owned as a value so the invariant can
+/// be exercised hermetically instead of only through the process global.
+#[derive(Default)]
+pub struct DashboardHookSlot {
+    hook: OnceLock<DashboardHook>,
+}
+
+impl DashboardHookSlot {
+    /// A fresh, uninstalled hook slot.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            hook: OnceLock::new(),
+        }
+    }
+
+    /// Install the exporter if none is installed yet. Returns `true` when
+    /// THIS call installed the hook (first wins).
+    pub fn install(&self, hook: DashboardHook) -> bool {
+        self.hook.set(hook).is_ok()
+    }
+
+    /// Re-export the full per-role table through the installed hook. No-op
+    /// until the hook is installed.
+    pub fn export(&self, samples: &[RoleGaugeSample]) {
+        if let Some(hook) = self.hook.get() {
+            hook(samples);
+        }
+    }
+}
+
+static DASHBOARD_HOOK: DashboardHookSlot = DashboardHookSlot::new();
+
+/// The process-global dashboard hook slot (a host defaults to it; tests
+/// inject a hermetic slot through the host seam).
+#[must_use]
+pub(crate) fn global_dashboard_hook() -> &'static DashboardHookSlot {
+    &DASHBOARD_HOOK
+}
 
 /// Install the gauge exporter (called above this crate by instruments.rs at
 /// metrics init, BEFORE any host boots). First installation wins — the
 /// fleet exports through the bot layer, it does not replace it.
 /// Returns `true` when THIS call installed the hook (first wins).
 pub fn set_dashboard_hook(hook: DashboardHook) -> bool {
-    DASHBOARD_HOOK.set(hook).is_ok()
+    DASHBOARD_HOOK.install(hook)
 }
 
 /// Re-export the full per-role table through the installed hook. No-op
 /// until the hook is installed (one branch per observation, same
 /// discipline as the census).
 pub fn export_dashboard(samples: &[RoleGaugeSample]) {
-    if let Some(hook) = DASHBOARD_HOOK.get() {
-        hook(samples);
-    }
+    DASHBOARD_HOOK.export(samples);
 }
 
 /// The full 8-role table from per-state counts, indexed by role position in
@@ -127,23 +164,38 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_hook_receives_the_full_busy_idle_table() {
-        static SEEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        fn hook(samples: &[RoleGaugeSample]) {
-            let _ = SEEN.set(samples.len());
+    fn dashboard_hook_first_wins_and_receives_the_full_table() {
+        static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static EXPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn first_hook(samples: &[RoleGaugeSample]) {
+            let _ = SEEN.store(samples.len(), std::sync::atomic::Ordering::Relaxed);
+            let _ = EXPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        // The hook is process-global first-wins: assert the funnel only
-        // when THIS test installed it (parallel sibling tests may have won).
-        if set_dashboard_hook(hook) {
-            let table = sample_table(&[1; 8], &[0; 8], &[0; 8], &[0; 8], &[0; 8]);
-            export_dashboard(&table);
-            assert_eq!(SEEN.get(), Some(&8), "hook receives all 8 role rows");
-        }
-        // The busy/idle gauge PAIR exists for every role (the activation
-        // dashboard's requirement).
-        let table = sample_table(&[1; 8], &[0; 8], &[0; 8], &[0; 8], &[0; 8]);
-        for row in &table {
-            assert_eq!(row.busy() + row.idle, row.total());
+        fn losing_hook(_samples: &[RoleGaugeSample]) {}
+        let slot = DashboardHookSlot::new();
+        assert!(slot.install(first_hook), "the first install owns the slot");
+        assert!(
+            !slot.install(losing_hook),
+            "a later install is refused (first wins)"
+        );
+        let table = sample_table(&[1; 8], &[2; 8], &[3; 8], &[4; 8], &[5; 8]);
+        slot.export(&table);
+        assert_eq!(
+            SEEN.load(std::sync::atomic::Ordering::Relaxed),
+            ALL_ROLES.len(),
+            "hook receives all 8 role rows"
+        );
+        assert_eq!(
+            EXPORTS.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "one export invokes the installed hook once"
+        );
+        // The busy/idle gauge PAIR the activation dashboard plots: expected
+        // values are independent literals (busy = 2+3+4+5 = 14, total = 15).
+        for (row, role) in table.iter().zip(ALL_ROLES) {
+            assert_eq!(row.role, role);
+            assert_eq!(row.busy(), 14);
+            assert_eq!(row.total(), 15);
         }
     }
 }

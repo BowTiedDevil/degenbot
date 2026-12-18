@@ -284,11 +284,6 @@ mod tests {
     const INSIDE_ASYNC_RESOURCE: &str = "core_pubsub_runtime_inside_async_test";
     const JOIN_RESOURCE: &str = "core_pubsub_runtime_join_test";
 
-    /// What a task needs after its request channel closes: long past any fixed
-    /// sleep a teardown could spend hoping, and far inside the join bound, so
-    /// the outcome is a property of the join rather than of timing luck.
-    const CLEAN_EXIT_WORK: Duration = Duration::from_millis(50);
-
     fn spec(resource: &'static str, thread_name: &'static str) -> OwnedPubsubRuntimeSpec {
         OwnedPubsubRuntimeSpec {
             resource,
@@ -405,32 +400,45 @@ mod tests {
         );
     }
 
-    /// The deterministic race the sleep-then-hope teardown lost: a task that
-    /// finishes on channel close is joined by the drop, so its completion is
-    /// visible before the drop returns. Against a fixed sleep it fails — the
-    /// sleep expires, the runtime drop cancels the task mid-flight, and the flag
-    /// is never set.
+    /// The deterministic completion-signal form of the join contract: the task
+    /// parks after its request channel closes and completes only once the drop
+    /// has entered its settle phase (observed by the live census count being
+    /// decremented at the top of `Drop`). The drop must join that completion
+    /// before returning; no task-side sleep sits under the grace deadline.
     #[test]
     fn drop_joins_spawned_work_before_returning() {
         let runtime = OwnedPubsubRuntime::build(spec(JOIN_RESOURCE, "degenbot-core-pubsub-t5"))
             .expect("build");
         let finished = Arc::new(AtomicBool::new(false));
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
         let finished_task = Arc::clone(&finished);
         runtime.spawn(async move {
             let _closed = closed_rx.await;
-            tokio::time::sleep(CLEAN_EXIT_WORK).await;
+            parked_tx.send(()).expect("test observes the parked task");
+            let _ = finish_rx.await;
             finished_task.store(true, Ordering::SeqCst);
         });
         closed_tx
             .send(())
             .expect("the request channel close reaches the spawned task");
+        parked_rx
+            .recv()
+            .expect("the spawned task parks after its channel closes");
 
+        let releaser = std::thread::spawn(move || {
+            while OwnedPubsubRuntime::live_count(JOIN_RESOURCE) != 0 {
+                std::hint::spin_loop();
+            }
+            let _ = finish_tx.send(());
+        });
         drop(runtime);
+        releaser.join().expect("the completion-signal sender joins");
 
         assert!(
             finished.load(Ordering::SeqCst),
-            "the drop must join a task that finishes on channel close, not cancel it mid-flight"
+            "the drop must join a task that finishes after the drop enters settle, not cancel it"
         );
     }
 }

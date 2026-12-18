@@ -33,16 +33,18 @@
 
 use alloy::primitives::{Address, Bytes};
 
-use degenbot_executor::WarmupSlots;
+use degenbot_executor::{compute_simulation_warmup_slots, WarmupSlots};
 
 use crate::CapitalOverridePlan;
 
 /// The owner funding, in whole ETH.
 pub const OWNER_FUND_ETH: u64 = 100;
 
-/// The injected executor's funding, in whole ETH (the deployed contract
-/// wraps this much at construction; code injection skips that, so the
-/// balance is set explicitly).
+/// The code-injection arm's executor funding, in whole ETH: injecting the
+/// runtime replaces the deployed contract's constructor, so the applier sets
+/// this native balance explicitly when `params.code` is declared. A deployed
+/// executor keeps the chain's own balance; the capital plan owns any other
+/// write.
 pub const EXECUTOR_FUND_ETH: u64 = 10;
 
 /// One wei — the warmup touch amount.
@@ -63,30 +65,77 @@ pub struct DeclaredCode {
 }
 
 /// The settlement warmup a deployment declares: the WETH and PoolManager
-/// identities its execution contract accounts against, plus the slots that
-/// contract touches on its first run.
+/// identities its execution contract accounts against, the SUBJECT account
+/// whose capital it spends (the deployment's execution target), and the slots
+/// that contract touches on its first run.
 ///
-/// The built-in binding keys them on the deployment's EXECUTOR — the account the
-/// deployment's transaction targets, whose capital the contract spends — in both
-/// deployment arms, whether the deployment declares its code or executes the
-/// code the chain holds. That subject is the binding's declaration, not an
-/// invariant of this type. The slots are a warmup fact, not a capital target:
-/// the capital plan resolves its own targets from the account it names, so a
-/// warmup keyed on some other account can never redirect a probe's funding or
-/// clearing.
+/// The subject is part of the value and the slots are derived from it in
+/// [`Self::new`], so a warmup cannot carry slots keyed on an account other than
+/// its declared subject. the deployment constructor
+/// (`SimulationDeployment::new`) refuses a deployment whose target disagrees
+/// with the subject.
 ///
-/// A deployment with neither identity (a foreign contract) declares no
-/// settlement warmup at all — see [`SimulationOverrideParams::settlement`].
+/// The slots are a warmup fact, not a capital target: the capital plan resolves
+/// its own targets from the account it names, so a warmup keyed on some other
+/// account can never redirect a probe's funding or clearing. A deployment with
+/// neither identity (a foreign contract) declares no settlement warmup at all —
+/// see [`SimulationOverrideParams::settlement`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettlementWarmup {
+    /// The account whose capital the warmup touches (the deployment's
+    /// execution target / executor).
+    subject: Address,
     /// WETH9 contract address.
-    pub weth_address: Address,
+    weth_address: Address,
     /// Uniswap V4 PoolManager address, when the deployment names one (a lab
     /// fixture without a PoolManager declares none, and its two ERC6909 words are
     /// then simply not derived or warmed).
-    pub pool_manager_address: Option<Address>,
-    /// The warmup slots (1-wei touches on WETH9 + the PoolManager).
-    pub slots: WarmupSlots,
+    pool_manager_address: Option<Address>,
+    /// The warmup slots (1-wei touches on WETH9 + the PoolManager), derived
+    /// from [`Self::subject`] and [`Self::weth_address`].
+    slots: WarmupSlots,
+}
+
+impl SettlementWarmup {
+    /// Build the warmup for `subject` (the deployment's execution target /
+    /// executor) and derive its slots from that subject.
+    #[must_use]
+    pub fn new(
+        weth_address: Address,
+        pool_manager_address: Option<Address>,
+        subject: Address,
+    ) -> Self {
+        Self {
+            subject,
+            weth_address,
+            pool_manager_address,
+            slots: compute_simulation_warmup_slots(subject, weth_address),
+        }
+    }
+
+    /// The account whose capital the warmup touches.
+    #[must_use]
+    pub const fn subject(&self) -> Address {
+        self.subject
+    }
+
+    /// WETH9 contract address.
+    #[must_use]
+    pub const fn weth_address(&self) -> Address {
+        self.weth_address
+    }
+
+    /// Uniswap V4 PoolManager address, when the deployment names one.
+    #[must_use]
+    pub const fn pool_manager_address(&self) -> Option<Address> {
+        self.pool_manager_address
+    }
+
+    /// The derived warmup slots (1-wei touches on WETH9 + the PoolManager).
+    #[must_use]
+    pub const fn slots(&self) -> WarmupSlots {
+        self.slots
+    }
 }
 
 /// The override inputs (see the module doc).

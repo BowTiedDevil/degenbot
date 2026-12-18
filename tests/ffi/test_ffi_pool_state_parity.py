@@ -697,6 +697,17 @@ def test_v4_modify_liquidity_i128_boundaries_apply_at_full_width(
 ) -> None:
     """An i128 wire delta is accepted whole; gross/net are never narrowed."""
     bot = _new_bot()
+    # A negative delta retires liquidity the book must already hold, so seed
+    # both boundaries with gross equal to the burn magnitude; the burn zeroes
+    # both rows and removes them.
+    seed_rows = (
+        {
+            _V4_BOUNDARY_RANGE[0]: (-liquidity_delta, 0, 0),
+            _V4_BOUNDARY_RANGE[1]: (-liquidity_delta, 0, 0),
+        }
+        if liquidity_delta < 0
+        else None
+    )
     # Pool tick 1000 sits outside the delta's range, so the active-liquidity
     # scalar and the price clock stay put and only the tick map moves.
     handle = _register_v4(
@@ -704,6 +715,7 @@ def test_v4_modify_liquidity_i128_boundaries_apply_at_full_width(
         sqrt_price_x96=get_sqrt_ratio_at_tick(1000),
         liquidity=1000,
         tick=1000,
+        tick_data=seed_rows,
         known_bitmap_words=[
             get_tick_word_and_bit_position(tick, _TICK_SPACING)[0] for tick in _V4_BOUNDARY_RANGE
         ],
@@ -713,7 +725,7 @@ def test_v4_modify_liquidity_i128_boundaries_apply_at_full_width(
         liquidity=1000,
         tick=1000,
         update_block=0,
-        tick_data=None,
+        tick_data=seed_rows,
     )
     _assert_handle_views(handle, expected, coverage=PoolTickCoverage.Sparse)
 

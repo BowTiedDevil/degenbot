@@ -29,6 +29,7 @@ from degenbot.exceptions import (
     HopCountExceededError,
     HopCountInsufficientError,
     InsufficientLiquidityError,
+    LiquidityUnmeasuredError,
     PathRejectedError,
     TokenDenylistedError,
 )
@@ -262,6 +263,16 @@ def test_policy_token_allowlist_accepts_when_all_allowed(py_bot) -> None:
     assert policy.evaluate(pools_and_zfos) is None
 
 
+def test_policy_refuses_non_chaining_hops(py_bot) -> None:
+    """A driver path whose hops do not chain is refused loudly, not evaluated
+    with a hidden gap token."""
+    policy = PathPolicy()
+    v2 = _make_uniswap_v2_pool(py_bot)  # USDC -> WETH when zfo=True
+    v3 = _make_uniswap_v3_pool(py_bot)  # UNI -> WETH when zfo=True; WETH not consumed
+    with pytest.raises(DegenbotValueError, match="do not chain"):
+        policy.evaluate([(v2, True), (v3, True)])
+
+
 def test_policy_min_hops_rejects_too_short(py_bot) -> None:
     policy = PathPolicy(min_hops=3)
     pools_and_zfos = [(_make_uniswap_v2_pool(py_bot), True), (_make_uniswap_v3_pool(py_bot), False)]
@@ -317,11 +328,25 @@ def test_policy_liquidity_gate_rejects_below_minimum(py_bot) -> None:
 
 
 def test_policy_liquidity_gate_skipped_without_extractor(py_bot) -> None:
-    """min_liquidity with no extractor is a no-op (the library does not encode
-    pool-type-specific liquidity math — callers supply the proxy)."""
+    """min_liquidity with no extractor is an explicit no-op (the library does
+    not encode pool-type-specific liquidity math — callers supply the proxy)."""
     v2 = _make_uniswap_v2_pool(py_bot)
     policy = PathPolicy(min_liquidity=10**30, liquidity_of=None)
     assert policy.evaluate([(v2, True)]) is None
+
+
+def test_policy_liquidity_gate_refuses_unmeasured_hop(py_bot) -> None:
+    """A configured floor whose extractor answers nothing refuses the path
+    instead of silently disabling the gate."""
+    v2 = _make_uniswap_v2_pool(py_bot)
+
+    def unmeasured(_pool: object) -> int:
+        return None  # type: ignore[return-value]
+
+    policy = PathPolicy(min_liquidity=10**30, liquidity_of=unmeasured)
+    with pytest.raises(LiquidityUnmeasuredError) as exc_info:
+        policy.evaluate([(v2, True)])
+    assert exc_info.value.pool_id == v2.engine_pool_id
 
 
 def test_policy_rules_compose(py_bot) -> None:

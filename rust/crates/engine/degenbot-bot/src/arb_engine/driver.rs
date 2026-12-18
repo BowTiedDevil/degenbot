@@ -242,6 +242,29 @@ impl std::fmt::Display for BackfillGap {
 
 impl std::error::Error for BackfillGap {}
 
+/// A resume backfill failure with no identified `S+1..W` range.
+///
+/// The gap is not data here: cold start, `S >= W`, `W == 0`, and a stream
+/// that ended mid-backfill all fail without an unapplied `S+1..W` span. The
+/// failure carries the pump's detail instead of inventing an empty range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillFailure {
+    /// The pump's failure detail (for example an `eth_getLogs` error).
+    pub detail: String,
+}
+
+impl std::fmt::Display for BackfillFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the resume backfill failed ({}) with no unapplied gap range; no live loop was started",
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for BackfillFailure {}
+
 /// The closed `run` error surface.
 ///
 /// A consumer matches on the variant; no string matching, and no arm that
@@ -259,6 +282,9 @@ pub enum DriverError {
     Phase(PhaseError),
     /// The `S+1..W` resume backfill failed; the gap is unapplied.
     Backfill(BackfillGap),
+    /// The resume backfill failed without an identified `S+1..W` gap; the
+    /// payload is the pump's detail, never a fabricated empty range.
+    BackfillFailed(BackfillFailure),
     /// The `S..W` span the seed implies is beyond the declared boot-gap bound:
     /// no block range was fetched and no live loop was started. The refusal
     /// names the span, `S`, `W`, the family whose clock chose `S`, and the
@@ -271,6 +297,7 @@ impl std::fmt::Display for DriverError {
         match self {
             Self::Phase(e) => write!(f, "{e}"),
             Self::Backfill(gap) => write!(f, "{gap}"),
+            Self::BackfillFailed(failure) => write!(f, "{failure}"),
             Self::BootGap(refusal) => write!(f, "{refusal}"),
         }
     }
@@ -592,24 +619,33 @@ pub struct EngineDriver {
     backfill_fault: AtomicBool,
 }
 
+/// Why driver assembly was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DriverAssemblyError {
+    /// A second path-identity owner tried to share one session: two engines in
+    /// one session are two path-id spaces, and the session keeps the FIRST
+    /// owner, so this driver's paths would be unreachable.
+    #[error(
+        "a session already has a path-identity owner ({paths} path(s) refused): this engine's paths are unreachable from the session because the session answers with the first engine's path ids"
+    )]
+    PathOwnerAlreadyInstalled {
+        /// How many paths the refused owner carried.
+        paths: usize,
+    },
+}
+
 /// Bind the session's path-identity owner to the engine this driver drives.
 ///
 /// A driver's `Bot` IS the session, and this driver's `EngineStages` is the
 /// session's only path registry, so composition is the one place both halves
-/// are in hand. A second install is reported, not merged: two engines in one
-/// session are two path-id spaces, and the session keeps the FIRST owner so a
-/// consumer's ask is never answered by the wrong engine.
-fn install_session_path_owner(bot: &Bot, stages: &EngineStages) {
-    if let Err(refused) = bot
-        .session_registry()
+/// are in hand. A second install is a TYPED REFUSAL, never a log-and-ignore:
+/// two engines in one session are two path-id spaces.
+fn install_session_path_owner(bot: &Bot, stages: &EngineStages) -> Result<(), DriverAssemblyError> {
+    bot.session_registry()
         .install_path_objects(stages.session_path_objects())
-    {
-        op_error!(
-            domain = path,
-            rejected_owner_paths = refused.path_count(),
-            "a session already has a path-identity owner; this engine's paths are unreachable from the session and the session answers with the first engine's path ids"
-        );
-    }
+        .map_err(|refused| DriverAssemblyError::PathOwnerAlreadyInstalled {
+            paths: refused.path_count(),
+        })
 }
 
 /// The boot-gap policy the typed config declares: `boot.max_boot_gap` is the
@@ -635,6 +671,48 @@ pub(crate) fn boot_gap_policy(cfg: &degenbot_config::BotConfig) -> BootGapPolicy
     }
 }
 
+/// Unwrap an assembled driver in the infallible constructors: a refused
+/// assembly is a loud panic there, while callers that must handle it use the
+/// `try_*` constructors.
+#[expect(
+    clippy::expect_used,
+    reason = "the infallible constructors are single-owner composition; a second path owner is refused loudly and the try_* constructors carry the typed error"
+)]
+fn expect_assembled(result: Result<EngineDriver, DriverAssemblyError>) -> EngineDriver {
+    result.expect("driver assembly refused: a second path-identity owner cannot share the session")
+}
+
+/// Log the pump task's exit fact. Every arm leaves a line, including the
+/// join-error arm (a live loop that panicked or was cancelled), so a clean
+/// teardown log never stands in for a task that never returned.
+fn log_pump_exit(pump: PumpExit) {
+    match pump {
+        PumpExit::Cooperative => op_info!(
+            domain = pump,
+            grace_ms = pump_stop_grace_ms(),
+            "EngineDriver: BlockPump task exited cooperatively on the shutdown flag"
+        ),
+        PumpExit::NotArmed => op_info!(
+            domain = pump,
+            "EngineDriver: BlockPump not running (no live loop to join)"
+        ),
+        PumpExit::Aborted => op_warn!(
+            domain = pump,
+            phase = LivenessPhase::Aborted.name(),
+            grace_ms = pump_stop_grace_ms(),
+            "EngineDriver: the pump loop did not unwind inside the grace — last-resort \
+             abort (the cooperative close, including the independent liveness clock's \
+             stall close, could not land)"
+        ),
+        PumpExit::JoinError => op_warn!(
+            domain = pump,
+            grace_ms = pump_stop_grace_ms(),
+            "EngineDriver: the BlockPump task ended with a join error — the live loop \
+             panicked or was cancelled and never returned a clean exit"
+        ),
+    }
+}
+
 /// The driver's `PhaseError` for one refused move.
 fn phase_error(
     method: &'static str,
@@ -652,14 +730,28 @@ fn phase_error(
 impl EngineDriver {
     /// Standalone-Rust construction: adopts the shared `Bot` and builds the
     /// stage seam from the caller's typed config (ADR-050 D2).
-    #[must_use]
-    pub fn new(bot: Arc<Bot>, cfg: &Arc<degenbot_config::BotConfig>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// [`DriverAssemblyError::PathOwnerAlreadyInstalled`] when the session
+    /// already has a path-identity owner (a second engine over one session).
+    pub fn try_new(
+        bot: Arc<Bot>,
+        cfg: &Arc<degenbot_config::BotConfig>,
+    ) -> Result<Self, DriverAssemblyError> {
         let stages = Arc::new(EngineStages::with_core_cfg(
             bot.state_arc(),
             cfg,
             bot.active_delta(),
         ));
-        Self::from_stages_cfg(bot, stages, cfg)
+        Self::try_from_stages_cfg(bot, stages, cfg)
+    }
+
+    /// Standalone-Rust construction; fails LOUD on a refused assembly. Callers
+    /// that must handle the refusal use [`Self::try_new`].
+    #[must_use]
+    pub fn new(bot: Arc<Bot>, cfg: &Arc<degenbot_config::BotConfig>) -> Self {
+        expect_assembled(Self::try_new(bot, cfg))
     }
 
     /// Adapter adoption: the caller already built the stage seam (the `PyO3`
@@ -673,19 +765,31 @@ impl EngineDriver {
     /// claimed. The hub is built here and claimed once, so the first claim is an
     /// invariant of this construction and a panic means that invariant was
     /// violated, not a recoverable construction failure.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverAssemblyError::PathOwnerAlreadyInstalled`] when the session
+    /// already has a path-identity owner.
+    pub fn try_from_stages(
+        bot: Arc<Bot>,
+        stages: Arc<EngineStages>,
+    ) -> Result<Self, DriverAssemblyError> {
+        Self::try_from_stages_cfg(bot, stages, degenbot_config::holder::config())
+    }
+
     #[must_use]
     pub fn from_stages(bot: Arc<Bot>, stages: Arc<EngineStages>) -> Self {
-        Self::from_stages_cfg(bot, stages, degenbot_config::holder::config())
+        expect_assembled(Self::try_from_stages(bot, stages))
     }
 
     /// Adapter adoption over a caller's own typed config: the boot-gap policy
     /// is derived from THAT config rather than the installed holder, so an
     /// embedding host's declaration is the one its boot judges spans against.
-    fn from_stages_cfg(
+    fn try_from_stages_cfg(
         bot: Arc<Bot>,
         stages: Arc<EngineStages>,
         cfg: &degenbot_config::BotConfig,
-    ) -> Self {
+    ) -> Result<Self, DriverAssemblyError> {
         let channels = EngineChannelHandles::new();
         let hub = Arc::new(Hub::new());
         #[expect(
@@ -696,7 +800,7 @@ impl EngineDriver {
             hub.claim_head_source()
                 .expect("a fresh private hub's head source is unclaimed"),
         );
-        Self::assemble(bot, stages, cfg, hub, channels, head_source)
+        Self::try_assemble(bot, stages, cfg, hub, channels, head_source)
     }
 
     /// Adapter adoption against a host-minted hub.
@@ -710,15 +814,19 @@ impl EngineDriver {
     /// when another transport owns the clock, so this pump publishes nothing.
     /// The driver never claims: ownership is a routing decision made once, where
     /// the hub is minted.
-    #[must_use]
-    pub fn from_stages_with_hub(
+    ///
+    /// # Errors
+    ///
+    /// [`DriverAssemblyError::PathOwnerAlreadyInstalled`] when the session
+    /// already has a path-identity owner.
+    pub fn try_from_stages_with_hub(
         bot: Arc<Bot>,
         stages: Arc<EngineStages>,
         attached: HostHub<EngineChannelHandles>,
         head_source: Option<HeadSender>,
-    ) -> Self {
+    ) -> Result<Self, DriverAssemblyError> {
         let (hub, channels) = attached.into_parts();
-        Self::assemble(
+        Self::try_assemble(
             bot,
             stages,
             degenbot_config::holder::config(),
@@ -728,16 +836,31 @@ impl EngineDriver {
         )
     }
 
+    #[must_use]
+    pub fn from_stages_with_hub(
+        bot: Arc<Bot>,
+        stages: Arc<EngineStages>,
+        attached: HostHub<EngineChannelHandles>,
+        head_source: Option<HeadSender>,
+    ) -> Self {
+        expect_assembled(Self::try_from_stages_with_hub(
+            bot,
+            stages,
+            attached,
+            head_source,
+        ))
+    }
+
     /// Compose a driver over an already-bound hub, its session-event ends, and
     /// the claimed head publisher.
-    fn assemble(
+    fn try_assemble(
         bot: Arc<Bot>,
         stages: Arc<EngineStages>,
         cfg: &degenbot_config::BotConfig,
         hub: Arc<Hub>,
         channels: EngineChannelHandles,
         head_source: Option<HeadSender>,
-    ) -> Self {
+    ) -> Result<Self, DriverAssemblyError> {
         let EngineChannelHandles { session, consumer } = channels;
 
         // The session's ordered source: ONE producer end for both arms, attached
@@ -749,7 +872,7 @@ impl EngineDriver {
                 "EngineDriver: the session event source refused its producer; the stream cannot be claimed"
             );
         }
-        install_session_path_owner(&bot, &stages);
+        install_session_path_owner(&bot, &stages)?;
 
         let (completion_tx, pump_finished_rx) = watch::channel(false);
         let session = Arc::new(PumpSession::new(completion_tx));
@@ -761,7 +884,7 @@ impl EngineDriver {
         // completed pools in it from construction, so every crawl composed
         // below shares the same facts.
         let ledgers = RegistrationLedgerHandle::new();
-        Self {
+        Ok(Self {
             bot,
             stages,
             reorg_coordinator,
@@ -788,7 +911,7 @@ impl EngineDriver {
             run_gate: Mutex::new(None),
             #[cfg(test)]
             backfill_fault: AtomicBool::new(false),
-        }
+        })
     }
 
     /// State the boot-gap policy this driver's resume judges its `S..W` span
@@ -1052,7 +1175,8 @@ impl EngineDriver {
     ///   `Subscribed`, and refuses a concurrent move as in flight).
     /// - [`DriverError::Backfill`] when the `S+1..W` backfill fails: the gap is
     ///   UNAPPLIED, so the resume aborts (landing `Abandoned`) rather than
-    ///   starting a live loop over stale state.
+    ///   starting a live loop over stale state; [`DriverError::BackfillFailed`]
+    ///   when the failure names no such gap.
     ///
     /// # Cancel safety
     ///
@@ -1173,12 +1297,9 @@ impl EngineDriver {
                 );
             }
             let Some(gap) = gap else {
-                // No gap means the failure was not about `S+1..W`; report it
-                // as the empty range at the link block.
-                return Err(DriverError::Backfill(BackfillGap {
-                    from: first_block,
-                    to: first_block,
-                }));
+                // No gap means the failure was not about `S+1..W`: name the
+                // failure without inventing an unapplied range.
+                return Err(DriverError::BackfillFailed(BackfillFailure { detail }));
             };
             return Err(DriverError::Backfill(gap));
         } else {
@@ -1374,26 +1495,7 @@ impl EngineDriver {
             );
         }
         let (pump, crawl) = teardown.join(PUMP_STOP_GRACE).await;
-        match pump {
-            PumpExit::Cooperative => op_info!(
-                domain = pump,
-                grace_ms = pump_stop_grace_ms(),
-                "EngineDriver: BlockPump task exited cooperatively on the shutdown flag"
-            ),
-            PumpExit::NotArmed => op_info!(
-                domain = pump,
-                "EngineDriver: BlockPump not running (no live loop to join)"
-            ),
-            PumpExit::Aborted => op_warn!(
-                domain = pump,
-                phase = LivenessPhase::Aborted.name(),
-                grace_ms = pump_stop_grace_ms(),
-                "EngineDriver: the pump loop did not unwind inside the grace — last-resort \
-                 abort (the cooperative close, including the independent liveness clock's \
-                 stall close, could not land)"
-            ),
-            PumpExit::JoinError => {}
-        }
+        log_pump_exit(pump);
 
         // Final WalkMemo stats drain: the pump is down and no further cycle can
         // advance an epoch, so drain the LAST epoch's counters here — no boundary
@@ -1817,7 +1919,7 @@ mod tests {
         boot_gap_policy(&boot_gap_config(&[], &[]))
     }
 
-    /// The 27_781-block span the RVGIA4 measurement recorded: recovery work no
+    /// The 27_781-block span the recovery measurement recorded: recovery work no
     /// declared small-gap bound covers.
     fn rvgia4_span() -> BootClocks {
         BootClocks::folded(Some(26_537_712))
@@ -2099,11 +2201,7 @@ mod tests {
         drop(handle);
         let started = std::time::Instant::now();
         runtime().block_on(driver.close());
-        assert!(
-            started.elapsed() < PUMP_STOP_GRACE,
-            "a close with a finished loop resolves inside the pump stop grace the driver itself joins on; took {:?}",
-            started.elapsed()
-        );
+        assert_close_returned_within_the_grace_watchdog(started);
         assert!(!driver.current_phase().live_loop_armed());
     }
 
@@ -2209,14 +2307,15 @@ mod tests {
         fn native_sentinel_ids(&self) -> Result<Vec<u64>, CrawlDiscoveryError> {
             Ok(Vec::new())
         }
-        fn candidate_tokens(
+        fn candidate_graph(
             &self,
             _kinds: &[PoolKind],
-        ) -> Result<HashSet<u64>, CrawlDiscoveryError> {
-            Ok(HashSet::from_iter([CRAWL_TOKEN_A, CRAWL_TOKEN_B]))
-        }
-        fn graph_data(&self, _kinds: &[PoolKind]) -> Result<PathGraphData, CrawlDiscoveryError> {
-            Ok(self.data.clone())
+        ) -> Result<crate::arb_engine::crawl::discovery::DiscoveryGraph, CrawlDiscoveryError>
+        {
+            Ok(crate::arb_engine::crawl::discovery::DiscoveryGraph {
+                candidates: HashSet::from_iter([CRAWL_TOKEN_A, CRAWL_TOKEN_B]),
+                data: self.data.clone(),
+            })
         }
     }
 
@@ -2227,7 +2326,7 @@ mod tests {
             data.edges
                 .push((CRAWL_TOKEN_A, CRAWL_TOKEN_B, graph_id, PoolKind::V4));
             data.v4_lookups
-                .insert(graph_id, (CRAWL_V4_PM, "0xnot-a-pool-hash".to_owned()));
+                .insert(graph_id, (CRAWL_V4_PM, format!("0x{}", "ab".repeat(32))));
         }
         data
     }
@@ -2279,13 +2378,8 @@ mod tests {
             let holder = Arc::clone(&self.controller);
             let observed = Arc::clone(&self.observed);
             tokio::spawn(async move {
-                while holder
-                    .get()
-                    .is_some_and(|controller| !controller.state().is_tearing_down())
-                {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
                 if let Some(controller) = holder.get() {
+                    controller.wait_stop_latched().await;
                     *observed.lock() = Some((controller.state(), controller.is_finished()));
                 }
                 future.await;
@@ -2363,11 +2457,7 @@ mod tests {
         );
         let started = std::time::Instant::now();
         let report = runtime().block_on(driver.close());
-        assert!(
-            started.elapsed() < PUMP_STOP_GRACE,
-            "an empty crawl edge owes no wait inside the pump stop grace; took {:?}",
-            started.elapsed()
-        );
+        assert_close_returned_within_the_grace_watchdog(started);
         assert_eq!(report.crawl, CrawlExit::None);
         assert_eq!(driver.current_phase(), PumpPhase::Stopped);
     }
@@ -2393,12 +2483,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let report = runtime().block_on(driver.close());
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < PUMP_STOP_GRACE,
-            "the crawl's run is joined inside the grace window, not aborted; took {elapsed:?}"
-        );
+        assert_close_returned_within_the_grace_watchdog(started);
         assert_eq!(report.from, PumpPhase::Detached);
         assert_eq!(report.crawl, CrawlExit::Resolved);
         assert_eq!(driver.current_phase(), PumpPhase::Stopped);
@@ -2478,13 +2563,9 @@ mod tests {
 
         let handle = driver.crawl_handle().expect("the boot installed the edge");
         runtime().block_on(async {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !controller.is_finished() {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-            })
-            .await
-            .expect("the run resolves");
+            tokio::time::timeout(Duration::from_secs(10), controller.wait_finished())
+                .await
+                .expect("the run resolves");
         });
         assert!(
             handle.is_finished(),
@@ -2787,17 +2868,15 @@ mod tests {
             let _ = release_rx.await;
         })));
         runtime().block_on(async {
+            let mut wait = Box::pin(driver.wait_pump_finished());
+            let waker = futures_util::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
             assert!(
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(50),
-                    driver.wait_pump_finished(),
-                )
-                .await
-                .is_err(),
-                "the completion future must not fire before the pump ends"
+                std::future::Future::poll(wait.as_mut(), &mut context).is_pending(),
+                "the completion future must stay pending until the pump ends"
             );
             release_tx.send(()).expect("release the pump");
-            driver.wait_pump_finished().await;
+            wait.await;
         });
     }
 
@@ -2817,6 +2896,36 @@ mod tests {
         assert_eq!(
             runtime().block_on(driver.wait_session_end()),
             SessionEnd::Ended(SessionEndCause::PumpFinished)
+        );
+    }
+
+    /// The join-error exit fact (the live loop panicked or was cancelled) is
+    /// logged loudly, never an empty arm in the teardown match.
+    #[test]
+    fn a_pump_join_error_exit_is_logged_loudly() {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("buffer").extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buf::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || log_pump_exit(PumpExit::JoinError));
+        let text = String::from_utf8(buffer.0.lock().expect("buffer").clone()).expect("utf8");
+        assert!(
+            text.contains("join error") && text.contains("panicked"),
+            "the join-error exit must be logged loudly: {text}"
         );
     }
 }

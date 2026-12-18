@@ -56,9 +56,6 @@ const JSON_RPC_RATE_LIMIT_MESSAGE_MARKERS: &[&str] = &[
 /// [`JSON_RPC_RATE_LIMIT_MESSAGE_MARKERS`] (case-insensitive message
 /// substring). Used by [`IntoProviderError::into_provider_error`] so such
 /// responses map to [`ProviderError::RateLimited`] and feed the retry loop.
-///
-/// (`is_retryable()` already returns true for `RateLimited`, so no
-/// predicate change is needed.)
 pub(crate) fn is_json_rpc_rate_limit_response(code: i64, message: &str) -> bool {
     if JSON_RPC_RATE_LIMIT_CODES.contains(&code) {
         return true;

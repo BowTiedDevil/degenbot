@@ -5,8 +5,8 @@
 //! `int`s. Only the swap-path math surfaces the Balancer companions invoke
 //! (`weighted_math`/`stable_math` `calc_out_given_in`/`calc_in_given_out`/
 //! `calculate_invariant` + the fee helpers) are wrapped here; the BPT /
-//! join / exit math (`stable_math._calc_bpt_*`) is out of scope for the
-//! swap seam and lives only in the Python port.
+//! join / exit math is out of scope for the swap seam and has no Rust
+//! implementation in this binding.
 //!
 //! The `PowVersion` discriminant (1 = V1 / 2 = V2) is threaded across the
 //! seam as a `u8` from the Python-side bytecode detection
@@ -22,7 +22,6 @@ use pyo3::{
     PyTypeInfo,
 };
 
-// PyObject alias for pyo3 0.29.
 type PyObject = pyo3::Py<pyo3::PyAny>;
 
 /// Extract a Python `int` (or `bytes`) into a `U256`.

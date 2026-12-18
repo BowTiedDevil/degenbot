@@ -134,6 +134,9 @@ pub fn read_swap(
     identity: &BalancerWeightedPoolIdentity,
     request: SwapReadRequest<'_>,
 ) -> ReadOutcome {
+    if request.is_zero_input() {
+        return ReadOutcome::ZeroInput;
+    }
     let read = match request {
         SwapReadRequest::ExactIn {
             zero_for_one,
@@ -176,7 +179,11 @@ pub fn read_swap(
         // weighted pool's scaling factors are registration-immutable
         // identity fields — there is no caller view to override, so a
         // `Some` is refused rather than silently ignored).
-        _ => return ReadOutcome::NotComputable,
+        _ => {
+            return ReadOutcome::Refused(super::door::SwapReadRefusal::UnsupportedRequest(
+                request.kind_name(),
+            ))
+        }
     };
     ReadOutcome::simple(read)
 }
@@ -472,6 +479,21 @@ pub(crate) mod solve {
             &v2_equiv,
             &|x| simulate_balancer_weighted_path(x, hops),
             &|x| simulate_balancer_weighted_path_outputs(x, hops),
+            HopType::BalancerWeighted,
+            &|error| {
+                matches!(
+                    error.kind,
+                    MixedPathErrorKind::V2(degenbot_math::v2::HopSwapError::Overflow)
+                        | MixedPathErrorKind::Balancer(
+                            degenbot_math::balancer::BalancerMathError::MaxInRatio
+                                | degenbot_math::balancer::BalancerMathError::MulOverflow
+                                | degenbot_math::balancer::BalancerMathError::XOutOfBounds
+                                | degenbot_math::balancer::BalancerMathError::YOutOfBounds
+                                | degenbot_math::balancer::BalancerMathError::ProductOutOfBounds
+                                | degenbot_math::balancer::BalancerMathError::OutOfBounds
+                        )
+                )
+            },
         )
     }
 

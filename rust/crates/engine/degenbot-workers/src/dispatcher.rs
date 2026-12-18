@@ -32,8 +32,8 @@ use crate::posture::{
 };
 use crate::role::{CordonClass, WorkerRole, ALL_ROLES, V1_ACTIVE_ROLES};
 use crate::slot::{
-    transition, PinKey, RejectedTransition, RejectionReason, SlotState, Transition,
-    TransitionContext, UnitId, MERGE_PIN_KEY,
+    transition, PinClaim, PinClaimError, PinKey, RejectedTransition, RejectionReason, SlotState,
+    Transition, TransitionContext, UnitId,
 };
 
 /// Worker-slot id within this host.
@@ -59,10 +59,8 @@ impl ArenaToken {
 pub struct Unit {
     /// Unit id (dispatch bookkeeping).
     pub id: UnitId,
-    /// The role this unit executes under.
-    pub role: WorkerRole,
-    /// The pin key for a Solver bin unit.
-    pub key: Option<PinKey>,
+    /// The role and pin claim this unit executes under (role + key or absent).
+    pub claim: PinClaim,
     /// Whether this unit's results feed a result pipe (merge/sidecar
     /// discipline: abandoning it mid-flight is a STRANDED PIPE).
     pub result_pipe: bool,
@@ -74,36 +72,46 @@ impl std::fmt::Debug for Unit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Unit")
             .field("id", &self.id)
-            .field("role", &self.role)
-            .field("key", &self.key)
+            .field("claim", &self.claim)
             .field("result_pipe", &self.result_pipe)
             .finish_non_exhaustive()
     }
 }
 
 impl Unit {
-    /// Build a unit from a Rust closure.
+    /// Build a unit from a validated pin claim and a Rust closure.
     #[must_use]
     pub fn new(
         id: UnitId,
-        role: WorkerRole,
-        key: Option<PinKey>,
+        claim: PinClaim,
         result_pipe: bool,
         work: Box<dyn FnOnce(&LaneCtx) + Send>,
     ) -> Self {
         Self {
             id,
-            role,
-            key,
+            claim,
             result_pipe,
             work,
         }
     }
 
-    /// An inert `work = || {}` unit for pool/dispatch tests.
+    /// An inert `work = || {}` unit: `FleetHost::boot` mounts its merge-pin
+    /// unit with it, and pool/dispatch tests use it as a no-op.
     #[must_use]
-    pub fn noop(id: UnitId, role: WorkerRole, key: Option<PinKey>) -> Self {
-        Self::new(id, role, key, false, Box::new(|_ctx: &LaneCtx| {}))
+    pub fn noop(id: UnitId, claim: PinClaim) -> Self {
+        Self::new(id, claim, false, Box::new(|_ctx: &LaneCtx| {}))
+    }
+
+    /// The role this unit executes under.
+    #[must_use]
+    pub const fn role(&self) -> WorkerRole {
+        self.claim.role()
+    }
+
+    /// The unit's pin key, absent for a pooled role.
+    #[must_use]
+    pub const fn key(&self) -> Option<PinKey> {
+        self.claim.key()
     }
 }
 
@@ -275,10 +283,13 @@ impl SlotLayout {
 /// is never queued (and declared-not-active roles hold nothing). ONE rule
 /// for both readers: boot (layout seats) and [`FleetHost::queue_cap`]
 /// (LIVE budget seats).
-fn queue_cap_for(role: WorkerRole, seats: usize) -> usize {
+#[must_use]
+pub fn queue_cap_for(role: WorkerRole, seats: usize) -> usize {
     match role {
-        WorkerRole::Solver | WorkerRole::SimDriver | WorkerRole::PoolStateUpdater => seats * 2,
-        WorkerRole::Resolve => seats * 4,
+        WorkerRole::Solver | WorkerRole::SimDriver | WorkerRole::PoolStateUpdater => {
+            seats.saturating_mul(2)
+        }
+        WorkerRole::Resolve => seats.saturating_mul(4),
         _ => 0,
     }
 }
@@ -350,6 +361,9 @@ pub enum HostError {
     /// The T-table rejected the move.
     #[error("illegal transition: {0}")]
     Transition(#[from] RejectedTransition),
+    /// A lease claim did not state a legal role/key shape.
+    #[error("invalid pin claim: {0}")]
+    InvalidClaim(#[from] PinClaimError),
     /// Unknown slot id.
     #[error("unknown slot id {0}")]
     UnknownSlot(SlotId),
@@ -410,21 +424,17 @@ struct SlotCell {
 /// THE one pin representation is the slot table itself: a cell in
 /// [`SlotState::Pinned`], written ONLY by the T-table (P-SLOT: the FSM's
 /// state is the truth). This renderer derives the `(key, slot)` pin view
-/// from it, in SLOT-INDEX order.
-///
-/// Order contract (deliberate normalization): the deleted `pins`
-/// mirror was MRU-ordered (`complete()`'s retain+push); the derived view
-/// is slot-index ordered. No caller observes pin order — the `pins()`
-/// accessor had zero callers repo-wide, and continuation grants are
-/// per-key to per-key seats, so grant order among distinct keys carries
-/// no semantics. Slot-index order is the documented, test-pinned
-/// contract.
+/// from it, in SLOT-INDEX order — the documented, test-pinned contract.
+/// Continuation grants are per-key to per-key seats, so grant order among
+/// distinct keys carries no semantics beyond this deterministic rendering.
 fn pinned_slots(slots: &[SlotCell]) -> impl Iterator<Item = (PinKey, SlotId)> + '_ {
     slots
         .iter()
         .enumerate()
         .filter_map(|(i, cell)| match cell.state {
-            SlotState::Pinned { key, .. } => Some((key, u64::try_from(i).unwrap_or(SlotId::MAX))),
+            SlotState::Pinned { claim } => {
+                Some((claim.key(), u64::try_from(i).unwrap_or(SlotId::MAX)))
+            }
             _ => None,
         })
 }
@@ -435,13 +445,15 @@ fn pinned_slots(slots: &[SlotCell]) -> impl Iterator<Item = (PinKey, SlotId)> + 
 /// the slot table immutably while the queue alone is mutated (disjoint
 /// field borrows — no per-pass pin-snapshot allocation).
 fn take_solver_unit_for(queue: &mut VecDeque<Unit>, key: PinKey) -> Option<Unit> {
-    let pos = queue.iter().position(|u| u.key == Some(key))?;
+    let pos = queue
+        .iter()
+        .position(|u| u.claim.role() == WorkerRole::Solver && u.claim.key() == Some(key))?;
     queue.remove(pos)
 }
 
-/// The fleet host: slots, queues, posture, budget, telemetry — harness-
-/// driven core with no production callers yet (worker-fleet.md §11; hosting of
-/// the real engines is F3–F5).
+/// The fleet host: slots, queues, posture, budget, telemetry. Driven by the
+/// fleet executors (solver, sim, registration) and the seat-host pump
+/// (worker-fleet.md §11).
 pub struct FleetHost {
     budget: FleetBudget,
     /// The boot plan : the tiered authority that resolved
@@ -449,6 +461,10 @@ pub struct FleetHost {
     /// budget). Boot-frozen like the layout; the census rows and
     /// `runtime_status` read it.
     plan: crate::plan::FleetPlan,
+    /// The worker-census registry this host writes its budget-derived rows
+    /// into. Production uses the process-global registry; tests inject a
+    /// private one through [`Self::boot_with_census`].
+    census: &'static degenbot_core::worker_census::WorkerCensus,
     /// The boot-frozen slot table geometry: derived FIRST at
     /// boot, before any cell/queue/census row; see [`SlotLayout`].
     layout: SlotLayout,
@@ -462,10 +478,13 @@ pub struct FleetHost {
     /// grant-pass boundary — drains the deferrable in-flight units).
     posture_watch: PostureWatch,
     slots: Vec<SlotCell>,
-    queues: [VecDeque<Unit>; 8],
+    queues: [VecDeque<Unit>; ALL_ROLES.len()],
     epoch_boundary: bool,
     next_arena: u64,
     overflow_count: u64,
+    /// The dashboard hook slot this host exports through (process-global in
+    /// production; a hermetic slot in tests).
+    dashboard_hook: &'static gauges_mod::DashboardHookSlot,
     tripwire: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -505,15 +524,21 @@ pub struct FleetBoot {
 impl FleetBoot {
     /// Defaults for tests/hermetic runs: plain fractional quota detection,
     /// no overrides, config-default thresholds.
-    #[must_use]
-    pub fn from_config(cfg: &degenbot_config::BotConfig) -> Self {
-        Self {
-            quota_cpus: crate::budget::detected_quota_cpus(&cfg.fleet),
+    ///
+    /// # Errors
+    ///
+    /// The typed quota-detection refusal when the override is unset and the
+    /// proc bodies cannot be read.
+    pub fn from_config(
+        cfg: &degenbot_config::BotConfig,
+    ) -> Result<Self, crate::quota::QuotaDetectionError> {
+        Ok(Self {
+            quota_cpus: crate::budget::detected_quota_cpus(&cfg.fleet)?,
             profile: cfg.runtime.fleet_profile,
             overrides: BudgetOverrides::from_config(cfg),
             posture: PosturePolicy::from_config(&cfg.fleet),
             owner: None,
-        }
+        })
     }
 }
 
@@ -542,6 +567,21 @@ impl FleetHost {
     /// [`BootError::Invariant`] on a dead hosted station or a broken
     /// layout invariant.
     pub fn boot(boot: FleetBoot) -> Result<Self, BootError> {
+        Self::boot_with_census(boot, degenbot_core::worker_census::global())
+    }
+
+    /// Boot the fleet host against an explicit census registry. Tests hand a
+    /// fresh private [`degenbot_core::worker_census::WorkerCensus`] here so their census assertions never
+    /// observe or overwrite sibling tests' rows in the process-global table.
+    ///
+    /// # Errors
+    /// [`BudgetError`] fail-fasts on over-subscription / pinned-role floor;
+    /// [`BootError::Invariant`] on a dead hosted station or a broken
+    /// layout invariant.
+    pub fn boot_with_census(
+        boot: FleetBoot,
+        census: &'static degenbot_core::worker_census::WorkerCensus,
+    ) -> Result<Self, BootError> {
         // The PLAN is the first boot step — the tiered
         // host authority (one floor generalized into ordered tiers).
         // ONE boot log line names it (id + binding + budget); the serial
@@ -614,18 +654,16 @@ impl FleetHost {
         // Per-role queues FROM the layout: pre-sized by the same bound rule
         // `queue_cap` states over the LIVE budget (at boot the live budget
         // IS the layout's budget) — capacity only, never a second bound.
-        let mut queues: [VecDeque<Unit>; 8] = Default::default();
+        let mut queues: [VecDeque<Unit>; ALL_ROLES.len()] = Default::default();
         for role in ALL_ROLES {
-            if let Some(idx) = role.index_in_all_roles().map(usize::from) {
-                if let Some(queue) = queues.get_mut(idx) {
-                    *queue = VecDeque::with_capacity(queue_cap_for(role, layout.seats(role)));
-                }
-            }
+            let idx = usize::from(role.index_in_all_roles());
+            queues[idx] = VecDeque::with_capacity(queue_cap_for(role, layout.seats(role)));
         }
 
         let mut host = Self {
             budget,
             plan,
+            census,
             layout,
             posture,
             posture_watch,
@@ -634,6 +672,7 @@ impl FleetHost {
             epoch_boundary: false,
             next_arena: 1,
             overflow_count: 0,
+            dashboard_hook: gauges_mod::global_dashboard_hook(),
             tripwire: Arc::new(loud_abort),
         };
 
@@ -643,8 +682,8 @@ impl FleetHost {
         // land in a pipe somebody drinks from. The slot is the layout's
         // merge index — the LAST table slot.
         let merge_slot = host.merge_slot_id();
-        let merge_claim = || Unit::noop(0, WorkerRole::Merge, Some(MERGE_PIN_KEY));
-        host.lease_claim(merge_slot, WorkerRole::Merge, Some(MERGE_PIN_KEY))
+        let merge_claim = || Unit::noop(0, PinClaim::merge());
+        host.lease_claim(merge_slot, PinClaim::merge())
             .map_err(|_| BootError::Invariant("the fresh merge slot rejected its claim (T1)"))?;
         host.start(merge_slot, &merge_claim())
             .map_err(|_| BootError::Invariant("the merge claim start (T2) failed"))?;
@@ -671,9 +710,9 @@ impl FleetHost {
     }
 
     fn register_census(&self) {
-        use degenbot_core::worker_census::{register, WorkerCensusEntry};
+        use degenbot_core::worker_census::WorkerCensusEntry;
         for role in V1_ACTIVE_ROLES {
-            register(WorkerCensusEntry {
+            self.census.register(WorkerCensusEntry {
                 resource: role.census_resource(),
                 kind: role.census_kind(),
                 count: self.role_slot_budget(role),
@@ -709,6 +748,14 @@ impl FleetHost {
     #[must_use]
     pub(crate) fn layout(&self) -> SlotLayout {
         self.layout.clone()
+    }
+
+    /// The boot-frozen Solver slot-index range: seat models that keep one
+    /// mailbox per Solver seat derive their slot-to-seat mapping from HERE
+    /// instead of assuming the Solver range starts at index 0.
+    #[must_use]
+    pub fn solver_slot_range(&self) -> std::ops::Range<usize> {
+        self.layout.solver.clone()
     }
 
     /// Current posture (read through the shared owner).
@@ -794,7 +841,7 @@ impl FleetHost {
     }
 
     /// Slot pinned for `key`, if any — DERIVED over the slot table's
-    /// `Pinned` cells (the one pin representation; no mirror).
+    /// `Pinned` cells (the one pin representation).
     #[must_use]
     pub fn pin_slot(&self, key: PinKey) -> Option<SlotId> {
         pinned_slots(&self.slots)
@@ -805,10 +852,7 @@ impl FleetHost {
     /// Queue length for a role (declared roles hold nothing).
     #[must_use]
     pub fn queue_len(&self, role: WorkerRole) -> usize {
-        role.index_in_all_roles()
-            .map(usize::from)
-            .and_then(|i| self.queues.get(i))
-            .map_or(0, VecDeque::len)
+        self.queues[usize::from(role.index_in_all_roles())].len()
     }
 
     /// Loud-overflow counter (metric export surface for the ADR-021 posture).
@@ -911,8 +955,7 @@ impl FleetHost {
     /// # Errors
     /// [`HostError::Transition`] (the FSM's `MidCyclePin`) off-boundary.
     pub fn release_pin(&mut self, key: PinKey) -> Result<SlotId, HostError> {
-        // Derived find over the renderer: the pin lives in the
-        // cell; no mirror to retain-clear and no merge_pin to reset.
+        // Derived find over the renderer: the pin lives in the slot cell.
         let slot = self
             .pin_slot(key)
             .ok_or(HostError::UnknownSlot(SlotId::MAX))?;
@@ -980,77 +1023,64 @@ impl FleetHost {
     /// # Errors
     /// `(EnqueueError, Unit)` — the loud refusal PLUS the unit back.
     pub fn try_enqueue(&mut self, unit: Unit) -> Result<(), (EnqueueError, Unit)> {
-        if !unit.role.v1_active() {
-            return Err((EnqueueError::RoleNotActive(unit.role), unit));
+        let role = unit.role();
+        if !role.v1_active() {
+            return Err((EnqueueError::RoleNotActive(role), unit));
         }
-        if unit.role == WorkerRole::Merge {
+        if role == WorkerRole::Merge {
             return Err((EnqueueError::MergeNeverQueued, unit));
         }
-        if unit.role.cordon_class() == CordonClass::Deferrable
-            && !self.posture.admits_lease(unit.role.cordon_class())
+        if role.cordon_class() == CordonClass::Deferrable
+            && !self.posture.admits_lease(role.cordon_class())
         {
             self.posture.note_intake_suppressed();
-            return Err((EnqueueError::PostureHeld(unit.role), unit));
+            return Err((EnqueueError::PostureHeld(role), unit));
         }
-        let cap = self.queue_cap(unit.role);
-        let len = self
-            .role_queue_mut(unit.role)
-            .as_deref()
-            .map_or(0, VecDeque::len);
+        let cap = self.queue_cap(role);
+        let len = self.role_queue_mut(role).len();
         if len >= cap {
             self.overflow_count += 1;
             op_error!(
                 domain = pump,
-                role = unit.role.label(),
+                role = role.label(),
                 len,
                 cap,
                 overflows = self.overflow_count,
                 "queue FULL — loud overflow (ADR-021: classify, stop, never silently drop)"
             );
-            return Err((
-                EnqueueError::QueueFull {
-                    role: unit.role,
-                    len,
-                    cap,
-                },
-                unit,
-            ));
+            return Err((EnqueueError::QueueFull { role, len, cap }, unit));
         }
-        if let Some(queue) = self.role_queue_mut(unit.role) {
-            queue.push_back(unit);
-        }
+        self.role_queue_mut(role).push_back(unit);
         Ok(())
     }
 
-    fn role_queue_mut(&mut self, role: WorkerRole) -> Option<&mut VecDeque<Unit>> {
-        let idx = usize::from(role.index_in_all_roles()?);
-        self.queues.get_mut(idx)
+    fn role_queue_mut(&mut self, role: WorkerRole) -> &mut VecDeque<Unit> {
+        let idx = usize::from(role.index_in_all_roles());
+        &mut self.queues[idx]
     }
 
-    fn role_queue(&self, role: WorkerRole) -> Option<&VecDeque<Unit>> {
-        let idx = usize::from(role.index_in_all_roles()?);
-        self.queues.get(idx)
+    fn role_queue(&self, role: WorkerRole) -> &VecDeque<Unit> {
+        let idx = usize::from(role.index_in_all_roles());
+        &self.queues[idx]
     }
 
     fn take_from_role(&mut self, role: WorkerRole) -> Option<Unit> {
-        self.role_queue_mut(role)?.pop_front()
+        self.role_queue_mut(role).pop_front()
     }
 
     /// Drain a role's queued (not-yet-granted) units, returning how many
     /// were removed. The Faulted arm resolves them terminally;
     /// granted in-flight units are untouched (they complete naturally).
     pub fn drain_role_queue(&mut self, role: WorkerRole) -> usize {
-        self.role_queue_mut(role).map_or(0, |queue| {
-            let drained = queue.len();
-            queue.clear();
-            drained
-        })
+        let queue = self.role_queue_mut(role);
+        let drained = queue.len();
+        queue.clear();
+        drained
     }
 
     fn return_unit(&mut self, unit: Unit) {
-        if let Some(queue) = self.role_queue_mut(unit.role) {
-            queue.push_front(unit);
-        }
+        let role = unit.role();
+        self.role_queue_mut(role).push_front(unit);
     }
 
     /// The per-role queue bound: 2× the role's slot budget (pipelining
@@ -1064,9 +1094,9 @@ impl FleetHost {
     /// boundary's T9 re-key — so a layout-sourced bound would keep
     /// enforcing the BOOT quota's queue depth after a resize while
     /// admission must follow the LIVE shares. The split is the design:
-    /// layout = table geometry (seat identity, lease targets), live
-    /// budget = admission arithmetic (queue bounds, intake caps, the
-    /// solver admission share).
+    /// layout = boot-frozen table geometry (the per-role slot ranges and the
+    /// merge index), live budget = admission arithmetic (queue bounds, intake
+    /// caps, the solver admission share).
     #[must_use]
     pub fn queue_cap(&self, role: WorkerRole) -> usize {
         let seats = match role {
@@ -1107,27 +1137,21 @@ impl FleetHost {
 
     /// Grant the pinned continuations (T6): cycle-critical units, keyed to their pin.
     ///
-    /// Iterates the DERIVED pin table in slot-index order — no mirror and no
-    /// per-pass allocation, since the renderer reads the cells the FSM wrote and
+    /// Iterates the DERIVED pin table in slot-index order with no per-pass
+    /// allocation, since the renderer reads the cells the FSM wrote and
     /// nothing here mutates slot states (the mutations are queue-only, hence the
     /// disjoint field borrows).
     fn grant_pin_continuations(&mut self, grants: &mut Vec<(Grant, Unit)>) {
-        let solver_queue = WorkerRole::Solver.index_in_all_roles().map(usize::from);
+        let solver_queue = usize::from(WorkerRole::Solver.index_in_all_roles());
         for (key, slot) in pinned_slots(&self.slots) {
             let is_solver_pin = matches!(
                 self.slot_state(slot),
-                Some(SlotState::Pinned {
-                    role: WorkerRole::Solver,
-                    ..
-                })
+                Some(SlotState::Pinned { claim }) if claim.role() == WorkerRole::Solver
             );
             if !is_solver_pin || self.pin_queue_len(key) == 0 {
                 continue;
             }
-            let Some(unit) = solver_queue
-                .and_then(|idx| self.queues.get_mut(idx))
-                .and_then(|q| take_solver_unit_for(q, key))
-            else {
+            let Some(unit) = take_solver_unit_for(&mut self.queues[solver_queue], key) else {
                 continue;
             };
             grants.push((
@@ -1153,7 +1177,10 @@ impl FleetHost {
             let Some(unit) = self.take_from_role(WorkerRole::SimDriver) else {
                 break;
             };
-            if self.lease(idle, WorkerRole::SimDriver, None).is_err() {
+            if self
+                .lease(idle, PinClaim::pooled(WorkerRole::SimDriver))
+                .is_err()
+            {
                 self.return_unit(unit);
                 break;
             }
@@ -1186,14 +1213,11 @@ impl FleetHost {
             let Some(pos) = self.first_cold_solver_pos() else {
                 break;
             };
-            let Some(unit) = self
-                .role_queue_mut(WorkerRole::Solver)
-                .and_then(|q| q.remove(pos))
-            else {
+            let Some(unit) = self.role_queue_mut(WorkerRole::Solver).remove(pos) else {
                 break;
             };
-            let key = unit.key;
-            if self.lease(idle, WorkerRole::Solver, key).is_err() {
+            let claim = unit.claim;
+            if self.lease(idle, claim).is_err() {
                 self.return_unit(unit);
                 break;
             }
@@ -1214,7 +1238,10 @@ impl FleetHost {
             let Some(unit) = self.take_from_role(WorkerRole::Resolve) else {
                 break;
             };
-            if self.lease(idle, WorkerRole::Resolve, None).is_err() {
+            if self
+                .lease(idle, PinClaim::pooled(WorkerRole::Resolve))
+                .is_err()
+            {
                 self.return_unit(unit);
                 break;
             }
@@ -1229,7 +1256,6 @@ impl FleetHost {
         }
     }
 
-    /// The registration intake station's grant step: `PoolStateUpdater`
     /// grants run strictly BEHIND solve/sim/resolve precedence (the deferrable
     /// role drains the leftovers). Cordon is enforced at ENQUEUE time —
     /// Deferrable intake is held while cordoned, so this loop sees no queued
@@ -1245,7 +1271,7 @@ impl FleetHost {
                 break;
             };
             if self
-                .lease(idle, WorkerRole::PoolStateUpdater, None)
+                .lease(idle, PinClaim::pooled(WorkerRole::PoolStateUpdater))
                 .is_err()
             {
                 self.return_unit(unit);
@@ -1268,14 +1294,13 @@ impl FleetHost {
     /// own seat's T6 continuation (a hot key granted cold would seat one
     /// bin on two workers, breaking the one-seat-per-bin contract).
     fn first_cold_solver_pos(&self) -> Option<usize> {
-        self.role_queue(WorkerRole::Solver)?
+        self.role_queue(WorkerRole::Solver)
             .iter()
-            .position(|u| !self.solver_key_is_hot(u.key))
+            .position(|u| !self.solver_key_is_hot(u.key()))
     }
 
     /// Whether a keyed Solver unit currently has a claimed seat — ONE pass
-    /// over the slot table (formerly a `pin_slot` probe plus a second
-    /// scan): a live `Pinned` cell (the derived pin table — no mirror) or
+    /// over the slot table: a live `Pinned` cell (the derived pin table) or
     /// an in-flight Leased/Running unit carrying the same key on a Solver
     /// seat. Hot-keyed units wait for their own seat's T6 continuation (a
     /// hot key granted cold would seat one bin on two workers).
@@ -1284,24 +1309,17 @@ impl FleetHost {
             return false;
         };
         self.slots.iter().any(|c| {
-            matches!(
-                c.state,
-                SlotState::Pinned { key: k, .. }
-                | SlotState::Leased {
-                    role: WorkerRole::Solver,
-                    key: Some(k),
-                }
-                | SlotState::Running {
-                    role: WorkerRole::Solver,
-                    key: Some(k),
-                } if k == key
-            )
+            c.state
+                .claim()
+                .is_some_and(|claim| claim.role() == WorkerRole::Solver && claim.key() == Some(key))
         })
     }
 
     fn pin_queue_len(&self, key: PinKey) -> usize {
         self.role_queue(WorkerRole::Solver)
-            .map_or(0, |q| q.iter().filter(|u| u.key == Some(key)).count())
+            .iter()
+            .filter(|u| u.claim.role() == WorkerRole::Solver && u.claim.key() == Some(key))
+            .count()
     }
     // (index conversions: usize::from(u8) is infallible)
 
@@ -1354,13 +1372,8 @@ impl FleetHost {
         }
     }
 
-    fn lease(
-        &mut self,
-        slot: SlotId,
-        role: WorkerRole,
-        key: Option<PinKey>,
-    ) -> Result<(), HostError> {
-        self.apply_transition(slot, Transition::Lease { role, key })
+    fn lease(&mut self, slot: SlotId, claim: PinClaim) -> Result<(), HostError> {
+        self.apply_transition(slot, Transition::Lease { claim })
             .map(|_| ())
     }
 
@@ -1372,8 +1385,8 @@ impl FleetHost {
     /// [`HostError::Transition`] off the table.
     pub fn start(&mut self, slot: SlotId, unit: &Unit) -> Result<(), HostError> {
         let state = self.slot_state(slot).ok_or(HostError::UnknownSlot(slot))?;
-        if let SlotState::Pinned { key, .. } = state {
-            if unit.key != Some(key) {
+        if let SlotState::Pinned { claim } = state {
+            if unit.claim != claim.claim() {
                 return Err(HostError::Transition(RejectedTransition {
                     from: state,
                     transition: Transition::Start { unit: unit.id },
@@ -1394,14 +1407,19 @@ impl FleetHost {
     pub fn complete(&mut self, slot: SlotId) -> Result<Completion, HostError> {
         let state = self.slot_state(slot).ok_or(HostError::UnknownSlot(slot))?;
         let to = match state {
-            SlotState::Running {
-                role: WorkerRole::SimDriver | WorkerRole::Resolve | WorkerRole::PoolStateUpdater,
-                ..
-            } => self.apply_transition(slot, Transition::CompleteToIdle)?,
-            SlotState::Running {
-                role: WorkerRole::Solver | WorkerRole::Merge,
-                ..
-            } => self.apply_transition(slot, Transition::CompleteToPinned)?,
+            SlotState::Running { claim }
+                if matches!(
+                    claim.role(),
+                    WorkerRole::SimDriver | WorkerRole::Resolve | WorkerRole::PoolStateUpdater
+                ) =>
+            {
+                self.apply_transition(slot, Transition::CompleteToIdle)?
+            }
+            SlotState::Running { claim }
+                if matches!(claim.role(), WorkerRole::Solver | WorkerRole::Merge) =>
+            {
+                self.apply_transition(slot, Transition::CompleteToPinned)?
+            }
             // T8: a shed in-flight unit's SeatDone lands here (the seat
             // always finishes — T7's "the unit always completes" contract);
             // the drain retires the slot to Idle. Routing it anywhere else
@@ -1420,17 +1438,15 @@ impl FleetHost {
                 self.export_gauges();
                 Ok(Completion::BackToIdle)
             }
-            SlotState::Pinned { key, .. } => {
+            SlotState::Pinned { claim } => {
                 // The FSM's CompleteToPinned write above IS the pin
-                // registration: the derived renderer reads the cell, so
-                // there is no mirror to update (the three-way
-                // pins/merge_pin bookkeeping is gone).
+                // registration: the derived renderer reads the cell.
                 // ONE arena mint path: ensure_arena (idempotent; minted on
                 // the first pin, reused warm across cycles, DETACHED(0)
                 // never minted).
                 let _ = self.ensure_arena(slot);
                 self.export_gauges();
-                Ok(Completion::Pinned { key })
+                Ok(Completion::Pinned { key: claim.key() })
             }
             _ => Err(HostError::Transition(RejectedTransition {
                 from: state,
@@ -1459,18 +1475,13 @@ impl FleetHost {
             .map(|_| ())
     }
 
-    /// Lease a pin claim onto a specific idle slot (Solver bins / the merge
-    /// sidecar): T1 with the pinnable-key constraints.
+    /// Lease a validated pin claim onto a specific idle slot (Solver bins /
+    /// the merge sidecar): T1 with the posture intake guard.
     ///
     /// # Errors
     /// [`HostError::Transition`] off the table.
-    pub fn lease_claim(
-        &mut self,
-        slot: SlotId,
-        role: WorkerRole,
-        key: Option<PinKey>,
-    ) -> Result<(), HostError> {
-        self.lease(slot, role, key)
+    pub fn lease_claim(&mut self, slot: SlotId, claim: PinClaim) -> Result<(), HostError> {
+        self.lease(slot, claim)
     }
 
     /// The stranded-pipe tripwire: abandoning a unit whose results feed a
@@ -1501,10 +1512,15 @@ impl FleetHost {
     // ---- gauge export -------------------------------------------------------------
 
     fn gauge_rows(&self) -> Vec<RoleGaugeSample> {
-        let (mut idle, mut leased, mut running, mut pinned, mut draining) =
-            ([0_u64; 8], [0_u64; 8], [0_u64; 8], [0_u64; 8], [0_u64; 8]);
+        let (mut idle, mut leased, mut running, mut pinned, mut draining) = (
+            [0_u64; ALL_ROLES.len()],
+            [0_u64; ALL_ROLES.len()],
+            [0_u64; ALL_ROLES.len()],
+            [0_u64; ALL_ROLES.len()],
+            [0_u64; ALL_ROLES.len()],
+        );
         for cell in &self.slots {
-            let idx = cell.home.index_in_all_roles().map_or(0, usize::from);
+            let idx = usize::from(cell.home.index_in_all_roles());
             match cell.state {
                 SlotState::Idle => idle[idx] += 1,
                 SlotState::Leased { .. } => leased[idx] += 1,
@@ -1517,7 +1533,18 @@ impl FleetHost {
     }
 
     fn export_gauges(&self) {
-        gauges_mod::export_dashboard(&self.gauge_rows());
+        self.dashboard_hook.export(&self.gauge_rows());
+    }
+
+    /// Route this host's gauge exports through a hermetic hook slot (tests).
+    #[cfg(test)]
+    pub(crate) fn with_dashboard_hook(
+        mut self,
+        slot: &'static gauges_mod::DashboardHookSlot,
+    ) -> Self {
+        self.dashboard_hook = slot;
+        self.export_gauges();
+        self
     }
 }
 

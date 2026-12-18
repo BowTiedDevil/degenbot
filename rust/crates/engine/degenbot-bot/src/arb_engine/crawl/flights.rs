@@ -206,10 +206,10 @@ impl Default for BuildFlights<ConstructionRefusal> {
 /// refusal, so a peer's classification is the leader's.
 pub type CrawlFlights = BuildFlights<ConstructionRefusal>;
 
-fn lead_lost_refusal(_: FlightKey) -> ConstructionRefusal {
-    ConstructionRefusal::Skipped(degenbot_pools::BuildFailure::Transient(
-        "the build-flight leader ended without publishing an answer".to_owned(),
-    ))
+fn lead_lost_refusal(key: FlightKey) -> ConstructionRefusal {
+    ConstructionRefusal::LeaderLost {
+        detail: format!("flight {key:?} leader panicked or was cancelled"),
+    }
 }
 
 /// The leader's publish token. Publishes once; dropping it unpublished
@@ -335,8 +335,10 @@ mod tests {
         // The lead ends without an answer — a panic or a cancelled future.
         drop(lead);
         match peer.wait().await {
-            FlightOutcome::Failed(ConstructionRefusal::Skipped(BuildFailure::Transient(_))) => {}
-            other => panic!("a dead lead must publish a transient failure, got {other:?}"),
+            FlightOutcome::Failed(ConstructionRefusal::LeaderLost { detail }) => {
+                assert!(detail.contains("leader"), "{detail}");
+            }
+            other => panic!("a dead lead must publish a loud leader-lost refusal, got {other:?}"),
         }
         assert_eq!(flights.live_count(), 0);
     }

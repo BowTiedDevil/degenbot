@@ -425,6 +425,13 @@ class TestCanonicalType:
         }
         assert canonical_type(param) == "(uint256,bool)[2]"
 
+    def test_tuple_without_components_is_refused(self) -> None:
+        """Missing/empty components must not collapse to a silently wrong () tuple."""
+        with pytest.raises(ValueError, match="components"):
+            canonical_type({"name": "broken", "type": "tuple"})
+        with pytest.raises(ValueError, match="components"):
+            canonical_type({"name": "broken", "type": "tuple[]", "components": []})
+
     def test_v4_quote_params_shape(self) -> None:
         """The V4 quoter's nested struct param expands to its canonical text."""
         assert (

@@ -2,11 +2,9 @@
 
 Thin delegation shim over the Rust ``degenbot-core`` core, exposed via the
 ``degenbot._ffi.solady`` extension module (Rust cdylib crate
-``degenbot_rs``). The pure-Python implementation has been retired
-(per ADR-005 sub-step C: route the companion through the Rust seam and
-delete the Python port);
-the Rust core (``rust/crates/foundation/degenbot-core/src/libzip.rs``) is the single
-implementation, ``#[cfg(test)]`` corpus the regression set.
+``degenbot_rs``). The Rust core
+(``rust/crates/foundation/degenbot-core/src/libzip.rs``) is the single
+implementation; its ``#[cfg(test)]`` corpus is the regression set.
 """
 
 from typing import cast
@@ -37,8 +35,8 @@ def flz_decompress(compressed_data: bytes | bytearray | HexStr) -> bytes:
 
     ref: https://github.com/Vectorized/solady/blob/main/js/solady.js
 
-    Accepts a hex string (with optional ``0x`` prefix), ``bytes``,
-    ``bytearray``, or a hex string.
+    Accepts ``bytes``, ``bytearray``, or a hex string with an optional ``0x``
+    prefix.
 
     Returns:
         The decompressed data.

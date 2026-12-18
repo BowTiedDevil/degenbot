@@ -24,7 +24,9 @@ def calc_exact_in_v2(
 
     # Errors
 
-    Returns `ValueError` on invalid fee parameters or uint256 overflow.
+    Returns `OverflowError` when an argument cannot be extracted as a uint256
+    (a negative or out-of-range Python int), and `ValueError` on invalid fee
+    parameters or uint256 overflow in the swap math.
     """
 
 def calc_exact_out_v2(
@@ -37,8 +39,10 @@ def calc_exact_out_v2(
 
     # Errors
 
-    Returns `ValueError` on overdraw (`amount_out` >= `reserves_out`), invalid
-    fee parameters, or uint256 overflow.
+    Returns `OverflowError` when an argument cannot be extracted as a uint256
+    (a negative or out-of-range Python int), and `ValueError` on overdraw
+    (`amount_out` >= `reserves_out`), invalid fee parameters, or uint256
+    overflow in the swap math.
     """
 
 __all__ = [

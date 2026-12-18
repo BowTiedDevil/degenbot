@@ -54,7 +54,7 @@ use crate::multicall3::{
     decode_aggregate3_results, encode_aggregate3, multicall3_batch, MulticallOutcome,
     MULTICALL3_ADDRESS,
 };
-use crate::read_evidence::ReadEvidence;
+use crate::read_evidence::{CodePresent, ReadEvidence};
 
 /// Which selector-fallback (and matching decode) contract one metadata read
 /// follows. See the module docs for each variant's exact mechanics.
@@ -107,34 +107,38 @@ pub struct TokenMetadata {
 /// Read one token's metadata fields over sequential `eth_call`s, honoring
 /// `shape`'s spelling fallback and `mask`'s field selection.
 ///
-/// No failure escapes: a transport or decode failure is per-field absence
-/// (the shape decides whether it ends the field, falls to the fallback
-/// spelling, or stops the read).
+/// A transport outage (timeout, rate limit, connection failure, exhausted retry
+/// budget) returns `Err`; a contract-level revert or a nonconforming answer is
+/// per-field absence under the shape's rules.
+///
+/// # Errors
+///
+/// [`ProviderError`] when the node cannot serve a getter call.
 pub async fn read(
     transport: &impl ContractRead,
     token: Address,
     shape: MetadataShape,
     mask: FieldMask,
     block: Option<u64>,
-) -> TokenMetadata {
+) -> Result<TokenMetadata, ProviderError> {
     let mut meta = TokenMetadata::default();
     if mask.name {
-        meta.name = read_text_field(transport, token, shape, b"name()", b"NAME()", block).await;
+        meta.name = read_text_field(transport, token, shape, b"name()", b"NAME()", block).await?;
         if shape == MetadataShape::LowerOnly && meta.name.is_none() {
-            return meta;
+            return Ok(meta);
         }
     }
     if mask.symbol {
         meta.symbol =
-            read_text_field(transport, token, shape, b"symbol()", b"SYMBOL()", block).await;
+            read_text_field(transport, token, shape, b"symbol()", b"SYMBOL()", block).await?;
         if shape == MetadataShape::LowerOnly && meta.symbol.is_none() {
-            return meta;
+            return Ok(meta);
         }
     }
     if mask.decimals {
-        meta.decimals = read_uint_field(transport, token, shape, block).await;
+        meta.decimals = read_uint_field(transport, token, shape, block).await?;
     }
-    meta
+    Ok(meta)
 }
 
 /// One token's metadata as EVIDENCE, read at ONE exact block.
@@ -168,17 +172,17 @@ pub async fn read_exact(
     reads: &BlockReads<'_>,
     token: Address,
 ) -> Result<MetadataEvidence, ExactReadError> {
-    if !reads.code_present(token).await? {
+    let Some(code) = reads.require_code(token).await? else {
         return Ok(MetadataEvidence {
             name: ReadEvidence::NoCode { address: token },
             symbol: ReadEvidence::NoCode { address: token },
             decimals: ReadEvidence::NoCode { address: token },
         });
-    }
+    };
     Ok(MetadataEvidence {
-        name: read_text_exact(reads, token, b"name()", b"NAME()").await?,
-        symbol: read_text_exact(reads, token, b"symbol()", b"SYMBOL()").await?,
-        decimals: read_uint_exact(reads, token).await?,
+        name: read_text_exact(reads, code, b"name()", b"NAME()").await?,
+        symbol: read_text_exact(reads, code, b"symbol()", b"SYMBOL()").await?,
+        decimals: read_uint_exact(reads, code).await?,
     })
 }
 
@@ -186,17 +190,17 @@ pub async fn read_exact(
 /// through to the upper spelling, and every other class ends the field.
 async fn read_text_exact(
     reads: &BlockReads<'_>,
-    token: Address,
+    code: CodePresent,
     lower_sig: &[u8],
     upper_sig: &[u8],
 ) -> Result<ReadEvidence<String>, ExactReadError> {
     let lower = reads
-        .call_evidence::<String>(token, Bytes::copy_from_slice(&selector(lower_sig)))
+        .call_evidence::<String>(code, Bytes::copy_from_slice(&selector(lower_sig)))
         .await?;
     match lower {
         ReadEvidence::Malformed { .. } => {
             reads
-                .call_evidence::<String>(token, Bytes::copy_from_slice(&selector(upper_sig)))
+                .call_evidence::<String>(code, Bytes::copy_from_slice(&selector(upper_sig)))
                 .await
         }
         evidence => Ok(evidence),
@@ -207,15 +211,15 @@ async fn read_text_exact(
 /// [`read_text_exact`].
 async fn read_uint_exact(
     reads: &BlockReads<'_>,
-    token: Address,
+    code: CodePresent,
 ) -> Result<ReadEvidence<u64>, ExactReadError> {
     let lower = reads
-        .call_evidence::<u64>(token, Bytes::copy_from_slice(&selector(b"decimals()")))
+        .call_evidence::<u64>(code, Bytes::copy_from_slice(&selector(b"decimals()")))
         .await?;
     match lower {
         ReadEvidence::Malformed { .. } => {
             reads
-                .call_evidence::<u64>(token, Bytes::copy_from_slice(&selector(b"DECIMALS()")))
+                .call_evidence::<u64>(code, Bytes::copy_from_slice(&selector(b"DECIMALS()")))
                 .await
         }
         evidence => Ok(evidence),
@@ -241,16 +245,23 @@ async fn read_uint_exact(
 ///   batched form is exactly the per-token [`read`] sequence (fallback legs
 ///   and per-field degradation included), issued token by token.
 ///
-/// No failure escapes: a failed batch or sub-call is per-field absence under
-/// the same per-field rules as [`read`].
+/// A transport outage returns `Err` rather than being flattened to per-field
+/// absence; a nonconforming token answer stays per-field absence under the same
+/// rules as [`read`]. A batch leg that fails because Multicall3 is absent or
+/// its return is malformed degrades to the sequential shape; an outage
+/// propagates instead of multiplying calls against the failing node.
+///
+/// # Errors
+///
+/// [`ProviderError`] when the node cannot serve the batch or a fallback read.
 pub async fn read_batch(
     transport: &impl ContractRead,
     tokens: &[Address],
     shape: MetadataShape,
     block: Option<u64>,
-) -> Vec<TokenMetadata> {
+) -> Result<Vec<TokenMetadata>, ProviderError> {
     if tokens.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     match shape {
         MetadataShape::LowerUpperFallThrough => read_each(transport, tokens, shape, block).await,
@@ -271,12 +282,16 @@ pub async fn read_batch(
                 decode_aggregate3_results(&data, calls.len())
             }
             .await;
-            let Ok(rows) = batch else {
-                return read_each(transport, tokens, shape, block).await;
+            let rows = match batch {
+                Ok(rows) => rows,
+                Err(error) if degradable_batch_failure(&error) => {
+                    return read_each(transport, tokens, shape, block).await;
+                }
+                Err(error) => return Err(error),
             };
             let results: Vec<MulticallOutcome> =
                 rows.into_iter().map(MulticallOutcome::from).collect();
-            decode_lower_only_batch(&results)
+            Ok(decode_lower_only_batch(&results))
         }
         MetadataShape::LowerUpperStopOnCallError => {
             let calls: Vec<(Address, Bytes)> = tokens
@@ -295,14 +310,11 @@ pub async fn read_batch(
                     )
                 })
                 .collect();
-            // A batch that could not answer at all degrades to the exact
-            // pre-batch request set: one [`read`] per token, whose own
-            // per-field rules are the sequential contract. Absence is decided
-            // per field there, never synthesized from a whole-batch outcome.
-            let Ok(results) = multicall3_batch(transport, &calls, block).await else {
-                return read_each(transport, tokens, shape, block).await;
-            };
-            decode_stop_on_call_error_batch(&results)
+            // A batch that could not answer because Multicall3 is absent or
+            // malformed degrades inside `multicall3_batch`; a transport fault
+            // propagates instead of issuing another full per-token request set.
+            let results = multicall3_batch(transport, &calls, block).await?;
+            Ok(decode_stop_on_call_error_batch(&results))
         }
     }
 }
@@ -315,12 +327,12 @@ async fn read_each(
     tokens: &[Address],
     shape: MetadataShape,
     block: Option<u64>,
-) -> Vec<TokenMetadata> {
+) -> Result<Vec<TokenMetadata>, ProviderError> {
     let mut out = Vec::with_capacity(tokens.len());
     for token in tokens {
-        out.push(read(transport, *token, shape, FieldMask::ALL, block).await);
+        out.push(read(transport, *token, shape, FieldMask::ALL, block).await?);
     }
-    out
+    Ok(out)
 }
 
 /// Decode one name/symbol-shaped `eth_call` return: the strict ABI dynamic
@@ -336,7 +348,10 @@ pub fn decode_string_return(ret: &[u8]) -> Option<String> {
     if let Some(s) = decode_dynamic_string(ret) {
         return Some(s);
     }
-    if ret.len() >= 32 {
+    // A FixedBytes(32) answer is exactly one word. A longer return whose
+    // dynamic decode failed is malformed, not a bytes32 name — never render
+    // its offset word as a present string.
+    if ret.len() == 32 {
         let s = String::from_utf8_lossy(&ret[..32])
             .trim_end_matches('\0')
             .to_string();
@@ -434,30 +449,40 @@ async fn read_text_field(
     lower_sig: &'static [u8],
     upper_sig: &'static [u8],
     block: Option<u64>,
-) -> Option<String> {
+) -> Result<Option<String>, ProviderError> {
     match shape {
-        MetadataShape::LowerOnly => {
-            let bytes = call_getter(transport, token, lower_sig, block).await.ok()?;
-            decode_text_declared(&bytes)
-        }
+        MetadataShape::LowerOnly => match call_getter(transport, token, lower_sig, block).await {
+            Ok(bytes) => Ok(decode_text_declared(&bytes)),
+            Err(error) if soft_call_failure(&error) => Ok(None),
+            Err(error) => Err(error),
+        },
         MetadataShape::LowerUpperFallThrough => {
             for sig in [lower_sig, upper_sig] {
-                if let Ok(bytes) = call_getter(transport, token, sig, block).await {
-                    if let Some(value) = decode_text_or_bytes32(&bytes) {
-                        return Some(value);
+                match call_getter(transport, token, sig, block).await {
+                    Ok(bytes) => {
+                        if let Some(value) = decode_text_or_bytes32(&bytes) {
+                            return Ok(Some(value));
+                        }
                     }
+                    Err(error) if soft_call_failure(&error) => {}
+                    Err(error) => return Err(error),
                 }
             }
-            None
+            Ok(None)
         }
         MetadataShape::LowerUpperStopOnCallError => {
             for sig in [lower_sig, upper_sig] {
-                let bytes = call_getter(transport, token, sig, block).await.ok()?;
-                if let Some(value) = decode_string_return(&bytes) {
-                    return Some(value);
+                match call_getter(transport, token, sig, block).await {
+                    Ok(bytes) => {
+                        if let Some(value) = decode_string_return(&bytes) {
+                            return Ok(Some(value));
+                        }
+                    }
+                    Err(error) if soft_call_failure(&error) => return Ok(None),
+                    Err(error) => return Err(error),
                 }
             }
-            None
+            Ok(None)
         }
     }
 }
@@ -469,34 +494,61 @@ async fn read_uint_field(
     token: Address,
     shape: MetadataShape,
     block: Option<u64>,
-) -> Option<u64> {
+) -> Result<Option<u64>, ProviderError> {
     match shape {
-        MetadataShape::LowerOnly => {
-            let bytes = call_getter(transport, token, b"decimals()", block)
-                .await
-                .ok()?;
-            decode_uint_declared(&bytes)
-        }
+        MetadataShape::LowerOnly => match call_getter(transport, token, b"decimals()", block).await
+        {
+            Ok(bytes) => Ok(decode_uint_declared(&bytes)),
+            Err(error) if soft_call_failure(&error) => Ok(None),
+            Err(error) => Err(error),
+        },
         MetadataShape::LowerUpperFallThrough => {
             for sig in [b"decimals()" as &[u8], b"DECIMALS()"] {
-                if let Ok(bytes) = call_getter(transport, token, sig, block).await {
-                    if let Some(value) = decode_uint_word_u8(&bytes) {
-                        return Some(value);
+                match call_getter(transport, token, sig, block).await {
+                    Ok(bytes) => {
+                        if let Some(value) = decode_uint_word_u8(&bytes) {
+                            return Ok(Some(value));
+                        }
                     }
+                    Err(error) if soft_call_failure(&error) => {}
+                    Err(error) => return Err(error),
                 }
             }
-            None
+            Ok(None)
         }
         MetadataShape::LowerUpperStopOnCallError => {
             for sig in [b"decimals()" as &[u8], b"DECIMALS()"] {
-                let bytes = call_getter(transport, token, sig, block).await.ok()?;
-                if let Some(value) = decode_uint_word(&bytes) {
-                    return Some(value);
+                match call_getter(transport, token, sig, block).await {
+                    Ok(bytes) => {
+                        if let Some(value) = decode_uint_word(&bytes) {
+                            return Ok(Some(value));
+                        }
+                    }
+                    Err(error) if soft_call_failure(&error) => return Ok(None),
+                    Err(error) => return Err(error),
                 }
             }
-            None
+            Ok(None)
         }
     }
+}
+
+/// A contract-level revert is the token's answer (nonconforming getter); every
+/// other provider failure is an outage that must propagate.
+fn soft_call_failure(error: &ProviderError) -> bool {
+    matches!(error, ProviderError::ExecutionReverted { .. })
+}
+
+/// A failed batch leg is a degradation candidate only when Multicall3 is
+/// absent/reverting or its aggregate return is malformed. A rate limit,
+/// timeout, connection failure, or exhausted retry budget propagates.
+fn degradable_batch_failure(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::ExecutionReverted { .. }
+            | ProviderError::DecodingError { .. }
+            | ProviderError::InvalidResponse { .. }
+    )
 }
 
 /// One no-argument getter call through the one call step.
@@ -813,6 +865,7 @@ mod tests {
         sub_calls: Mutex<Vec<(Address, Bytes)>>,
         fail_batch: bool,
         short_batch: bool,
+        batch_error: Option<ProviderError>,
     }
 
     impl Chain {
@@ -850,6 +903,13 @@ mod tests {
             }
         }
 
+        fn failing_batch_with(self, error: ProviderError) -> Self {
+            Self {
+                batch_error: Some(error),
+                ..self
+            }
+        }
+
         fn lookup(&self, token: Address, data: &[u8]) -> Result<Vec<u8>, ProviderError> {
             let sel = first_four(data);
             self.answers
@@ -870,6 +930,9 @@ mod tests {
         fn dispatch(&self, to: Address, data: &Bytes, block: Option<u64>) -> ProviderResult<Bytes> {
             self.calls.lock().unwrap().push((to, data.clone(), block));
             if to == MULTICALL3_ADDRESS && first_four(data) == AGGREGATE3_SELECTOR {
+                if let Some(error) = &self.batch_error {
+                    return Err(error.clone());
+                }
                 if self.fail_batch {
                     return Err(ProviderError::ExecutionReverted {
                         code: -32000,
@@ -1019,7 +1082,8 @@ mod tests {
             FieldMask::ALL,
             PIN,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             meta,
             TokenMetadata {
@@ -1050,7 +1114,8 @@ mod tests {
             FieldMask::ALL,
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(meta, TokenMetadata::default());
         assert_eq!(wire(&chain), vec![(TOKEN_A, selector(b"name()"), None)]);
 
@@ -1065,7 +1130,8 @@ mod tests {
             FieldMask::ALL,
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(meta.name.as_deref(), Some("Dai"));
         assert_eq!(meta.symbol, None);
         assert_eq!(meta.decimals, None);
@@ -1090,7 +1156,8 @@ mod tests {
             FieldMask::ALL,
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(meta, TokenMetadata::default());
         assert_eq!(wire(&chain), vec![(TOKEN_A, selector(b"name()"), None)]);
     }
@@ -1113,7 +1180,8 @@ mod tests {
             FieldMask::ALL,
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             meta,
             TokenMetadata {
@@ -1154,7 +1222,8 @@ mod tests {
             },
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(meta.name.as_deref(), Some(""));
         assert_eq!(wire(&chain), vec![(TOKEN_A, selector(b"name()"), None)]);
     }
@@ -1177,7 +1246,8 @@ mod tests {
             },
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(meta.decimals, None);
         assert_eq!(
             wire(&chain),
@@ -1204,7 +1274,8 @@ mod tests {
             FieldMask::ALL,
             PIN,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(meta.name, None);
         assert_eq!(meta.symbol.as_deref(), Some("MKR"));
         assert_eq!(meta.decimals, Some(18));
@@ -1236,7 +1307,8 @@ mod tests {
             FieldMask::ALL,
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(meta.name.as_deref(), Some("Maker"));
         assert_eq!(meta.symbol.as_deref(), Some("MKR"));
         assert_eq!(meta.decimals, None);
@@ -1271,7 +1343,8 @@ mod tests {
             },
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(meta.name, None);
         assert_eq!(meta.symbol.as_deref(), Some("MKR"));
         assert_eq!(meta.decimals, Some(18));
@@ -1295,7 +1368,9 @@ mod tests {
             .answer(TOKEN_B, b"name()", str_ret("Beta"))
             .answer(TOKEN_B, b"symbol()", str_ret("BETA"))
             .answer(TOKEN_B, b"decimals()", word_ret(18));
-        let metas = read_batch(&chain, &[TOKEN_A, TOKEN_B], MetadataShape::LowerOnly, None).await;
+        let metas = read_batch(&chain, &[TOKEN_A, TOKEN_B], MetadataShape::LowerOnly, None)
+            .await
+            .unwrap();
         assert_eq!(
             metas,
             vec![
@@ -1337,7 +1412,9 @@ mod tests {
         let chain = Chain::new()
             .answer(TOKEN_A, b"name()", str_ret("Alpha"))
             .answer(TOKEN_A, b"decimals()", word_ret(6));
-        let metas = read_batch(&chain, &[TOKEN_A], MetadataShape::LowerOnly, None).await;
+        let metas = read_batch(&chain, &[TOKEN_A], MetadataShape::LowerOnly, None)
+            .await
+            .unwrap();
         assert_eq!(
             metas[0],
             TokenMetadata {
@@ -1359,7 +1436,9 @@ mod tests {
             .answer(TOKEN_A, b"symbol()", str_ret("ALPHA"))
             .answer(TOKEN_A, b"decimals()", word_ret(6))
             .answer(TOKEN_B, b"name()", str_ret("Beta"));
-        let metas = read_batch(&chain, &[TOKEN_A, TOKEN_B], MetadataShape::LowerOnly, PIN).await;
+        let metas = read_batch(&chain, &[TOKEN_A, TOKEN_B], MetadataShape::LowerOnly, PIN)
+            .await
+            .unwrap();
         assert_eq!(metas[0].symbol.as_deref(), Some("ALPHA"));
         assert_eq!(metas[1].name.as_deref(), Some("Beta"));
         assert_eq!(metas[1].symbol, None);
@@ -1392,7 +1471,9 @@ mod tests {
             .answer(TOKEN_B, b"symbol()", str_ret("BETA"))
             .answer(TOKEN_B, b"decimals()", word_ret(18));
 
-        let metas = read_batch(&chain, &[TOKEN_A, TOKEN_B], MetadataShape::LowerOnly, None).await;
+        let metas = read_batch(&chain, &[TOKEN_A, TOKEN_B], MetadataShape::LowerOnly, None)
+            .await
+            .unwrap();
 
         assert_eq!(
             metas,
@@ -1450,7 +1531,8 @@ mod tests {
             MetadataShape::LowerUpperFallThrough,
             PIN,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(
             metas,
@@ -1500,7 +1582,8 @@ mod tests {
             MetadataShape::LowerUpperStopOnCallError,
             PIN,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(metas[0].name.as_deref(), Some("Alpha"));
         assert_eq!(metas[1].decimals, Some(18));
         // ONE pinned aggregate3 call carrying BOTH spellings of every field
@@ -1552,7 +1635,8 @@ mod tests {
             MetadataShape::LowerUpperStopOnCallError,
             PIN,
         )
-        .await;
+        .await
+        .unwrap();
 
         let healthy = chain();
         let batched = read_batch(
@@ -1561,7 +1645,8 @@ mod tests {
             MetadataShape::LowerUpperStopOnCallError,
             PIN,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             batched, sequential,
             "a healthy batch answers the sequential reads' values"
@@ -1578,7 +1663,8 @@ mod tests {
             MetadataShape::LowerUpperStopOnCallError,
             PIN,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             fallback, sequential,
             "a batch that cannot answer degrades to the sequence it replaced"
@@ -1606,7 +1692,8 @@ mod tests {
             MetadataShape::LowerUpperStopOnCallError,
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(metas[0].name, None);
         assert_eq!(metas[0].symbol.as_deref(), Some("MKR"));
         assert_eq!(metas[0].decimals, Some(18));
@@ -1624,7 +1711,8 @@ mod tests {
             MetadataShape::LowerUpperStopOnCallError,
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(metas[0].name, None);
         assert_eq!(metas[0].symbol.as_deref(), Some("MKR"));
         assert_eq!(metas[0].decimals, Some(6));
@@ -1647,7 +1735,8 @@ mod tests {
             MetadataShape::LowerUpperStopOnCallError,
             PIN,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             metas[0],
             TokenMetadata {
@@ -1674,7 +1763,9 @@ mod tests {
     async fn read_batch_of_no_tokens_issues_no_calls() {
         let chain = Chain::new();
         assert_eq!(
-            read_batch(&chain, &[], MetadataShape::LowerOnly, None).await,
+            read_batch(&chain, &[], MetadataShape::LowerOnly, None)
+                .await
+                .unwrap(),
             Vec::new()
         );
         assert_eq!(wire(&chain).len(), 0);
@@ -1693,19 +1784,12 @@ mod tests {
         );
         // An all-NUL bytes32 is absent — never an empty string.
         assert_eq!(decode_string_return(&[0u8; 32]), None);
-        // A dynamic shape with a non-`0x20` offset is not the strict dynamic
-        // answer; the bytes32 arm reads the first word verbatim, so the
-        // offset byte itself survives as data.
+        // A dynamic shape with a non-0x20 offset is malformed, not a
+        // bytes32 name: the seam must return None, never render the offset
+        // word as a present string.
         let mut odd = str_ret("WETH");
         odd[31] = 0x40;
-        assert_eq!(
-            decode_string_return(&odd),
-            Some(
-                String::from_utf8_lossy(&odd[..32])
-                    .trim_end_matches('\0')
-                    .to_string()
-            )
-        );
+        assert_eq!(decode_string_return(&odd), None);
     }
 
     #[test]
@@ -1787,7 +1871,8 @@ mod tests {
             FieldMask::ALL,
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(meta.decimals, None);
     }
 
@@ -1813,7 +1898,8 @@ mod tests {
             },
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(meta.decimals, Some(6));
     }
 
@@ -1839,7 +1925,8 @@ mod tests {
             },
             None,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(meta.decimals, None);
     }
 
@@ -1882,7 +1969,14 @@ mod tests {
         let chain = Chain::new().answer(TOKEN_A, b"balanceOf(address)", u256_ret(U256::ZERO));
         balance_of(&chain, TOKEN_A, TOKEN_B, PIN).await.unwrap();
         let calls = chain.calls.lock().unwrap().clone();
-        assert_eq!(calls, vec![(TOKEN_A, calls[0].1.clone(), PIN)]);
+        let mut expected = vec![0x70, 0xa0, 0x82, 0x31];
+        expected.extend_from_slice(&[0u8; 12]);
+        expected.extend_from_slice(TOKEN_B.as_slice());
+        assert_eq!(
+            calls,
+            vec![(TOKEN_A, Bytes::from(expected), PIN)],
+            "the account read carries the balanceOf selector, one ABI address word, and the pinned block"
+        );
     }
 
     #[tokio::test]
@@ -1938,6 +2032,52 @@ mod tests {
         assert_eq!(
             balance_of(&chain, TOKEN_A, TOKEN_B, None).await.unwrap(),
             U256::from(42u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn read_propagates_a_node_outage_instead_of_reporting_absent_fields() {
+        let chain = Chain::new().fail(
+            TOKEN_A,
+            b"name()",
+            ProviderError::RateLimited {
+                message: "slow down".into(),
+            },
+        );
+        let error = read(
+            &chain,
+            TOKEN_A,
+            MetadataShape::LowerOnly,
+            FieldMask::ALL,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ProviderError::RateLimited { .. }));
+        assert_eq!(
+            wire(&chain),
+            vec![(TOKEN_A, selector(b"name()"), None)],
+            "an outage stops the read instead of retrying other getters"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_batch_propagates_an_outage_without_sequential_fanout() {
+        let chain = Chain::new()
+            .failing_batch_with(ProviderError::RateLimited {
+                message: "slow down".into(),
+            })
+            .answer(TOKEN_A, b"name()", str_ret("Alpha"))
+            .answer(TOKEN_A, b"symbol()", str_ret("ALPHA"))
+            .answer(TOKEN_A, b"decimals()", word_ret(6));
+        let error = read_batch(&chain, &[TOKEN_A], MetadataShape::LowerOnly, PIN)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ProviderError::RateLimited { .. }));
+        assert_eq!(
+            wire(&chain),
+            vec![(MULTICALL3_ADDRESS, AGGREGATE3_SELECTOR, PIN)],
+            "a batch outage must not multiply per-token calls against the failing node"
         );
     }
 

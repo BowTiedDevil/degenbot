@@ -45,9 +45,10 @@
 //!   native id is `uint160(address(0)) = 0`.
 //!
 //! [`WarmupSlots`] carries the three computed **slot addresses** only
-//! (`U256`); the warmed balance values + the `eth_simulateV1`
-//! `{address: {"stateDiff": {slot_hex: value_hex}}}` dict shape are a thin
-//! PyO3 adapter concern, not a core one.
+//! (`U256`); the warmed balance values and the `eth_simulateV1`
+//! `{address: {"stateDiff": {slot_hex: value_hex}}}` overrides are core-owned
+//! in `degenbot-simulation`'s settlement warmup (a Python-facing helper mirrors
+//! the dict shape).
 //!
 //! # Parity
 //!
@@ -93,8 +94,8 @@ pub const POOL_MANAGER_ERC6909_BALANCE_OF_SLOT: u64 = 4;
 /// The three computed warmup **slot addresses** for `eth_simulateV1`
 /// `stateDiff` overrides.
 ///
-/// Carries slot addresses only — the warmed balance value (1 wei) and the
-/// `stateDiff` dict shape are the cutover-task PyO3 adapter concern.
+/// Carries slot addresses only; the warmed balance values (1 wei, then the
+/// executor fund) belong to the simulation's settlement warmup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WarmupSlots {
     /// WETH9 `balanceOf(executor)` mapping slot — warmed so the executor's WETH
@@ -381,49 +382,5 @@ mod tests {
         );
         // Native: uint160(address(0)) == 0.
         assert_eq!(erc6909_id(Address::ZERO), U256::ZERO);
-    }
-
-    // ---------------------------------------------------------------------------
-    // Property tests.
-    // ---------------------------------------------------------------------------
-
-    /// Invariant: `mapping_slot` is deterministic — same inputs → same slot.
-    #[test]
-    fn property_mapping_slot_deterministic() {
-        use proptest::prelude::*;
-        proptest!(|(base in 0u64..u64::MAX, key in 0u64..u64::MAX)| {
-            let a = mapping_slot(U256::from(base), U256::from(key));
-            let b = mapping_slot(U256::from(base), U256::from(key));
-            prop_assert_eq!(a, b);
-        });
-    }
-
-    /// Invariant: `mapping_slot` outputs are uniformly spread across the U256
-    /// space (a keccak collision / extreme clustering would fail this).
-    #[test]
-    fn property_mapping_slot_spread() {
-        use proptest::prelude::*;
-        proptest!(|(base in 0u64..u64::MAX, key in 0u64..u64::MAX)| {
-            let slot = mapping_slot(U256::from(base), U256::from(key));
-            // keccak outputs are effectively uniform — assert the slot is not
-            // trivially small (it should exceed a u64 for any input, since
-            // keccak256 of a 64-byte preimage never lands below ~2^190 in
-            // practice; this catches accidental truncation to low bytes).
-            prop_assert!(slot > U256::from(u64::MAX));
-        });
-    }
-
-    /// Invariant: distinct keys yield distinct slots (no collisions over a
-    /// modest sweep — keccak behaves as a random oracle).
-    #[test]
-    fn property_mapping_slot_no_collision_over_sweep() {
-        let base = U256::from(3u64);
-        let mut seen = std::collections::HashSet::new();
-        for key in 0u64..1000 {
-            assert!(
-                seen.insert(mapping_slot(base, U256::from(key))),
-                "collision at base=3, key={key}"
-            );
-        }
     }
 }

@@ -5,36 +5,28 @@
 //! Pure functions (no EVM dependency, no pyo3) that pack the engine's `V3PoolState`
 //! typed fields into the EXACT `bytes32` storage layout the canonical
 //! UniswapV3Pool bytecode reads during a real `swap()` callback. Used by the
-//! Tier-3 on-chain accuracy oracle  to
-//! seed an offline evm2 `CacheDB` from a `V3PoolState` so a `Pool.swap` call
+//! Tier-3 on-chain accuracy oracle
+//! (`degenbot-simulation/tests/tier3_v3_pool_swap_vs_reference_bytecode.rs`)
+//! to seed an offline evm2 `CacheDB` from a `V3PoolState` so a `Pool.swap` call
 //! against real V3-core bytecode reproduces the engine's swap math — closing
 //! the "Rust == Rust" blind spot of Tier 2 (ADR-005 dual-path coverage).
 //!
-//! ## Why a TEST oracle can seed the swap-math slots the production seam could
-//! not serve
+//! ## Seeding the swap-math slots
 //!
-//! The production `BotStateDb::storage_ref` (deleted in commit `c4d95424`)
-//! served the engine's *partial* state (`sqrtPrice`/`tick`/`liquidity`/
-//! tick `gross`+`net`) against RPC-fresh *full* state
-//! (`feeGrowthGlobal`, per-tick `feeGrowthOutside`, `tickBitmap` word values,
-//! `observation` index/cardinality) → intra-sim `LOK` reverts on every
-//! cross-tick swap.
-//!
-//! A **test oracle** owns the whole state: it seeds EVERY slot the swap reads
-//! from a single synthetic but *fully-consistent* `V3PoolState`, so the LOK
-//! invariant cannot trip. And crucially, swap MATH (amount0/amount1,
-//! sqrtPriceNext, liquidity, tick) reads only `slot0` (sqrtPrice+tick) +
-//! `liquidity` + `tickBitmap` word *values* + `ticks[i].liquidityGross`/
-//! `liquidityNet` + `feeProtocol`. The `feeGrowthGlobal`/`feeGrowthOutside`/
-//! `tickCumulative`/`seconds*` fields are **written** as side-effects during
-//! tick crossing but **never read into the output amounts** — so seeding them
-//! to zero (a self-consistent fresh-pool initial state) yields a correct
-//! swap-math read with no engine-state extension. The encoders here zero-fill
-//! every on-chain field the engine does not carry, EXCEPT the observation
-//! cardinal/next values in a fresh `slot0`, which are seeded to `1` (the
-//! post-`initialize()` value): a 0 cardinality makes the on-chain `swap()`'s
-//! observation bookkeeping (`observeSingle`/`_updateObservation`) walk an
-//! infinite loop and OOG — the oracle fixture needs the swap to terminate.
+//! A test oracle seeds EVERY slot the swap reads from one synthetic but
+//! fully-consistent `V3PoolState`, so the `LOK` invariant cannot trip. Swap
+//! math (amount0/amount1, sqrtPriceNext, liquidity, tick) reads only `slot0`
+//! (sqrtPrice+tick) + `liquidity` + `tickBitmap` word values +
+//! `ticks[i].liquidityGross`/`liquidityNet` + `feeProtocol`. The
+//! `feeGrowthGlobal`/`feeGrowthOutside`/`tickCumulative`/`seconds*` fields
+//! are written as side-effects during tick crossing but never read into the
+//! output amounts, so seeding them to zero (a self-consistent fresh-pool
+//! initial state) yields a correct swap-math read. The encoders zero-fill every
+//! on-chain field the engine does not carry, except the observation
+//! cardinal/next values in fresh `slot0`, seeded to `1` (the post-
+//! `initialize()` value): a 0 cardinality makes the on-chain `swap()`'s
+//! observation bookkeeping (`observeSingle`/`_updateObservation`) loop
+//! forever and OOG.
 //!
 //! ## Storage layout reference (UniswapV3Pool, v3-core v1.0.0)
 //!
@@ -242,13 +234,10 @@ pub fn encode_v3_liquidity_slot(liquidity: u128) -> U256 {
 /// the sign-extension masked away, leaving the low-128 `liquidity_gross` half
 /// untouched.
 ///
-/// # On-chain ground truth
+/// # Layout source
 ///
-/// This is a Tier-3 verified layout: the up-direction (oneForZero) byte-exact
-/// oracle (`tier3_v3_pool_swap_vs_reference_bytecode.rs`) previously seeded the pool with
-/// gross/net SWAPPED, and a swap crossing an upper boundary read `net = +
-/// gross` (liquidity grew instead of shrinking). Fixing the halves to match the
-/// canonical pool made the up-direction walk byte-exact.
+/// The packing follows canonical v3-core `Tick.Info` declaration order
+/// (`liquidityGross` first, then `liquidityNet`), not an empirical mapping.
 #[must_use]
 pub fn encode_v3_tick_info_slot(tick_info: &TickInfo) -> U256 {
     let gross = U256::from(tick_info.liquidity_gross.to::<u128>());
@@ -330,10 +319,10 @@ pub fn compute_v3_tick_bitmap_word_from_raw<S: std::hash::BuildHasher>(
     word_pos: i16,
 ) -> U256 {
     let mut compressed: Vec<i32> = Vec::new();
+    let word_pos = i32::from(word_pos);
     for &tick in tick_data.keys() {
-        let c = tick.div_euclid(tick_spacing);
-        if i16::try_from(c >> 8).unwrap_or(0) == word_pos {
-            compressed.push(c);
+        if crate::sim::tick_fetch::policy::word_of(tick, tick_spacing) == word_pos {
+            compressed.push(tick.div_euclid(tick_spacing));
         }
     }
     compute_v3_tick_bitmap_word(&compressed)
@@ -426,9 +415,8 @@ mod tests {
 
     /// Negative-tick placement: the int24 occupies exactly bits [160..184)
     /// (no sign-extension across the tail), so the observation fields stay
-    /// readable. This is the historical deletion-cause regression guard
-    /// (`sign_extend_24` in the deleted `bot_state_db.rs` filled the tail with
-    /// the sign extension — see task body).
+    /// readable. Regression guard against a sign-extending tick write
+    /// corrupting the observation tail.
     #[test]
     fn v3_slot0_negative_tick_does_not_corrupt_tail() {
         let word = encode_v3_slot0(V3Slot0Parts {
@@ -592,6 +580,17 @@ mod tests {
         let word = encode_v3_tick_info_slot(&tick_info);
         assert_eq!(word & MASK_128, U256::from(1_000u128));
         assert_eq!((word >> 128) & MASK_128, U256::from(2_500u128));
+    }
+
+    #[test]
+    fn raw_tick_word_filter_does_not_map_out_of_i16_word_positions_to_zero() {
+        let mut ticks = hashbrown::HashMap::new();
+        ticks.insert(i32::MAX, make_tick_info(1, 0));
+        assert_eq!(
+            compute_v3_tick_bitmap_word_from_raw(&ticks, 1, 0),
+            U256::ZERO,
+            "a tick whose word position does not fit i16 must not be attributed to word 0"
+        );
     }
 
     fn make_tick_info(liquidity_gross: u128, liquidity_net: i128) -> TickInfo {

@@ -253,17 +253,24 @@ pub enum PosturePatchValue {
 }
 
 impl PosturePatchValue {
-    /// The JSON value the wire carries. A non-finite float cannot cross JSON
-    /// and degrades to `null` (the host then rejects it - domain validation
-    /// stays server-side).
-    #[must_use]
-    pub fn json_value(self) -> Value {
+    /// The JSON value the wire carries. A non-finite float cannot cross JSON:
+    /// it refuses here instead of degrading to `null`, which is the meaningful
+    /// `cordon_sim_intake_floor` restore sentinel on this wire.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::OperatorHygiene`] when a float is non-finite.
+    pub fn json_value(self) -> Result<Value, CliError> {
         match self {
-            Self::Int(value) => Value::from(value),
-            Self::Float(value) => {
-                serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number)
-            }
-            Self::Null => Value::Null,
+            Self::Int(value) => Ok(Value::from(value)),
+            Self::Float(value) => serde_json::Number::from_f64(value)
+                .map(Value::Number)
+                .ok_or_else(|| {
+                    CliError::OperatorHygiene(format!(
+                        "fleet-posture float threshold must be finite, got {value}"
+                    ))
+                }),
+            Self::Null => Ok(Value::Null),
         }
     }
 }
@@ -345,6 +352,16 @@ pub fn validate_posture_patch(patch: &[PosturePatchEntry]) -> Result<(), CliErro
             "set_fleet_posture needs at least one threshold key (empty patch)".to_string(),
         ));
     }
+    for entry in patch {
+        if let PosturePatchValue::Float(value) = entry.value {
+            if !value.is_finite() {
+                return Err(CliError::OperatorHygiene(format!(
+                    "{} must be a finite float, got {value}",
+                    entry.key
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -379,36 +396,43 @@ impl WireRequest {
         }
     }
 
-    #[must_use]
-    pub fn payload(&self) -> Value {
+    /// # Errors
+    ///
+    /// [`CliError::OperatorHygiene`] when a patch float is non-finite.
+    pub fn payload(&self) -> Result<Value, CliError> {
         match self {
             Self::AddPath { steps, directions } => {
                 let steps: Vec<Value> = steps.iter().map(step_json).collect();
                 let directions = directions.as_ref().map_or(Value::Null, |bits| json!(bits));
-                json!({ "steps": steps, "directions": directions })
+                Ok(json!({ "steps": steps, "directions": directions }))
             }
-            Self::Discover { bound } => json!({ "bound": bound }),
+            Self::Discover { bound } => Ok(json!({ "bound": bound })),
             Self::SetFleetPosture { patch } => {
                 let mut payload = Map::new();
                 for entry in patch {
-                    payload.insert(entry.key.clone(), entry.value.json_value());
+                    payload.insert(entry.key.clone(), entry.value.json_value()?);
                 }
-                Value::Object(payload)
+                Ok(Value::Object(payload))
             }
-            Self::GetFleetPosture => json!({}),
+            Self::GetFleetPosture => Ok(json!({})),
         }
     }
 
     /// Encode the one request line the server reads (JSON object + newline).
-    #[must_use]
-    pub fn encode_line(&self) -> String {
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::OperatorProtocol`] when the request cannot be serialized,
+    /// or [`CliError::OperatorHygiene`] for a non-finite patch float.
+    pub fn encode_line(&self) -> Result<String, CliError> {
         let mut envelope = Map::new();
         envelope.insert("op".to_string(), Value::from(self.op_name()));
-        envelope.insert("payload".to_string(), self.payload());
-        let mut line =
-            serde_json::to_string(&Value::Object(envelope)).unwrap_or_else(|_| "{}".to_string());
+        envelope.insert("payload".to_string(), self.payload()?);
+        let mut line = serde_json::to_string(&Value::Object(envelope)).map_err(|error| {
+            CliError::OperatorProtocol(format!("could not encode operator request: {error}"))
+        })?;
         line.push('\n');
-        line
+        Ok(line)
     }
 }
 
@@ -598,7 +622,7 @@ fn expand_tilde(env: &dyn EnvVars, raw: &str) -> PathBuf {
 /// times out, or the response is malformed; [`CliError::RuntimeNested`] when
 /// called from inside an existing `tokio` runtime.
 pub fn send_request(socket: &Path, request: &WireRequest) -> Result<WireResponse, CliError> {
-    let line = request.encode_line();
+    let line = request.encode_line()?;
     exchange_blocking(socket, line)
 }
 
@@ -776,9 +800,38 @@ async fn exchange_within(
 
 #[cfg(test)]
 mod tests {
-    #![expect(clippy::unwrap_used)]
+    #![expect(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// A non-finite posture float refuses client-side instead of becoming the
+    /// meaningful `null` sentinel on this wire.
+    #[test]
+    fn a_non_finite_posture_float_refuses_instead_of_becoming_null() {
+        assert!(PosturePatchValue::Float(f64::NAN).json_value().is_err());
+        assert!(PosturePatchValue::Float(f64::INFINITY)
+            .json_value()
+            .is_err());
+        let patch = vec![PosturePatchEntry::float("cordon_duty_percent", f64::NAN)];
+        assert!(validate_posture_patch(&patch).is_err());
+        assert_eq!(
+            PosturePatchValue::Null.json_value().unwrap(),
+            Value::Null,
+            "the restore sentinel stays an explicit null"
+        );
+    }
+
+    /// A request encodes to one newline-terminated JSON object, never the `{}`
+    /// fallback that names no op or payload.
+    #[test]
+    fn a_wire_request_encodes_its_op_and_payload() {
+        let line = WireRequest::GetFleetPosture
+            .encode_line()
+            .expect("the static request encodes");
+        assert!(line.ends_with('\n'));
+        assert!(line.contains("\"op\":\"get_fleet_posture\""), "{line}");
+        assert!(line.contains("\"payload\":{}"), "{line}");
+    }
 
     #[test]
     fn path_family_wire_parse_is_case_insensitive() {

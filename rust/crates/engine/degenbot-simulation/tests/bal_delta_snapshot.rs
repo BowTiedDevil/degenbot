@@ -54,7 +54,7 @@ fn address(tag: u8) -> Address {
 /// answer exactly as before.
 #[tokio::test]
 async fn an_unregistered_pin_is_refused_and_registered_identities_still_answer() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let slot = U256::from(1u64);
     stub.serve_at(HEIGHT, address(0x11), slot, 7);
@@ -92,7 +92,7 @@ async fn an_unregistered_pin_is_refused_and_registered_identities_still_answer()
 /// exactly its writes and settles, never a copy of the parent's map.
 #[tokio::test]
 async fn delta_child_resolves_its_own_writes_before_ancestors_and_keeps_parents_immutable() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     stub.serve_at(HEIGHT, address(0x11), U256::from(2u64), 2);
@@ -179,7 +179,7 @@ async fn delta_child_resolves_its_own_writes_before_ancestors_and_keeps_parents_
 /// dynamic path.
 #[tokio::test]
 async fn final_write_relevance_matches_the_carry_policy() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     stub.serve_at(HEIGHT + 1, address(0x11), U256::from(1u64), 5);
@@ -246,7 +246,7 @@ async fn final_write_relevance_matches_the_carry_policy() {
 /// back unchanged and no BAL work repeats.
 #[tokio::test]
 async fn same_anchor_advance_is_idempotent_and_repeats_no_bal_work() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     let parent_hash = B256::new([0xaa; 32]);
@@ -296,7 +296,7 @@ async fn same_anchor_advance_is_idempotent_and_repeats_no_bal_work() {
 /// cache replaced leaves none of its values behind.
 #[tokio::test]
 async fn parent_and_child_stay_independent_after_the_transition() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     stub.serve_at(HEIGHT, address(0x11), U256::from(2u64), 2);
@@ -513,7 +513,7 @@ enum ColdSkip {
 /// generation carries only what the cold generation itself settled — an
 /// earlier value never resurrects.
 async fn cold_chain_case(skip: ColdSkip) {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     // Chain truth: A settles x=1, y=2, z=3; block 101 rewrote x=77, y=88 but
     // its list is unreadable; at block 102 z reads 6.
@@ -612,7 +612,7 @@ async fn cold_generations_match_the_control_and_cannot_resurrect_earlier_values(
 /// carries and no write applies.
 #[tokio::test]
 async fn a_zero_write_list_advances_and_keeps_every_value_on_both_representations() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     let parent_hash = B256::new([0xaa; 32]);
@@ -730,7 +730,7 @@ async fn assert_refused_link(
 async fn refused_lineage_starts_cold_children_on_both_representations() {
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     // The numbers line up; the supplied parent hash does not.
     assert_refused_link(
         &stub,
@@ -775,7 +775,7 @@ async fn refused_lineage_starts_cold_children_on_both_representations() {
 /// throughout, a compaction preserves every visible value, old readers keep
 /// their ancestors untouched, and the dynamic fallback survives.
 async fn compaction_case(max_depth: u32) {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let control = ReadHubCache::new(&provider);
     let delta = DeltaSnapshotCache::with_max_depth(&provider, max_depth);
@@ -872,7 +872,7 @@ async fn compaction_bounds_the_walk_preserves_values_and_never_mutates_ancestors
 /// holds.
 #[tokio::test]
 async fn the_installed_generation_read_clones_the_handle_and_installs_nothing() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     let anchor = stub.exact(HEIGHT, B256::new([0xaa; 32]));

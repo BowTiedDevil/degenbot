@@ -492,7 +492,7 @@ fn verify(
         let provider = AlloyProvider::for_chain(&rpc_url, chain_id, RPC_MAX_RETRIES)
             .await
             .map_err(|err| CliError::BlockResolution(err.to_string()))?;
-        let truth = acquire_verification_truth_at(&provider, block_number, &rows)
+        let truth = acquire_verification_truth_at(&provider, chain_id, block_number, &rows)
             .await
             .map_err(CliError::AaveUpdate)?;
         Ok::<_, CliError>(compare_verification_truth(&rows, &truth, block_number))
@@ -609,10 +609,23 @@ fn reset(
         &provider,
     )
     .map_err(|error| map_market_run_error(error, market.id, None))?;
+    let last_update_block = facts
+        .last_update_block
+        .map(|block| {
+            i64::try_from(block).map_err(|_| {
+                CliError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "reset Aave market last_update_block {block} does not fit a signed 64-bit column"
+                    ),
+                ))
+            })
+        })
+        .transpose()?;
     tracing::info!(
         chain_id,
         market_id = market.id,
-        cursor = facts.last_update_block.unwrap_or_default(),
+        cursor = ?facts.last_update_block,
         clear = ?clear,
         "reset Aave V3 market and re-stamped the cold-boot substrate"
     );
@@ -625,9 +638,7 @@ fn reset(
         reinit: Some(AaveReinit {
             market_activated: facts.market_activated,
             contract_row_present: facts.contract_row_present,
-            last_update_block: facts
-                .last_update_block
-                .map(|block| i64::try_from(block).unwrap_or(i64::MAX)),
+            last_update_block,
             clear,
         }),
     })

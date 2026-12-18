@@ -374,7 +374,8 @@ fn an_over_window_hit_re_read_is_what_the_idle_window_converts() {
             ..AnchorReuse::default()
         },
         8,
-    );
+    )
+    .expect("the windowed measurement does not contradict its control");
     assert_eq!(delta.hits, 2, "two of the three reads were re-reads");
     assert_eq!(
         delta.over_window, 1,
@@ -389,7 +390,7 @@ fn an_over_window_hit_re_read_is_what_the_idle_window_converts() {
         "the measured cost of the conversion"
     );
     assert_eq!(delta.lost_hits, 1);
-    assert_eq!(delta.live, (2, 1));
+    assert_eq!(delta.live, (Some(2), Some(1)));
 
     let re_read_inside = vec![read(10, 1, false), read(11, 2, true)];
     let inside = retention_delta(
@@ -398,13 +399,44 @@ fn an_over_window_hit_re_read_is_what_the_idle_window_converts() {
         &AnchorReuse::default(),
         &AnchorReuse::default(),
         8,
-    );
+    )
+    .expect("an empty control measures cleanly");
     assert_eq!(
         inside.over_window, 0,
         "a gap inside the window converts nothing"
     );
     assert_eq!(inside.converted, 0);
 
+    assert!(
+        retention_delta(
+            &unbounded,
+            &windowed,
+            &AnchorReuse {
+                storage_members: 9,
+                live: None,
+                ..AnchorReuse::default()
+            },
+            &AnchorReuse {
+                storage_members: 8,
+                live: None,
+                ..AnchorReuse::default()
+            },
+            8,
+        )
+        .is_err(),
+        "windowed storage members below the unbounded control are refused"
+    );
+    assert!(
+        retention_delta(
+            &[read(10, 1, false)],
+            &re_read_inside,
+            &AnchorReuse::default(),
+            &AnchorReuse::default(),
+            8,
+        )
+        .is_err(),
+        "windowed hits above the unbounded control are refused"
+    );
     assert_eq!(
         re_reads(&[read(3, 1, true)]).len(),
         0,

@@ -11,8 +11,9 @@ test_committed_db_schema.py`` fails the tree until every stamped fixture is at
 the production schema. ``alembic_revs/*`` fixtures are intentionally-historical
 migration inputs and are left alone.
 
-Every pre-existing table must keep its row count and its exact id set; a
-violation exits non-zero instead of leaving a silently rewritten fixture.
+Every pre-existing table must keep its row count and, where it has an ``id``
+column, its exact id set. Fixtures are migrated in place before the before/after
+diff, so a violation exits non-zero with the migrated file left on disk.
 """
 
 from __future__ import annotations
@@ -137,11 +138,11 @@ def _ddl_parity(path: Path, added: list[str], head: dict[str, str]) -> tuple[lis
     problems = []
     checked = 0
     for table in sorted({*added, *_PARITY_TABLES}):
-        if table not in declared and table not in added:
-            continue
         checked += 1
         if table not in head:
             problems.append(f"{table}: absent from the fresh head DDL")
+        elif table not in declared:
+            problems.append(f"{table}: absent from the fixture DDL")
         elif declared.get(table) != head[table]:
             problems.append(f"{table}: DDL differs from the fresh head")
     return problems, checked

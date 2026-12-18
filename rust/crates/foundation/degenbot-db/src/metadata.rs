@@ -61,12 +61,14 @@ const IN_MEMORY: &str = ":memory:";
 /// The one metadata write: set `name` / `symbol` / `decimals` on the
 /// `(chain, address)` row, each `None` writing `NULL`.
 ///
-/// A miss is a benign no-op — the caller only reaches the write-back when it
-/// fetched that row, so a concurrent delete between the two is not an error.
+/// A miss is refused: the caller only reaches the write-back when it fetched
+/// that row, so an UPDATE matching zero rows means the row vanished (or the
+/// wrong identity was named) and the metadata was not persisted.
 ///
 /// # Errors
 ///
-/// [`DbError::Sqlite`] on a query failure (including a read-only connection).
+/// [`DbError::Sqlite`] on a query failure (including a read-only connection),
+/// and [`DbError::MissingRow`] when the UPDATE matches no row.
 pub(crate) fn update_erc20_token_metadata_on_conn(
     conn: &Connection,
     chain: i64,
@@ -75,11 +77,16 @@ pub(crate) fn update_erc20_token_metadata_on_conn(
     symbol: Option<&str>,
     decimals: Option<i64>,
 ) -> Result<(), DbError> {
-    conn.execute(
+    let updated = conn.execute(
         "UPDATE erc20_tokens SET name = ?3, symbol = ?4, decimals = ?5 \
          WHERE chain = ?1 AND address = ?2",
         params![chain, address, name, symbol, decimals],
     )?;
+    if updated == 0 {
+        return Err(DbError::MissingRow(format!(
+            "erc20_tokens chain {chain} address {address} (metadata update)"
+        )));
+    }
     Ok(())
 }
 
@@ -159,5 +166,34 @@ impl MetadataWriter {
             symbol,
             decimals,
         )
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_update_that_matches_no_row_is_refused() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE erc20_tokens (chain INTEGER, address TEXT, name TEXT, \
+             symbol TEXT, decimals INTEGER);",
+        )
+        .unwrap();
+        let err = update_erc20_token_metadata_on_conn(
+            &conn,
+            1,
+            "0xmissing",
+            Some("Name"),
+            Some("SYM"),
+            Some(18),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DbError::MissingRow(_)),
+            "a zero-row metadata UPDATE must not report success: got {err:?}"
+        );
     }
 }

@@ -83,7 +83,7 @@ class Dispatcher:
     def block_timestamp_for(self, /, block: SupportsIndex) -> int | None:
         """
         Look up the recorded timestamp for `block` (the in-process `evm` sim
-        uses it as the EVM `block.timestamp` ). Returns `None` if
+        uses it as the EVM `block.timestamp`). Returns `None` if
         `block` is outside the recorded window.
         """
     @property
@@ -113,8 +113,9 @@ class Dispatcher:
         """
         The current confirmed-FoT token set — `list[str]`, one per token
         confirmed `FoT` (>= K distinct failing pools, 0 successes, within the
-        decay window). Each entry is the token's checksummed address. Drives
-        the operator's `[fot]` monitoring view + the denylist feed.
+        decay window). Each entry is the token address in alloy's `Debug`
+        spelling (raw bytes, not EIP-55 checksummed). Drives the operator's
+        `[fot]` monitoring view + the denylist feed.
         """
     def is_path_blocked(self, /, path_pools: set[str], committed_pools: set[str]) -> bool:
         """
@@ -179,8 +180,9 @@ class DivergentPool:
     @property
     def address(self, /) -> str | None:
         """
-        The pool contract address (`0x`-prefixed checksummed) for V2/V3;
-        `None` for V4 (V4 pools live inside the `PoolManager` — use `pool_id`).
+        The pool contract address (`0x`-prefixed lowercase hex, not EIP-55
+        checksummed) for V2/V3; `None` for V4 (V4 pools live inside the
+        `PoolManager` — use `pool_id`).
         """
     @property
     def family(self, /) -> str:
@@ -444,7 +446,7 @@ class TxSigner:
     @property
     def address(self, /) -> str:
         """
-        The derived operator address (EIP-55 checksummed hex string).
+        The derived operator address (lowercase `0x`-hex string).
         """
     @property
     def chain_id(self, /) -> int:
@@ -457,14 +459,14 @@ class TxSigner:
         Recover the sender address from a raw signed transaction.
 
         Decodes the bytes produced by [`sign_eip1559`](Self::sign_eip1559) and
-        recovers the signer. Used by the submission loop's receipt-validation
-        path + the parity-gate round-trip test.
+        recovers the signer. Used by the parity-gate round-trip test; receipt
+        validation runs in Rust through `PyReceiptProbe`.
 
         Args:
             `raw_signed`: The raw signed transaction bytes.
 
         Returns:
-            The recovered sender address (EIP-55 checksummed hex string).
+            The recovered sender address (lowercase `0x`-hex string).
 
         Raises:
             `ValueError`: If the bytes do not decode or the signature does not
@@ -490,8 +492,9 @@ class TxSigner:
             The raw signed transaction bytes (ready for `eth_sendRawTransaction`).
 
         Raises:
-            `ValueError`: If ECDSA signing fails (never for a validly-constructed
-                signer — only on key corruption).
+            `ValueError`: If `tx_params` fees are not finalized, or if ECDSA
+                signing fails (never for a validly-constructed signer — only on
+                key corruption).
         """
 
 def dispatch_and_submit_py(
@@ -530,9 +533,9 @@ def dispatch_and_submit_py(
             exist on-chain).
 
     Returns:
-        A list of record dicts — `{"kind": "submitted", "path_id": ...,
+        A list of record dicts — `{"kind": "submitted", "candidate": {...},
         "tx_hash": "0x...", "nonce": ...}` or `{"kind": "skipped",
-        "path_id": ..., "reason": "pools_claimed"|"dry_run"|"inject_code"|
+        "candidate": {...}, "reason": "pools_claimed"|"dry_run"|"inject_code"|
         "broadcast_failed"|"nonce_contended", "detail": "..."?}`.
 
     A `nonce_contended` record marks a candidate the batch could not get a
@@ -568,8 +571,7 @@ def fetch_fee_history_py(
         `reward_percentiles`: list of float percentiles (e.g. `[10., 50., 90.]`).
 
     # Errors
-    `ValueError`: If the RPC `eth_feeHistory` call surfaces a non-"not-found"
-            error (the leaf no-ops on `Web3Exception`, so this is rare).
+    `ValueError`: If the `eth_feeHistory` fetch fails or returns no reward rows.
     """
 
 def finalize_fees(

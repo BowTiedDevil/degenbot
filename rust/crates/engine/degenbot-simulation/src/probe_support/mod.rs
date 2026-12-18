@@ -16,14 +16,12 @@
 //! it. It is a library module rather than `cfg(test)` code so the
 //! integration-test binaries and the engine-lab tool package share the same
 //! support — those consumers name the feature.
-// The fixtures fail loudly on a broken synthetic account and print the legs a
-// probe turns on: a pin that cannot read its fixture must not pass silently.
 #![expect(
     clippy::expect_used,
     clippy::panic,
     clippy::print_stdout,
     clippy::unwrap_used,
-    reason = "a fixture fails loudly on a broken synthetic account and prints an operator-enabled debug leg"
+    reason = "a fixture fails loudly on a broken synthetic account, prints an operator-enabled debug leg, and never passes silently"
 )]
 
 pub mod candidate_scaling;
@@ -39,3 +37,18 @@ pub mod relevance_pairs;
 pub mod scripted_head;
 pub mod session_drive;
 pub mod wall_ledger;
+
+/// Nearest-rank percentile of a sample (`percent` in 1..=100): sorts a copy
+/// and returns the value at `ceil(n * percent / 100)` clamped to the sample.
+pub fn nearest_rank_percentile<T: Ord + Copy>(series: &[T], percent: usize) -> Option<T> {
+    if series.is_empty() {
+        return None;
+    }
+    let mut sorted = series.to_vec();
+    sorted.sort_unstable();
+    let rank = (sorted.len() * percent)
+        .div_ceil(100)
+        .max(1)
+        .min(sorted.len());
+    sorted.get(rank - 1).copied()
+}

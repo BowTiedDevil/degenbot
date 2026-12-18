@@ -143,7 +143,7 @@ mod tests {
     /// A reader over a provider with no recorded chain data: `validate` answers
     /// from its arguments, so any RPC would have to fail.
     fn offline_feed() -> PyChainlinkPriceFeed {
-        let provider = OfflineProvider::from_json_str("{\"chain_id\": 1}")
+        let provider = OfflineProvider::from_json_str("{\"chain_id\": 1, \"blocks\": {\"1\": {}}}")
             .unwrap()
             .as_alloy_provider();
         PyChainlinkPriceFeed {

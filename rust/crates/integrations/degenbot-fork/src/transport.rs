@@ -10,9 +10,10 @@
 //! - the service and its backend tasks are spawned on the runtime the session
 //!   owns, so disposing that runtime cancels them as one unit, and
 //! - every reconnect dial passes [`ReconnectGate`], which the session shuts
-//!   before it disposes of anything: an attempt that arrives after the close
-//!   parks instead of dialling, and a dial admitted just before it is allowed
-//!   to finish before the teardown proceeds.
+//!   before it disposes of anything: an attempt that arrives after the close is
+//!   refused with a non-retryable transport error (never dialled, never parked
+//!   forever), and a dial admitted just before it is allowed to finish before
+//!   the teardown proceeds.
 //!
 //! Neither property depends on the order the owner's fields drop in, and
 //! neither depends on callers refraining from cloning the provider: a clone
@@ -82,11 +83,20 @@ struct ReconnectPermit<'a> {
 impl Drop for ReconnectPermit<'_> {
     fn drop(&mut self) {
         let mut state = self.gate.lock();
-        debug_assert!(
-            state.active > 0,
-            "a permit is released only while its dial is still counted"
-        );
-        state.active -= 1;
+        let Some(remaining) = state.active.checked_sub(1) else {
+            #[expect(
+                clippy::print_stderr,
+                reason = "an extra permit release is a teardown invariant violation that must be diagnosed and must not wrap the counter or park close forever"
+            )]
+            {
+                eprintln!(
+                    "degenbot-fork: reconnect permit released with no admitted dial (attempts={}, refused={})",
+                    state.attempts, state.refused
+                );
+            }
+            return;
+        };
+        state.active = remaining;
         if state.active == 0 {
             self.gate.drained.notify_all();
         }
@@ -122,8 +132,16 @@ impl ReconnectGate {
     /// owner can therefore dispose of that runtime and then the child knowing
     /// no dial is still in flight.
     fn close(&self) {
+        self.close_with(|| {});
+    }
+
+    /// Shared close body with a test handshake fired after the gate is shut
+    /// (under the lock) and before the drain wait, so the closer's parked state
+    /// is observed rather than sampled with a sleep.
+    fn close_with(&self, shut: impl FnOnce()) {
         let mut state = self.lock();
         state.closed = true;
+        shut();
         while state.active > 0 {
             state = self
                 .drained
@@ -174,9 +192,13 @@ impl PubSubConnect for GatedIpc {
     async fn try_reconnect(&self) -> Result<ConnectionHandle, TransportError> {
         let Some(permit) = self.gate.admit() else {
             // The session is closing and its child owns the socket: an attempt
-            // from here could only dial a path that is about to disappear.
-            // Park; the session's runtime cancels this task.
-            return std::future::pending().await;
+            // from here could only dial a path that is about to disappear. A
+            // non-retryable error makes the pubsub service shut down and fail
+            // its pending callers even if a caller forgot to dispose the
+            // runtime, so the refusal can never hang forever.
+            return Err(TransportErrorKind::non_retryable_str(
+                "reconnect refused: session closed",
+            ));
         };
         let dialled = self.connect.connect().await;
         drop(permit);
@@ -199,7 +221,7 @@ pub(crate) struct ForkTransport {
     /// [`OwnedPubsubRuntime`] is what makes the teardown bounded off and inside
     /// an async context.
     runtime: Option<OwnedPubsubRuntime>,
-    /// Shut first at close; every later reconnect attempt parks.
+    /// Shut first at close; every later reconnect attempt is refused.
     gate: Arc<ReconnectGate>,
 }
 
@@ -254,8 +276,9 @@ impl ForkTransport {
     /// context.
     ///
     /// 1. Shut the reconnect gate: an attempt the pubsub service makes from
-    ///    here on parks instead of dialling the socket, and a dial already
-    ///    admitted is awaited by the shutdown before it proceeds.
+    ///    here on is refused with a non-retryable error instead of dialling the
+    ///    socket, and a dial already admitted is awaited by the shutdown before
+    ///    it proceeds.
     /// 2. Drop the provider frontend, which closes the pubsub request channel
     ///    and wakes the service.
     /// 3. Drop the dedicated runtime, which cancels the service and its backend
@@ -283,7 +306,6 @@ impl Drop for ForkTransport {
 #[expect(clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::future::Future as _;
 
     /// An IPC path no node ever bound.
     fn absent_ipc_path() -> String {
@@ -317,27 +339,44 @@ mod tests {
     /// pass the gate while this thread holds the only permit, and it must pass
     /// once that permit is released.
     #[test]
+    fn an_extra_permit_release_does_not_wrap_or_hang_close() {
+        let gate = ReconnectGate::default();
+        // A release with no admitted dial is a programming fault; it must be
+        // diagnosed without wrapping active to usize::MAX or parking close.
+        let stray = ReconnectPermit { gate: &gate };
+        drop(stray);
+        assert_eq!(
+            gate.lock().active,
+            0,
+            "an extra release leaves the count at zero"
+        );
+        gate.close();
+        assert!(gate.is_closed());
+    }
+
+    #[test]
     fn close_waits_for_an_admitted_dial() {
         use std::sync::mpsc;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let gate = ReconnectGate::default();
         let permit = gate.admit().expect("an open gate admits");
+        let (shut_tx, shut_rx) = mpsc::channel::<()>();
         let (closed_tx, closed_rx) = mpsc::channel::<()>();
 
         std::thread::scope(|scope| {
             let _closer = scope.spawn(|| {
-                gate.close();
+                gate.close_with(|| {
+                    let _ = shut_tx.send(());
+                });
                 let _ = closed_tx.send(());
             });
 
-            // The closer has set the gate shut once this observes it; with one
-            // admitted permit still live it must be parked in the drain wait.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !gate.is_closed() {
-                assert!(Instant::now() < deadline, "the closer never shut the gate");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            // The handshake fires after the gate is shut and before the drain
+            // wait: with one admitted permit still live the closer must park.
+            shut_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the closer must shut the gate");
             assert!(
                 closed_rx.try_recv().is_err(),
                 "close returned while an admitted dial was still in flight"
@@ -351,12 +390,13 @@ mod tests {
         });
     }
 
-    /// Once the gate is shut, an attempt never reaches the filesystem: it parks
-    /// on the connector's reconnect path, where the session's runtime cancels
-    /// it. That is the whole "no reconnect into a dead socket" guarantee, and
-    /// it holds without observing a single log line.
+    /// Once the gate is shut, an attempt never reaches the filesystem: it
+    /// refuses with a non-retryable error so the pubsub service tears down even
+    /// when its runtime outlives the close. That is the whole "no reconnect into
+    /// a dead socket" guarantee, and it holds without observing a single log
+    /// line.
     #[tokio::test]
-    async fn a_closed_gate_parks_every_reconnect_attempt() {
+    async fn a_closed_gate_refuses_every_reconnect_attempt() {
         let gate = Arc::new(ReconnectGate::default());
         let gated = GatedIpc {
             connect: IpcConnect::new(absent_ipc_path()),
@@ -372,11 +412,15 @@ mod tests {
 
         gate.close();
 
-        let mut attempt = Box::pin(gated.try_reconnect());
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let error = gated
+            .try_reconnect()
+            .await
+            .expect_err("a refused attempt must fail, never dial or park");
         assert!(
-            attempt.as_mut().poll(&mut cx).is_pending(),
-            "a refused attempt must park, never dial"
+            error
+                .as_transport_err()
+                .is_some_and(TransportErrorKind::is_non_retryable),
+            "a refused reconnect must be non-retryable so the service stops: {error}"
         );
         assert_eq!(gate.stats(), (2, 1));
     }

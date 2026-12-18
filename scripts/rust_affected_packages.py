@@ -189,7 +189,7 @@ def affected_packages(
         The directly touched packages plus their transitive dependents.
     """
     directories = package_directories(metadata, root)
-    members = set(directories.values())
+    members = {package["name"] for package in metadata["packages"]}
     owned = _specificity(directories)
     dependents = _dependents(metadata, members)
     selected: set[str] = set()

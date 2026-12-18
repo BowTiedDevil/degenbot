@@ -72,11 +72,10 @@ pub(crate) struct SeatJob {
     pub(crate) slot: u64,
     /// The host-tracked unit id (the seat panic log names it).
     pub(crate) unit: u64,
-    /// The work payload (`Send + 'static`). Takes the seat's `LaneCtx`
-    /// the job's own keyed context when one rides, the detached
-    /// stub when absent (the executors submit through ONE
-    /// seam). NO pyo3 type crosses this seam — `Python::attach` stays at
-    /// the pyo3 leaf.
+    /// The work payload (`Send + 'static`). It takes the seat's `LaneCtx`:
+    /// the job's own keyed context when one rides, the detached stub when
+    /// absent (the executors submit through ONE seam). NO pyo3 type crosses
+    /// this seam — `Python::attach` stays at the pyo3 leaf.
     pub(crate) work: Box<dyn FnOnce(&LaneCtx) + Send>,
     /// The keyed context minted at the T2 grant seam — the bin's pin + the
     /// slot's warm arena identity (warm across cycles, fresh after T9).
@@ -115,8 +114,7 @@ impl SeatJob {
     }
 }
 /// The shared pooled-seat work queue (std `mpsc` receivers are not
-/// `Clone`, so the contended seat pool rides a condvar deque). Folded once
-/// from the byte-identical pair (.
+/// `Clone`, so the contended seat pool rides a condvar deque).
 #[derive(Default)]
 struct WorkQueue {
     queue: parking_lot::Mutex<VecDeque<SeatJob>>,
@@ -236,24 +234,15 @@ impl SeatHost {
         fault: Option<std::sync::Arc<crate::arb_engine::fleet_intake::IntakeFaultWatch>>,
     ) -> Result<Self, BootError> {
         let host = FleetHost::boot(boot)?;
-        // the LANE-TO-THREAD BINDING SEAM — one lane
-        // interface, the binding is the adapter that maps lanes to
-        // threads (the second adapter at the Executor seam; the
-        // two-adapter rule makes the seam real). The PINNED binding
-        // preserves today's topology exactly (the pooled WorkQueue seat
-        // model over the ONE HostPump); the serial binding — a SeatSink
-        // + ONE grant lane over the SAME HostPump, not a new lane
-        // interface — lands; until then the arm refuses
-        // here with the plan's typed pending refusal (never a silent
-        // narrow).
+        // The LANE-TO-THREAD BINDING SEAM: the binding maps lanes to threads.
+        // The PINNED binding preserves today's topology (the pooled WorkQueue
+        // seat model over the ONE HostPump); the SERIAL binding runs one named
+        // cycle thread (`work-fleet-serial-0`) over the role's FSM slots in
+        // grant order over the SAME queue and HostPump (§10 never-drop
+        // unchanged; the layout seats stay the FSM's slots — the census rows
+        // print `logical`, riding the cycle lane's time).
         match host.plan().binding {
             degenbot_workers::plan::Binding::Pinned => Ok(Self::boot_pinned(desc, host, fault)),
-            // the serial arm BOOTS — one named cycle
-            // thread (`work-fleet-serial-0`) runs the role's FSM slots in
-            // grant order over the SAME queue and HostPump (§10
-            // never-drop unchanged; the layout seats stay the FSM's
-            // slots — the census rows print `logical`, riding the cycle
-            // lane's time).
             degenbot_workers::plan::Binding::Serial => Ok(Self::boot_serial(desc, host, fault)),
         }
     }
@@ -430,10 +419,12 @@ impl SeatHost {
     /// carries the close arm; the abort lives in [`intake_spawn`] (same
     /// process-exit semantics, one owner of the abort).
     pub(crate) fn try_send(&self, work: InnerWork) -> Result<(), ()> {
+        let Ok(claim) = degenbot_workers::slot::PinClaim::new(self.desc.role, None) else {
+            return Err(());
+        };
         let unit = Unit::new(
             self.unit_seq.fetch_add(1, Ordering::Relaxed),
-            self.desc.role,
-            None,
+            claim,
             // The unit's receipt feeds the awaiting caller's join — a
             // stranded pipe if abandoned.
             true,
@@ -637,19 +628,25 @@ mod seat_completion_tests {
     use super::{seat_loop, SeatJob, SeatRoleDesc, WorkQueue};
     use crate::arb_engine::boot_stamp::BootRole;
 
+    fn one_seat(_: &FleetBudget) -> usize {
+        1
+    }
+
+    static DESC: SeatRoleDesc = SeatRoleDesc {
+        role: WorkerRole::PoolStateUpdater,
+        grant: GrantKind::PoolStateUpdate,
+        boot_role: BootRole::Registration,
+        abort_tag: "[fleet-reg]",
+        noun: "intake",
+        host_thread: "work-fleet-poolupd-host",
+        stamp_missing: "seat completion test",
+        seats: one_seat,
+    };
+
     /// A registration-shaped descriptor: the seat loop only reads its roles,
     /// tags, and nouns.
     fn desc() -> &'static SeatRoleDesc {
-        Box::leak(Box::new(SeatRoleDesc {
-            role: WorkerRole::PoolStateUpdater,
-            grant: GrantKind::PoolStateUpdate,
-            boot_role: BootRole::Registration,
-            abort_tag: "[fleet-reg]",
-            noun: "intake",
-            host_thread: "work-fleet-poolupd-host",
-            stamp_missing: "seat completion test",
-            seats: |_: &FleetBudget| 1,
-        }))
+        &DESC
     }
 
     /// A panicked unit is reported as a SEAT FAILURE, never as a completion.
@@ -677,6 +674,59 @@ mod seat_completion_tests {
 
 #[cfg(test)]
 mod loop_home_tests {
+    /// Count `kind name` definitions after stripping any leading visibility or
+    /// qualifier tokens, so a `pub(super)`/`async`/`unsafe` spelling or a macro
+    /// body's definition line still counts. Comments and attributes are ignored.
+    fn definition_count(src: &str, kind: &str, name: &str) -> usize {
+        src.lines()
+            .filter_map(|line| {
+                let code = line.split("//").next().unwrap_or("").trim();
+                if code.is_empty() || code.starts_with('#') {
+                    return None;
+                }
+                let mut tokens = code.split_whitespace();
+                while let Some(token) = tokens.next() {
+                    if token.starts_with("pub") {
+                        if token.starts_with("pub(") && !token.ends_with(')') {
+                            for rest in tokens.by_ref() {
+                                if rest.ends_with(')') {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if matches!(token, "async" | "unsafe" | "const" | "extern" | "default") {
+                        continue;
+                    }
+                    if token == kind {
+                        let candidate = tokens.next()?;
+                        let ident = candidate
+                            .split(|c: char| !c.is_alphanumeric() && c != '_')
+                            .next()
+                            .unwrap_or("");
+                        return (ident == name).then_some(());
+                    }
+                    return None;
+                }
+                None
+            })
+            .count()
+    }
+
+    /// The abort wording with whitespace and Rust line-continuations removed,
+    /// so a formatting edit does not change the count.
+    fn emission_count(src: &str) -> usize {
+        let normalized: String = src
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '\\')
+            .collect();
+        // Split so this helper's own source (read through `include_str!`) never
+        // carries the needle contiguously, even after whitespace stripping.
+        let needle = concat!("aborting", "(", "stranded");
+        normalized.matches(needle).count()
+    }
+
     /// The structural gate for ADR-079 D2: `seat_host` is the ONE home of
     /// the host dispatch loop. The keyed solve executor composes the
     /// shared loop behind its own seat model (`SolveSink`); a second
@@ -706,14 +756,7 @@ mod loop_home_tests {
             // A definition line is `fn host_loop` (after any visibility
             // qualifier) — doc mentions and this test's own needle stay out
             // of the count.
-            let defs = src
-                .lines()
-                .filter(|line| {
-                    let line = line.trim_start();
-                    let line = line.strip_prefix("pub(crate) ").unwrap_or(line);
-                    line.starts_with("fn host_loop")
-                })
-                .count();
+            let defs = definition_count(src, "fn", "host_loop");
             let want = usize::from(file == "seat_host/host.rs");
             assert_eq!(
                 defs, want,
@@ -752,14 +795,7 @@ mod loop_home_tests {
             // A definition line is `struct SeatJob` (after any visibility
             // qualifier) — doc mentions and this test's own needle stay out
             // of the count.
-            let defs = src
-                .lines()
-                .filter(|line| {
-                    let line = line.trim_start();
-                    let line = line.strip_prefix("pub(crate) ").unwrap_or(line);
-                    line.starts_with("struct SeatJob")
-                })
-                .count();
+            let defs = definition_count(src, "struct", "SeatJob");
             let want = usize::from(file == "seat_host/host.rs");
             assert_eq!(
                 defs, want,
@@ -828,13 +864,10 @@ mod loop_home_tests {
                 include_str!("../fleet_registration_executor.rs"),
             ),
         ];
-        // The needle is concat-built so this test's own source (read by the
-        // `include_str!` scans) never contains it contiguously.
-        let emission = concat!("aborting ", "(stranded");
         for (file, src) in sources {
             if file != "seat_host/host.rs" {
                 assert_eq!(
-                    src.matches(emission).count(),
+                    emission_count(src),
                     0,
                     "{file}: the unrecoverable-abort emission has ONE home (seat_host/host.rs)"
                 );
@@ -842,7 +875,7 @@ mod loop_home_tests {
         }
         // The ONE emission home: the tracing line + the stderr last message.
         assert_eq!(
-            include_str!("host.rs").matches(emission).count(),
+            emission_count(include_str!("host.rs")),
             2,
             "the abort emission is exactly the tracing line + the stderr last message, in seat_host/host.rs"
         );

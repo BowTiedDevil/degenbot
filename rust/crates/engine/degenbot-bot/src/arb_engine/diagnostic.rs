@@ -6,12 +6,12 @@
 //!
 //! ## Ground truth: captured swaps
 //!
-//! `[sim-diag]` reads the revm inspector's **captured swaps**, which ARE the
-//! byte-exact ground truth (proven via the `swap_capture_correctness` mainnet
-//! probe, block 25612576 V2+V3 PASS). There is no second on-chain quote
-//! authority and no RPC re-fetch: the classifier compares each captured swap's
-//! output amount against the solver-reported `hop_outputs[i]` — `SolverCalc` =
-//! mismatch, `Encoding` = all match but the sim reverted.
+//! `[sim-diag]` reads the inspector's **captured swaps**, which ARE the
+//! byte-exact ground truth because the capture comes from the executed sim.
+//! There is no second on-chain quote authority and no RPC re-fetch: the
+//! classifier compares each captured swap's output amount against the
+//! solver-reported `hop_outputs[i]` — `SolverCalc` = mismatch, `Encoding` = all
+//! match but the sim reverted.
 //!
 //! This module provides the pure typed field-diff utilities (`FieldDiff`,
 //! `compute_field_diffs`) and the engine-state-read half (`DiagnosticPoolState`,
@@ -379,9 +379,10 @@ fn u256_to_hex(value: U256) -> String {
 }
 /// Snapshot the engine-owned state for every hop in `path_id`.
 ///
-/// This function acquires the engine lock only long enough to copy the
-/// immutable pool refs and the current scalar state from each sub-engine.
-/// No RPC calls are made here.
+/// Takes `&ArbitrageEngine` (the caller already holds the engine lock) and
+/// copies the immutable pool refs and current scalar state from each
+/// sub-engine under its own `read_at(LockSite::Solver)` window. No RPC calls
+/// are made here.
 ///
 /// Returns `None` if the path is not registered. A crate-internal free
 /// function: the stage surface owns the public seam.
@@ -632,36 +633,39 @@ mod tests {
         // byte-exact twin at the clamp seam — carries the typed unsupported
         // verdict instead of a fabricated pool record.
         let curve_key = 4_242;
-        let path_id = engine.registry.commit(PathRegistration {
-            signature: vec![
-                (v2_fwd, true),
-                (v3_key, false),
-                (v4_fwd, true),
-                (curve_key, true),
-            ],
-            pool_refs: vec![
-                MixedPoolRef {
-                    hop_type: HopType::V2,
-                    pool_key: v2_fwd,
-                    zero_for_one: true,
-                },
-                MixedPoolRef {
-                    hop_type: HopType::V3,
-                    pool_key: v3_key,
-                    zero_for_one: false,
-                },
-                MixedPoolRef {
-                    hop_type: HopType::V4,
-                    pool_key: v4_fwd,
-                    zero_for_one: true,
-                },
-                MixedPoolRef {
-                    hop_type: HopType::CurveStableswap,
-                    pool_key: curve_key,
-                    zero_for_one: true,
-                },
-            ],
-        });
+        let path_id = engine
+            .registry
+            .commit(PathRegistration {
+                signature: vec![
+                    (v2_fwd, true),
+                    (v3_key, false),
+                    (v4_fwd, true),
+                    (curve_key, true),
+                ],
+                pool_refs: vec![
+                    MixedPoolRef {
+                        hop_type: HopType::V2,
+                        pool_key: v2_fwd,
+                        zero_for_one: true,
+                    },
+                    MixedPoolRef {
+                        hop_type: HopType::V3,
+                        pool_key: v3_key,
+                        zero_for_one: false,
+                    },
+                    MixedPoolRef {
+                        hop_type: HopType::V4,
+                        pool_key: v4_fwd,
+                        zero_for_one: true,
+                    },
+                    MixedPoolRef {
+                        hop_type: HopType::CurveStableswap,
+                        pool_key: curve_key,
+                        zero_for_one: true,
+                    },
+                ],
+            })
+            .expect("commit");
         let snapshot = super::diagnostic_path_state(&engine, path_id).expect("path should exist");
         assert_eq!(snapshot.path_id, path_id);
         assert_eq!(snapshot.path_type, "V2-V3-V4-Crv");
@@ -902,20 +906,27 @@ mod tests {
     fn diagnostic_path_state_names_every_unsupported_family_as_a_typed_verdict() {
         const UNREGISTERED: u64 = 4_242;
         let mut engine = ArbitrageEngine::new();
-        for family in [
+        for (index, family) in [
             HopType::SolidlyStable,
             HopType::BalancerWeighted,
             HopType::BalancerStable,
             HopType::CurveStableswap,
-        ] {
-            let path_id = engine.registry.commit(PathRegistration {
-                signature: vec![(UNREGISTERED, true)],
-                pool_refs: vec![MixedPoolRef {
-                    hop_type: family,
-                    pool_key: UNREGISTERED,
-                    zero_for_one: true,
-                }],
-            });
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pool_key = UNREGISTERED + u64::try_from(index).expect("small index");
+            let path_id = engine
+                .registry
+                .commit(PathRegistration {
+                    signature: vec![(pool_key, true)],
+                    pool_refs: vec![MixedPoolRef {
+                        hop_type: family,
+                        pool_key,
+                        zero_for_one: true,
+                    }],
+                })
+                .expect("commit");
             let snapshot =
                 super::diagnostic_path_state(&engine, path_id).expect("path should exist");
             let hop = &snapshot.hops[0];
@@ -947,14 +958,17 @@ mod tests {
     fn diagnostic_path_state_reports_a_missing_pool_as_a_typed_verdict() {
         const MISSING: u64 = 4_242;
         let mut engine = ArbitrageEngine::new();
-        let path_id = engine.registry.commit(PathRegistration {
-            signature: vec![(MISSING, true)],
-            pool_refs: vec![MixedPoolRef {
-                hop_type: HopType::V3,
-                pool_key: MISSING,
-                zero_for_one: true,
-            }],
-        });
+        let path_id = engine
+            .registry
+            .commit(PathRegistration {
+                signature: vec![(MISSING, true)],
+                pool_refs: vec![MixedPoolRef {
+                    hop_type: HopType::V3,
+                    pool_key: MISSING,
+                    zero_for_one: true,
+                }],
+            })
+            .expect("commit");
         let snapshot = super::diagnostic_path_state(&engine, path_id).expect("path should exist");
         let hop = &snapshot.hops[0];
         assert!(

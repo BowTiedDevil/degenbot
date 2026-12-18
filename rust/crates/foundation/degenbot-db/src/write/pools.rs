@@ -405,15 +405,12 @@ impl DegenbotDb {
     }
 
     /// Apply an `AddressSet`/`ProxyCreated` event: INSERT a contract row.
-    /// Port of `_process_address_set_event` + `_process_proxy_creation_event`.
     /// For `AddressSet`, `revision` is `None`; for `ProxyCreated`, `revision` is
     /// the RPC-fetched `POOL_REVISION()`/`CONFIGURATOR_REVISION()`.
     ///
     /// One `(market_id, name, address)` identity is one logical row: a
-    /// re-encountered registration leaves the first row canonical (the row the
-    /// Python's UNIQUE constraint would have protected), so the identity the
-    /// evidence carries is the row the event created and never a duplicate of
-    /// it.
+    /// re-encountered registration leaves the first row canonical and never
+    /// inserts a duplicate.
     ///
     /// # Errors
     ///

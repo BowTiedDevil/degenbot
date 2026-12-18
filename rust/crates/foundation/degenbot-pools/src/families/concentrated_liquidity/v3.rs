@@ -57,8 +57,8 @@ pub(super) fn engine_amount_specified(canonical: I256) -> I256 {
 /// Errors
 /// ------
 /// [`CaptureRefusal::NotViable`] when the direction is dead at the current
-/// state (sparse-coverage pools default viable — no data to judge, mirroring
-/// Python's `sparse_liquidity_map` early-True);
+/// state, whatever the map's coverage (no coverage flag may relabel a dead
+/// state as merely unavailable);
 /// [`CaptureRefusal::SequenceUnavailable`] when the integer tick-range
 /// sequence could not be built for the direction.
 pub(super) fn capture_hop(
@@ -66,7 +66,7 @@ pub(super) fn capture_hop(
     scalars: DesignScalars,
     zero_for_one: bool,
 ) -> Result<Arc<IntV3TickRangeSequence>, CaptureRefusal> {
-    if state.coverage == PoolTickCoverage::Tracked && !state.swap_is_viable(zero_for_one) {
+    if !state.swap_is_viable(zero_for_one) {
         return Err(CaptureRefusal::NotViable);
     }
     let sequence = state
@@ -114,7 +114,7 @@ impl FamilyApply for V3PoolState {
 
     fn apply_event(&mut self, event: Self::Event) {
         match event {
-            BufferedV3PoolEvent::Liquidity(u) => self.apply_liquidity_update(
+            BufferedV3PoolEvent::Liquidity(u) => self.apply_liquidity_update_unchecked(
                 u.tick_lower,
                 u.tick_upper,
                 u.liquidity_delta,
@@ -224,7 +224,8 @@ pub(super) fn override_state(
 mod tests {
     #![expect(clippy::expect_used)]
 
-    use super::engine_amount_specified;
+    use super::{capture_hop, engine_amount_specified, CaptureRefusal, DesignScalars};
+    use crate::state::v3_state::{PoolTickCoverage, RegisterV3PoolParams, V3PoolState};
     use alloy::primitives::I256;
 
     // -------------------------------------------------------------------
@@ -246,5 +247,27 @@ mod tests {
             engine_amount_specified(out_neg),
             I256::try_from(2_000_u64).expect("positive fits I256")
         );
+    }
+
+    /// Regression (SP-4): a dead Sparse-coverage pool is NotViable, not
+    /// relabelled SequenceUnavailable by the coverage flag.
+    #[test]
+    fn dead_sparse_pool_is_not_viable() {
+        let params = RegisterV3PoolParams {
+            sqrt_price_x96: alloy::primitives::U256::from(1u128) << 96,
+            coverage: PoolTickCoverage::Sparse,
+            ..Default::default()
+        };
+        let (_, state) = V3PoolState::from_params(params, 1);
+        let refusal = capture_hop(
+            &state,
+            DesignScalars {
+                fee: 3_000,
+                tick_spacing: 60,
+            },
+            true,
+        )
+        .expect_err("a pool with no initialized ticks is not viable");
+        assert_eq!(refusal, CaptureRefusal::NotViable);
     }
 }

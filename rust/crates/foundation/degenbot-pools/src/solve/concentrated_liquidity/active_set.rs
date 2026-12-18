@@ -36,8 +36,7 @@ use crate::state::int_v3_hop::SwapWalkCensus;
 // second derivative), and piecewise Möbius in the path input `x`. The piece
 // containing the argmax is therefore found by a MONOTONE walk over pieces —
 // no combinatorial enumeration of ending-range tuples and no `max_candidates`
-// prefix cap (ADR-108 scopes the bound-certified search; the enumeration study
-// was removed in the stale-docs cleanup `9e8db621e`, recoverable from git history).
+// prefix cap (ADR-108 scopes the bound-certified search).
 
 /// A hop in the active-set walk, projected at construction into exactly the
 /// capabilities the walk consumes. The walk never branches on the family:
@@ -132,8 +131,16 @@ impl<'a> PieceView<'a> {
     pub(super) fn step(&self, current: U256, tally: &mut WalkTally) -> (U256, StepFacts) {
         match &self.family {
             PieceFamily::ConstantProduct(hop_state) => {
-                // V2 overflow-reverts on-chain → the path yields nothing there.
-                let out = hop_state.swap(current).unwrap_or(U256::ZERO);
+                // Projection validated the hop's invariants; the only remaining
+                // swap error is an arithmetic overflow, which reverts on-chain
+                // (the path yields nothing there).
+                let out = match hop_state.swap(current) {
+                    Ok(out) => out,
+                    Err(degenbot_math::v2::HopSwapError::Overflow) => U256::ZERO,
+                    Err(error) => {
+                        unreachable!("constant-product hop validated at projection: {error:?}")
+                    }
+                };
                 (out, StepFacts::default())
             }
             PieceFamily::ConcentratedLiquidity {
@@ -510,6 +517,10 @@ pub struct WalkStats {
     /// Largest word-boundary count any range reached (dense-book telemetry;
     /// the one-shot alert is the CONSUMER's decision — the walk reports).
     pub max_dense_words: usize,
+    /// Whether this build's counters are measured: `true` when the `telemetry`
+    /// feature is enabled (a measured zero is a real zero), `false` when every
+    /// counter is compiled to a no-op (zeros mean unmeasured).
+    pub measured: bool,
     /// Event census tally (predicted vs bisected first-above). All-zero
     /// unless the runtime census gate is on (`SolveRuntimeConfig::
     /// walk_event_census`) — and, like every field here, needs the
@@ -517,13 +528,11 @@ pub struct WalkStats {
     pub census: WalkEventCensus,
 }
 
-/// Why a solve surface declined WITHOUT walking (closed vocabulary; each
-/// variant names the thing it fell from). A walk that runs and finds nothing
-/// profitable is NOT a refusal — it carries `refusal: None` — so a caller can
-/// tell "this shape is not mine" from "this composition has no profit". Two
-/// other no-value facts deliberately ride outside this vocabulary: the
-/// profit-envelope gate's rejection (`SolveOutcome::envelope`) and the V4
-/// int128 hard reject (that walk RAN; its stats show it).
+/// Why a solve surface produced no value (closed vocabulary; each variant
+/// names the cause it fell from). A walk that runs and finds nothing profitable
+/// is NOT a refusal — it carries `refusal: None` — so a caller can tell "this
+/// shape is not mine" / "a gate or bound rejected it" from "this composition
+/// has no profit".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkRefusal {
     /// Fewer than two hops: not a walkable composition.
@@ -532,6 +541,18 @@ pub enum WalkRefusal {
     NotWalkable,
     /// A partially-resolved path (hops missing) — never solved.
     Unresolved,
+    /// The profit-envelope gate proved the path cannot clear the floor without
+    /// walking; the bound rides `SolveOutcome::envelope`.
+    EnvelopeRejected,
+    /// The V4 int128 execution bound rejected the walked value.
+    Int128Overflow,
+    /// The walk terminated at the degenerate left-edge boundary without a value.
+    DegenerateLeftEdge,
+    /// A constant-product hop failed projection-time validation (zero reserve
+    /// or invalid fee parameters).
+    InvalidConstantProductHop,
+    /// The walk returned per-hop vectors whose length disagrees with the path.
+    MalformedWalkResult,
 }
 
 /// The walk's winning candidate: the solved amounts plus the per-hop swap-loop
@@ -560,8 +581,8 @@ pub struct WalkSolution {
 pub struct WalkOutcome {
     /// The walked value (amounts + gas census) or `None` if not profitable.
     pub result: Option<WalkSolution>,
-    /// Set only when the surface declined without walking (see
-    /// [`WalkRefusal`]); `None` on every walked outcome.
+    /// Set when the surface produced no value for a named cause other than
+    /// simply finding no profit (see [`WalkRefusal`]).
     pub refusal: Option<WalkRefusal>,
     /// This path's walk-combinator counters + census tally.
     pub stats: WalkStats,
@@ -601,6 +622,15 @@ impl WalkOutcome {
         }
     }
 }
+/// Diagnostic telemetry thresholds for `solve_active_set_path`: a single solve
+/// that exceeds either of these surfaces a `tracing::warn!` with per-hop range
+/// counts so the operator can investigate the pool. Conservative — the
+/// typical 3-hop solve visits tens of pieces; these thresholds only fire for
+/// genuinely pathological pools (the walk visits every initialized tick in
+/// the swap direction now that `max_ranges` is removed).
+const SOLVE_TELEMETRY_PIECES_WARN: usize = 500;
+const SOLVE_TELEMETRY_SIMS_WARN: usize = 50_000;
+
 /// Active-set path search:
 /// 1. Build the current piece's shifted Möbius anchor.
 /// 2. Compute the piece window with [`piece_window_left_edge`] and
@@ -627,15 +657,6 @@ impl WalkOutcome {
 /// in the product order and landed tuples never retreat along an
 /// x-increasing walk, so at most Σ ranges pieces are visited (+2 slack); a
 /// visited set guards the pathological anchor-oscillation case.
-/// Diagnostic telemetry thresholds for `solve_active_set_path`: a single solve
-/// that exceeds either of these surfaces a `tracing::warn!` with per-hop range
-/// counts so the operator can investigate the pool. Conservative — the
-/// typical 3-hop solve visits tens of pieces; these thresholds only fire for
-/// genuinely pathological pools (the walk visits every initialized tick in
-/// the swap direction now that `max_ranges` is removed).
-const SOLVE_TELEMETRY_PIECES_WARN: usize = 500;
-const SOLVE_TELEMETRY_SIMS_WARN: usize = 50_000;
-
 #[hotpath::measure(label = "concentrated_liquidity_solve.active_set")]
 pub(super) fn solve_active_set_path(
     hops: &[PieceView],
@@ -652,7 +673,7 @@ pub(super) fn solve_active_set_path(
     // engine collector happens here, at exit, under the crate's telemetry
     // feature.
     let mut tally = WalkTally::default();
-    let out = solve_active_set_path_inner(hops, cfg, env, &mut tally);
+    let (out, refusal) = solve_active_set_path_inner(hops, cfg, env, &mut tally);
     tally.add_solve_ns(u64::try_from(s_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
     let stats = tally.walk_stats();
     let census_pieces = tally.take_census_pieces();
@@ -664,9 +685,25 @@ pub(super) fn solve_active_set_path(
     let _ = tele;
     WalkOutcome {
         result: out,
-        refusal: None,
+        refusal,
         stats,
         census_pieces,
+    }
+}
+
+/// The refusal a completed walk's terminal carries when it produced no value.
+/// Exhaustive over [`TerminalKind`] so a new terminal must state whether it is
+/// a named no-value cause or a normal no-profit search.
+fn terminal_refusal(terminal: Option<TerminalKind>) -> Option<WalkRefusal> {
+    match terminal {
+        Some(TerminalKind::DegenerateNoRefine) => Some(WalkRefusal::DegenerateLeftEdge),
+        Some(
+            TerminalKind::UnboundedRefine
+            | TerminalKind::StopRefine { .. }
+            | TerminalKind::VisitedDuplicate
+            | TerminalKind::CapExhausted,
+        )
+        | None => None,
     }
 }
 
@@ -676,7 +713,7 @@ fn solve_active_set_path_inner(
     cfg: &SolveRuntimeConfig,
     env: Option<&[RefineBound]>,
     tally: &mut WalkTally,
-) -> Option<WalkSolution> {
+) -> (Option<WalkSolution>, Option<WalkRefusal>) {
     /// Advance the landed tuple one piece past the window's right edge
     /// (the edge-bisection bracket is ≤4 wide, so scan a few steps).
     fn landed_beyond(
@@ -725,11 +762,12 @@ fn solve_active_set_path_inner(
         let Some(hint) = anchor else {
             return;
         };
-        let hi_current = x_r.unwrap_or_else(|| {
+        let bounded_hi = |lo: U256| {
             hint.saturating_mul(U256::from(4u64))
-                .max(x_l.saturating_mul(U256::from(2u64)))
-                .max(x_l.saturating_add(U256::from(1024u64)))
-        });
+                .max(lo.saturating_mul(U256::from(2u64)))
+                .max(lo.saturating_add(U256::from(1024u64)))
+        };
+        let hi_current = x_r.unwrap_or_else(|| bounded_hi(x_l));
         if x_l <= hi_current {
             Refiner::new(rec).refine_window(
                 RefineWindow {
@@ -749,8 +787,8 @@ fn solve_active_set_path_inner(
         // 0.1% grace band of the walk's best score. The ±64 straddle probe
         // can land past a thin neighbor piece, so a falling probe does NOT
         // bound the neighbor's interior — the coarse grid must adjudicate
-        // instead. Direct wei corner probes at the
-        // shared edge (F1 per-piece analogue) run in every fall.
+        // instead. Direct wei corner probes at the shared edge run in every
+        // fall.
         if !refine_neighbor {
             let Some(xr) = x_r else {
                 return;
@@ -760,11 +798,7 @@ fn solve_active_set_path_inner(
             };
             let n_l = xr + U256::from(1u64);
             let n_r = piece_window_right_edge_evented(hops, &next, hint, None, None, cfg, tally).0;
-            let n_hi = n_r.unwrap_or_else(|| {
-                hint.saturating_mul(U256::from(4u64))
-                    .max(n_l.saturating_mul(U256::from(2u64)))
-                    .max(n_l.saturating_add(U256::from(1024u64)))
-            });
+            let n_hi = n_r.unwrap_or_else(|| bounded_hi(n_l));
             if n_l <= n_hi {
                 let span = n_hi - n_l;
                 // Thin-edge peek trim: the +2-wei corner probe survives only
@@ -805,11 +839,7 @@ fn solve_active_set_path_inner(
         };
         let n_l = xr + U256::from(1u64);
         let n_r = piece_window_right_edge(hops, &next, hint, tally);
-        let n_hi = n_r.unwrap_or_else(|| {
-            hint.saturating_mul(U256::from(4u64))
-                .max(n_l.saturating_mul(U256::from(2u64)))
-                .max(n_l.saturating_add(U256::from(1024u64)))
-        });
+        let n_hi = n_r.unwrap_or_else(|| bounded_hi(n_l));
         if n_l <= n_hi {
             Refiner::new(rec).refine_window(
                 RefineWindow { lo: n_l, hi: n_hi },
@@ -822,7 +852,7 @@ fn solve_active_set_path_inner(
     }
 
     if hops.is_empty() {
-        return None;
+        return (None, None);
     }
 
     let iteration_cap: usize = hops.iter().map(PieceView::piece_count).sum::<usize>() + 2;
@@ -899,8 +929,8 @@ fn solve_active_set_path_inner(
             tally.bump_anchor_sims(anchor_delta);
         }
         if single_piece_path {
-            // F1 corner guard (adversarial review): the exact unclamped smooth
-            // anchor can overshoot this piece's saturation corner (the
+            // The exact unclamped smooth anchor can overshoot this piece's
+            // saturation corner (the
             // chain-saturation input), where a sharp kink holds the true max —
             // the `anchor ± 2` probe above is then in the negative post-cliff
             // region and records nothing. Refine the terminal window (lo=0)
@@ -941,7 +971,7 @@ fn solve_active_set_path_inner(
         // full bisection otherwise. (Section-census timers on every exit.)
         let le_mk = Mark::start(tally);
         let x_l = if ks.iter().all(|&k| k == 0) {
-            U256::ZERO
+            Some(U256::ZERO)
         } else if let Some(prev) = cursor.prev_right_edge() {
             let mut found = None;
             for d in 1u64..=9 {
@@ -958,11 +988,16 @@ fn solve_active_set_path_inner(
                 }
             }
             match found {
-                Some(x) => x,
+                Some(x) => Some(x),
                 None => piece_window_left_edge(hops, ks, anchor, tally),
             }
         } else {
             piece_window_left_edge(hops, ks, anchor, tally)
+        };
+        let Some(x_l) = x_l else {
+            cursor.apply(WalkTransition::Terminal(TerminalKind::DegenerateNoRefine));
+            le_mk.commit(tally, WalkSection::Edge);
+            break;
         };
 
         // Skipped tuple: `x_l` lands strictly ABOVE `ks` in some component —
@@ -979,7 +1014,11 @@ fn solve_active_set_path_inner(
                 }
                 // landed BELOW ks means the left-edge search went wrong;
                 // fall back to a full edge computation before giving up.
-                let x_l_full = piece_window_left_edge(hops, ks, anchor, tally);
+                let Some(x_l_full) = piece_window_left_edge(hops, ks, anchor, tally) else {
+                    cursor.apply(WalkTransition::Terminal(TerminalKind::DegenerateNoRefine));
+                    le_mk.commit(tally, WalkSection::Edge);
+                    break;
+                };
                 simulate_walk_path_into(x_l_full, hops, tally, &mut probe_outcome);
                 if probe_outcome.landed != ks {
                     if landed_any_above(&probe_outcome.landed, ks) {
@@ -1120,12 +1159,11 @@ fn solve_active_set_path_inner(
     }
     cursor.apply(WalkTransition::Terminal(TerminalKind::CapExhausted));
 
-    // Post-hoc telemetry: the walk now visits every initialized tick in
-    // the swap direction (no `max_ranges` cap). The solver's own bounds
-    // the iteration cap and bounded refinement searches prevent runaway cost,
-    // but a pathological pool can still burn excessive pieces or
-    // simulations. Surface those cases for diagnosis (not for screening —
-    // the solve still completes and returns its result).
+    // Post-hoc telemetry: the walk visits every initialized tick in the swap
+    // direction (no `max_ranges` cap) and has no solve-side piece/simulation
+    // cap; a pathological pool can burn excessive work. Surface those cases for
+    // pool diagnosis (not screening — the solve still completes and returns its
+    // result).
     let ws = tally.walk_stats();
     let over_threshold =
         ws.pieces > SOLVE_TELEMETRY_PIECES_WARN || ws.sims > SOLVE_TELEMETRY_SIMS_WARN;
@@ -1149,5 +1187,64 @@ fn solve_active_set_path_inner(
         );
     }
 
-    rec.into_solution()
+    let result = rec.into_solution();
+    let refusal = if result.is_none() {
+        terminal_refusal(cursor.terminal())
+    } else {
+        None
+    };
+    (result, refusal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_refusal_names_only_the_degenerate_terminal() {
+        assert_eq!(
+            terminal_refusal(Some(TerminalKind::DegenerateNoRefine)),
+            Some(WalkRefusal::DegenerateLeftEdge)
+        );
+        for terminal in [
+            TerminalKind::UnboundedRefine,
+            TerminalKind::StopRefine { climbing: true },
+            TerminalKind::StopRefine { climbing: false },
+            TerminalKind::VisitedDuplicate,
+            TerminalKind::CapExhausted,
+        ] {
+            assert_eq!(
+                terminal_refusal(Some(terminal)),
+                None,
+                "{terminal:?} is a normal no-profit terminal"
+            );
+        }
+        assert_eq!(terminal_refusal(None), None);
+    }
+
+    #[test]
+    fn refusal_vocabulary_names_every_cause() {
+        for refusal in [
+            WalkRefusal::TooShort,
+            WalkRefusal::NotWalkable,
+            WalkRefusal::Unresolved,
+            WalkRefusal::EnvelopeRejected,
+            WalkRefusal::Int128Overflow,
+            WalkRefusal::DegenerateLeftEdge,
+            WalkRefusal::InvalidConstantProductHop,
+            WalkRefusal::MalformedWalkResult,
+        ] {
+            let label = match refusal {
+                WalkRefusal::TooShort => "too-short",
+                WalkRefusal::NotWalkable => "not-walkable",
+                WalkRefusal::Unresolved => "unresolved",
+                WalkRefusal::EnvelopeRejected => "envelope-rejected",
+                WalkRefusal::Int128Overflow => "int128-overflow",
+                WalkRefusal::DegenerateLeftEdge => "degenerate-left-edge",
+                WalkRefusal::InvalidConstantProductHop => "invalid-constant-product-hop",
+                WalkRefusal::MalformedWalkResult => "malformed-walk-result",
+            };
+            assert!(!label.is_empty());
+        }
+    }
 }

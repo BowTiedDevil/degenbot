@@ -1821,6 +1821,15 @@ facts the driver consumes.
 The driver-facing control seam — the typed pokes the driver performs on the engine
 (dirty-path checks, cursors, block notification, pump end).
 
+**Pump-driver phasing**:
+Phase `BlockPump` only when a single change must touch more than two of its five
+interleaved concerns (hotpath guards/timed-exit pruning, allocator purge control,
+WS-completeness cross-check, executor-seam posture telemetry, backfill/rewind
+re-anchoring); below that threshold the interleaving in the single-writer loop is
+measured-and-accepted. A phasing change preserves `Arc<dyn StageHandlers>` (the test
+surface), the `for_test` knobs, the FSM instance and its mutation points, and documents
+its phase-state carrier decision (shared struct vs heavy parameter passing).
+
 **StateView**:
 The cheap-read data plane: pool state read through snapshots and views rather than
 cloned from the registry.

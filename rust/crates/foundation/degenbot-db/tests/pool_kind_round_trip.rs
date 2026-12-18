@@ -198,8 +198,13 @@ fn persisted_kind_strings_round_trip_through_the_vocabulary() {
             assert!(PoolKind::is_declared_unsupported(on_disk.as_str()));
         }
 
+        let row_id = if matches!(expected_family, Some(PoolKind::V4)) {
+            degenbot_db::PoolRowId::Managed(pool_id)
+        } else {
+            degenbot_db::PoolRowId::Pools(pool_id)
+        };
         let row = db
-            .fetch_pool_kind(kind, pool_id)
+            .fetch_pool_kind(kind, row_id)
             .unwrap()
             .unwrap_or_else(|| panic!("{kind} row did not read back"));
         assert_eq!(

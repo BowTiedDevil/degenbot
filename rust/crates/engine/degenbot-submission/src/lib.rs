@@ -119,8 +119,8 @@ pub use dispatcher::{
 };
 pub use head_reconciliation::SweepOutcome;
 pub use monitor::{
-    monitor_pending_transaction, monitor_pending_transaction_default, MonitorOutcome, ReceiptProbe,
-    SubmittedTx, BLOCKS_BEFORE_NONCE_EXPIRES,
+    monitor_pending_transaction, monitor_pending_transaction_default, ExpiredBroadcast,
+    MonitorOutcome, ReceiptProbe, SubmittedTx, BLOCKS_BEFORE_NONCE_EXPIRES,
 };
 pub use sim_pipeline::{
     EnqueueDecline, EnqueueOutcome, PipelineFailure, PipelineState, SimFuture, SimLeaf,
@@ -155,17 +155,15 @@ pub fn resolve_state_root() -> Option<std::path::PathBuf> {
     degenbot_runs::resolve_state_root().ok()
 }
 
-// Test-only span capture for the OTel tier-1 span tests. One global
-// subscriber per test process: async tests cross tasks, where scoped
-// `with_default` guards would be unsafe, so every test module in this
-// crate shares the same capture
-// via `span_capture::global()`.
+// Test-only span capture for the OTel tier-1 span tests. Each test module
+// owns a thread-local capture (`set_default`), so async tests never share
+// a process-global capture with sibling tests.
 #[cfg(test)]
 pub(crate) mod span_capture {
     use std::collections::{BTreeMap, HashMap};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex};
     use tracing::field::Visit;
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+    use tracing_subscriber::layer::{Context, Layer};
 
     type SpanEntry = (String, BTreeMap<String, String>);
 
@@ -241,18 +239,5 @@ pub(crate) mod span_capture {
                 values.record(&mut FieldPusher(&mut entry.1));
             }
         }
-    }
-
-    /// The shared capture, installed as the process-global subscriber on
-    /// first use (once per test binary; a second install is a no-op and the
-    /// shared `Arc` keeps capturing regardless).
-    #[must_use]
-    pub fn global() -> Arc<SpanCapture> {
-        static CAP: OnceLock<Arc<SpanCapture>> = OnceLock::new();
-        let cap = CAP.get_or_init(|| Arc::new(SpanCapture::default())).clone();
-        let _ = tracing::subscriber::set_global_default(
-            tracing_subscriber::registry().with(CaptureLayer(cap.clone())),
-        );
-        cap
     }
 }

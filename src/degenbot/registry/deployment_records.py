@@ -280,6 +280,9 @@ def load_deployments(
     Returns:
         The merged deployment records.
 
+    Raises:
+        DegenbotValueError: When a declared overlay file does not exist or cannot be read.
+
     """
     records = _read_json(_SHIPPED_JSON)
     if overlay_path is not None:
@@ -289,7 +292,13 @@ def load_deployments(
             config_file_path() if isinstance(config_path, _Unset) else config_path
         )
         overlay = _overlay_path_from_config(selected)
-    if overlay is not None and overlay.exists():
+    if overlay is not None:
+        if not overlay.exists():
+            msg = (
+                f"Deployment overlay file {overlay} does not exist; refusing to "
+                f"silently drop the operator's overlay deployments"
+            )
+            raise DegenbotValueError(message=msg)
         overlay_records = _read_json(overlay)
         records = _merge_overlay(records, overlay_records, overlay)
     return records

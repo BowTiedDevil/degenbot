@@ -17,15 +17,21 @@ pub(crate) fn derive(
     for (i, f) in facts.iter().enumerate() {
         match f.repay {
             Repay::SelfRefund => {
-                debug_assert!(selfrefund.is_none(), "one SelfRefund hop per shape");
+                if selfrefund.is_some() {
+                    return None;
+                }
                 selfrefund = Some(i);
             }
             Repay::Offstream => {
-                debug_assert!(offstream.is_none(), "one Offstream hop per shape");
+                if offstream.is_some() {
+                    return None;
+                }
                 offstream = Some(i);
             }
             Repay::NetZero => {
-                debug_assert!(netzero.is_none(), "one NetZero hop per shape");
+                if netzero.is_some() {
+                    return None;
+                }
                 netzero = Some(i);
             }
         }
@@ -33,7 +39,7 @@ pub(crate) fn derive(
     let (li, mi, ti) = (selfrefund?, netzero?, offstream?);
     let (lf, mf, tf) = (&facts[li], &facts[mi], &facts[ti]);
 
-    // ── Guards (mirror the hand-authored producer's decline partition).
+    // ── Guards (byte-identical to the pinned goldens' decline partition).
     let optimal_input = inputs.optimal_input;
     if inputs.hop_outputs.contains(&0) {
         return None;
@@ -64,9 +70,8 @@ pub(crate) fn derive(
 
     // ── The V4 middle ledger (from the `NetZero` facts): settle the leading
     // hop's PM forward, swap, take to the terminal (repaying its flash), net.
-    // All built through the V4 mechanics fns — the reference's V4 middle is
-    // facts-driven like its V3 hops (T3). `forward_mid` (the V4 out_currency
-    // index) is re-resolved idempotently by `v4_take_compact`.
+    // All built through the V4 mechanics fns — facts-driven like its V3 hops.
+    // `v4_take_compact` re-resolves the V4 middle ledger idempotently.
     let v4_inner: Plan = vec![
         mechanics::v4_settle(lf.out_currency, mid_in),
         mechanics::v4_swap(&mut at, mf, mid_in, out_mid)?,

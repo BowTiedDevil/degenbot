@@ -41,7 +41,19 @@
 # `lint-comment-hygiene`'s ripgrep -- declares no `requires` name, so an empty
 # column is not a claim that the recipe has no dependency: read its body.
 
+build-executor-three-hop-encoder||
 build-rust-extension-wheel|llvm23,uv,dev-venv|
+check-publication-plan||
+check-tool-catalog||
+check-toolchain||
+check-walk-budgets||
+dev|uv|
+gen-stubs|uv,dev-venv|
+test-executor-artifacts|uv,dev-venv|
+test-executor-production-calldata|uv,dev-venv,foundry,tier3-libs|
+test-executor-tree|uv,dev-venv,foundry,tier3-libs|
+test-rust-nextest|cargo-nextest,uv|
+test-standalone||
 check-consumer-probes|uv,dev-venv|
 check-dev-tools||
 check-executor-release-ratchet-index|uv,dev-venv|

@@ -65,7 +65,7 @@ fn fresh_db_with_asset() -> FixtureDb {
         // Seed the erc20 parents: underlying (id 1), aToken (id 2), vToken (id 3).
         conn.execute(
             "INSERT INTO erc20_tokens (id, chain, address) VALUES \
-                 (1, 1, '0xunderlying'), (2, 1, '0xatoken'), (3, 1, '0xvtoken')",
+                 (1, 1, '0x00000000000000000000000000000000000000aa'), (2, 1, '0x00000000000000000000000000000000000000bb'), (3, 1, '0x00000000000000000000000000000000000000cc')",
             [],
         )
         .unwrap();
@@ -220,12 +220,8 @@ fn make_gho_debt_mint_interest_event(
 /// `dispatch_interest_accrual` must route a `GhoDebtMint`
 /// through the GHO discount processor (`build_gho_chunk_event` →
 /// `process_gho_debt_mint`) instead of returning `Err(InvalidOperation)`.
-///
-/// The coldboot→18M drive crashed at block 17699521 on this routing gap
-/// (a `GhoDebtMint` refused as an interest-accrual event). The byte-exact
-/// GHO interest-accrual math (discount, dust mints) is verified end-to-end
-/// vs the Python gold at 18M; this unit test pins the DISPATCH routing (no
-/// deferral + a `ScaledTokenMint` chunk event produced).
+/// This unit test pins the DISPATCH routing (no deferral + a
+/// `ScaledTokenMint` chunk event produced).
 #[test]
 fn dispatch_interest_accrual_routes_gho_debt_mint_through_gho_processor() {
     let (db, vtoken) = fresh_db_with_gho_debt_asset();
@@ -248,7 +244,8 @@ fn dispatch_interest_accrual_routes_gho_debt_mint_through_gho_processor() {
     let conn = db.lock();
     let discounts = HashMap::new();
     let logs: Vec<&Log> = Vec::new();
-    let gho_ctx = GhoDiscountContext::new(&logs, &discounts, Some(vtoken), fixture_pool());
+    let gho_ctx = GhoDiscountContext::new(&logs, &discounts, Some(vtoken), fixture_pool())
+        .expect("fixture context constructs");
     let mut substrate = fixture_seed(&conn, &[user]);
     let mut view = ProjectionView::new();
     let mut reducer = OperationReducer::new(
@@ -787,7 +784,8 @@ fn dispatch_liquidation_combined_burn_aggregates_debt_and_skips_mint() {
     let conn = db.lock();
     let discounts = HashMap::new();
     let logs: Vec<&Log> = Vec::new();
-    let gho_ctx = GhoDiscountContext::new(&logs, &discounts, None, fixture_pool());
+    let gho_ctx = GhoDiscountContext::new(&logs, &discounts, None, fixture_pool())
+        .expect("fixture context constructs");
     let mut substrate = fixture_seed(&conn, &[user]);
     let mut view = ProjectionView::new();
     let mut reducer = OperationReducer::new(
@@ -876,14 +874,10 @@ fn dispatch_liquidation_combined_burn_aggregates_debt_and_skips_mint() {
         );
 }
 
-/// The live chunk-26549546 divergence shape (block 26549546, tx
-/// `0xc5c725e4…`, the vUSDT debt of `0x20ad9884…`): a `COMBINED_BURN`
-/// window whose two legs' `debtToCover` rounding residues sum past a whole
-/// scaled unit. The chain's two `_burnDebtTokens` calls divide each leg at
-/// its own `debtToCover` (the rev-5 debt-burn row divides FLOOR) and move
-/// 13,367,204,692 scaled in total; dividing the summed `debtToCover`
-/// (16,799,612,205) once lands on 13,367,204,693 — the one-unit drift the
-/// pre-commit gate rolled block 26549546 back for.
+/// A `COMBINED_BURN` window whose two legs' `debtToCover` rounding residues
+/// sum past a whole scaled unit: each leg's `_burnDebtTokens` call divides at
+/// its own `debtToCover` (the rev-5 debt-burn row divides FLOOR) rather than
+/// dividing the summed `debtToCover` once.
 #[test]
 fn dispatch_liquidation_combined_burn_rounds_each_legs_debt_to_cover_separately() {
     use degenbot_core::address_utils::address_to_checksum_string;
@@ -965,7 +959,8 @@ fn dispatch_liquidation_combined_burn_rounds_each_legs_debt_to_cover_separately(
     let conn = db.lock();
     let discounts = HashMap::new();
     let logs: Vec<&Log> = Vec::new();
-    let gho_ctx = GhoDiscountContext::new(&logs, &discounts, None, fixture_pool());
+    let gho_ctx = GhoDiscountContext::new(&logs, &discounts, None, fixture_pool())
+        .expect("fixture context constructs");
     let mut substrate = fixture_seed(&conn, &[user]);
     let mut view = ProjectionView::new();
     let mut reducer = OperationReducer::new(
@@ -1235,7 +1230,8 @@ fn dispatch_liquidation_resets_gho_debt_burn_on_bad_debt() {
     );
     let logs: Vec<&Log> = vec![&deficit_log];
     let discounts = HashMap::new();
-    let gho_ctx = GhoDiscountContext::new(&logs, &discounts, Some(gho_vtoken), fixture_pool());
+    let gho_ctx = GhoDiscountContext::new(&logs, &discounts, Some(gho_vtoken), fixture_pool())
+        .expect("fixture context constructs");
     assert!(
         gho_ctx.is_bad_debt(user),
         "fixture: the DEFICIT_CREATED log must flag the user as bad-debt",
@@ -1429,7 +1425,8 @@ fn bad_debt_reset_in_non_gho_liquidation_syncs_running_state_for_later_gho_event
     let logs: Vec<&Log> = vec![&deficit_log];
     let mut discounts = HashMap::new();
     discounts.insert(user, discount_percent);
-    let gho_ctx = GhoDiscountContext::new(&logs, &discounts, Some(gho_vtoken), fixture_pool());
+    let gho_ctx = GhoDiscountContext::new(&logs, &discounts, Some(gho_vtoken), fixture_pool())
+        .expect("fixture context constructs");
     assert!(
         gho_ctx.is_bad_debt(user),
         "fixture: the DEFICIT_CREATED log must flag the user as bad-debt",
@@ -1588,7 +1585,8 @@ fn second_gho_event_after_bad_debt_reset_reads_zero_balance() {
     let logs: Vec<&Log> = vec![&deficit_log];
     let mut discounts = HashMap::new();
     discounts.insert(user, discount_percent);
-    let gho_ctx = GhoDiscountContext::new(&logs, &discounts, Some(gho_vtoken), fixture_pool());
+    let gho_ctx = GhoDiscountContext::new(&logs, &discounts, Some(gho_vtoken), fixture_pool())
+        .expect("fixture context constructs");
     assert!(
         gho_ctx.is_bad_debt(user),
         "fixture: the DEFICIT_CREATED log must flag the user as bad-debt",
@@ -1734,7 +1732,8 @@ fn dispatch_liquidation_treats_debt_mint_as_burn_via_debt_to_cover() {
     reducer
         .dispatch_liquidation(
             &op,
-            &GhoDiscountContext::new(&[], &discounts, None, fixture_pool()),
+            &GhoDiscountContext::new(&[], &discounts, None, fixture_pool())
+                .expect("fixture context constructs"),
         )
         .expect("dispatch");
     // The Mint must be dispatched as a BURN sized by debtToCover (= raw_amount
@@ -1987,6 +1986,160 @@ fn build_liquidation_patterns_propagates_a_seed_hole() {
     assert!(
         matches!(err, ProcessTxError::IncompleteSeed(_)),
         "the refusal keeps its typed variant: {err:?}"
+    );
+}
+
+/// A liquidation op whose debt reserve resolves to no row refuses loudly: a
+/// skipped leg would leave CombinedBurn detection blind to a real liquidation.
+#[test]
+fn build_liquidation_patterns_refuses_a_missing_underlying_row() {
+    let db = fresh_db_with_asset();
+    let conn = db.lock();
+    let unknown_reserve = Address::from([0xD5; 20]);
+    let user = Address::from([0x4A; 20]);
+    let call = Box::leak(Box::new(make_liquidation_call_log(
+        17,
+        Address::from([0xC0; 20]),
+        unknown_reserve,
+        user,
+        U256::from(1_000u64),
+    )));
+    let operations = vec![Operation {
+        operation_id: 0,
+        operation_type: OperationType::Liquidation,
+        pool_revision: 9,
+        pool_event: Some(call),
+        scaled_events: Vec::new(),
+        transfer_events: Vec::new(),
+        balance_transfer_events: Vec::new(),
+        minted_to_treasury_amount: None,
+        debt_to_cover: Some(U256::from(1_000u64)),
+        validation_errors: Vec::new(),
+    }];
+    let mut substrate = fixture_seed(&conn, &[]);
+    let discounts = HashMap::new();
+    let mut view = ProjectionView::new();
+    let mut reducer = OperationReducer::new(
+        fixture_market(None),
+        fixture_tx(),
+        &discounts,
+        &mut substrate,
+        &mut view,
+    );
+    let err = reducer
+        .build_liquidation_patterns(&operations)
+        .expect_err("a liquidation with no resolvable debt asset must refuse");
+    assert!(
+        matches!(err, ProcessTxError::IncompleteSeed(_)),
+        "the refusal names the missing asset row through the seed refusal: {err:?}"
+    );
+}
+
+/// A liquidation op whose anchor is missing its indexed topics refuses rather
+/// than skipping the aggregation.
+#[test]
+fn build_liquidation_patterns_refuses_a_truncated_liquidation_topic_list() {
+    let db = fresh_db_with_asset();
+    let conn = db.lock();
+    let malformed = Box::leak(Box::new(make_log(
+        17,
+        Address::from([0x99; 20]),
+        vec![degenbot_decoders::aave_event_decoder::AAVE_LIQUIDATION_CALL_TOPIC],
+        Bytes::default(),
+    )));
+    let operations = vec![Operation {
+        operation_id: 0,
+        operation_type: OperationType::Liquidation,
+        pool_revision: 9,
+        pool_event: Some(malformed),
+        scaled_events: Vec::new(),
+        transfer_events: Vec::new(),
+        balance_transfer_events: Vec::new(),
+        minted_to_treasury_amount: None,
+        debt_to_cover: Some(U256::from(1_000u64)),
+        validation_errors: Vec::new(),
+    }];
+    let mut substrate = fixture_seed(&conn, &[]);
+    let discounts = HashMap::new();
+    let mut view = ProjectionView::new();
+    let mut reducer = OperationReducer::new(
+        fixture_market(None),
+        fixture_tx(),
+        &discounts,
+        &mut substrate,
+        &mut view,
+    );
+    let err = reducer
+        .build_liquidation_patterns(&operations)
+        .expect_err("a malformed liquidation anchor must refuse");
+    assert!(
+        matches!(err, ProcessTxError::InvalidOperation(_)),
+        "the refusal is a typed invalid operation: {err:?}"
+    );
+}
+
+/// A liquidation whose asset row carries an unparseable vToken address refuses
+/// instead of dropping the leg.
+#[test]
+fn build_liquidation_patterns_refuses_an_unparseable_v_token_address() {
+    use degenbot_core::address_utils::address_to_checksum_string;
+    use rusqlite::params;
+
+    let db = fresh_db_with_asset();
+    let underlying = Address::from([0xA0; 20]);
+    let user = Address::from([0x4A; 20]);
+    {
+        let conn = db.lock();
+        conn.execute(
+            "UPDATE erc20_tokens SET address = ?1 WHERE id = 1",
+            params![address_to_checksum_string(&underlying)],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE erc20_tokens SET address = 'not-an-address' WHERE id = 3",
+            [],
+        )
+        .unwrap();
+    }
+    let call = Box::leak(Box::new(make_liquidation_call_log(
+        17,
+        Address::from([0xC0; 20]),
+        underlying,
+        user,
+        U256::from(1_000u64),
+    )));
+    let operations = vec![Operation {
+        operation_id: 0,
+        operation_type: OperationType::Liquidation,
+        pool_revision: 9,
+        pool_event: Some(call),
+        scaled_events: Vec::new(),
+        transfer_events: Vec::new(),
+        balance_transfer_events: Vec::new(),
+        minted_to_treasury_amount: None,
+        debt_to_cover: Some(U256::from(1_000u64)),
+        validation_errors: Vec::new(),
+    }];
+    let conn = db.lock();
+    let mut substrate = fixture_seed(&conn, &[]);
+    let discounts = HashMap::new();
+    let mut view = ProjectionView::new();
+    let mut reducer = OperationReducer::new(
+        fixture_market(None),
+        fixture_tx(),
+        &discounts,
+        &mut substrate,
+        &mut view,
+    );
+    let err = reducer
+        .build_liquidation_patterns(&operations)
+        .expect_err("an unparseable vToken address must refuse");
+    assert!(
+        matches!(
+            err,
+            ProcessTxError::Substrate(degenbot_db::DbError::Decode(_))
+        ),
+        "the refusal names the bad vToken address: {err:?}"
     );
 }
 
@@ -2391,6 +2544,124 @@ fn an_operation_under_a_generation_the_view_no_longer_reads_is_refused() {
         }
         other => panic!("expected a stale-generation refusal, got {other:?}"),
     }
+}
+
+/// A same-block replacement activates a generation before the operation;
+/// an operation resolved under the replaced revision must be refused. The
+/// emit path reads the view's committed/seed observation and may never
+/// install the caller's own generation, which would let the stale delta pass
+/// (ADR-105 D6).
+#[test]
+fn a_same_block_replacement_refuses_an_operation_under_the_replaced_generation() {
+    let fixture = ReduceTxFixture::new();
+    let conn = fixture.db.lock();
+    let mut substrate =
+        crate::updater::run::seed::ChunkSeed::for_tests_users(&conn, 1, 1, &[fixture.user])
+            .into_substrate();
+    let mut view = fixture_view(&substrate);
+    let entity = GenerationEntity::ScaledToken {
+        asset_id: 1,
+        position: ScaledTokenPosition::Collateral,
+    };
+    let replacement_at = LogRef::new(fixture_tx(), 3);
+    let configuration = vec![CanonicalDelta::new(
+        replacement_at,
+        Some(GenerationRef::activated_at(entity, Some(2), replacement_at)),
+        DeltaEffect::Configuration(ConfigurationEffect::Upgraded {
+            asset_id: 1,
+            market_id: 1,
+            is_a_token: true,
+            new_revision: 2,
+            deprecated_gho_token_id: None,
+        }),
+    )];
+    let evidence = ReduceTxFixture::evidence(
+        fixture_tx(),
+        fixture.supply_logs(7, 8, U256::from(1_000u64)),
+    );
+    let discounts = HashMap::new();
+
+    let error = OperationReducer::new(
+        fixture.identity(),
+        fixture_tx(),
+        &discounts,
+        &mut substrate,
+        &mut view,
+    )
+    .reduce_transaction(&evidence, &configuration)
+    .expect_err("an operation under the replaced generation must be refused");
+
+    match error {
+        ProcessTxError::Projection(ProjectionError::StaleGeneration {
+            entity: refused, ..
+        }) => assert_eq!(
+            refused, entity,
+            "the refusal names the token generation the operation read"
+        ),
+        other => panic!("expected a stale-generation refusal, got {other:?}"),
+    }
+}
+
+/// An operation after the same-block replacement reduces under the generation
+/// the replacement activated, not a freshly self-attested seed generation: the
+/// delta carries the observation the view installed from the activation.
+#[test]
+fn an_operation_after_a_same_block_replacement_carries_the_activated_generation() {
+    let fixture = ReduceTxFixture::new();
+    let conn = fixture.db.lock();
+    let mut substrate =
+        crate::updater::run::seed::ChunkSeed::for_tests_users(&conn, 1, 1, &[fixture.user])
+            .into_substrate();
+    let mut view = fixture_view(&substrate);
+    let entity = GenerationEntity::ScaledToken {
+        asset_id: 1,
+        position: ScaledTokenPosition::Collateral,
+    };
+    let replacement_at = LogRef::new(fixture_tx(), 3);
+    let activated = GenerationRef::activated_at(entity, Some(2), replacement_at);
+    let effect = ConfigurationEffect::Upgraded {
+        asset_id: 1,
+        market_id: 1,
+        is_a_token: true,
+        new_revision: 2,
+        deprecated_gho_token_id: None,
+    };
+    effect
+        .project(&mut substrate)
+        .expect("the replacement projects its revision onto the chunk substrate");
+    let configuration = vec![CanonicalDelta::new(
+        replacement_at,
+        Some(activated),
+        DeltaEffect::Configuration(effect),
+    )];
+    let evidence = ReduceTxFixture::evidence(
+        fixture_tx(),
+        fixture.supply_logs(7, 8, U256::from(1_000u64)),
+    );
+    let discounts = HashMap::new();
+
+    let deltas = OperationReducer::new(
+        fixture.identity(),
+        fixture_tx(),
+        &discounts,
+        &mut substrate,
+        &mut view,
+    )
+    .reduce_transaction(&evidence, &configuration)
+    .expect("the upgraded operation reduces under the activated generation")
+    .deltas;
+
+    assert_eq!(deltas.len(), 1, "one operation, one delta: {deltas:?}");
+    assert_eq!(
+        deltas[0].generation(),
+        Some(activated),
+        "the delta carries the generation the replacement activated"
+    );
+    assert_eq!(
+        view.generation(entity),
+        Some(activated),
+        "the view still reads the activated generation after the operation"
+    );
 }
 
 /// A position the chunk's seed does not hold is refused, never zero-defaulted
@@ -2897,5 +3168,160 @@ fn an_operation_missing_its_parsed_payload_is_invalid_not_retryable() {
     assert!(
         error.to_string().starts_with("invalid operation: "),
         "the refusal states an invalid operation, not deferred work: {error}"
+    );
+}
+
+/// A standalone ERC20 movement without its paired `BalanceTransfer` must
+/// refuse: writing the underlying amount into `scaled_amount` with index 0 is
+/// a different unit and a fabricated index, not a fallback.
+#[test]
+fn dispatch_balance_transfer_refuses_a_missing_paired_balance_transfer() {
+    let fixture = ReduceTxFixture::new();
+    let conn = fixture.db.lock();
+    let mut substrate =
+        crate::updater::run::seed::ChunkSeed::for_tests_users(&conn, 1, 1, &[fixture.user])
+            .into_substrate();
+    let mut view = fixture_view(&substrate);
+    let discounts = HashMap::new();
+    let mut reducer = OperationReducer::new(
+        fixture.identity(),
+        fixture_tx(),
+        &discounts,
+        &mut substrate,
+        &mut view,
+    );
+    let recipient = Address::repeat_byte(0x44);
+    let transfer_log = Box::leak(Box::new(make_log(
+        7,
+        fixture.a_token,
+        vec![
+            degenbot_decoders::aave_event_decoder::ERC20_TRANSFER_TOPIC,
+            topic_of(fixture.user),
+            topic_of(recipient),
+        ],
+        Bytes::from(vec![0u8; 32]),
+    )));
+    let transfer = ScaledTokenEvent {
+        log: transfer_log,
+        decoded: crate::operations::ScaledTokenEventData::Transfer {
+            from: fixture.user,
+            to: recipient,
+            value: U256::from(100u64),
+        },
+        event_type: ScaledTokenEventType::Erc20CollateralTransfer,
+        token_address: fixture.a_token,
+        user_address: fixture.user,
+        caller_address: None,
+        from_address: Some(fixture.user),
+        target_address: Some(recipient),
+        amount: U256::from(100u64),
+        balance_increase: None,
+        index: None,
+        log_index: 7,
+    };
+    let op = Operation {
+        operation_id: 0,
+        operation_type: OperationType::BalanceTransfer,
+        pool_revision: 9,
+        pool_event: None,
+        scaled_events: vec![transfer],
+        transfer_events: Vec::new(),
+        balance_transfer_events: Vec::new(),
+        minted_to_treasury_amount: None,
+        debt_to_cover: None,
+        validation_errors: Vec::new(),
+    };
+
+    let error = reducer
+        .dispatch_balance_transfer(&op)
+        .expect_err("a missing paired BalanceTransfer must refuse");
+    assert!(
+        matches!(error, ProcessTxError::InvalidOperation(_)),
+        "the refusal names the broken pairing invariant: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("log 7"),
+        "the refusal names the unpaired log: {error}"
+    );
+    assert!(
+        reducer.deltas().is_empty(),
+        "no fabricated scaled delta is emitted"
+    );
+}
+
+/// The DeficitCoverage arm has the same pairing invariant: a missing paired
+/// `BalanceTransfer` refuses instead of emitting the unscaled amount as scaled.
+#[test]
+fn dispatch_deficit_coverage_refuses_a_missing_paired_balance_transfer() {
+    let fixture = ReduceTxFixture::new();
+    let conn = fixture.db.lock();
+    let mut substrate =
+        crate::updater::run::seed::ChunkSeed::for_tests_users(&conn, 1, 1, &[fixture.user])
+            .into_substrate();
+    let mut view = fixture_view(&substrate);
+    let discounts = HashMap::new();
+    let mut reducer = OperationReducer::new(
+        fixture.identity(),
+        fixture_tx(),
+        &discounts,
+        &mut substrate,
+        &mut view,
+    );
+    let recipient = Address::repeat_byte(0x45);
+    let transfer_log = Box::leak(Box::new(make_log(
+        9,
+        fixture.a_token,
+        vec![
+            degenbot_decoders::aave_event_decoder::ERC20_TRANSFER_TOPIC,
+            topic_of(fixture.user),
+            topic_of(recipient),
+        ],
+        Bytes::from(vec![0u8; 32]),
+    )));
+    let transfer = ScaledTokenEvent {
+        log: transfer_log,
+        decoded: crate::operations::ScaledTokenEventData::Transfer {
+            from: fixture.user,
+            to: recipient,
+            value: U256::from(100u64),
+        },
+        event_type: ScaledTokenEventType::Erc20CollateralTransfer,
+        token_address: fixture.a_token,
+        user_address: fixture.user,
+        caller_address: None,
+        from_address: Some(fixture.user),
+        target_address: Some(recipient),
+        amount: U256::from(100u64),
+        balance_increase: None,
+        index: None,
+        log_index: 9,
+    };
+    let op = Operation {
+        operation_id: 0,
+        operation_type: OperationType::DeficitCoverage,
+        pool_revision: 9,
+        pool_event: None,
+        scaled_events: vec![transfer],
+        transfer_events: Vec::new(),
+        balance_transfer_events: Vec::new(),
+        minted_to_treasury_amount: None,
+        debt_to_cover: None,
+        validation_errors: Vec::new(),
+    };
+
+    let error = reducer
+        .dispatch_deficit_coverage(&op)
+        .expect_err("a missing paired BalanceTransfer must refuse");
+    assert!(
+        matches!(error, ProcessTxError::InvalidOperation(_)),
+        "the refusal keeps its typed variant: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("log 9"),
+        "the refusal names the unpaired log: {error}"
+    );
+    assert!(
+        reducer.deltas().is_empty(),
+        "no fabricated scaled delta is emitted"
     );
 }

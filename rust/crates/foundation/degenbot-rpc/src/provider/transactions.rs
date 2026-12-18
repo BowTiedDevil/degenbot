@@ -50,9 +50,8 @@ impl AlloyProvider {
         })?;
 
         // Return alloy's typed `Transaction` (consistent with
-        // `EthBlock`'s `Transaction<TxEnvelope>`), not a serialize-then-reparse
-        // `serde_json::Value` round-trip. The PyO3 wrapper serializes to JSON
-        // at the FFI boundary when a Python caller needs it.
+        // `EthBlock`'s `Transaction<TxEnvelope>`). The PyO3 wrapper serializes
+        // to JSON at the FFI boundary when a Python caller needs it.
         self.retry_with_backoff(|| async {
             self.inner
                 .get_transaction_by_hash(hash)
@@ -75,8 +74,6 @@ impl AlloyProvider {
             message: format!("Invalid transaction hash: {e}"),
         })?;
 
-        // Return alloy's typed `TransactionReceipt`, not a
-        // serialize-then-reparse `serde_json::Value` round-trip.
         self.retry_with_backoff(|| async {
             self.inner
                 .get_transaction_receipt(hash)
@@ -148,23 +145,43 @@ impl AlloyProvider {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "test assertions and fixtures fail loudly"
+)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
-    #[test]
-    fn send_raw_transaction_request_hex_encoding_matches_web3() {
-        // eth_sendRawTransaction sends ("0x"+hexlify(bytes),). web3.py uses
-        // `/`-prefixed hex; alloy uses `hex::encode_prefixed`. Assert they
-        // match for a fixture payload (the parity-gate signed-bytes fixture — an
-        // anvil-key-0 type-2 envelope prefix).
-        let signed_bytes: &[u8] = &[0x02, 0xf8, 0x70, 0x01, 0x07];
-        let hex = alloy::hex::encode_prefixed(signed_bytes);
-        // web3.py `web3.Web3.to_hex(bytes)` produces the same 0x-prefixed hex
-        assert_eq!(hex, "0x02f8700107");
-        // The param tuple shape: [hex] — matches `eth_sendRawTransaction`.
-        let params = serde_json::json!([hex]);
-        assert_eq!(params, serde_json::json!(["0x02f8700107"]));
+    #[tokio::test]
+    async fn eth_send_raw_transaction_broadcasts_the_signed_tx_hex() {
+        use alloy::network::Ethereum;
+        use alloy::providers::{Provider, ProviderBuilder};
+        use alloy::rpc::client::ClientBuilder;
+        use alloy::transports::mock::{Asserter, MockTransport};
+
+        let asserter = Asserter::new();
+        asserter.push_success(&J3RIFU_EXPECTED_TX_HASH);
+        let client = ClientBuilder::default().transport(MockTransport::new(asserter.clone()), true);
+        let inner = ProviderBuilder::new().connect_client(client).erased();
+        let provider = AlloyProvider::from_provider(Arc::new(inner) as Arc<dyn Provider<Ethereum>>);
+
+        let signed_bytes = alloy::hex::decode(J3RIFU_SIGNED_TX_HEX).unwrap();
+        let hash = provider
+            .eth_send_raw_transaction(&signed_bytes)
+            .await
+            .expect("the mock node accepts the broadcast");
+        assert_eq!(hash, B256::from_str(J3RIFU_EXPECTED_TX_HASH).unwrap());
+
+        let requests = asserter.requests();
+        let request = requests
+            .iter()
+            .find(|request| request.method() == "eth_sendRawTransaction")
+            .expect("the broadcast reached the node");
+        let params: serde_json::Value =
+            serde_json::from_str(request.params().expect("params present").get())
+                .expect("params are JSON");
+        assert_eq!(params, serde_json::json!([J3RIFU_SIGNED_TX_HEX]));
     }
 
     // ── local tx-hash computation + broadcast-aware reconciliation ─

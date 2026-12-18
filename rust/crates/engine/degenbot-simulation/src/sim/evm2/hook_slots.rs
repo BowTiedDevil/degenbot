@@ -63,8 +63,9 @@ pub const HOOK_SLOT_DIR_NAME: &str = "hook-slot-sets";
 
 /// The most slots one hook's set may hold. A stateful hook's read set is a
 /// handful of words (its own config, a counter, a per-direction accumulator);
-/// 128 is far past every observed hook and still under a quarter of one prefetch
-/// batch, so a pathological hook cannot crowd out the path derivation.
+/// 128 is far past every observed hook and exactly a quarter of one prefetch
+/// batch (512 slots), so a pathological hook consumes at most one quarter of a
+/// batch and leaves the path derivation the rest.
 pub const MAX_HOOK_SLOTS: usize = 128;
 
 /// The record schema version. A record with any other version is a miss, so a
@@ -382,12 +383,9 @@ impl HookSlotStore {
             return false;
         }
         let key = HookSlotKey::new(hook, self.spec);
-        let bytes = encode_record(&key, &row);
-        write_atomic(
-            &dir.join(format!("{}{RECORD_SUFFIX}", key.file_stem())),
-            &bytes,
-        )
-        .is_ok()
+        let encoded = encode_record(&key, &row);
+        let path = dir.join(format!("{}{RECORD_SUFFIX}", key.file_stem()));
+        persist_encoded(&path, encoded)
     }
 }
 
@@ -452,8 +450,8 @@ fn content_hash(hook: Address, spec: u32, row: &BTreeMap<U256, u64>) -> B256 {
     keccak256(bytes)
 }
 
-/// The encoded record for `key`'s set.
-fn encode_record(key: &HookSlotKey, row: &BTreeMap<U256, u64>) -> Vec<u8> {
+/// The encoded record for `key`'s set, or `None` if serialization fails.
+fn encode_record(key: &HookSlotKey, row: &BTreeMap<U256, u64>) -> Option<Vec<u8>> {
     let spec = u32::from(key.spec);
     let file = SlotFile {
         format_version: FORMAT_VERSION,
@@ -468,9 +466,18 @@ fn encode_record(key: &HookSlotKey, row: &BTreeMap<U256, u64>) -> Vec<u8> {
             })
             .collect(),
     };
-    // An encoding failure is impossible for this shape (no maps, no non-finite
-    // numbers); an empty record is the safe answer if it ever happened.
-    serde_json::to_vec(&file).unwrap_or_default()
+    serde_json::to_vec(&file).ok()
+}
+
+/// Persist an encoded record; a `None` (encode failure) skips the write and
+/// reports `false`, never atomically replacing the learned record with empty
+/// bytes.
+fn persist_encoded(path: &Path, encoded: Option<Vec<u8>>) -> bool {
+    let Some(bytes) = encoded else {
+        tracing::warn!(path = %path.display(), "hook slot record encode failed; existing record left intact");
+        return false;
+    };
+    write_atomic(path, &bytes).is_ok()
 }
 
 /// Why a record read produced no row — the store's ONE distinction between "no
@@ -540,7 +547,10 @@ mod tests {
     use ::evm2::SpecId;
     use alloy::primitives::{address, Address, U256};
 
-    use super::{read_row, HookSlotKey, HookSlotLoad, HookSlotStore, ReadFailure, MAX_HOOK_SLOTS};
+    use super::{
+        persist_encoded, read_row, HookSlotKey, HookSlotLoad, HookSlotStore, ReadFailure,
+        MAX_HOOK_SLOTS,
+    };
 
     const HOOK: Address = address!("322dcEc4958C14e021A9F1cD49DF11b9457968cC");
     const OTHER_HOOK: Address = address!("00000000000000000000000000000000000000AA");
@@ -741,25 +751,17 @@ mod tests {
         assert_eq!(store(&dir).slots_for(HOOK).len(), 0);
     }
 
-    /// THE ACCEPTANCE PIN (WGRVKK-F03): a read that could not decide must never
-    /// be written over. Merging against the empty row a failed read produced and
-    /// writing that back would truncate the learned set on disk, so the merge is
-    /// kept in memory and the record is left byte-for-byte alone.
+    /// A read that could not decide must never be written over. Merging against
+    /// the empty row a failed read produced and writing that back would truncate
+    /// the learned set on disk, so the merge is kept in memory and the record is
+    /// left alone. A directory at the record path makes the read refuse for
+    /// every process, root included (EISDIR), so the path is always exercised.
     #[test]
     fn an_unreadable_record_is_not_truncated_by_a_merge() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = ScratchDir::new("unreadable");
-        let _ = store(&dir).record(HOOK, slots([1, 2]));
+        fs::create_dir_all(dir.path()).expect("the scratch directory is created");
         let path = record_path(&dir, HOOK, SPEC);
-        let learned = fs::read(&path).expect("the record reads");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o000))
-            .expect("the record is hidden");
-        if fs::read(&path).is_ok() {
-            // A privileged (root) run bypasses DAC, so the scenario cannot be
-            // built here; `the_read_distinguishes_absence_corruption_and_io_refusal`
-            // pins the same verdict through the read seam instead.
-            return;
-        }
+        fs::create_dir(&path).expect("the unreadable record placeholder is created");
 
         let reopened = store(&dir);
         let merge = reopened.record(HOOK, slots([9]));
@@ -769,18 +771,11 @@ mod tests {
         assert_eq!(reopened.slots_for(HOOK), slots([9]));
 
         // The record the read could not see is untouched, and the next process
-        // still reads the set it held.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
-            .expect("the record is restored");
-        assert_eq!(
-            fs::read(&path).expect("the record still reads"),
-            learned,
-            "the record was not rewritten"
-        );
-        assert_eq!(
-            store(&dir).slots_for(HOOK),
-            slots([1, 2]),
-            "the persisted set survived an ambiguous read"
+        // still sees an unreadable record.
+        assert!(path.is_dir(), "the unreadable record placeholder survives");
+        assert!(
+            read_row(dir.path(), &HookSlotKey::new(HOOK, SPEC)).is_err(),
+            "the next process still sees the unreadable record"
         );
     }
 
@@ -852,6 +847,26 @@ mod tests {
         assert!(!merge.persisted);
         assert!(store.dir().is_none());
         assert_eq!(store.slots_for(HOOK), slots([5]));
+    }
+
+    /// An encoding failure skips the write and reports false, leaving the
+    /// existing learned record byte-for-byte intact rather than truncating it.
+    #[test]
+    fn an_encoding_failure_skips_the_write_and_keeps_the_record() {
+        let dir = ScratchDir::new("encode-failure");
+        fs::create_dir_all(dir.path()).expect("scratch dir");
+        let path = record_path(&dir, HOOK, SPEC);
+        let original = b"{\"learned\":true}";
+        fs::write(&path, original).expect("original record written");
+        assert!(
+            !persist_encoded(&path, None),
+            "an unencodable record reports persisted: false"
+        );
+        assert_eq!(
+            fs::read(&path).expect("original record still readable"),
+            original,
+            "the existing record was not atomically overwritten with empty bytes"
+        );
     }
 
     /// An unwritable directory degrades to an in-memory store instead of

@@ -94,7 +94,7 @@ fn settled(driver: &BalHeadDriver, canonical: ChainAnchor) -> Arc<DeltaReport> {
 /// the gap head cold and the very next accepted head links it.
 #[tokio::test]
 async fn a_skipped_head_settles_cold_and_the_next_consecutive_head_carries() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let base = B256::new([0xb0; 32]);
     let skipped = B256::new([0xb2; 32]);
@@ -212,7 +212,7 @@ async fn a_skipped_head_settles_cold_and_the_next_consecutive_head_carries() {
 /// settled parent (carried, because the replacement DOES link it).
 #[tokio::test]
 async fn a_same_height_reorg_supersedes_and_the_new_branch_starts_cold() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let base = B256::new([0xc0; 32]);
     let abandoned = B256::new([0xc1; 32]);
@@ -504,7 +504,7 @@ async fn every_consecutive_head_of_a_modeled_stream_carries_after_the_cold_start
 /// header — not the sparse set of blocks that happened to carry candidates.
 #[tokio::test]
 async fn a_head_delivered_with_no_candidate_ever_running_is_still_prepared() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let base = B256::new([0xd0; 32]);
     let child = B256::new([0xd1; 32]);
@@ -583,7 +583,7 @@ async fn a_head_delivered_with_no_candidate_ever_running_is_still_prepared() {
 /// it carries only the survivor's generation.
 #[tokio::test]
 async fn a_prepared_list_that_lands_after_supersede_installs_nothing_and_the_chain_survives() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let base = B256::new([0xe0; 32]);
     let abandoned = B256::new([0xe1; 32]);
@@ -723,7 +723,7 @@ async fn the_chain_survives_the_abandoned_list(
 /// parked or running.
 #[tokio::test]
 async fn a_released_spawned_phase_still_leaves_its_head_appliable_out_of_band() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let base = B256::new([0xf0; 32]);
     let child = B256::new([0xf1; 32]);
@@ -798,7 +798,7 @@ async fn a_released_spawned_phase_still_leaves_its_head_appliable_out_of_band() 
 /// reaches `ready` on its own, and the delivery itself requested no list.
 #[tokio::test]
 async fn the_production_spawner_settles_a_delivered_head_on_the_ambient_runtime() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let base = B256::new([0xf2; 32]);
     let child = B256::new([0xf3; 32]);

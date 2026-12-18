@@ -5,8 +5,11 @@
 receipt-repro witnesses parse: a live ``eth_getTransactionReceipt`` answer, the
 ``debug_traceTransaction`` call tree that attributes each log to the call frame
 that emitted it, and the market rows the parse resolves its emitters through.
-This recorder is the one entry point that emits that pair, so a capture is a
-function of the block it names and a re-record is byte-identical.
+This recorder is the one entry point that emits that pair. A capture records
+the named transaction's receipt, its call trace, the market rows, the node
+endpoint string, and the free-text `--captured-for` provenance, so a re-record
+is byte-identical only when those inputs (and the node implementation's trace
+shape) are the same.
 
 Usage::
 

@@ -97,6 +97,9 @@ fn runtime_fixture() -> MarketContext {
         token1_id: u64::try_from(weth_id).unwrap(),
         address: P,
         fees: v2_fee_pair(),
+        variant: degenbot_pools::DexVariant::UniswapV2,
+        factory: alloy::primitives::Address::ZERO,
+        stable_swap: false,
     });
     market_context(
         Some(std::sync::Arc::new(degenbot_substrate::RouteRegistry::new(

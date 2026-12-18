@@ -22,9 +22,7 @@ against the two executable authorities -- ``cargo metadata`` and the current
   (``degenbot-ingestion``'s ``headless_boot``, ``degenbot-bot``'s
   ``config_smoke_boot``) are reconciled in both directions: a live selected
   target without a row, a selected row without its live target, and an
-  integration row outside the rule all fail; a target the rule once selected
-  whose row and target are both gone has left the current surface and is not
-  asserted (no revival tripwire);
+  integration row outside the rule all fail;
 - every ``just <recipe>`` a row references names a recipe in the current
   justfile;
 - a source link must resolve to an existing file inside the repository, and
@@ -74,9 +72,8 @@ _INTEGRATION_SECTION = "Owning-crate integration tests"
 _KNOWN_SECTIONS = (_EXAMPLES_SECTION, _LAB_SECTION, _INTEGRATION_SECTION)
 
 # The explicit current-source rule: the integration tests this catalog
-# reconciles, by owning package and test-target name. Everything else --
-# including a test the rule once named whose row and target are both gone --
-# is outside the catalog surface here.
+# reconciles, by owning package and test-target name. Everything else is
+# outside the catalog surface here.
 _CURRENT_INTEGRATION_TESTS: tuple[tuple[str, str], ...] = (
     ("degenbot-ingestion", "headless_boot"),
     ("degenbot-bot", "config_smoke_boot"),
@@ -973,9 +970,7 @@ def _reconcile_integration(
 
     The rule selects exactly two live test targets. A live selected target
     without a row, a selected row without its live target, and a row outside
-    the rule all fail. A target the rule once selected whose row and target
-    are both gone is a removed current target, not a revival tripwire: nothing
-    is asserted about it.
+    the rule all fail; nothing else is part of this catalog surface.
 
     Args:
         packages: The metadata package views.

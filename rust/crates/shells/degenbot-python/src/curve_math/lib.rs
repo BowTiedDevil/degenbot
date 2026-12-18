@@ -101,7 +101,9 @@ fn curve_err(e: CurveMathError) -> PyErr {
 ///
 /// # Errors
 ///
-/// Returns `OverflowError` on uint256 overflow; `ValueError` ("Not converged") after 255 iterations.
+/// Returns `ValueError` on any curve-math failure: `"OVERFLOW"` on uint256
+/// overflow, `"Not converged"` after 255 iterations, `"Index out of bounds"`,
+/// or `"Unsafe value"`; invalid Python arguments also raise `ValueError`.
 #[pyfunction(signature = (xp, amp, n_coins, a_precision, d_variant))]
 pub fn stableswap_get_d(
     xp: &Bound<'_, PyAny>,
@@ -126,7 +128,10 @@ pub fn stableswap_get_d(
 ///
 /// # Errors
 ///
-/// Returns `ValueError` ("Index out of bounds") if `i == j` or out of range; "Not converged" after 255 iterations; `OverflowError` on overflow.
+/// Returns `ValueError` on any curve-math failure: `"Index out of bounds"` if
+/// `i == j` or out of range, `"Not converged"` after 255 iterations,
+/// `"OVERFLOW"` on overflow, or `"Unsafe value"`; invalid Python arguments
+/// also raise `ValueError`.
 #[pyfunction(signature = (i, j, x, xp, amp, n_coins, a_precision, y_variant, d_variant))]
 #[expect(clippy::too_many_arguments)] // mirrors the Vyper contract's 9-arg signature
 pub fn stableswap_get_y(
@@ -160,7 +165,10 @@ pub fn stableswap_get_y(
 ///
 /// # Errors
 ///
-/// Returns `ValueError` ("Index out of bounds") if `i >= n_coins`; "Not converged" after 255 iterations; `OverflowError` on overflow.
+/// Returns `ValueError` on any curve-math failure: `"Index out of bounds"` if
+/// `i >= n_coins`, `"Not converged"` after 255 iterations, `"OVERFLOW"` on
+/// overflow, or `"Unsafe value"`; invalid Python arguments also raise
+/// `ValueError`.
 #[pyfunction(signature = (amp, i, xp, d, n_coins, a_precision, yd_variant))]
 pub fn stableswap_get_y_d(
     amp: &Bound<'_, PyAny>,
@@ -189,7 +197,10 @@ pub fn stableswap_get_y_d(
 ///
 /// # Errors
 ///
-/// Returns `ValueError` ("Unsafe value") on an A/gamma/D/frac safety-assertion failure; "Not converged" after 255 iterations; `OverflowError` on overflow.
+/// Returns `ValueError` on any curve-math failure: `"Unsafe value"` on an
+/// A/gamma/D/frac safety-assertion failure, `"Not converged"` after 255
+/// iterations, `"OVERFLOW"` on overflow, or `"Index out of bounds"`; invalid
+/// Python arguments also raise `ValueError`.
 #[pyfunction(signature = (ann, gamma, xp, d, token_index, n_coins, a_multiplier))]
 pub fn stableswap_newton_y(
     ann: &Bound<'_, PyAny>,
@@ -218,7 +229,8 @@ pub fn stableswap_newton_y(
 ///
 /// # Errors
 ///
-/// Returns `OverflowError` on uint256 overflow.
+/// Returns `ValueError` ("OVERFLOW") on uint256 overflow; invalid Python
+/// arguments also raise `ValueError`.
 #[pyfunction(signature = (x, fee_gamma, n_coins))]
 pub fn stableswap_reduction_coefficient(
     x: &Bound<'_, PyAny>,
@@ -247,7 +259,9 @@ pub fn stableswap_reduction_coefficient(
 ///
 /// # Errors
 ///
-/// Returns `ValueError` if `precision_multipliers` is not a `list[int]`.
+/// Returns `TypeError` if `precision_multipliers` is present but not a
+/// `list`; returns `ValueError` if a list item is not an `int` or a
+/// `token_decimals` entry does not fit `u8`.
 #[pyfunction]
 #[pyo3(signature = (token_decimals, precision_multipliers=None, precision_decimals=18))]
 pub fn derive_rate_and_precision_multipliers(

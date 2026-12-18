@@ -15,7 +15,6 @@ pub mod aave_analysis;
 pub mod chain_reader;
 pub mod discovery_read;
 pub mod exchange_config;
-pub mod observation;
 pub mod pool_read;
 pub mod snapshot;
 
@@ -194,9 +193,10 @@ fn schema_state_label(state: &degenbot_db::SchemaState) -> &'static str {
 /// Python exception.
 ///
 /// - `Db` variant → delegates to [`db_err_to_py`] (a `ValueError`).
-/// - `Chain` variant → `RuntimeError` (loud-failure posture: RPC failures
-///   surface as a typed exception, not swallowed into a silent
-///   degrade-to-sparse path).
+/// - `Chain` and `ChainUnavailable` variants → `RuntimeError` (loud-failure
+///   posture: RPC failures surface as a typed exception, not swallowed into a
+///   silent degrade-to-sparse path).
+/// - `InconsistentTickMap` variant → `ValueError`.
 pub(crate) fn assembly_err_to_py(
     err: &degenbot_substrate::tick_assembly::TickMapAssemblyError,
 ) -> PyErr {
@@ -213,39 +213,41 @@ pub(crate) fn assembly_err_to_py(
     }
 }
 
+/// The database-error policy: every refusal renders as a `ValueError` carrying
+/// the source text (the degenbot Python layer's convention). A prefix is the
+/// only policy variation; all three doors route through here.
+fn value_err_to_py(prefix: &str, err: &impl std::fmt::Display) -> PyErr {
+    PyValueError::new_err(format!("{prefix}{err}"))
+}
+
 /// Map a [`degenbot_db::DbError`] to a Python exception.
-///
-/// Every variant maps to a generic `ValueError` (the degenbot Python layer's
-/// convention for database operation failures).
 pub(crate) fn db_err_to_py(err: &degenbot_db::DbError) -> PyErr {
-    PyValueError::new_err(err.to_string())
+    value_err_to_py("", err)
 }
 
 /// Map a read-session failure to a Python exception, keeping the refusal's own
 /// text: every variant renders the reason an operator needs, and the class is
 /// the same `ValueError` the database failures raise.
 pub(crate) fn read_err_to_py(err: &degenbot_db::read_session::ReadError) -> PyErr {
-    PyValueError::new_err(err.to_string())
+    value_err_to_py("", err)
 }
 
 /// The open-time arm of [`db_err_to_py`]: the same `ValueError` class, with the
 /// path the open was for in front of the database's own reason.
-///
-/// A [`degenbot_db::DbError`] renders its source but never the file it was
-/// opening. The construction-DB boot holds the path it asked the database to
-/// open, and its refusal is read by an operator with one question — WHICH path
-/// refused — so the path rides the message.
 pub(crate) fn db_open_err_to_py(path: &std::path::Path, err: &degenbot_db::DbError) -> PyErr {
-    PyValueError::new_err(format!("cannot open database at {}: {err}", path.display()))
+    value_err_to_py(
+        &format!("cannot open database at {}: ", path.display()),
+        err,
+    )
 }
 
 /// The `degenbot._ffi.db` Python submodule (declarative `#[pymodule]`),
-/// registering 12 `db_*` pyfunctions (plus the gated
-/// `analyze_aave_user_position`) + 13 pyclasses. The `db_` prefix
-/// is retained on the submodule names (unlike the math submodules'
-/// unprefixed names) because (a) the blast radius is much larger (8 Rust
-/// files) and (b) `db_` functions as a functional namespace marker
-/// is clearer than bare `backup_database` on a `db` submodule.
+/// registering the `db_*` file-operation pyfunctions, the row/reader/snapshot
+/// and exchange-config pyclasses, and the gated `aave-updater` analysis seam.
+/// The `db_` prefix is retained on the submodule names (unlike the math
+/// submodules' unprefixed names) because (a) the blast radius spans this
+/// submodule's Rust files and (b) `db_` functions as a functional namespace
+/// marker is clearer than bare `backup_database` on a `db` submodule.
 ///
 /// `degenbot._ffi.db` IS the stable import path: a Python consumer names the
 /// submodule rather than a bare root symbol.

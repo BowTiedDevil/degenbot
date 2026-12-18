@@ -5,12 +5,21 @@
 //! evm2 spine is [`crate::oracle`]; this module layers the V4
 //! pool-specific deploy/seed/swap/call-encoding on top of it).
 //!
-//! **Layering.** Investigation tooling (like the wider [`crate::investigation`]
-//! — run-once diagnostic scaffolding, not library surface), so it relaxes the
-//! pedantic `doc_markdown`/`cast_possible_wrap` nits the production cores keep
-//! (run-once diagnostic scaffolding, not library surface). It
-//! still emits no `pyo3` and holds no engine state—it is a thin, contract-level
-//! evm2 driver over the reusable [`crate::oracle`] spine.
+//! **Layering.** Investigation tooling (like the wider [`crate::investigation`])
+//! — run-once diagnostic scaffolding, not library surface — so it relaxes the
+//! pedantic `doc_markdown`/`cast_possible_wrap` nits the production cores keep.
+//! It still emits no `pyo3` and holds no engine state — it is a thin,
+//! contract-level evm2 driver over the reusable [`crate::oracle`] spine. The
+//! module-level `#![expect]` below carries its own lint relaxations, so the
+//! declaration needs no wrapper in `investigation`.
+//!
+//! The deploy+seed+drive sequence here is shared by the committed
+//! tier-3-path5000 regression test
+//! (`rust/crates/facade/degenbot/tests/tier3_path5000_v4_clamp.rs`). The
+//! reference-bytecode V4 test
+//! (`tests/tier3_v4_pool_swap_vs_reference_bytecode.rs`) keeps its own
+//! creation-bytecode, seeding and swap-encoding helpers.
+
 #![expect(
     clippy::cast_possible_wrap,
     clippy::doc_markdown,
@@ -18,13 +27,6 @@
     clippy::expect_used,
     clippy::panic
 )]
-//!
-//! The deploy+seed+drive sequence lives in ONE place here — shared by the
-//! committed tier-3-path5000 regression test (`tests/tier3_path5000_v4_clamp.rs`;
-//! the `path5000_v4_gas_probe` example it was extracted from was deleted in the
-//! 2026-08-19 sweep). See that test for the full RED→GREEN narrative (the concentrated-liquidity-hop
-//! input clamp turns a 20.7M-gas EMPTY-HALT into a ~190k clean fill under the
-//! 5M executor ceiling).
 
 use std::path::PathBuf;
 
@@ -169,18 +171,67 @@ pub fn encode_v4_swap_call(
     data
 }
 
-/// Decode the packed `BalanceDelta` (amount0 in the high 128 bits, amount1 in
-/// the low 128 bits) into the signed `(amount0, amount1)` the `PoolManager`
-/// answered, each a 128-bit two's-complement word sign-extended into the
-/// 256-bit value.
+/// A V4 `PoolManager` `BalanceDelta` in the caller's terms.
 ///
-/// The sign is half the answer: the two legs of a swap carry opposite signs, and
-/// a magnitude-only reading makes a fill indistinguishable from its mirror —
-/// the opposite-direction swap of the same two amounts decodes to the same pair
-/// of magnitudes. Which side a sign names is the reader's convention to apply
-/// (`tests/tier3_path5000_v4_clamp.rs` pins the one this harness returns); the
-/// decoder's job is to report the answer verbatim.
-pub fn decode_balance_delta(out: &[u8]) -> (I256, I256) {
+/// The `PoolManager` answers two signed currency legs (amount0 high 128 bits,
+/// amount1 low 128 bits), and the sign is from the caller's perspective: a
+/// negative leg is paid into the pool, a positive leg is received. Carrying the
+/// raw signs as a named type keeps readers from having to remember that
+/// convention: [`Self::paid`] and [`Self::received`] answer the non-negative
+/// magnitudes directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BalanceDelta {
+    amount0: I256,
+    amount1: I256,
+}
+
+impl BalanceDelta {
+    /// The two signed currency legs as the `PoolManager` reported them.
+    #[must_use]
+    pub const fn new(amount0: I256, amount1: I256) -> Self {
+        Self { amount0, amount1 }
+    }
+
+    /// The signed amount0 leg (negative = paid, positive = received).
+    #[must_use]
+    pub const fn amount0(self) -> I256 {
+        self.amount0
+    }
+
+    /// The signed amount1 leg (negative = paid, positive = received).
+    #[must_use]
+    pub const fn amount1(self) -> I256 {
+        self.amount1
+    }
+
+    /// The total magnitude the caller paid into the pool (every negative leg).
+    #[must_use]
+    pub fn paid(self) -> U256 {
+        [self.amount0, self.amount1]
+            .into_iter()
+            .filter(I256::is_negative)
+            .fold(U256::ZERO, |total, leg| total + leg.unsigned_abs())
+    }
+
+    /// The total magnitude the caller received from the pool (every positive leg).
+    #[must_use]
+    pub fn received(self) -> U256 {
+        [self.amount0, self.amount1]
+            .into_iter()
+            .filter(|leg| *leg > I256::ZERO)
+            .fold(U256::ZERO, |total, leg| total + leg.unsigned_abs())
+    }
+}
+
+/// Decode the packed `BalanceDelta` (amount0 in the high 128 bits, amount1 in
+/// the low 128 bits) into the typed caller-perspective delta, each leg a
+/// 128-bit two's-complement word sign-extended into the 256-bit value.
+///
+/// # Panics
+///
+/// Panics when `out` is shorter than the 32-byte packed answer.
+#[must_use]
+pub fn decode_balance_delta(out: &[u8]) -> BalanceDelta {
     let mut w32 = [0u8; 32];
     w32.copy_from_slice(&out[0..32]);
     let packed = U256::from_be_bytes(w32);
@@ -196,7 +247,7 @@ pub fn decode_balance_delta(out: &[u8]) -> (I256, I256) {
         arr[16..32].copy_from_slice(&be);
         U256::from_be_bytes(arr)
     };
-    (
+    BalanceDelta::new(
         I256::from_raw(i128_to_u256(hi_u128 as i128)),
         I256::from_raw(i128_to_u256(lo_u128 as i128)),
     )
@@ -205,13 +256,13 @@ pub fn decode_balance_delta(out: &[u8]) -> (I256, I256) {
 /// Result of driving a swap through the real seeded PoolManager.
 pub struct V4RealSwap {
     pub verdict: Verdict,
-    /// The signed `(amount0, amount1)` the `PoolManager` answered, absent unless
+    /// The typed `BalanceDelta` the `PoolManager` answered, absent unless
     /// the swap was accepted: a reverted or halted swap moved nothing, and a
     /// zero delta reports it as a swap that settled at zero.
     ///
     /// A broken fixture has no entry here at all — the deploy and seed steps
     /// report a [`HarnessFailed`] instead of a swap result.
-    pub delta: Option<(I256, I256)>,
+    pub delta: Option<BalanceDelta>,
     pub gas_used: u64,
 }
 
@@ -358,7 +409,10 @@ pub fn drive_real_v4_swap(
 mod tests {
     use super::{decode_balance_delta, deploy_harness, harness_addresses, seed_v4_pool_storage};
     use crate::oracle;
-    use alloy::primitives::{aliases::U128, Address, Bytes, U256};
+    use alloy::primitives::{
+        aliases::{I256, U128},
+        Address, Bytes, U256,
+    };
     use degenbot_pools::{
         v4_pool_id, v4_pool_state_base_slot, v4_slot0_slot, RegisterV4PoolParams, TickInfo,
         V4PoolKey, V4PoolState,
@@ -373,34 +427,38 @@ mod tests {
         word
     }
 
-    /// A V4 `BalanceDelta` is signed, and the two legs of a swap carry opposite
-    /// signs. A magnitude-only reading reports an opposite-direction fill of the
-    /// same two amounts as the identical answer, which is why the decoder keeps
-    /// the sign the `PoolManager` answered instead of its absolute value.
+    /// The typed delta separates the paid and received sides from the signed
+    /// legs, so a caller never has to remember which sign names which side.
     #[test]
-    fn v4_oracle_preserves_delta_sign() {
-        let (paid, received) = decode_balance_delta(&packed(1_000, -950));
-        assert!(!paid.is_negative(), "the positive leg stays positive");
-        assert!(received.is_negative(), "the negative leg stays negative");
-        assert_eq!(paid.unsigned_abs(), U256::from(1_000u64));
-        assert_eq!(received.unsigned_abs(), U256::from(950u64));
-
-        let (mirror_paid, mirror_received) = decode_balance_delta(&packed(-950, 1_000));
-        assert_eq!(mirror_paid.unsigned_abs(), received.unsigned_abs());
-        assert_eq!(mirror_received.unsigned_abs(), paid.unsigned_abs());
-        assert!(
-            mirror_paid.is_negative() && !mirror_received.is_negative(),
-            "the mirror swap pays the other currency, and the signs are the only thing that says so"
-        );
-
-        let (minus_one, zero) = decode_balance_delta(&packed(-1, 0));
-        assert!(minus_one.is_negative());
+    fn balance_delta_accessors_name_the_paid_and_received_legs() {
+        let delta = decode_balance_delta(&packed(1_000, -950));
         assert_eq!(
-            minus_one.unsigned_abs(),
-            U256::from(1u64),
-            "the 128-bit amount sign-extends into the 256-bit word"
+            delta.amount0(),
+            I256::try_from(1_000i64).expect("positive leg fits i256")
         );
-        assert_eq!(zero.unsigned_abs(), U256::ZERO);
+        assert_eq!(
+            delta.amount1(),
+            I256::try_from(-950i64).expect("negative leg fits i256")
+        );
+        assert_eq!(delta.received(), U256::from(1_000u64));
+        assert_eq!(delta.paid(), U256::from(950u64));
+
+        // The mirror swap pays currency0 and receives currency1: the accessors
+        // keep that polarity instead of reporting the same magnitude-only pair.
+        let mirror = decode_balance_delta(&packed(-950, 1_000));
+        assert!(mirror.amount0().is_negative());
+        assert!(!mirror.amount1().is_negative());
+        assert_eq!(mirror.paid(), U256::from(950u64));
+        assert_eq!(mirror.received(), U256::from(1_000u64));
+        assert_eq!(mirror.paid(), delta.paid());
+        assert_eq!(mirror.received(), delta.received());
+
+        // The 128-bit amount sign-extends into the 256-bit word.
+        let minus_one = decode_balance_delta(&packed(-1, 0));
+        assert!(minus_one.amount0().is_negative());
+        assert_eq!(minus_one.paid(), U256::from(1u64));
+        assert_eq!(minus_one.received(), U256::ZERO);
+        assert_eq!(minus_one.amount1(), I256::ZERO);
     }
 
     /// A harness deploy the EVM refuses is a setup failure, not a verdict: the
@@ -508,7 +566,18 @@ mod tests {
             RegisterV4PoolParams {
                 pool_manager: manager,
                 pool_key: pool_key.clone(),
-                ..Default::default()
+                pool_id: [0u8; 32],
+                state_view: alloy::primitives::Address::ZERO,
+                protocol_fee: 0,
+                sqrt_price_x96: alloy::primitives::U256::from(1u128) << 96,
+                liquidity: 0,
+                tick: 0,
+                tick_data: hashbrown::HashMap::new(),
+                update_block: 0,
+                tick_data_block: None,
+                coverage: degenbot_pools::PoolTickCoverage::Sparse,
+                fetcher: None,
+                known_bitmap_words: Vec::new(),
             },
             8,
         );
@@ -553,7 +622,18 @@ mod tests {
             RegisterV4PoolParams {
                 pool_manager: manager,
                 pool_key: pool_key.clone(),
-                ..Default::default()
+                pool_id: [0u8; 32],
+                state_view: alloy::primitives::Address::ZERO,
+                protocol_fee: 0,
+                sqrt_price_x96: alloy::primitives::U256::from(1u128) << 96,
+                liquidity: 0,
+                tick: 0,
+                tick_data: hashbrown::HashMap::new(),
+                update_block: 0,
+                tick_data_block: None,
+                coverage: degenbot_pools::PoolTickCoverage::Sparse,
+                fetcher: None,
+                known_bitmap_words: Vec::new(),
             },
             8,
         );

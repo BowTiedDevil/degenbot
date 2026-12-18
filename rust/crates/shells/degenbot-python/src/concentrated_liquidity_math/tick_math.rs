@@ -77,12 +77,6 @@ fn extract_u160(obj: &Bound<'_, PyAny>) -> PyResult<U160> {
 ///
 /// Returns `PyValueError` if the tick value is invalid
 ///
-/// # Example
-///
-/// ```python
-/// from degenbot._ffi.concentrated_liquidity_math import get_sqrt_ratio_at_tick
-/// ratio = get_sqrt_ratio_at_tick(0)
-/// ```
 #[pyfunction(signature = (tick))]
 pub fn get_sqrt_ratio_at_tick(py: Python<'_>, tick: i32) -> PyResult<Bound<'_, PyAny>> {
     let result = get_sqrt_ratio_at_tick_internal(tick)?;
@@ -114,12 +108,6 @@ pub fn get_sqrt_ratio_at_tick(py: Python<'_>, tick: i32) -> PyResult<Bound<'_, P
 ///
 /// Returns `PyTypeError` if the input is not an int or bytes
 ///
-/// # Example
-///
-/// ```python
-/// from degenbot._ffi.concentrated_liquidity_math import get_tick_at_sqrt_ratio
-/// tick = get_tick_at_sqrt_ratio(79228162514264337593543950336)
-/// ```
 #[pyfunction(signature = (sqrt_price_x96))]
 pub fn get_tick_at_sqrt_ratio(sqrt_price_x96: &Bound<'_, PyAny>) -> PyResult<i32> {
     let sqrt_price = extract_u160(sqrt_price_x96)?;

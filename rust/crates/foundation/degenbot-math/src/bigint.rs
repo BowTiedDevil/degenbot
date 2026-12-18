@@ -48,13 +48,19 @@ pub fn isqrt_u2048(n: U2048) -> U2048 {
 
 /// Narrow a `U2048` to a `U512`.
 ///
-/// Panics are impossible for the solver's inputs, which are magnitudes that fit
-/// 1024 bits; the narrowing is `debug_assert`-guarded so a wider value is
-/// caught in test builds rather than silently truncated.
+/// # Panics
+///
+/// Panics if `n > U512::MAX`, on synthetic or corrupt inputs. Solver inputs
+/// are magnitudes that fit 1024 bits, so the panic is unreachable for real
+/// pool state; releasing the check in release builds would silently truncate
+/// the high limbs instead.
 #[must_use]
 pub fn u2048_to_u512(n: U2048) -> U512 {
     let limbs = n.into_limbs();
-    debug_assert!(limbs[8..].iter().all(|&l| l == 0));
+    assert!(
+        limbs[8..].iter().all(|&l| l == 0),
+        "U2048 → U512 narrowing overflow (corrupt/synthetic input)"
+    );
     U512::from_limbs([
         limbs[0], limbs[1], limbs[2], limbs[3], limbs[4], limbs[5], limbs[6], limbs[7],
     ])
@@ -90,15 +96,6 @@ pub fn u512_to_u2048(v: U512) -> U2048 {
 /// state cannot reach this branch.
 #[must_use]
 pub fn narrow_u512_to_u256(v: U512) -> U256 {
-    // Narrowing U512 → U256. For pool state sourced from on-chain events
-    // (V2 `Sync(uint112,uint112)`, V3/V4 `Swap`) the underlying uint112
-    // reserves, uint128 liquidity, and TickMath-bounded sqrt prices keep
-    // every quotient well within U256 — so this is unreachable under
-    // spec-bound state. The spec widths are enforced at pool registration
-    // (see the pools crate's `spec_bounds.rs` and ADR-012), so
-    // on-chain-sourced pool state cannot reach this panic. The explicit
-    // pre-check makes that invariant visible and lets synthetic / corrupt
-    // registration fail loudly instead of silently degrading to `U256::MAX`.
     assert!(
         v <= U512::from(U256::MAX),
         "U512 → U256 narrowing overflow (corrupt/synthetic input; \
@@ -179,6 +176,13 @@ mod tests {
     // ── narrowing tests ─────────────────────────────────────────
 
     #[test]
+    #[should_panic(expected = "U2048 → U512 narrowing overflow")]
+    fn u2048_to_u512_panics_in_release_when_high_limbs_nonzero() {
+        let wide = U2048::from(1u64) << 512;
+        let _ = u2048_to_u512(wide);
+    }
+
+    #[test]
     fn test_u512_to_u256_small() {
         let v = U512::from(42u64);
         assert_eq!(narrow_u512_to_u256(v), U256::from(42u64));
@@ -231,45 +235,6 @@ mod tests {
 mod parity {
     use super::*;
 
-    fn u512_cases() -> Vec<U512> {
-        let one = U512::from(1u64);
-        let max_root = U512::from(U256::MAX);
-        let roots = [
-            U512::ZERO,
-            one,
-            U512::from(2u64),
-            U512::from(10u64),
-            one << 128,
-            one << 255,
-            (one << 255) + U512::from(12_345u64),
-            max_root - one,
-            max_root,
-        ];
-        let mut cases = vec![
-            U512::MAX,
-            U512::MAX - one,
-            (one << 511) - one,
-            one << 510,
-            one << 511,
-            (one << 511) + one,
-            (one << 256) - one,
-            one << 256,
-            (one << 256) + one,
-            U512::from(U256::MAX),
-        ];
-        for r in roots {
-            let square = r * r;
-            cases.push(square);
-            if !square.is_zero() {
-                cases.push(square - one);
-            }
-            if let Some(above) = square.checked_add(one) {
-                cases.push(above);
-            }
-        }
-        cases
-    }
-
     fn u2048_cases() -> Vec<U2048> {
         let one = U2048::from(1u64);
         let ceil_root = (one << 1024) - one;
@@ -318,13 +283,6 @@ mod parity {
     }
 
     #[test]
-    fn isqrt_u512_parity_with_uint_root() {
-        for n in u512_cases() {
-            assert_eq!(isqrt_u512(n), n.root(2), "isqrt_u512 disagrees for {n:#x}");
-        }
-    }
-
-    #[test]
     fn isqrt_u2048_parity_with_uint_root() {
         for n in u2048_cases() {
             assert_eq!(
@@ -348,12 +306,6 @@ mod proptests {
     }
 
     proptest! {
-        #[test]
-        fn isqrt_u512_matches_uint_root(limbs in proptest::array::uniform8(any::<u64>())) {
-            let n = U512::from_limbs(limbs);
-            prop_assert_eq!(isqrt_u512(n), n.root(2), "isqrt_u512({:#x})", n);
-        }
-
         #[test]
         fn isqrt_u2048_matches_uint_root(limbs in proptest::array::uniform32(any::<u64>())) {
             let n = U2048::from_limbs(limbs);

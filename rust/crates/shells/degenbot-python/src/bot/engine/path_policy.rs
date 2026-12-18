@@ -16,8 +16,8 @@
 use alloy::primitives::{Address, U256};
 use degenbot_bot::crawl::{
     touched_tokens, CrawlPathPolicy, DenyWhy, DuplicatePoolPolicy, HopBounds, HopComposition,
-    LiquidityFloor, LiquidityProxy, PathCompositionView, PathPolicyVerdict, PolicyRefusal,
-    PoolIdentityTag, TokenFilter,
+    LiquidityFloor, LiquidityProxy, LiquidityReading, PathCompositionView, PathPolicyVerdict,
+    PolicyRefusal, PoolIdentityTag, TokenFilter,
 };
 use degenbot_pools::RegisteredPoolFamily;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -159,7 +159,8 @@ impl PyPathCompositionView {
     /// family tag, its duplicate-guard identity (`address` for the
     /// address-keyed families, `v4_pool_id` for a V4 pool), its
     /// `zero_for_one` orientation with the pool's `token0`/`token1` wire
-    /// spellings, and its `liquidity` reading (or None).
+    /// spellings, and its `liquidity` reading (or None, which is a
+    /// [`LiquidityReading::Missing`] reading a configured floor refuses).
     ///
     /// # Errors
     ///
@@ -194,7 +195,8 @@ impl PyPathCompositionView {
     /// Returns None when the path passes every enabled rule, or the core's
     /// refusal rendered as a dict keyed by `kind` (`hop-count-insufficient`,
     /// `hop-count-exceeded`, `token-denylisted`, `duplicate-pool`,
-    /// `insufficient-liquidity`) with that rule's own payload.
+    /// `insufficient-liquidity`, `liquidity-unmeasured`) with that rule's own
+    /// payload.
     ///
     /// # Errors
     ///
@@ -268,12 +270,12 @@ fn hop_from_python(hop: &Bound<'_, PyAny>, index: usize) -> PyResult<HopComposit
         (token1, token0)
     };
     let liquidity = match optional("liquidity")? {
-        Some(value) => Some(u256_from_python(&value).map_err(|_| {
+        Some(value) => LiquidityReading::Measured(u256_from_python(&value).map_err(|_| {
             PyValueError::new_err(format!(
                 "PathCompositionView: hop {index}.liquidity is not an integer"
             ))
         })?),
-        None => None,
+        None => LiquidityReading::Missing,
     };
 
     Ok(HopComposition {
@@ -326,11 +328,10 @@ fn u256_from_python(value: &Bound<'_, PyAny>) -> PyResult<U256> {
     u256_python_text(&text)
 }
 
-/// The int's string repr as a `U256`, read in ruint's `FromStr` domain — the
-/// old bare `text.parse::<U256>()`: a `0x`/`0X` prefix selects hex, `0o`/`0O`
-/// octal, `0b`/`0B` binary, and anything else is DECIMAL, over the text
-/// VERBATIM (no trim). A digit-free body refuses — ruint reads "" as zero and
-/// skips `_` separators.
+/// Parse a Python integer's string repr as a `U256` in ruint's `FromStr`
+/// domain (no trimming): a `0x`/`0X` prefix selects hex, `0o`/`0O` octal,
+/// `0b`/`0B` binary, and anything else is decimal. A digit-free body is
+/// refused even though ruint would read "" as zero and skip `_` separators.
 fn u256_python_text(text: &str) -> PyResult<U256> {
     degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text)
         .map_err(|_| PyValueError::new_err(format!("`{text}` is not a 256-bit value")))
@@ -420,6 +421,10 @@ fn refusal_dict<'py>(py: Python<'py>, refusal: &PolicyRefusal) -> PyResult<Bound
             dict.set_item("pool_id", *pool_id)?;
             dict.set_item("liquidity", liquidity.to_string())?;
             dict.set_item("min", min.to_string())?;
+        }
+        PolicyRefusal::LiquidityUnmeasured { pool_id } => {
+            dict.set_item("kind", "liquidity-unmeasured")?;
+            dict.set_item("pool_id", *pool_id)?;
         }
         PolicyRefusal::Oracle { detail } => {
             return Err(PyRuntimeError::new_err(format!(

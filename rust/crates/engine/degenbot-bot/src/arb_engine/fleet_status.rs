@@ -58,22 +58,31 @@ pub struct FleetRuntimeStatus {
 /// Compute the runtime status: budget, plan, census - from the
 /// stamped boot when an engine constructed, else the live
 /// default-profile projection (`fleet_booted` names the view).
-///
-/// # Panics
-///
-/// Never in practice: the stamped boot already BOOTED (its plan is
-/// legal by construction), and the live default projection derives
-/// from the detected quota (above the host floor whenever a fleet can
-/// boot at all). The expects name the invariant, not a
-/// caller-reachable arm.
 #[must_use]
 pub fn fleet_runtime_status() -> FleetRuntimeStatus {
     let registry = crate::arb_engine::fleet_boot::FleetBootRegistry::process();
     // candidate 4: the canonical process boot is the registry's
     // first-wins latch — whichever registry role (sim/registration) installed
     // first — never a role module's private static.
-    let boot: FleetBoot = registry.process_boot().unwrap_or_else(live_default_boot);
     let fleet_booted = registry.boot_installed();
+    let boot: FleetBoot = match registry.process_boot() {
+        Some(boot) => boot,
+        None => match live_default_boot() {
+            Ok(boot) => boot,
+            Err(error) => {
+                return FleetRuntimeStatus {
+                    fleet_booted,
+                    profile: FleetProfile::Auto,
+                    quota_cpus: 0.0,
+                    binding: None,
+                    oversubscribed: false,
+                    tier_refused: Some(format!("quota-detection-unavailable: {error}")),
+                    budget: None,
+                    census: degenbot_core::worker_census::snapshot(),
+                };
+            }
+        },
+    };
     // The status NEVER panics: an unhostable boot (below the host floor
     // - possible only on the pre-construction live view) is DATA (the
     // refused view: no binding, no budget, the refusal string).
@@ -116,14 +125,14 @@ fn tier_refused_string(plan: &FleetPlan) -> Option<String> {
 }
 /// The pre-construction view: the LIVE-detected quota with the default
 /// profile (the pure plan function projects what the host WOULD run).
-fn live_default_boot() -> FleetBoot {
-    FleetBoot {
+fn live_default_boot() -> Result<FleetBoot, degenbot_workers::quota::QuotaDetectionError> {
+    Ok(FleetBoot {
         profile: FleetProfile::Auto,
-        quota_cpus: degenbot_workers::quota::fractional_cpu_budget(),
+        quota_cpus: degenbot_workers::quota::fractional_cpu_budget()?,
         overrides: degenbot_workers::budget::BudgetOverrides::default(),
         posture: degenbot_workers::posture::PosturePolicy::doc_defaults(),
         owner: None,
-    }
+    })
 }
 /// The resolved lane-to-thread binding of the process's fleet profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,7 +201,7 @@ pub fn record_fleet_profile_at_install(boot: &FleetBoot) {
     if summary.binding == FleetBinding::Serial {
         op_warn!(domain = solver, profile = summary.profile,
             quota_cpus = boot.quota_cpus,
-            "PRODUCTION ALERT: this host resolved to the SERIAL tier              (2-5 cores: one cycle lane per host) - the small-host arm is a              degradation signal, never a silent narrow (FF-T5)"
+            "PRODUCTION ALERT: this host resolved to the SERIAL tier (2-5 cores: one cycle lane per host) - the small-host arm is a degradation signal, never a silent narrow (FF-T5)"
         );
     }
 }
@@ -245,13 +254,10 @@ mod tests {
         };
         assert!(tier_refused_string(&clean).is_none());
     }
-    /// candidate4 pin 2 - RED at HEAD (the registry does not exist yet;
-    /// `fleet_runtime_status` reads `fleet_registration_executor`'s module
-    /// statics). TARGET (post-T2): `fleet_status` reads the ONE
-    /// `fleet_boot::FleetBootRegistry`; whichever role installs first owns the
-    /// canonical process boot, stamped exactly once, and
-    /// `fleet_runtime_status()` reports the SAME boot facts regardless of
-    /// install order.
+    /// `fleet_status` reads the ONE `fleet_boot::FleetBootRegistry`; whichever
+    /// role installs first owns the canonical process boot, stamped exactly
+    /// once, and `fleet_runtime_status()` reports the SAME boot facts
+    /// regardless of install order.
     #[test]
     fn candidate4_runtime_status_ignores_install_order_first_wins_once() {
         let registry = crate::arb_engine::fleet_boot::FleetBootRegistry::process();

@@ -22,6 +22,8 @@ use crate::rows::Erc20TokenRow;
 pub struct TokenCatalog {
     chain_id: i64,
     tokens: Vec<Erc20TokenRow>,
+    /// The row id of each entry in `tokens`, parallel by construction.
+    row_ids: Vec<u64>,
     ids: HashMap<Address, u64>,
     native_sentinels: Vec<u64>,
 }
@@ -31,17 +33,31 @@ impl TokenCatalog {
         chain_id: i64,
         tokens: Vec<Erc20TokenRow>,
         native_sentinels: Vec<u64>,
-    ) -> Self {
-        let ids = tokens
-            .iter()
-            .filter_map(|token| u64::try_from(token.id).ok().map(|id| (token.address, id)))
-            .collect();
-        Self {
+    ) -> Result<Self, crate::DbError> {
+        let mut ids = HashMap::with_capacity(tokens.len());
+        let mut row_ids = Vec::with_capacity(tokens.len());
+        for token in &tokens {
+            let id = u64::try_from(token.id).map_err(|_| {
+                crate::DbError::Decode(format!(
+                    "erc20_tokens id {} on chain {chain_id} is outside the u64 token-id range",
+                    token.id
+                ))
+            })?;
+            if ids.insert(token.address, id).is_some() {
+                return Err(crate::DbError::Decode(format!(
+                    "erc20_tokens chain {chain_id} repeats address {}",
+                    token.address
+                )));
+            }
+            row_ids.push(id);
+        }
+        Ok(Self {
             chain_id,
             tokens,
+            row_ids,
             ids,
             native_sentinels,
-        }
+        })
     }
 
     /// The chain this catalog was read for.
@@ -54,6 +70,13 @@ impl TokenCatalog {
     #[must_use]
     pub fn tokens(&self) -> &[Erc20TokenRow] {
         &self.tokens
+    }
+
+    /// Every token row paired with its id from one iteration, so a boundary
+    /// projection never derives an id through a second lookup that could
+    /// silently miss.
+    pub fn tokens_with_ids(&self) -> impl Iterator<Item = (&Erc20TokenRow, u64)> + '_ {
+        self.tokens.iter().zip(self.row_ids.iter().copied())
     }
 
     /// How many token rows the chain stores.
@@ -92,6 +115,61 @@ impl TokenCatalog {
     }
 }
 
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "tests assert on known-valid fixtures")]
+mod tests {
+    use alloy::primitives::Address;
+
+    use super::TokenCatalog;
+    use crate::rows::Erc20TokenRow;
+
+    fn row(id: i64, address_byte: u8) -> Erc20TokenRow {
+        Erc20TokenRow {
+            id,
+            chain: 1,
+            address: Address::repeat_byte(address_byte),
+            name: None,
+            symbol: None,
+            decimals: None,
+        }
+    }
+
+    /// The catalog's row list and address index are one snapshot: every row
+    /// carries its own id, so an unrepresentable id refuses at construction
+    /// instead of silently shrinking the boundary token map.
+    #[test]
+    fn token_catalog_refuses_a_row_whose_id_cannot_be_projected() {
+        let error = TokenCatalog::new(1, vec![row(-1, 0x11)], Vec::new())
+            .expect_err("a negative token id is outside the u64 id domain");
+        let message = error.to_string();
+        assert!(
+            message.contains("erc20_tokens id -1") && message.contains("chain 1"),
+            "the refusal names the row id and chain: {message}"
+        );
+    }
+
+    #[test]
+    fn token_catalog_refuses_a_duplicate_chain_address() {
+        let error = TokenCatalog::new(1, vec![row(1, 0x11), row(2, 0x11)], Vec::new())
+            .expect_err("one chain address names one token id");
+        assert!(error.to_string().contains("repeats address"), "{error}");
+    }
+
+    #[test]
+    fn tokens_with_ids_pairs_every_row_with_its_address_lookup() {
+        let catalog = TokenCatalog::new(1, vec![row(3, 0x11), row(4, 0x22)], Vec::new())
+            .expect("valid tokens");
+        let pairs: Vec<(Address, u64)> = catalog
+            .tokens_with_ids()
+            .map(|(token, id)| (token.address, id))
+            .collect();
+        assert_eq!(pairs.len(), catalog.len());
+        for (address, id) in pairs {
+            assert_eq!(catalog.token_id(&address), Some(id));
+        }
+    }
+}
+
 impl ReadSession<'_, Observe> {
     /// The coherent token catalog of `chain_id`: every token row, the address
     /// index over them, and the chain's protocol-sentinel ids, all from one
@@ -116,5 +194,5 @@ pub(crate) fn token_catalog_on(
 ) -> Result<TokenCatalog, ReadError> {
     let tokens = fetch_tokens_for_chain_on_conn(connection, chain_id)?;
     let native_sentinels = fetch_native_sentinel_token_ids_on_conn(connection, chain_id)?;
-    Ok(TokenCatalog::new(chain_id, tokens, native_sentinels))
+    Ok(TokenCatalog::new(chain_id, tokens, native_sentinels)?)
 }

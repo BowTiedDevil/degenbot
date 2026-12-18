@@ -685,6 +685,10 @@ mod tests {
     };
     use degenbot_workers::role::WorkerRole;
     use proptest::prelude::*;
+
+    fn claim(role: WorkerRole, key: Option<u64>) -> degenbot_workers::slot::PinClaim {
+        degenbot_workers::slot::PinClaim::new(role, key).expect("valid test pin claim")
+    }
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -926,7 +930,8 @@ mod tests {
                 HostKind::Pooled => None,
                 HostKind::Solve => solve_key,
             };
-            Unit::new(self.unit_seq, self.role(), key, false, Box::new(|_ctx| {}))
+            let claim = claim(self.role(), key);
+            Unit::new(self.unit_seq, claim, false, Box::new(|_ctx| {}))
         }
         fn pump_handle(&mut self) -> HostPump<'_> {
             // Read the copy fields BEFORE the mutable borrows (disjoint
@@ -1193,8 +1198,7 @@ mod tests {
         force_cordoned(owner);
         let foreign = Unit::new(
             9_001,
-            WorkerRole::PoolStateUpdater,
-            None,
+            claim(WorkerRole::PoolStateUpdater, None),
             false,
             Box::new(|_ctx| {}),
         );
@@ -1237,11 +1241,9 @@ mod tests {
         force_cordoned(owner);
         let foreign = Unit::new(
             9_002,
-            WorkerRole::Solver,
-            // A bin key: Solver leases are PINNED-key (T1's pinnable-key
-            // constraints) — a keyless Solver unit could not be granted,
-            // and the drive must reach the grant to pin the row-#6 denial.
-            Some(SOLVE_BIN_KEY_BASE),
+            // A bin claim: Solver leases are PINNED-key, so the drive reaches
+            // the grant to pin the row-#6 denial.
+            claim(WorkerRole::Solver, Some(SOLVE_BIN_KEY_BASE)),
             false,
             Box::new(|_ctx| {}),
         );
@@ -1572,6 +1574,7 @@ mod tests {
         let owner = hermetic_owner();
         force_cordoned(owner);
         let recorder = Recorder::new();
+        let ticks = Arc::new(AtomicU64::new(0));
         let backstop = Duration::from_millis(50);
         std::thread::scope(|scope| {
             // The channel + backlog live INSIDE the scope body so the
@@ -1587,6 +1590,7 @@ mod tests {
             let discipline = RecordingDiscipline {
                 recorder: Arc::clone(&recorder),
             };
+            let ticks_in = Arc::clone(&ticks);
             scope.spawn(move || {
                 HostPump {
                     host: &mut host,
@@ -1601,22 +1605,29 @@ mod tests {
                     fault: None,
                     resolution: &mut FaultResolution::new(false),
                     panics: &mut SeatPanicCensus::new(),
-                    ticks: None,
+                    ticks: Some(&ticks_in),
                 }
                 .run(rx);
             });
             // Seed one unit under the cordon: it is HELD in the backlog.
             tx.send(HostMsg::Enqueue(Unit::new(
                 1,
-                WorkerRole::PoolStateUpdater,
-                None,
+                claim(WorkerRole::PoolStateUpdater, None),
                 false,
                 Box::new(|_ctx| {}),
             )))
             .expect("submit");
-            // Let the host process the message and park with a Backed
-            // backlog (still cordoned: nothing may seat).
-            std::thread::sleep(Duration::from_millis(200));
+            // Wait for the host's own backstop tick: it proves the message
+            // was processed and the loop is parked on the Backed backlog
+            // (still cordoned: nothing may seat).
+            let parked_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while ticks.load(Ordering::Relaxed) == 0 {
+                assert!(
+                    std::time::Instant::now() < parked_deadline,
+                    "the host never armed the backstop after processing the held unit"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert!(
                 !recorder
                     .snapshot()
@@ -1697,28 +1708,26 @@ mod tests {
             for id in 1..=n {
                 tx.send(HostMsg::Enqueue(Unit::new(
                     id,
-                    WorkerRole::PoolStateUpdater,
-                    None,
+                    claim(WorkerRole::PoolStateUpdater, None),
                     false,
                     Box::new(|_ctx| {}),
                 )))
                 .expect("submit");
             }
-            let window = Duration::from_millis(400);
-            let start = std::time::Instant::now();
-            std::thread::sleep(window);
-            let elapsed = start.elapsed();
+            // Wait on the observable tick count itself: three backstop
+            // ticks after the flood, with no fixed window or fudge allowance.
+            let tick_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while ticks.load(Ordering::Relaxed) < 3 {
+                assert!(
+                    std::time::Instant::now() < tick_deadline,
+                    "the backstop must tick while a backlog is held"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let observed = ticks.load(Ordering::Relaxed);
-            let allowed =
-                u64::try_from(elapsed.as_millis() / backstop.as_millis()).unwrap_or(u64::MAX) + 6;
             assert!(
-                observed >= 1,
-                "the backstop must tick while a backlog is held"
-            );
-            assert!(
-                observed <= allowed && observed < n,
-                "ticks {observed} must be bounded by elapsed/backstop ({allowed}) and \
-                 far below the {n} messages — bounded by time, not message volume"
+                observed < n,
+                "ticks {observed} must stay far below the {n} messages — bounded by time, not message volume"
             );
             assert!(
                 !recorder
@@ -1858,8 +1867,7 @@ mod tests {
             });
             tx.send(HostMsg::Enqueue(Unit::new(
                 1,
-                WorkerRole::PoolStateUpdater,
-                None,
+                claim(WorkerRole::PoolStateUpdater, None),
                 false,
                 Box::new(|_ctx| {}),
             )))
@@ -2177,8 +2185,7 @@ mod tests {
         driven.guard = NoProgressGuard::new(2);
         driven.backlog.push_back(Unit::new(
             1,
-            WorkerRole::PoolStateUpdater,
-            None,
+            claim(WorkerRole::PoolStateUpdater, None),
             false,
             Box::new(|_ctx| {}),
         ));
@@ -2215,8 +2222,7 @@ mod tests {
         driven.guard = NoProgressGuard::new(3);
         driven.backlog.push_back(Unit::new(
             1,
-            WorkerRole::PoolStateUpdater,
-            None,
+            claim(WorkerRole::PoolStateUpdater, None),
             false,
             Box::new(|_ctx| {}),
         ));
@@ -3114,14 +3120,22 @@ mod tests {
                     );
                     continue;
                 }
-                assert_eq!(progress, ProgressState::Backed, "a held backlog is Backed");
                 let admits = admission(driven.pump_handle().admission_inputs()).admits();
-                // `Backed` arms the backstop (run() blocks on recv_timeout
-                // iff Backed), so the enabled-transition disjunction is total.
+                // A held backlog must have an enabled transition: either the
+                // pure admission admits it, or Backed (which arms the
+                // backstop) is the progress state. This asserts the
+                // implication, not a restatement of an earlier equality.
                 assert!(
                     admits || progress == ProgressState::Backed,
-                    "zero enabled transitions: backlog={backlog} cordon={cordon}"
+                    "zero enabled transitions: backlog={backlog} cordon={cordon} progress={progress:?}"
                 );
+                if !admits {
+                    assert_eq!(
+                        progress,
+                        ProgressState::Backed,
+                        "a held backlog that cannot admit must arm the backstop"
+                    );
+                }
             }
         }
     }

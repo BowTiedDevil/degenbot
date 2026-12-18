@@ -62,7 +62,10 @@ while [ "$#" -gt 0 ]; do
             static_lib="$2"
             shift
             ;;
-        -h|--help) sed -n '2,42p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help)
+            awk 'NR > 1 && /^set -euo pipefail$/ { exit } NR > 1 { print }' "${BASH_SOURCE[0]}"
+            exit 0
+            ;;
         *) echo "provision-llvm23: unknown argument '$1'" >&2; exit 2 ;;
     esac
     shift

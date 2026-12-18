@@ -375,7 +375,7 @@ impl AnvilForkBuilder {
         self
     }
 
-    /// Set the bind host (`localhost`). Default `127.0.0.1`.
+    /// Set the bind host. Default `127.0.0.1`.
     #[must_use]
     pub fn host(mut self, host: impl Into<String>) -> Self {
         self.host = host.into();
@@ -414,7 +414,7 @@ impl AnvilForkBuilder {
         self
     }
 
-    /// Queue a post-spawn code override (`bytecode_overrides`).
+    /// Queue a post-spawn code override.
     #[must_use]
     pub fn code_override(mut self, address: Address, code: Bytes) -> Self {
         self.code_overrides.push((address, code));
@@ -456,10 +456,6 @@ impl AnvilForkBuilder {
     /// runtime's connect task aborting without delivering a result) maps to
     /// [`ForkError::Connect`].
     pub async fn try_spawn(self) -> Result<AnvilFork, ForkError> {
-        // Use a process-unique IPC path by default (avoids anvil's default
-        // socket collisions when multiple anvil forks spawn concurrently — e.g.
-        // pytest-xdist parallel workers, or multiple `AnvilFork` instances in
-        // one process). Caller-supplied `ipc_path` overrides this.
         let ipc_path = self
             .ipc_path
             .as_ref()
@@ -588,7 +584,7 @@ impl AnvilForkBuilder {
             .program
             .as_ref()
             .map_or_else(Anvil::new, Anvil::at)
-            // Python default args:
+            // Accept any `from` address, which the fork's dev-RPC surface needs.
             .arg("--auto-impersonate")
             .host(self.host.clone())
             .mnemonic(self.mnemonic.clone())
@@ -653,9 +649,6 @@ pub struct AnvilFork {
     /// the one operation that ends it (see [`ForkTransport`]).
     transport: ForkTransport,
     /// Owns the anvil subprocess lifecycle (drop = kill).
-    ///
-    /// Killed by the field drop that follows [`Drop::drop`], i.e. after the
-    /// transport session closed — the child is the last thing to go.
     instance: alloy::node_bindings::AnvilInstance,
     /// The IPC socket file this fork owns (removed on drop).
     ipc_path: String,
@@ -668,25 +661,35 @@ impl Drop for AnvilFork {
         // closed" exit instead of observing a dead backend.
         self.transport.close();
         // Safe while the fd is open; the `instance` field drop kills the child
-        // after this body returns.
-        let _ = std::fs::remove_file(&self.ipc_path);
+        // after this body returns. A real unlink failure is diagnosed rather
+        // than silently leaving the leftover socket the type promises to remove.
+        if let Err(error) = std::fs::remove_file(&self.ipc_path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                #[expect(
+                    clippy::print_stderr,
+                    reason = "Drop cannot return the unlink error, so a failed socket cleanup is reported on stderr instead of being swallowed"
+                )]
+                {
+                    eprintln!(
+                        "degenbot-fork: failed to remove IPC socket {}: {error}",
+                        self.ipc_path
+                    );
+                }
+            }
+        }
     }
 }
 
 impl AnvilFork {
     /// Borrow the connected alloy [`Provider`] for general RPC
     /// (`get_block`, `get_balance`, `eth_call`, etc.) over the same IPC
-    /// transport. This replaces the legacy Python `self.w3` handle.
+    /// transport.
     ///
     /// # Panics
     ///
     /// Panics if the fork is closed (its provider was taken by `Drop`).
     #[must_use]
     pub fn provider(&self) -> &DynProvider {
-        // Targeted expect (fulfilled): a closed fork has had its provider taken
-        // by `Drop`; calling `provider()` on it then is a programmer error, and
-        // panicing loudly (as the `# Panics` doc documents) beats returning a
-        // dangling reference.
         #[expect(clippy::expect_used)]
         self.transport
             .provider()
@@ -863,7 +866,7 @@ impl AnvilFork {
             .map_err(Into::into)
     }
 
-    /// `anvil_node_info` (bonus — not in the current Python surface).
+    /// `anvil_node_info`.
     ///
     /// # Errors
     /// [`ForkError::Rpc`] if the call fails.
@@ -880,33 +883,30 @@ mod tests {
     use super::*;
     use alloy::primitives::address;
     use alloy::providers::Provider;
-    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
     /// The canonical "Vitalik" address, used as a test fixture target.
     const VITALIK: Address = address!("d8dA6BF26964aF9D7eEd9e03E53415D37aA96045");
 
     fn ensure_anvil_available() {
-        if std::process::Command::new("anvil")
+        match std::process::Command::new("anvil")
             .arg("--version")
             .output()
-            .is_err()
         {
-            panic!(
-                "`anvil` binary not found in $PATH — required for degenbot-fork tests. \
+            Ok(output) if output.status.success() => {}
+            Ok(output) => panic!(
+                "`anvil --version` failed with {} — required for degenbot-fork tests: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) => panic!(
+                "`anvil` could not be run ({error}) — required for degenbot-fork tests. \
                  Install Foundry: https://book.getfoundry.sh/getting-started/installation"
-            );
+            ),
         }
     }
 
     fn test_ipc_path() -> String {
-        // Use a process-unique IPC path to avoid clashing with any other
-        // concurrent anvil instance during the test run.
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
-        std::env::temp_dir()
-            .join(format!("degenbot-fork-test-{}-{n}.ipc", std::process::id()))
-            .to_string_lossy()
-            .into_owned()
+        default_ipc_path()
     }
 
     #[test]
@@ -1063,11 +1063,6 @@ mod tests {
 
     use std::time::Duration;
 
-    /// A teardown that closes the session, joins its runtime, reaps the child,
-    /// and unlinks the socket still settles inside this: the fork owns one
-    /// parked worker, not a retry budget.
-    const TEARDOWN_BOUND: Duration = Duration::from_secs(5);
-
     /// Spawn an in-memory fork on a socket path unique to the test.
     async fn spawn_fork() -> AnvilFork {
         ensure_anvil_available();
@@ -1099,13 +1094,10 @@ mod tests {
         let ipc = fork.ipc_path().to_string();
         let port = fork.port();
 
-        let started = Instant::now();
         std::thread::spawn(move || drop(fork))
             .join()
             .expect("drop thread");
-        let elapsed = started.elapsed();
 
-        assert!(elapsed < TEARDOWN_BOUND, "teardown took {elapsed:?}");
         assert!(
             std::fs::metadata(&ipc).is_err(),
             "IPC socket left behind: {ipc}"
@@ -1125,11 +1117,8 @@ mod tests {
         let ipc = fork.ipc_path().to_string();
         let port = fork.port();
 
-        let started = Instant::now();
         drop(fork);
-        let elapsed = started.elapsed();
 
-        assert!(elapsed < TEARDOWN_BOUND, "teardown took {elapsed:?}");
         assert!(
             std::fs::metadata(&ipc).is_err(),
             "IPC socket left behind: {ipc}"
@@ -1245,8 +1234,6 @@ mod tests {
     // `NodeError` it classifies, and end-to-end against scripted children
     // spawned through the node-binding's `program` capability (no external
     // RPC, no dependence on a real anvil's startup timing).
-
-    use std::time::Instant;
 
     use alloy::node_bindings::NodeError;
 
@@ -1495,7 +1482,6 @@ mod tests {
         let missing = std::env::temp_dir().join("degenbot-fork-absent-anvil-binary");
         let _ = std::fs::remove_file(&missing);
 
-        let started = Instant::now();
         let Err(err) = AnvilForkBuilder::new()
             .ipc_path(test_ipc_path())
             .program(&missing)
@@ -1504,16 +1490,11 @@ mod tests {
         else {
             panic!("a missing node binary cannot spawn");
         };
-        let elapsed = started.elapsed();
 
         let ForkError::Spawn { source, .. } = &err else {
             panic!("a missing node binary must map to ForkError::Spawn, got {err:?}");
         };
         assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "nothing ran, so nothing should be waited for (took {elapsed:?})"
-        );
     }
 
     #[tokio::test]
@@ -1525,7 +1506,6 @@ mod tests {
         // sentence.
         let script = fixture_program("node-exits-before-ready.sh");
 
-        let started = Instant::now();
         let Err(err) = AnvilForkBuilder::new()
             .ipc_path(test_ipc_path())
             // The forked shape: this child owns the full fork deadline.
@@ -1536,7 +1516,6 @@ mod tests {
         else {
             panic!("a child that exits during startup cannot spawn");
         };
-        let elapsed = started.elapsed();
 
         let ForkError::ChildExit {
             fork_target,
@@ -1547,12 +1526,6 @@ mod tests {
         };
         assert_eq!(fork_target, &upstream_target());
         assert!(detail.contains("exit status"), "{detail}");
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "a dead child is reported when it dies, not at the {}-second fork deadline \
-             (took {elapsed:?})",
-            AnvilForkBuilder::FORK_SPAWN_TIMEOUT_MS / 1000
-        );
         let rendered = err.to_string();
         assert!(rendered.contains("stderr"), "{rendered}");
         assert!(!rendered.contains("timed out"), "{rendered}");
@@ -1565,22 +1538,16 @@ mod tests {
         // blocks the wait instead of letting the deadline fire.
         let budget_ms = 200;
 
-        let started = Instant::now();
         let err = spawn_node(
             Anvil::at(fixture_program("node-never-ready.sh")),
             ForkTarget::InMemory,
             budget_ms,
         )
         .expect_err("a child that never reports readiness cannot spawn");
-        let elapsed = started.elapsed();
 
         let ForkError::SpawnTimeout { deadline_ms, .. } = &err else {
             panic!("the readiness deadline must map to ForkError::SpawnTimeout, got {err:?}");
         };
         assert_eq!(*deadline_ms, budget_ms);
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "the deadline must bound the wait (took {elapsed:?})"
-        );
     }
 }

@@ -158,8 +158,8 @@
 //! yields the task before its nothing counts — a poll with no cooperative
 //! budget left reports Pending whatever its read holds, so counting those
 //! reports without a fresh budget manufactures stalls and spins — and after
-//! [`MAX_IDLE_ROUNDS`] consecutive passes that neither progressed nor settled a
-//! read, the run fails with [`FanoutError::Stalled`] naming the candidate
+//! more than [`MAX_IDLE_ROUNDS`] consecutive passes that neither progressed nor
+//! settled a read, the run fails with [`FanoutError::Stalled`] naming the candidate
 //! indices still waiting, instead of parking the caller forever.
 //!
 //! # Shutdown and cancellation
@@ -244,9 +244,9 @@ use super::session::{Evm2CaptureMode, Evm2SimError, Evm2SimSequence, Evm2SimSess
 use super::state_override::apply_simulation_overrides;
 use crate::sim::SimulationOverrideParams;
 
-/// How many consecutive passes a driver tolerates with no fiber runnable and no
-/// read round settled before it reports [`FanoutError::Stalled`] instead of
-/// parking the caller forever.
+/// How many consecutive idle passes a driver tolerates with no fiber runnable
+/// and no read round settled before reporting [`FanoutError::Stalled`] on the
+/// next pass, instead of parking the caller forever.
 pub const MAX_IDLE_ROUNDS: usize = 8;
 
 /// The fan-out's shape: W driver workers and F total active EVM slots (see the
@@ -379,10 +379,16 @@ impl FanoutEngineConfig {
     fn armed_state<'a>(
         database: impl DynDatabase + 'a,
         overrides: &SimulationOverrideParams,
-    ) -> impl DynDatabase + 'a {
+        candidate: usize,
+    ) -> Result<impl DynDatabase + 'a, FanoutError> {
         let mut state = CacheDB::new(database);
-        apply_simulation_overrides(&mut state, overrides);
-        state
+        apply_simulation_overrides(&mut state, overrides).map_err(|error| {
+            FanoutError::OverrideApply {
+                candidate,
+                detail: error.to_string(),
+            }
+        })?;
+        Ok(state)
     }
 }
 
@@ -414,24 +420,29 @@ pub struct InstalledSlot<'a> {
 impl<'a> AsyncFanoutSlot<'a> {
     /// Build the slot's EVM over `database` with `overrides` applied, as the
     /// first candidate's installation.
+    /// # Errors
+    ///
+    /// [`FanoutError::OverrideApply`] when the candidate's overrides cannot be
+    /// applied over its backing database.
     pub fn build(
         worker: usize,
         config: &FanoutEngineConfig,
         database: impl DynDatabase + 'a,
         overrides: &SimulationOverrideParams,
-    ) -> InstalledSlot<'a> {
+        candidate: usize,
+    ) -> Result<InstalledSlot<'a>, FanoutError> {
         let mut evm = Evm::new_with_execution_config(
             ExecutionConfig::for_spec_and_version(config.spec, config.version),
             config.spec,
             config.block_env,
             ethereum_tx_registry(config.spec),
-            FanoutEngineConfig::armed_state(database, overrides),
+            FanoutEngineConfig::armed_state(database, overrides, candidate)?,
             Precompiles::base(config.spec),
         );
         if let Some(runner) = &config.jit {
             evm.set_shared_interpreter_runner(Arc::clone(runner));
         }
-        InstalledSlot {
+        Ok(InstalledSlot {
             slot: Self {
                 worker,
                 config: FanoutEngineConfig {
@@ -443,7 +454,7 @@ impl<'a> AsyncFanoutSlot<'a> {
                 evm,
                 installs: 1,
             },
-        }
+        })
     }
 
     /// Install one candidate's accepted-state starting point over this slot's
@@ -452,16 +463,22 @@ impl<'a> AsyncFanoutSlot<'a> {
     /// `overrides` applied over it), while the engine configuration and the EVM
     /// itself are retained. That reset IS the transition into the installed
     /// phase (see the module docs).
+    /// # Errors
+    ///
+    /// [`FanoutError::OverrideApply`] when the candidate's overrides cannot be
+    /// applied over its backing database.
     pub fn install(
         self,
         database: impl DynDatabase + 'a,
         overrides: &SimulationOverrideParams,
-    ) -> InstalledSlot<'a> {
+        candidate: usize,
+    ) -> Result<InstalledSlot<'a>, FanoutError> {
         let mut slot = self;
-        slot.evm
-            .set_database(FanoutEngineConfig::armed_state(database, overrides));
+        slot.evm.set_database(FanoutEngineConfig::armed_state(
+            database, overrides, candidate,
+        )?);
         slot.installs += 1;
-        InstalledSlot { slot }
+        Ok(InstalledSlot { slot })
     }
 
     /// The lane that owns this slot.
@@ -712,9 +729,9 @@ impl FanoutOutcome {
 /// Why a fan-out run could not produce outcomes.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FanoutError {
-    /// No active candidate could progress and no read round settled, for
-    /// [`MAX_IDLE_ROUNDS`] consecutive passes: the named candidates are still
-    /// waiting and nothing the driver can do would wake them.
+    /// No active candidate could progress and no read round settled, for more
+    /// than [`MAX_IDLE_ROUNDS`] consecutive passes: the named candidates are
+    /// still waiting and nothing the driver can do would wake them.
     #[error(
         "the fan-out stalled: candidates {waiting:?} are waiting and no read round can settle"
     )]
@@ -730,6 +747,15 @@ pub enum FanoutError {
     Incomplete {
         /// The input indices that reported no completion, ascending.
         missing: Vec<usize>,
+    },
+    /// Applying the simulation overrides failed before the candidate could run
+    /// (the backing database refused to load a capital target).
+    #[error("candidate {candidate}: applying simulation overrides failed: {detail}")]
+    OverrideApply {
+        /// The candidate whose slot was being installed.
+        candidate: usize,
+        /// The backing database's error.
+        detail: String,
     },
 }
 
@@ -1008,36 +1034,36 @@ where
 
     /// One pass: admit into free slots, then poll every active future. Returns
     /// whether the pass started a candidate or completed one.
-    fn pump(&mut self, cx: &mut Context<'_>) -> bool {
-        let admitted = self.admit();
+    fn pump(&mut self, cx: &mut Context<'_>) -> Result<bool, FanoutError> {
+        let admitted = self.admit()?;
         let completed = self.poll(cx);
-        admitted || completed
+        Ok(admitted || completed)
     }
 
     /// Admit queued candidates into this lane's free slots.
-    fn admit(&mut self) -> bool {
+    fn admit(&mut self) -> Result<bool, FanoutError> {
         let mut admitted = false;
         while self.active.len() < self.capacity {
             let Some(index) = self.queue.pop_front() else {
                 break;
             };
-            self.admit_one(index);
+            self.admit_one(index)?;
             admitted = true;
         }
-        admitted
+        Ok(admitted)
     }
 
     /// Install `index` into this lane: draw a free slot (or build the lane's next
     /// one) and hand the installed phase to the candidate's future.
-    fn admit_one(&mut self, index: usize) {
+    fn admit_one(&mut self, index: usize) -> Result<(), FanoutError> {
         let job = &self.candidates[index];
         // The source is asked only now — a queued candidate never built one.
         let database = self.state.database(index);
         let installed = if let Some(slot) = self.idle.pop() {
-            slot.install(database, &job.overrides)
+            slot.install(database, &job.overrides, index)?
         } else {
             self.slots_created += 1;
-            AsyncFanoutSlot::build(self.worker, self.config, database, &job.overrides)
+            AsyncFanoutSlot::build(self.worker, self.config, database, &job.overrides, index)?
         };
         self.installs += 1;
         self.active.push(Active {
@@ -1045,6 +1071,7 @@ where
             future: slot_future(installed, index, job),
         });
         self.gauge.admitted();
+        Ok(())
     }
 
     /// Poll this lane's active futures, collecting every completion. Completions
@@ -1076,7 +1103,7 @@ where
         let mut cx = Context::from_waker(&waker);
         let mut idle_rounds = 0;
         while !self.done() {
-            if self.pump(&mut cx) {
+            if self.pump(&mut cx)? {
                 idle_rounds = 0;
                 continue;
             }
@@ -1274,7 +1301,7 @@ impl AsyncEvmFanout {
     /// # Errors
     ///
     /// [`FanoutError::Stalled`] when no candidate progressed and no round
-    /// settled for [`MAX_IDLE_ROUNDS`] consecutive passes.
+    /// settled for more than [`MAX_IDLE_ROUNDS`] consecutive passes.
     pub async fn run<'j, 'a>(
         &self,
         candidates: &'j [PreparedCandidate],
@@ -1452,7 +1479,6 @@ impl AsyncDatabase for ReadHubDb<'_> {
         &mut self,
         code_hash: B256,
     ) -> impl Future<Output = Result<Bytecode, Self::Error>> + Send + '_ {
-        // Named (not `_`) so the returned future carries the request it refused.
         let _ = code_hash;
         async move { Err(ReadHubDbError::CodeByHashUnreachable) }
     }

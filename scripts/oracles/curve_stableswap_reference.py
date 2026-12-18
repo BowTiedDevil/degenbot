@@ -88,7 +88,7 @@ def calc_d_variant_alpha(
     d: int,
     d_p: int,
     n_coins: int,
-    a_precision: int,  # noqa: ARG001 — unused in this variant
+    a_precision: int,  # ruff: ignore[unused-function-argument] — unused in this variant
 ) -> int:
     """Variant alpha D step: omits a_precision from the formula entirely.
 
@@ -142,7 +142,7 @@ def calc_dp_variant_alpha(
 def calc_dp_variant_beta(
     *,
     d: int,
-    d_p: int,  # noqa: ARG001 — unused in this variant
+    d_p: int,  # ruff: ignore[unused-function-argument] — unused in this variant
     xp: Sequence[int],
     n_coins: int,
 ) -> int:
@@ -158,7 +158,7 @@ def calc_dp_variant_beta(
 def calc_dp_variant_gamma(
     *,
     d: int,
-    d_p: int,  # noqa: ARG001 — unused in this variant
+    d_p: int,  # ruff: ignore[unused-function-argument] — unused in this variant
     xp: Sequence[int],
     n_coins: int,
 ) -> int:
@@ -196,11 +196,10 @@ def stableswap_get_d(
         d_variant: Which D-step / D'-step variant to use.
 
     Returns:
-        The invariant D value.
+        The invariant D value, or `0` when the sum of `xp` is zero.
 
     Raises:
-        ValueError: If D calculation does not converge within 255 iterations,
-            or if the sum of xp is zero.
+        ValueError: If D calculation does not converge within 255 iterations.
 
     """
     # Select step functions based on variant
@@ -227,7 +226,7 @@ def stableswap_get_d(
         return 0
     a_nn = amp * n_coins
 
-    for _ in range(255):  # pragma: no branch
+    for _ in range(255):
         d_p: int = d
         d_prev: int = d
         d_p = dp_func(d=d, d_p=d_p, xp=xp, n_coins=n_coins)
@@ -278,7 +277,7 @@ def stableswap_get_y(
         ValueError: If y calculation does not converge within 255 iterations.
         AssertionError: If i == j or indices are out of range.
 
-    """  # noqa: DOC502
+    """  # ruff: ignore[docstring-extraneous-exception]
     assert i != j, "same coin"
     assert j >= 0, "j below zero"
     assert j < n_coins, "j above N_COINS"
@@ -308,7 +307,7 @@ def stableswap_get_y(
         c = c * d * a_precision // (a_nn * n_coins)
         b = s + d * a_precision // a_nn
 
-    for _ in range(255):  # pragma: no branch
+    for _ in range(255):
         y_prev = y
         y = (y * y + c) // (2 * y + b - d)
         if y > y_prev:
@@ -352,7 +351,7 @@ def stableswap_get_y_d(
         ValueError: If y calculation does not converge within 255 iterations.
         AssertionError: If indices are out of range.
 
-    """  # noqa: DOC502
+    """  # ruff: ignore[docstring-extraneous-exception]
     assert i >= 0  # dev: i below zero
     assert i < n_coins  # dev: i above N_COINS
 
@@ -376,7 +375,7 @@ def stableswap_get_y_d(
         b = s + d // a_nn
         c = c * d // (a_nn * n_coins)
 
-    for _ in range(255):  # pragma: no branch
+    for _ in range(255):
         y_prev = y
         y = (y * y + c) // (2 * y + b - d)
         if y > y_prev:
@@ -420,7 +419,7 @@ def stableswap_newton_y(
         AssertionError: If safety checks fail (unsafe A, gamma, D values).
         ValueError: If Newton's method does not converge within 255 iterations.
 
-    """  # noqa: DOC502
+    """  # ruff: ignore[docstring-extraneous-exception]
     # Safety checks
     assert (
         n_coins**n_coins * a_multiplier - 1 < ann < 10000 * n_coins**n_coins * a_multiplier + 1
@@ -452,7 +451,7 @@ def stableswap_newton_y(
     for k_ in range(n_coins - 1):
         k_0_i = k_0_i * x_sorted[k_] * n_coins // d  # Large _x first
 
-    for _ in range(255):  # pragma: no branch
+    for _ in range(255):
         y_prev = y
 
         k_0 = k_0_i * y * n_coins // d
@@ -510,6 +509,10 @@ def stableswap_reduction_coefficient(
         s += x_i
     for x_i in x:
         k = k * n_coins * x_i // s
+    # Legitimate external boundary: the fee_gamma == 0 branch returns raw K
+    # rather than dividing. No deployed Vyper source is vendored in-repo to
+    # settle whether this guard exists on-chain, so the frozen snapshot pins
+    # this behavior until an external Vyper diff decides it.
     if fee_gamma > 0:
         k = fee_gamma * 10**18 // (fee_gamma + 10**18 - k)
     return k

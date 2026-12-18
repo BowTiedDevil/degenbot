@@ -147,13 +147,12 @@ struct StaticExchangeConfig {
     rpc_fee_call: Option<RpcFeeCall>,
 }
 
-/// Resolve a known exchange `name` to its static config. Returns `None` for
-/// unknown names (an exchange the Rust side doesn't yet model —
-/// [`load_active_exchange_specs`] skips these).
+/// Resolve a known exchange `name` to its static config. Unknown names are
+/// refused by [`load_active_exchange_specs`] with `DbError::UnknownExchange`.
 ///
 /// The `fee_denominator`/`fee_token0`/`rpc_fee_call` values + the event-hash
 /// constants are this table's own data. Add the arm here when a DEX joins the
-/// fleet: an exchange with no arm is skipped by [`load_active_exchange_specs`].
+/// fleet.
 #[must_use]
 fn resolve_static_config(name: &str) -> Option<StaticExchangeConfig> {
     // V2 family — the canonical `PairCreated` (no `stable` flag).

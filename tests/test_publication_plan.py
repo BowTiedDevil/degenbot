@@ -423,6 +423,36 @@ def test_lockstep_refuses_a_root_manifest_it_cannot_read(
     assert expected in str(exc.value)
 
 
+def test_lockstep_refuses_a_non_string_internal_requirement_version(tmp_path: Path) -> None:
+    """A malformed internal requirement version is a refusal, not a clean row."""
+    publication_plan = _plan_module()
+    rust = tmp_path / "rust"
+    rust.mkdir()
+    (rust / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["plan-free"]\nresolver = "2"\n\n'
+        '[workspace.package]\nversion = "0.1.0"\n\n'
+        "[workspace.dependencies]\n"
+        'plan-free = { version = 7, path = "crates/plan-free" }\n',
+        encoding="utf-8",
+    )
+    meta = {
+        "workspace_root": str(rust),
+        "workspace_members": ["plan-free"],
+        "packages": [
+            {
+                "id": "plan-free",
+                "name": "plan-free",
+                "version": "0.1.0",
+                "publish": None,
+                "dependencies": [],
+            }
+        ],
+    }
+    with pytest.raises(publication_plan.PublicationRefusal) as exc:
+        publication_plan.plan_from_metadata(meta, origin="m")
+    assert "version is not a string" in str(exc.value)
+
+
 def test_the_real_plan_loads_structurally_offline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

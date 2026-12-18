@@ -65,9 +65,10 @@ existing conventions.
 
 ## Mechanical check
 
-The enforced gate is `just lint-comment-hygiene`: one anchored detector with
-zero tolerance, over the code-ish file classes in git's index. It catches
-tracker citations (`ergo <ID>`, `ergo epic|task|slice <ID>`, a bare
+The enforced gate is `just lint-comment-hygiene`: anchored shapes are zero
+tolerance, and three review-owned residue classes are ratcheted against a
+checked-in baseline, over the code-ish file classes in git's index. The
+anchored passes catch tracker citations (`ergo <ID>`, `ergo epic|task|slice <ID>`, a bare
 `epic|task|slice <ID>`, RED/GREEN gate narration next to an ID),
 migration-work-item labels (`slice 14j`, `slice-3b`, `Plan 102`, `plan-101`),
 `TODO-<hex>` / `TODO(<word>)` tracker IDs, `Epic <token>` / `slice <token>` /
@@ -78,6 +79,31 @@ and post-epic forms, the project round-and-step labels (`SIMPIPE` / `SIMPIPE<n>`
 `<n>` is one or more digits, so `SIMPIPE10` and `VERIFY10` are labels too),
 and the concrete incident labels a change leaves behind (a retired-artifact note, the
 repair's name, a grep-compat marker, a crash ordinal, gate placeholders).
+The three **ratcheted residue classes** make the review-owned defects mechanical
+without a per-token waiver list:
+
+- **dangling citation artifacts**: punctuation stranded where a citation or
+  label was stripped before the scan — a comma or semicolon before a closing
+  paren, an em/en dash before a closing paren, a word followed by spaces and a
+  closing paren with no opener on the line, and a space before a terminal
+  period/colon/semicolon. Code-block closers, quoted signatures and spaced math
+  are valid neighbors and pass.
+- **deleted-seam and deleted-API references**: the retired `revm` engine name
+  (evm2 is the engine; no `revm` exists in the tree), the deleted
+  `sim::evm::` module path, the deleted `BotStateDb::storage_ref` accessor
+  (live: `get_storage`), and an affirmative fallback-to-`eth_abi` claim.
+  Parity pins and comparisons to `eth_abi` pass, and a negative no-fallback
+  contract passes.
+- **bare six-character tracker tokens**: a six-character uppercase alphanumeric
+  token carrying both a letter and a digit, excluding standard, opcode,
+  token-ordering and version-family spellings (for example `PUSH20`, `TOKEN0`,
+  `PEP440`, `V2V4V3`).
+
+The baseline lives at `scripts/hooks/comment-hygiene-ratchet.txt`, one row per
+existing hit (`path<TAB>trimmed comment line`). A hit outside the baseline, or
+any occurrence count above its baseline rows, fails the gate; a stale row is
+reported for deletion on a normal tree run. The baseline burns down to zero —
+it never admits a new hit. Anchored shapes have no baseline and no waiver.
 It reads **comment lines only** — a line whose first non-space characters open a
 comment (`//`, `/*`, a block-comment continuation, or `#` outside Rust and
 Solidity). A code line is out of scope, so a label inside a single-line string
@@ -91,13 +117,13 @@ that). Keep bands out of such lines.
 There is no census and no waiver: a red gate is repaired by editing the code.
 See [gate ratchets](gates.md) for the shapes, the scope, and the entry recipe.
 
-Classes are **review-owned**, not gate-owned, because their surface forms are
-indistinguishable from live prose:
+Classes still **review-owned**, not gate-owned, because their surface forms
+remain indistinguishable from live prose:
 
-- a **bare token with no anchor word**: a six-character word, or a bare commit
-hash such as `9e8db621e`, in a comment. A citation, an acronym, an EVM opcode
-and a scream-case static share one shape, and the lexicon that told them apart
-needed a row per legitimate identifier — a file review had to keep true forever.
+- an **all-letter bare token or commit hash with no anchor word**: a
+six-character word or a bare commit hash such as `9e8db621e` in a comment.
+An acronym, an EVM opcode and an all-letter citation share one shape; the
+mixed letter+digit tracker shape is gate-owned above.
 - an **unresolvable label**: a tag that names no work item a reader can look up
 (`Q6`, `S12`, `unit 1316`, `decision (a)`). There is no prefix to anchor on:
 the same three characters are an ordinary identifier somewhere else.

@@ -2,10 +2,7 @@
 //! by `pool_id`.
 //!
 //! The update path's ONE core entry. The PyO3 shell's `Pool.refresh_via`
-//! pymethod and the Python driver's `Bot.update` are thin calls onto this;
-//! the per-family choreography lives here instead of on the retired V2/V3/V4
-//! builder `update()` methods (and their Python twins), so
-//! a new family is a new arm in this dispatcher — never a new Python branch.
+//! pymethod and the Python driver's `Bot.update` are thin calls onto this.
 //!
 //! Family dispatch keys on [`RegisteredPoolFamily`], read typed from the state
 //! owner (`BotState::registered_family`) and matched exhaustively, so adding a
@@ -64,9 +61,8 @@ pub enum RefreshOutcome {
 /// for a state that has no chain-derived stamp at all.
 // The write door constructs both arms: `At` for a real read, and
 // `NeverAdvanced` for the block-0 fold. `UpdateBlock::block` is the READ
-// direction, whose production consumer arrives with the pool state's own type
-// (the state still stores a bare `u64`), so the tests and the arb pin are its
-// only callers today.
+// direction: the state stores one `u64`, so its callers are the tests and the
+// arb pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateBlock {
     /// No chain-derived stamp: the state keeps the `0` every reader treats as

@@ -96,7 +96,7 @@ fn topic_filter_passes_exactly_the_two_relevant_logs() {
         2,
         "the topic filter must pass exactly the two relevant logs"
     );
-    assert_eq!(relevant_pool_events[0].epoch, 100);
+    assert_eq!(relevant_pool_events[0].epoch, Some(100));
     assert_eq!(relevant_pool_events[0].log_index, Some(1));
     assert_eq!(relevant_pool_events[1].log_index, Some(2));
 }

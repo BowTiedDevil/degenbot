@@ -89,6 +89,7 @@ const TOK: Address = address!("0000000000000000000000000000000000000aa1");
 /// P: the V2 connector the V4 anchor settles its drift through.
 const P: Address = address!("000000000000000000000000000000000000b001");
 const V4_MANAGER: Address = address!("000000000004444c5dc75cb358380d2e3de08a90");
+const V4_STATE_VIEW: Address = address!("A3c0c9b65baD0b08107Aa264b0f3dB444b867A71");
 const V4_DB_POOL_ID: u64 = 902;
 
 fn v4_pool_hash() -> B256 {
@@ -118,11 +119,14 @@ fn runtime_fixture_with(
         token1_id: u64::try_from(weth_id).unwrap(),
         address: P,
         fees: v2_fee_pair(),
+        variant: degenbot_pools::DexVariant::UniswapV2,
+        factory: alloy::primitives::Address::ZERO,
+        stable_swap: false,
     });
     index.push_v4_edge(V4Edge {
         pool_hash: v4_pool_hash(),
         manager: V4_MANAGER,
-        state_view: None,
+        state_view: Some(V4_STATE_VIEW),
         token0: TOK,
         token1: WETH,
         fee: v4_fee,
@@ -138,7 +142,7 @@ fn runtime_fixture_with(
              INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
                 (1, 1, 'uniswap_v4', 1, '{V4_MANAGER}');
              INSERT INTO pool_managers (id, address, chain, kind, state_view, exchange_id) VALUES
-                (1, '{}', 1, 'uniswap_v4', NULL, 1);
+                (1, '{}', 1, 'uniswap_v4', '{V4_STATE_VIEW}', 1);
              INSERT INTO managed_pools (id, kind, manager_id) VALUES
                 ({V4_DB_POOL_ID}, 'uniswap_v4', 1);
              INSERT INTO uniswap_v4_pools

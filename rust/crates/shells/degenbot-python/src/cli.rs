@@ -87,7 +87,10 @@ signal.signal(signal.SIGINT, raising)";
 
     /// Trip the interpreter's pending-SIGINT flag as a console run does:
     /// the signal is delivered to the main thread while its GIL is released, so
-    /// the eval loop cannot raise it before the seam sees it.
+    /// the eval loop cannot raise it before the seam sees it. The sender thread
+    /// exits only after `pthread_kill` returns, so the join is the delivery
+    /// handshake: the kernel interrupts the waiting main thread with the signal
+    /// before the join can resume, and no sleep budget is needed.
     fn interrupt_while_detached(py: Python<'_>) {
         py.detach(|| {
             std::thread::spawn(|| {
@@ -98,7 +101,6 @@ signal.signal(signal.SIGINT, raising)";
             })
             .join()
             .expect("the interrupt thread");
-            std::thread::sleep(std::time::Duration::from_millis(200));
         });
     }
 
@@ -124,34 +126,5 @@ signal.signal(signal.SIGINT, raising)";
             py.run(INSTALL_DEFAULT_INT_HANDLER, None, None)
                 .expect("restore the default SIGINT handler");
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use degenbot_cli_core::{CliError, ExitCode};
-
-    #[test]
-    fn boot_refusal_maps_to_ex_config() {
-        // The typed fleet boot refusal is the lone EX_CONFIG (78) arm. Pin it
-        // at the Python seam so the passthrough cannot silently regress the
-        // code.
-        let error = CliError::BootRefused("fleet refused".to_string());
-        assert_eq!(ExitCode::from(&error).code(), 78);
-    }
-
-    #[test]
-    fn migration_required_maps_to_ex_unavailable_69() {
-        // ADR-112 D11: an ordinary open of an unmigrated database refuses, and
-        // the console points at the one explicit remedy. Pinned at the Python
-        // seam so the passthrough cannot silently regress the code.
-        let error = CliError::MigrationRequired {
-            current: 2,
-            required: 9,
-        };
-        assert_eq!(ExitCode::from(&error).code(), 69);
-        let message = error.message();
-        assert!(message.contains("version 2"), "{message}");
-        assert!(message.contains("degenbot database upgrade"), "{message}");
     }
 }

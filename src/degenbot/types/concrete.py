@@ -1,5 +1,6 @@
 """Concrete type definitions (state caches)."""
 
+import copy
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from typing import Any, Self
@@ -13,6 +14,7 @@ class KeyedDefaultDict[KT, VT](defaultdict[KT, VT]):
 
     def __init__(self, default_factory: Callable[[KT], VT]) -> None:
         """Initialize the instance."""
+        super().__init__(default_factory)
         self._default_factory = default_factory
 
     def __missing__(self, key: KT) -> VT:
@@ -25,6 +27,51 @@ class KeyedDefaultDict[KT, VT](defaultdict[KT, VT]):
         value = self._default_factory(key)
         self[key] = value
         return value
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Return pickling information preserving the keyed factory.
+
+        Returns:
+            The reduced construction tuple.
+
+        """
+        return (self.__class__, (self._default_factory,), None, None, iter(self.items()))
+
+    def copy(self) -> Self:
+        """Copy the mapping with its keyed default factory.
+
+        Returns:
+            The copied mapping.
+
+        """
+        new_copy = self.__class__(self._default_factory)
+        new_copy.update(self)
+        return new_copy
+
+    def __copy__(self) -> Self:
+        """Return a shallow copy with its keyed default factory.
+
+        Returns:
+            The shallow copy.
+
+        """
+        return self.copy()
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+        """Return a deep copy with its keyed default factory.
+
+        Args:
+            memo: The deepcopy memo.
+
+        Returns:
+            The deep copy.
+
+        """
+        new_copy = self.__class__(self._default_factory)
+        memo[id(self)] = new_copy
+        for key, value in self.items():
+            new_copy[copy.deepcopy(key, memo)] = copy.deepcopy(value, memo)
+        return new_copy
 
 
 class BoundedCache[KT, VT](OrderedDict[KT, VT]):

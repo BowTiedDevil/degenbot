@@ -450,9 +450,6 @@ mod tests {
     fn registry_refusals_map_to_value_errors() {
         Python::attach(|py| {
             let deployments = [
-                // Unreachable from the Python boundary (the built-in settlement
-                // deployment is always entry one); the mapping is pinned anyway.
-                DeploymentRegistryError::Empty,
                 DeploymentRegistryError::DuplicateId {
                     deployment_id: DeploymentId::new(1),
                 },

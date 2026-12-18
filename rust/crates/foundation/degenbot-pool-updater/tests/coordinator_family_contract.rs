@@ -407,6 +407,17 @@ fn a_v3_zero_amount_mint_is_not_spooled_or_receipted() {
 #[test]
 fn a_v3_burn_drains_the_tick_it_empties() {
     let (_dir, path, exchange_id, stub) = pinned("uniswap_v3");
+    // The burn's upper tick (0) must name an initialized row, as it would from
+    // the mint that created the position; the strict map refuses the underflow.
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO liquidity_positions (pool_id, tick, liquidity_net, liquidity_gross) \
+             VALUES (1, 0, '20', '20')",
+            [],
+        )
+        .unwrap();
+    }
     {
         let mut state = stub.state();
         state.latest = 100;

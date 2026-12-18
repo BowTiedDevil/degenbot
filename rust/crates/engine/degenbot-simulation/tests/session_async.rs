@@ -66,7 +66,9 @@ fn installed_slot(database: impl DynDatabase + 'static) -> InstalledSlot<'static
         &FanoutEngineConfig::production(block_env()),
         database,
         &SimulationOverrideParams::default(),
+        0,
     )
+    .expect("the test slot builds")
 }
 
 /// The V2 `Swap` amounts the emit branch commits: 500 of token1 paid in, 1000
@@ -789,7 +791,9 @@ async fn the_in_place_driver_matches_the_throwaway_driver_and_owns_its_reset() {
 
     // The owner's reset is what a slot does between candidates: the install IS
     // the transition into the next candidate's installed phase.
-    let mut reset = slot.install(seeded(), &SimulationOverrideParams::default());
+    let mut reset = slot
+        .install(seeded(), &SimulationOverrideParams::default(), 1)
+        .expect("the test slot installs");
     assert_eq!(
         reset
             .evm_mut()

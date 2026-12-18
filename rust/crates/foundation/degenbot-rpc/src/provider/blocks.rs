@@ -181,15 +181,6 @@ mod tests {
     use alloy::rpc::client::ClientBuilder;
     use std::sync::Arc;
 
-    // ── EthBlock type alias ────────────────────────────────────────────
-
-    #[test]
-    fn test_eth_block_type_alias_compiles() {
-        // Verify the type alias is usable (compile-time check)
-        fn assert_block_type(_: Option<EthBlock>) {}
-        assert_block_type(None);
-    }
-
     use alloy::providers::RootProvider;
     use alloy::rpc::json_rpc::{
         RequestPacket, Response, ResponsePacket, ResponsePayload, SerializedRequest,

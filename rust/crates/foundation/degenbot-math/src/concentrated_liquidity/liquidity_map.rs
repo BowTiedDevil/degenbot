@@ -35,7 +35,10 @@
 use alloy::primitives::{I256, U128};
 use hashbrown::HashMap;
 
-use super::liquidity_mapping::{apply_liquidity_mapping_update, LiquidityAtTick};
+use super::liquidity_mapping::{
+    apply_liquidity_mapping_update, check_liquidity_mapping_update, LiquidityAtTick,
+    LiquidityMappingError,
+};
 
 /// A chain position: a block and, when the statement carries one, the log index
 /// within it.
@@ -78,17 +81,11 @@ impl ChainPosition {
 
     /// Whether `self` is strictly after `earlier` in chain order: a higher
     /// block, or the same block at a higher log index. A block-stamped
-    /// position precedes every logged position in its own block.
+    /// position precedes every logged position in its own block. Delegates
+    /// to the derived `Ord`, the one ordering the type owns.
     #[must_use]
     pub fn is_after(self, earlier: Self) -> bool {
-        if self.block != earlier.block {
-            return self.block > earlier.block;
-        }
-        match (earlier.log_index, self.log_index) {
-            (None, Some(_)) => true,
-            (None | Some(_), None) => false,
-            (Some(earlier_index), Some(index)) => index > earlier_index,
-        }
+        self > earlier
     }
 }
 
@@ -339,6 +336,8 @@ pub enum MapRefusal {
         /// The map's current stamp.
         stamp: ChainPosition,
     },
+    /// The delta would leave the contracts' `uint128` / `int128` row bounds.
+    Liquidity(LiquidityMappingError),
 }
 
 impl std::fmt::Display for MapRefusal {
@@ -355,6 +354,7 @@ impl std::fmt::Display for MapRefusal {
                 stamp.block(),
                 stamp.log_index()
             ),
+            Self::Liquidity(error) => write!(f, "delta leaves liquidity row bounds: {error}"),
         }
     }
 }
@@ -452,14 +452,21 @@ impl LiquidityMap {
     /// touches — no phase, no stamp, no active-liquidity scalar. Grid alignment
     /// of the boundary ticks is the owning pool's ingest invariant; the owning
     /// door ([`Self::apply_canonical`]) is the one that can check it.
-    pub fn apply_movement(tick_data: &mut HashMap<i32, LiquidityAtTick>, delta: &LiquidityDelta) {
+    /// # Errors
+    ///
+    /// [`MapRefusal::Liquidity`] when the movement would leave the contracts'
+    /// `uint128` / `int128` row bounds.
+    pub fn apply_movement(
+        tick_data: &mut HashMap<i32, LiquidityAtTick>,
+        delta: &LiquidityDelta,
+    ) -> Result<(), MapRefusal> {
         apply_rows(
             tick_data,
             delta.position.block(),
             delta.tick_lower,
             delta.tick_upper,
             delta.liquidity_delta,
-        );
+        )
     }
 
     /// The one apply path: advance the map by a canonical delta.
@@ -498,7 +505,7 @@ impl LiquidityMap {
                 && delta.tick_upper.rem_euclid(self.tick_spacing) == 0,
             "Invalid tick or spacing"
         );
-        Self::apply_movement(&mut self.tick_data, delta);
+        Self::apply_movement(&mut self.tick_data, delta)?;
         self.stamp = Some(delta.position);
         match self.phase {
             MapPhase::Cold => self.phase = MapPhase::Live,
@@ -522,7 +529,18 @@ fn apply_rows(
     tick_lower: i32,
     tick_upper: i32,
     liquidity_delta: I256,
-) {
+) -> Result<(), MapRefusal> {
+    check_liquidity_mapping_update(
+        tick_data,
+        0,
+        U128::ZERO,
+        u64::MAX,
+        block,
+        tick_lower,
+        tick_upper,
+        liquidity_delta,
+    )
+    .map_err(MapRefusal::Liquidity)?;
     let result = apply_liquidity_mapping_update(
         std::mem::take(tick_data),
         0,
@@ -532,8 +550,10 @@ fn apply_rows(
         tick_lower,
         tick_upper,
         liquidity_delta,
-    );
+    )
+    .map_err(MapRefusal::Liquidity)?;
     *tick_data = result.tick_data;
+    Ok(())
 }
 
 /// The historical feeder: canonical deltas derived from the chain's movement
@@ -613,8 +633,12 @@ impl PendingOverlay {
     ///
     /// The derivation runs on a copy: the canonical map is untouched, and the
     /// returned view exposes reads only.
-    #[must_use]
-    pub fn view(&self, canonical: &LiquidityMap) -> OverlayView {
+    ///
+    /// # Errors
+    ///
+    /// [`MapRefusal::Liquidity`] when a pending movement would leave the
+    /// contracts' row bounds.
+    pub fn view(&self, canonical: &LiquidityMap) -> Result<OverlayView, MapRefusal> {
         let mut tick_data = canonical.tick_data().clone();
         for delta in &self.deltas {
             apply_rows(
@@ -623,9 +647,9 @@ impl PendingOverlay {
                 delta.tick_lower(),
                 delta.tick_upper(),
                 delta.liquidity_delta(),
-            );
+            )?;
         }
-        OverlayView { tick_data }
+        Ok(OverlayView { tick_data })
     }
 }
 
@@ -685,8 +709,12 @@ impl LiveFeeder {
     }
 
     /// Derive the canonical map advanced by this feeder's pending overlay.
-    #[must_use]
-    pub fn view(&self, canonical: &LiquidityMap) -> OverlayView {
+    ///
+    /// # Errors
+    ///
+    /// [`MapRefusal::Liquidity`] when a pending movement would leave the
+    /// contracts' row bounds.
+    pub fn view(&self, canonical: &LiquidityMap) -> Result<OverlayView, MapRefusal> {
         self.overlay.view(canonical)
     }
 }
@@ -885,7 +913,7 @@ mod tests {
         assert_eq!(historical.phase(), live.phase());
 
         let before = live.clone();
-        let view = live_feeder.view(&live);
+        let view = live_feeder.view(&live).expect("overlay view within bounds");
         assert_ne!(
             view.tick_data(),
             live.tick_data(),
@@ -907,7 +935,7 @@ mod tests {
         ));
         let map = live_map();
         let canonical_gross = map.tick_data()[&-100].liquidity_gross;
-        let view = feeder.view(&map);
+        let view = feeder.view(&map).expect("overlay view within bounds");
         assert_eq!(
             view.tick_data()[&-100].liquidity_gross,
             canonical_gross + U128::from(50u128),
@@ -919,6 +947,26 @@ mod tests {
             "the canonical map holds only what the chain stated"
         );
         assert_eq!(feeder.overlay().pending().len(), 1);
+    }
+
+    #[test]
+    fn is_after_matches_derived_ord() {
+        let positions = [
+            ChainPosition::at_block(5),
+            ChainPosition::at_log(5, 0),
+            ChainPosition::at_log(5, 1),
+            ChainPosition::at_block(6),
+            ChainPosition::at_log(6, 1),
+        ];
+        for a in positions {
+            for b in positions {
+                assert_eq!(
+                    a.is_after(b),
+                    a > b,
+                    "is_after must be derived Ord: {a:?} {b:?}"
+                );
+            }
+        }
     }
 
     #[test]

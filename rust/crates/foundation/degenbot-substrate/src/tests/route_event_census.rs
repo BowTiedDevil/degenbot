@@ -153,8 +153,8 @@ fn the_census_goes_red_on_a_second_caller() {
         "the door alone is clean"
     );
 
-    // The retired shape, byte-for-byte what the swap doors carried: each one
-    // re-wrapped its own capability call in a parallel dispatch.
+    // A parallel dispatch shape: each door re-wraps its own capability call
+    // outside BotState::route_event.
     let second_callers = [
         "    pub fn apply_swap(&mut self) -> Result<ApplyOutcome, PoolRefusal> {\n",
         "        Ok(self.concentrated_liquidity.route_event(\n",

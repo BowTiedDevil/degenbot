@@ -40,12 +40,11 @@ use degenbot_execution::{
     ExecutionObservation, ExecutionResult, FeePolicy, PathInfo, ProbeSpecs, TransactionRequest,
 };
 use degenbot_executor::composers::{EncodeContext, EncodeOptions, EncodeRequest};
-use degenbot_executor::compute_simulation_warmup_slots;
 use degenbot_executor::release::RELEASE_ID_TAG;
 use degenbot_executor::release_registry::{Release, ReleaseEncoding, ReleaseRegistry};
 use degenbot_simulation::{DeclaredCode, ProbeCapital, SettlementWarmup};
 
-use crate::deployment::SimulationDeployment;
+use crate::deployment::{PinnedSettlementWarmup, SimulationDeployment};
 use crate::executor_runtime::{load_executor_runtime, ExecutorRuntimeError};
 
 /// The session-scoped built-in `cmd_executor` facts: the deployment's identities,
@@ -305,6 +304,10 @@ impl CmdExecutorBinding {
     /// the gas limit, the target, and the market-aware fee sizing — is the
     /// built-in deployment's, exactly as for the explicit current-release
     /// mapping.
+    #[expect(
+        clippy::expect_used,
+        reason = "the built-in warmup and deployment target are the same executor value"
+    )]
     pub(crate) fn deployment_with_adapter(
         &self,
         deployment_id: DeploymentId,
@@ -319,11 +322,9 @@ impl CmdExecutorBinding {
         // the WETH9 balance and the PoolManager ERC6909 claims the contract
         // spends are the executor's — never the owner's, who only funds gas and
         // never holds the contract's working capital.
-        let settlement = SettlementWarmup {
-            weth_address: self.weth,
-            pool_manager_address: Some(self.pool_manager),
-            slots: compute_simulation_warmup_slots(self.executor, self.weth),
-        };
+        let settlement = SettlementWarmup::new(self.weth, Some(self.pool_manager), self.executor);
+        let settlement = PinnedSettlementWarmup::for_target(settlement, self.executor)
+            .expect("the built-in warmup keys on the deployment's own executor");
         let code = match (injected, runtime) {
             (Some(address), Some(runtime)) => Some(DeclaredCode { address, runtime }),
             _ => None,

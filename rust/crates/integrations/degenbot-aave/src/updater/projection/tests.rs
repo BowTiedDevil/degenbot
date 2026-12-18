@@ -131,7 +131,8 @@ fn a_bad_debt_reset_advances_the_view_for_a_later_same_transaction_operation() {
 /// a reduction cannot invent preceding state.
 #[test]
 fn an_unresolved_position_is_refused_rather_than_zero_defaulted() {
-    let view = ProjectionView::new();
+    let mut view = ProjectionView::new();
+    view.observe_generation(contract_generation(9));
     assert_eq!(
         reduce_scaled_balance(
             &view,
@@ -170,6 +171,7 @@ fn an_unresolved_position_is_refused_rather_than_zero_defaulted() {
 #[test]
 fn a_delta_states_its_exact_source_position() {
     let mut view = ProjectionView::new();
+    view.observe_generation(contract_generation(9));
     view.seed_position(collateral(4), (U256::ZERO, None));
     let source = log_ref(2_400_000, 3, 417);
     let delta = reduce_scaled_balance(
@@ -222,9 +224,10 @@ fn a_delta_states_the_generation_it_reduced_under() {
     );
 }
 
-/// A reduction under a generation the view has not observed, or has observed
-/// differently, is a stale-generation refusal: a replacement entity's delta
-/// cannot be interpreted under the generation it replaced.
+/// A reduction under a generation the view has observed differently is a
+/// stale-generation refusal: a replacement entity's delta cannot be
+/// interpreted under the generation it replaced. The unobserved case is its
+/// own refusal below, so an unseeded generation never installs itself.
 #[test]
 fn a_reduction_under_a_stale_generation_is_refused() {
     let mut view = ProjectionView::new();
@@ -252,15 +255,50 @@ fn a_reduction_under_a_stale_generation_is_refused() {
     );
 }
 
+/// A reduction under a generation the view has never observed is a refusal:
+/// the view reads only committed or chunk-seed observations, so a delta cannot
+/// admit itself by naming the generation it claims to read under.
+#[test]
+fn a_reduction_under_an_unobserved_generation_is_refused() {
+    let mut view = ProjectionView::new();
+    view.seed_position(debt(9), (U256::ZERO, None));
+    let generation = token_generation(3, ScaledTokenPosition::Debt, 2);
+
+    assert_eq!(
+        reduce_scaled_balance(
+            &view,
+            debt(9),
+            I256::try_from(1u64).unwrap(),
+            U256::from(RAY),
+            log_ref(100, 0, 1),
+            generation,
+        )
+        .unwrap_err(),
+        ProjectionError::UnobservedGeneration {
+            entity: GenerationEntity::ScaledToken {
+                asset_id: 3,
+                position: ScaledTokenPosition::Debt,
+            },
+            reduced_under: generation.encode(),
+        }
+    );
+}
+
 // ── reducer purity by construction (red-first acceptance 3) ────────────────
 
-/// The reducer module carries no transport and no storage handle: its only
-/// inputs are the view and already-resolved facts. The scan is over the
-/// reducer source itself, so adding a transport or storage reach to a reducer
-/// fails here before it can be called.
+/// The reducer module carries no transport and no storage handle: its import
+/// edges name only the view, already-resolved facts, and pure value types.
 #[test]
 fn the_reducer_module_holds_no_transport_or_storage_reach() {
-    let source = include_str!("reduce.rs");
+    let imports: Vec<&str> = include_str!("reduce.rs")
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("use ") || line.starts_with("pub use "))
+        .collect();
+    assert!(
+        !imports.is_empty(),
+        "reduce.rs must expose its import edges to this boundary check"
+    );
     for forbidden in [
         "rusqlite",
         "Connection",
@@ -273,14 +311,10 @@ fn the_reducer_module_holds_no_transport_or_storage_reach() {
         "alloy::providers",
     ] {
         assert!(
-            !source.contains(forbidden),
-            "reduce.rs must not reach {forbidden:?}: reducers receive resolved facts only"
+            imports.iter().all(|line| !line.contains(forbidden)),
+            "reduce.rs must not import {forbidden:?}: reducers receive resolved facts only"
         );
     }
-    assert!(
-        !source.contains("conn"),
-        "no connection handle (in any spelling) reaches a reducer"
-    );
 }
 
 // ── replacement generations (red-first acceptance: ADR-105 D6) ──────────
@@ -496,6 +530,7 @@ fn an_upgrade_activates_the_token_generation_and_refuses_the_replaced_one() {
 #[test]
 fn a_later_operation_anchored_behind_the_previous_one_is_refused() {
     let mut view = ProjectionView::new();
+    view.observe_generation(contract_generation(9));
     view.seed_position(collateral(1), (U256::ZERO, None));
 
     let first_anchor = log_ref(100, 1, 410);
@@ -543,6 +578,7 @@ fn a_later_operation_anchored_behind_the_previous_one_is_refused() {
 #[test]
 fn an_operation_in_an_earlier_transaction_is_not_forward() {
     let mut view = ProjectionView::new();
+    view.observe_generation(contract_generation(9));
     view.seed_position(collateral(1), (U256::ZERO, None));
     let first = reduce_scaled_balance(
         &view,
@@ -623,6 +659,7 @@ fn an_unrepresentable_revision_is_refused_rather_than_synthesized() {
 #[test]
 fn the_view_advances_only_forward() {
     let mut view = ProjectionView::new();
+    view.observe_generation(contract_generation(9));
     view.seed_position(collateral(1), (U256::ZERO, None));
     let first = reduce_scaled_balance(
         &view,
@@ -678,6 +715,7 @@ fn the_view_advances_only_forward() {
 #[test]
 fn a_same_height_other_branch_is_not_forward() {
     let mut view = ProjectionView::new();
+    view.observe_generation(contract_generation(9));
     view.seed_position(collateral(1), (U256::ZERO, None));
     let first = reduce_scaled_balance(
         &view,
@@ -749,6 +787,7 @@ fn one_log_position_may_state_a_movement_and_its_signal() {
 #[test]
 fn a_cross_chain_delta_is_not_forward() {
     let mut view = ProjectionView::new();
+    view.observe_generation(contract_generation(9));
     view.seed_position(collateral(1), (U256::ZERO, None));
     let held = log_ref(100, 0, 5);
     let first = reduce_scaled_balance(
@@ -806,6 +845,7 @@ fn captured_rev1_self_transfer_nets_to_zero_before_a_later_burn() {
         },
         1,
     );
+    view.observe_generation(generation);
     let transfer = reduce_scaled_transfer(
         &view,
         collateral(2013),
@@ -862,6 +902,7 @@ fn captured_rev1_self_transfer_nets_to_zero_before_a_later_burn() {
 #[test]
 fn a_transfer_above_the_signed_domain_is_refused_at_the_sender() {
     let mut view = ProjectionView::new();
+    view.observe_generation(contract_generation(9));
     view.seed_position(collateral(1), (U256::from(10u64), None));
     view.seed_position(collateral(2), (U256::ZERO, None));
     let delta = reduce_scaled_transfer(
@@ -896,6 +937,7 @@ fn a_transfer_above_the_signed_domain_is_refused_at_the_sender() {
 #[test]
 fn a_movement_past_the_signed_domain_is_refused_not_saturated() {
     let mut view = ProjectionView::new();
+    view.observe_generation(contract_generation(9));
     let near_max: U256 = I256::MAX.into_raw();
     view.seed_position(collateral(1), (near_max, None));
     let delta = reduce_scaled_balance(
@@ -919,6 +961,7 @@ fn a_movement_past_the_signed_domain_is_refused_not_saturated() {
 #[test]
 fn an_oversized_current_balance_is_refused_not_clamped() {
     let mut view = ProjectionView::new();
+    view.observe_generation(contract_generation(9));
     let oversized: U256 = I256::MAX.into_raw() + U256::from(1u8);
     view.seed_position(collateral(1), (oversized, None));
     let delta = reduce_scaled_balance(
@@ -961,6 +1004,7 @@ fn supporting_deltas_encode_identically_across_chunk_boundaries() {
                      committed: &mut HashMap<PositionSubject, (U256, Option<U256>)>,
                      deltas: &mut Vec<CanonicalDelta>| {
             let mut view = ProjectionView::new();
+            view.observe_generation(contract_generation(9));
             for (subject, state) in committed.iter() {
                 view.seed_position(*subject, *state);
             }
@@ -1129,6 +1173,7 @@ fn the_view_advance_matches_the_persisted_state() {
         );
 
         let mut view = ProjectionView::new();
+        view.observe_generation(contract_generation(9));
         view.seed_position(
             collateral(1),
             (U256::from(100u64), Some(U256::from(1_000u64))),

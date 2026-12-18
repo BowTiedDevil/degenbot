@@ -11,11 +11,16 @@ use degenbot_math::v2::IntHopState;
 /// `amount_in` and `sqrt_price_next` derivations respectively).
 ///
 /// Returns `num / denom` when `num % denom == 0`, else `num / denom + 1`.
+///
+/// # Panics
+/// Panics if `denom` is zero: price divisors are validated non-zero by
+/// [`IntV3TickRangeSequence::new`] / [`IntV3TickRangeSequence::with_exits`].
 #[must_use]
 pub fn u512_div_ceil(num: U512, denom: U512) -> U256 {
-    if denom.is_zero() {
-        return U256::ZERO;
-    }
+    assert!(
+        !denom.is_zero(),
+        "u512_div_ceil denominator must be non-zero"
+    );
     let q = num / denom;
     let r = num % denom;
     narrow_u512_to_u256(if r.is_zero() { q } else { q + U512::from(1u64) })
@@ -57,11 +62,7 @@ fn exact_in_step_to_target(
         } else {
             let net_in_u512 = U512::from(l) * U512::from(q96) * U512::from(sp_diff);
             let denom_u512 = U512::from(sp_end) * U512::from(sp_start);
-            let net_in = if denom_u512.is_zero() {
-                U256::ZERO
-            } else {
-                u512_div_ceil(net_in_u512, denom_u512)
-            };
+            let net_in = u512_div_ceil(net_in_u512, denom_u512);
             let out = narrow_u512_to_u256((U512::from(l) * U512::from(sp_diff)) / U512::from(q96));
             (net_in, out)
         }
@@ -76,11 +77,11 @@ fn exact_in_step_to_target(
             let net_in = u512_div_ceil(U512::from(l) * U512::from(sp_diff), U512::from(q96));
             let out_u512 = U512::from(l) * U512::from(q96) * U512::from(sp_diff);
             let denom_u512 = U512::from(sp_start) * U512::from(sp_end);
-            let out = if denom_u512.is_zero() {
-                U256::ZERO
-            } else {
-                narrow_u512_to_u256(out_u512 / denom_u512)
-            };
+            assert!(
+                !denom_u512.is_zero(),
+                "range boundary prices must be non-zero"
+            );
+            let out = narrow_u512_to_u256(out_u512 / denom_u512);
             (net_in, out)
         }
     };
@@ -229,14 +230,14 @@ impl IntV3TickRangeHop {
         // token0_virt = (L · 2^96) / sqrtPriceX96
         // L·2^96 fits in U256 (max u128 · 2^96 = 224 bits)
         let numerator_0 = l * q96;
-        let token0_virt = if sp.is_zero() {
-            U256::MAX
-        } else {
-            // U512 division for exact truncation
-            let numerator_0_u512 = U512::from(numerator_0);
-            let sp_u512 = U512::from(sp);
-            narrow_u512_to_u256(numerator_0_u512 / sp_u512)
-        };
+        assert!(
+            !sp.is_zero(),
+            "IntV3TickRangeHop sqrt_price_x96 must be non-zero (validated by IntV3TickRangeSequence)"
+        );
+        // U512 division for exact truncation
+        let numerator_0_u512 = U512::from(numerator_0);
+        let sp_u512 = U512::from(sp);
+        let token0_virt = narrow_u512_to_u256(numerator_0_u512 / sp_u512);
 
         // token1_virt = (L · sqrtPriceX96) / 2^96
         // L·sqrtPriceX96: max u128 · U256 = 288 bits, fits in U512
@@ -420,7 +421,7 @@ impl IntV3TickRangeSequence {
         }
     }
 
-    /// The fee/direction homogeneity every range sequence must satisfy.
+    /// The fee/direction/price homogeneity every range sequence must satisfy.
     fn validate(ranges: &[IntV3TickRangeHop]) -> Result<(), String> {
         if ranges.is_empty() {
             return Err("Empty tick range sequence".to_string());
@@ -428,12 +429,21 @@ impl IntV3TickRangeSequence {
         let gamma_numer = ranges[0].gamma_numer;
         let fee_denom = ranges[0].fee_denom;
         let zfo = ranges[0].zero_for_one;
+        if fee_denom == 0 || gamma_numer > fee_denom {
+            return Err("Invalid fee parameters".to_string());
+        }
         for r in ranges {
             if r.gamma_numer != gamma_numer || r.fee_denom != fee_denom {
                 return Err("All ranges must have the same fee".to_string());
             }
             if r.zero_for_one != zfo {
                 return Err("All ranges must have the same swap direction".to_string());
+            }
+            if r.sqrt_price_x96.is_zero()
+                || r.sqrt_price_lower_x96.is_zero()
+                || r.sqrt_price_upper_x96.is_zero()
+            {
+                return Err("Range sqrt prices must be non-zero".to_string());
             }
         }
         Ok(())
@@ -495,44 +505,6 @@ impl IntV3TickRangeSequence {
         census.bitmap_words_walked += word_steps;
         Some(census)
     }
-
-    /// Combined effective reserves of all ranges, as a single `IntHopState`.
-    ///
-    /// For the Möbius solver, a V3 tick range sequence can be approximated
-    /// as a single constant-product pool with combined effective reserves.
-    /// This approximation is exact for single-range paths and a close
-    /// approximation for multi-range paths where the shift from crossing
-    /// ranges is small relative to total liquidity.
-    ///
-    /// The combined reserves are:
-    /// - token0_virt_total = Σ token0_virt_range_i
-    /// - token1_virt_total = Σ token1_virt_range_i
-    ///
-    /// Then map to (reserve_in, reserve_out) based on swap direction.
-    #[must_use]
-    pub fn to_int_hop_state(&self) -> IntHopState {
-        let mut total_token0 = U256::ZERO;
-        let mut total_token1 = U256::ZERO;
-
-        for range in &self.ranges {
-            let (t0, t1) = range.compute_virtual_reserves();
-            total_token0 = total_token0.saturating_add(t0);
-            total_token1 = total_token1.saturating_add(t1);
-        }
-
-        let (reserve_in, reserve_out) = if self.ranges[0].zero_for_one {
-            (total_token0, total_token1)
-        } else {
-            (total_token1, total_token0)
-        };
-
-        IntHopState::new(
-            reserve_in,
-            reserve_out,
-            self.ranges[0].gamma_numer,
-            self.ranges[0].fee_denom,
-        )
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -593,77 +565,97 @@ impl IntV3TickRangeSequence {
         if k >= self.ranges.len() {
             return None;
         }
-
-        if k == 0 {
-            return Some(IntTickRangeCrossing {
-                crossing_gross_input: U256::ZERO,
-                crossing_output: U256::ZERO,
-                ending_range: self.ranges[0].clone(),
-            });
-        }
-
         let zfo = self.ranges[0].zero_for_one;
-
         let mut crossing_gross_input = U256::ZERO;
         let mut crossing_output = U256::ZERO;
-
         for i in 0..k {
-            let r = &self.ranges[i];
-
-            // Entry price of range i: the current price for range 0, else the
-            // previous range's exit boundary (zfo exits at its lower bound,
-            // ofz at its upper bound).
-            let sp_start = if i == 0 {
-                r.sqrt_price_x96
-            } else if zfo {
-                self.ranges[i - 1].sqrt_price_lower_x96
-            } else {
-                self.ranges[i - 1].sqrt_price_upper_x96
-            };
-
-            // Exit boundary of range i: the sqrt price the swap reaches by
-            // fully crossing it (lower bound for zfo, upper for ofz).
-            let exit_price = if zfo {
-                r.sqrt_price_lower_x96
-            } else {
-                r.sqrt_price_upper_x96
-            };
-
-            // Walk the full crossing entry → [interior word boundaries] →
-            // exit, flooring `computeSwapStep` per word boundary like
-            // `v3_simulate_swap` . For a collapsed multi-word
-            // span this restores the per-step rounding the prior single-step
-            // model dropped (the on-chain V3 `+13` class).
-            let (gross_input, output) = full_crossing_of_range(sp_start, exit_price, r);
-
+            let (gross_input, output) = self.range_crossing(i, zfo);
             crossing_gross_input = crossing_gross_input.saturating_add(gross_input);
             crossing_output = crossing_output.saturating_add(output);
         }
+        Some(IntTickRangeCrossing {
+            crossing_gross_input,
+            crossing_output,
+            ending_range: self.ending_range(k),
+        })
+    }
 
-        // Construct ending range with entry price at boundary
-        let ending = &self.ranges[k];
-        let entry_sqrt_price = if zfo {
+    /// Entry sqrt price of range `k`: the pool's current price for range 0,
+    /// else the previous range's exit boundary (zfo exits low, ofz high).
+    fn entry_sqrt_price(&self, k: usize, zfo: bool) -> U256 {
+        if k == 0 {
+            self.ranges[0].sqrt_price_x96
+        } else if zfo {
             self.ranges[k - 1].sqrt_price_lower_x96
         } else {
             self.ranges[k - 1].sqrt_price_upper_x96
-        };
+        }
+    }
 
-        let ending_range = IntV3TickRangeHop {
+    /// Range `k` re-anchored at its entry price; the one construction every
+    /// crossing/assembled table uses.
+    pub(crate) fn ending_range(&self, k: usize) -> IntV3TickRangeHop {
+        let ending = &self.ranges[k];
+        let zfo = ending.zero_for_one;
+        IntV3TickRangeHop {
             liquidity: ending.liquidity,
-            sqrt_price_x96: entry_sqrt_price,
+            sqrt_price_x96: self.entry_sqrt_price(k, zfo),
             sqrt_price_lower_x96: ending.sqrt_price_lower_x96,
             sqrt_price_upper_x96: ending.sqrt_price_upper_x96,
             gamma_numer: ending.gamma_numer,
             fee_denom: ending.fee_denom,
             zero_for_one: ending.zero_for_one,
             word_boundary_prices: ending.word_boundary_prices.clone(),
-        };
+        }
+    }
 
-        Some(IntTickRangeCrossing {
-            crossing_gross_input,
-            crossing_output,
-            ending_range,
-        })
+    /// Full-crossing `(gross_input, output)` of range `k` from its entry to
+    /// its exit boundary.
+    fn range_crossing(&self, k: usize, zfo: bool) -> (U256, U256) {
+        let r = &self.ranges[k];
+        let sp_start = self.entry_sqrt_price(k, zfo);
+        let exit_price = if zfo {
+            r.sqrt_price_lower_x96
+        } else {
+            r.sqrt_price_upper_x96
+        };
+        full_crossing_of_range(sp_start, exit_price, r)
+    }
+
+    /// The full-crossing segment of range `k`, for the cache-lab's incremental
+    /// table patches.
+    #[cfg(feature = "cache-lab")]
+    pub(crate) fn range_segment(&self, k: usize) -> Option<(U256, U256)> {
+        if k >= self.ranges.len() {
+            return None;
+        }
+        Some(self.range_crossing(k, self.ranges[0].zero_for_one))
+    }
+
+    /// Assemble a crossing table from per-range segments using the same
+    /// ending-range construction as [`Self::crossings`].
+    #[cfg(feature = "cache-lab")]
+    pub(crate) fn crossings_from_segments(
+        &self,
+        segs: &[(U256, U256)],
+    ) -> Vec<IntTickRangeCrossing> {
+        let n = self.ranges.len();
+        let mut gross = U256::ZERO;
+        let mut output = U256::ZERO;
+        let mut out = Vec::with_capacity(n);
+        for k in 0..n {
+            if k > 0 {
+                let (g, o) = segs[k - 1];
+                gross = gross.saturating_add(g);
+                output = output.saturating_add(o);
+            }
+            out.push(IntTickRangeCrossing {
+                crossing_gross_input: gross,
+                crossing_output: output,
+                ending_range: self.ending_range(k),
+            });
+        }
+        out
     }
 
     /// All crossings in one O(N) pass — equivalent to calling
@@ -688,46 +680,12 @@ impl IntV3TickRangeSequence {
         let mut crossing_output = U256::ZERO;
         let mut out = Vec::with_capacity(n);
         for k in 0..n {
-            // Emit the crossing ENTERING range k (accumulator = sum of 0..k).
-            let ending = &self.ranges[k];
-            let entry_sqrt_price = if k == 0 {
-                ending.sqrt_price_x96
-            } else if zfo {
-                self.ranges[k - 1].sqrt_price_lower_x96
-            } else {
-                self.ranges[k - 1].sqrt_price_upper_x96
-            };
-            let ending_range = IntV3TickRangeHop {
-                liquidity: ending.liquidity,
-                sqrt_price_x96: entry_sqrt_price,
-                sqrt_price_lower_x96: ending.sqrt_price_lower_x96,
-                sqrt_price_upper_x96: ending.sqrt_price_upper_x96,
-                gamma_numer: ending.gamma_numer,
-                fee_denom: ending.fee_denom,
-                zero_for_one: ending.zero_for_one,
-                word_boundary_prices: ending.word_boundary_prices.clone(),
-            };
             out.push(IntTickRangeCrossing {
                 crossing_gross_input,
                 crossing_output,
-                ending_range,
+                ending_range: self.ending_range(k),
             });
-            // THEN advance the accumulator with range k's own crossing,
-            // so the NEXT iteration's anchor includes range k.
-            let sp_start = if k == 0 {
-                self.ranges[0].sqrt_price_x96
-            } else if zfo {
-                self.ranges[k - 1].sqrt_price_lower_x96
-            } else {
-                self.ranges[k - 1].sqrt_price_upper_x96
-            };
-            let exit_price = if zfo {
-                self.ranges[k].sqrt_price_lower_x96
-            } else {
-                self.ranges[k].sqrt_price_upper_x96
-            };
-            let (gross_input, output) =
-                full_crossing_of_range(sp_start, exit_price, &self.ranges[k]);
+            let (gross_input, output) = self.range_crossing(k, zfo);
             crossing_gross_input = crossing_gross_input.saturating_add(gross_input);
             crossing_output = crossing_output.saturating_add(output);
         }
@@ -901,6 +859,38 @@ mod tests {
     /// Before the round-up fix, `compute_crossing` used FLOOR for `amount_in`
     /// and the fee, under-estimating the consumed input → over-predicting the
     /// output for multi-range swaps (the V4 CurrencyNotSettled divergence).
+    #[test]
+    fn sequence_validation_refuses_zero_sqrt_prices_and_divisor_guard_panics() {
+        let sp = U256::from(1u128) << 96;
+        let hop = IntV3TickRangeHop {
+            liquidity: 1_000_000,
+            sqrt_price_x96: sp,
+            sqrt_price_lower_x96: sp,
+            sqrt_price_upper_x96: sp,
+            gamma_numer: 997_000,
+            fee_denom: 1_000_000,
+            zero_for_one: true,
+            word_boundary_prices: Vec::new(),
+        };
+        assert!(IntV3TickRangeSequence::new(vec![hop.clone()]).is_ok());
+        let mut zero_price = hop.clone();
+        zero_price.sqrt_price_x96 = U256::ZERO;
+        assert!(
+            IntV3TickRangeSequence::new(vec![zero_price]).is_err(),
+            "a zero sqrt price is refused at the hop-construction boundary"
+        );
+        let mut zero_lower = hop;
+        zero_lower.sqrt_price_lower_x96 = U256::ZERO;
+        assert!(
+            IntV3TickRangeSequence::new(vec![zero_lower]).is_err(),
+            "zero range prices cannot become a u512_div_ceil zero denominator"
+        );
+        assert!(
+            std::panic::catch_unwind(|| u512_div_ceil(U512::ONE, U512::ZERO)).is_err(),
+            "u512_div_ceil refuses a zero denominator instead of returning zero"
+        );
+    }
+
     #[test]
     fn compute_crossing_matches_onchain_step_walk_for_multi_range() {
         let liq = 1_000_000_000_000_000u128; // 1e15 liquidity

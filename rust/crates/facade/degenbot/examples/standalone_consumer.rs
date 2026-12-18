@@ -692,15 +692,17 @@ fn session_registry_get_or_create_standalone_slice() {
         "family is part of the canonical identity"
     );
 
-    // The address view answers for a consumer that knows only an address, and
-    // it answers with the object that FIRST claimed it.
-    let by_address = registry
-        .resolve_pool_by_address(&shared_address)
-        .expect("the address view resolves a claimed address");
+    // The address view answers for a consumer that knows only an address; two
+    // families at one address are ambiguous, so it refuses instead of picking
+    // whichever registered first. The all-identities read returns both.
     assert!(
-        Arc::ptr_eq(&first, &by_address),
-        "the address view names the object that first claimed the address"
+        registry.resolve_pool_by_address(&shared_address).is_err(),
+        "an ambiguous address refuses instead of choosing by registration order"
     );
+    let all = registry
+        .resolve_pools_by_address(&shared_address)
+        .expect("all claimants are returned");
+    assert_eq!(all.len(), 2, "both family objects are address-visible");
 
     // An address no identity has claimed refuses rather than minting: a read
     // is never a growth path.

@@ -36,7 +36,7 @@
 //! The live handshake is gated behind `SMOKE_RPC_URL` so the example
 //! stays CI-runnable; without it (or with `--smoke-offline`) it stops after the
 //! parity-ledger print. Once live registration completes the arm enters the
-//! RSP-10 run-until-shutdown phase (`run_loop`,) — the
+//! RSP-10 run-until-shutdown phase (`run_loop`) — the
 //! `BotRunner.run` main-loop shape: consumer + watch + operator channel stay
 //! alive until SIGINT or the bounded `DEGENBOT_SMOKE_MAX_SECS` window, with
 //! per-block heartbeats for observation runs. `--operator-inert` (with `--operator-socket`) is the
@@ -475,7 +475,7 @@ fn run() -> Result<(), String> {
         return Err(msg);
     }
 
-    // ── Telemetry boot prelude (Gap G6,) ──
+    // ── Telemetry boot prelude (Gap G6) ──
     // The Python driver boots its subscriber / OTLP / metrics stack at `_ffi`
     // import; the standalone parity twin boots the same stack here, before any
     // driver diagnostic. Telemetry failure degrades loudly but never aborts the
@@ -576,7 +576,7 @@ fn run() -> Result<(), String> {
 
     // ── Candidate-pool discovery (ledger row 11): the read-only enumeration
     // `build_paths.py` performs over its SQLAlchemy ORM, now reachable through
-    // the umbrella (Gap G2,).
+    // the umbrella (Gap G2).
     // The call is the compile-time proof that a `cargo add degenbot` consumer
     // reaches the typed chain-discovery door; the count is the runtime witness.
     // The observed session (`observe_pool_chain`) and the held cut
@@ -606,7 +606,7 @@ fn run() -> Result<(), String> {
         "boot: discovery enumerated"
     );
 
-    // ── G3 pipeline (ledger rows 9 + 12 + 13,) ──
+    // ── G3 pipeline (ledger rows 9 + 12 + 13) ──
     // 1. Permutation filter → per-depth pool-kind filter + requested kinds.
     let perms: BTreeSet<String> = cfg
         .permutation_filter
@@ -716,7 +716,7 @@ fn run() -> Result<(), String> {
 
     print_parity_ledger(seed_block);
 
-    // ── G5 operator channel (ledger row 20,) ──
+    // ── G5 operator channel (ledger row 20) ──
     // A documented inert mode: serve the operator Unix socket WITHOUT RPC so
     // the wire contract is exercisable offline (the live arm needs
     // `SMOKE_RPC_URL`; this is the CI/integration test surface). The default

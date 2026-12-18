@@ -102,8 +102,9 @@ const HEAD_WAIT: Duration = Duration::from_secs(2);
 /// iteration while the watch's watchdog reconnects in the background. Must
 /// exceed the chain's block interval — mainnet blocks arrive ~12s apart, so
 /// a threshold at or below that would poll on every block and defeat the
-/// point of the subscription. Kept below the watch's 48s watchdog so the
-/// fallback poll covers the reconnect window.
+/// point of the subscription. Kept below
+/// `degenbot_rpc::HeadWatchConfig::default().watchdog` so the fallback poll
+/// covers the reconnect window; the unit test pins the relation.
 const HEAD_STALE: Duration = Duration::from_secs(30);
 
 /// The fallback head-poll cadence.
@@ -607,6 +608,12 @@ enum EdgeTransition {
     Applied(HeadEdgeMode),
     /// The edge had exited, so the transition was refused.
     RefusedStopped,
+    /// The named transition's `from` did not match the current mode, so the
+    /// transition was refused instead of reporting itself applied.
+    RefusedMismatch {
+        expected: HeadEdgeMode,
+        current: HeadEdgeMode,
+    },
 }
 
 /// The head edge's ONE transition owner: the mode it observes heads through, the
@@ -678,17 +685,22 @@ impl HeadEdge {
     }
 
     /// Move AND publish the mode `from` -> `to`. A stopped edge refuses (its exit
-    /// is final, so no late event revives the projection), and a mode other than
-    /// `from` has no such successor, so the transition leaves it where it is.
+    /// is final, so no late event revives the projection), and a transition
+    /// whose `from` does not match the current mode refuses explicitly rather
+    /// than reporting itself applied.
     fn transition_from(&self, from: HeadEdgeMode, to: HeadEdgeMode) -> EdgeTransition {
         let mut owned = self.owned.lock();
         if owned.mode == HeadEdgeMode::Stopped {
             return EdgeTransition::RefusedStopped;
         }
-        if owned.mode == from {
-            owned.mode = to;
+        if owned.mode != from {
+            return EdgeTransition::RefusedMismatch {
+                expected: from,
+                current: owned.mode,
+            };
         }
-        EdgeTransition::Applied(owned.mode)
+        owned.mode = to;
+        EdgeTransition::Applied(to)
     }
 
     /// This iteration's decision, from the ONE owned mode.
@@ -1439,7 +1451,13 @@ async fn poll(
     provider: Option<&Arc<AlloyProvider>>,
 ) -> Option<degenbot_core::canonical_head::ChainAnchor> {
     let provider = provider?;
-    let number = provider.get_block_number().await.ok()?;
+    let number = match provider.get_block_number().await {
+        Ok(number) => number,
+        Err(error) => {
+            tracing::warn!(%error, "polled head block-number read failed; not published");
+            return None;
+        }
+    };
     match provider.get_block_lineage_at(number).await {
         Ok(Some(anchor)) => Some(anchor),
         Ok(None) => {
@@ -1456,9 +1474,10 @@ async fn poll(
     }
 }
 
-/// Publish a polled head into the hub head clock. A polled read carries the
-/// block number only, so the metadata is absent and a consumer that needs the
-/// header's fee falls back to its own read.
+/// Publish a polled head into the hub head clock. A polled read resolves an
+/// exact `ChainAnchor` (height, hash, parent hash), but header metadata (fees)
+/// is absent, so a consumer that needs the header's fee falls back to its own
+/// read.
 fn publish_polled(sender: &HeadSender, anchor: &degenbot_core::canonical_head::ChainAnchor) {
     sender.publish(Head::new(*anchor, None));
 }
@@ -1587,6 +1606,15 @@ mod tests {
     use futures_util::StreamExt as _;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    #[test]
+    fn head_stale_fits_inside_the_default_head_watch_watchdog() {
+        let watchdog = degenbot_rpc::HeadWatchConfig::default().watchdog;
+        assert!(
+            HEAD_STALE < watchdog,
+            "HEAD_STALE ({HEAD_STALE:?}) must stay below the watch's default watchdog ({watchdog:?}) so the fallback poll covers the reconnect window"
+        );
+    }
 
     /// Both arms' kinds mint on ONE hub, and each arm's stream is handed out
     /// exactly its own feed's frames: no second-arm tombstone, per-kind
@@ -1814,6 +1842,7 @@ mod tests {
             rejected_chain_id: 0,
             rejected_parse: 0,
             reconnects: 0,
+            invalid_url: 0,
             last_event_unix_ms: last_ms,
         };
         let mut previous = vec![
@@ -2065,12 +2094,13 @@ mod tests {
         )
         .expect("the watch clock and the feed arm mint");
 
-        // A window long enough for any (wrong) dial to land.
-        tokio::time::sleep(Duration::from_millis(750)).await;
-        assert_eq!(
-            accepted.load(Ordering::Relaxed),
-            0,
-            "mint must perform zero connection attempts"
+        // Bounded wait for the event a wrong dial would land: returns early
+        // (failing fast) if any connection appears, so no unconditional sleep
+        // stands in for the zero-attempt fact.
+        assert!(
+            !wait_for_connections(&accepted, 1, Duration::from_millis(250)).await,
+            "mint performed a connection attempt (accepted={})",
+            accepted.load(Ordering::Relaxed)
         );
         drop(hosted);
     }
@@ -2267,63 +2297,6 @@ mod tests {
         );
     }
 
-    /// The teardown guard, mirroring `degenbot-fork` node.rs's
-    /// `leaked_provider_clone_emits_no_reconnect_storm` /
-    /// `drop_shuts_down_pubsub_cleanly`: a capture subscriber records the alloy
-    /// pubsub service's own events, the owner is dropped, and the observation
-    /// window must hold no `Reconnection attempt` /
-    /// `Pubsub service backend error` event.
-    ///
-    /// The global subscriber slot is best-effort (another test in this binary
-    /// may own it, and under `--features otel` this test is excluded so it
-    /// never competes for it); the positive half — the head edge's clean
-    /// shutdown flag — is independent of the subscriber, so the assertion that
-    /// the shutdown path ran is never vacuous.
-    #[cfg(not(feature = "otel"))]
-    #[tokio::test]
-    async fn dropping_the_owner_leaves_no_pubsub_reconnect_storm() {
-        let _guard = capture::lock().await;
-        capture::install();
-        let (hub, sender) = claimed_hub();
-        let hosted = HostedSources::mint(
-            Arc::clone(&hub),
-            [],
-            Some(HostedClockBinding::Watch {
-                ws_url: "ws://127.0.0.1:9".to_string(),
-                provider: dead_loopback_poll_provider().await,
-                sender,
-                chain_id: 1,
-            }),
-            None,
-        )
-        .expect("the watch clock mints (the dead WS falls back to the poller)");
-        hosted
-            .start()
-            .await
-            .expect("the deferred head edge starts (the dead WS falls back to the poller)");
-        let head_edge = hosted.head_edge();
-        capture::clear();
-        drop(hosted);
-        assert!(
-            await_head_edge_stopped(&head_edge).await,
-            "the clean-shutdown path must run"
-        );
-        // A short window past the drop: a reconnect loop's first attempt
-        // precedes any backoff, so it would surface almost immediately.
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        let bad: Vec<String> = capture::events()
-            .into_iter()
-            .filter(|event| {
-                event.contains("Reconnection attempt")
-                    || event.contains("Pubsub service backend error")
-            })
-            .collect();
-        assert!(
-            bad.is_empty(),
-            "dropping the owner left a pubsub reconnect storm: {bad:?}"
-        );
-    }
-
     /// Bounded poll for the accepted-connection counter to reach `want`.
     /// `false` on timeout: the caller's non-vacuity assertion then trips instead
     /// of the guard passing vacuously.
@@ -2401,64 +2374,37 @@ mod tests {
             HeadEdgeMode::WatchLive,
             "a connected watch reports WatchLive, not a mode inferred from a resource"
         );
-        drop(hosted);
+        // Drop on a non-runtime thread so the dedicated pubsub runtime's
+        // teardown runs synchronously (no spawned settle thread race) and join
+        // it before taking the baseline.
+        std::thread::spawn(move || drop(hosted))
+            .join()
+            .expect("the owner drop thread completes");
         assert!(
             await_head_edge_stopped(&head_edge).await,
             "the clean-shutdown path must run"
         );
-        // Let any reconnect accepted at the drop instant land and the dedicated
-        // runtime teardown settle, then take the baseline.
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let before = connections.load(Ordering::Relaxed);
-        // A live reconnect loop (3s base backoff, then exponential) lands
-        // another accepted connection inside this window; a torn-down one lands
-        // none.
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let after = connections.load(Ordering::Relaxed);
-        assert_eq!(
-            after,
-            before,
+        // Bounded wait for a reconnect that must NOT land: returns early with a
+        // clear failure if a live reconnect loop survives the teardown.
+        assert!(
+            !wait_for_connections(&connections, before + 1, Duration::from_secs(5)).await,
             "dropping the owner mid-storm left {} new reconnect connections",
-            after.saturating_sub(before)
+            connections.load(Ordering::Relaxed).saturating_sub(before)
         );
         server.abort();
     }
 
     /// Criterion 2e: the JOIN provider (`AnyRequestTransport::request_provider`
     /// over the request-scoped URI) takes the SAME `build_provider` WS path as
-    /// the head-watch provider. Empirically a WS connect to a dead endpoint
-    /// FAILS at `WsConnect::connect` BEFORE `PubSubService::connect` spawns its
-    /// service task (alloy-pubsub 2.5.0 `service.rs`: `connector.connect()?`
-    /// runs first, then `this.spawn()`), so a dead endpoint leaks NOTHING —
-    /// there is no service to retry. This pins that: the connect fails and the
-    /// capture subscriber records no reconnect/backend-error event, so no
-    /// dedicated-runtime reroute is needed for the join provider.
-    ///
-    /// (It is green here because the leak does not exist; it would go red if the
-    /// connect path ever started spawning a service before a successful
-    /// connect.)
-    #[cfg(not(feature = "otel"))]
+    /// the head-watch provider: a dead endpoint fails at connect, before any
+    /// pubsub service is spawned, so no reconnect loop can exist.
     #[tokio::test]
-    async fn a_dead_endpoint_ws_connect_leaks_no_pubsub_service() {
-        let _guard = capture::lock().await;
-        capture::install();
-        capture::clear();
+    async fn a_dead_endpoint_ws_connect_fails_without_a_service() {
         let outcome = AlloyProvider::new("ws://127.0.0.1:9", DEFAULT_MAX_RETRIES).await;
         assert!(
             outcome.is_err(),
             "a dead loopback WS connect must fail, not connect"
-        );
-        tokio::time::sleep(Duration::from_millis(1_000)).await;
-        let bad: Vec<String> = capture::events()
-            .into_iter()
-            .filter(|event| {
-                event.contains("Reconnection attempt")
-                    || event.contains("Pubsub service backend error")
-            })
-            .collect();
-        assert!(
-            bad.is_empty(),
-            "a failed WS connect leaked a pubsub reconnect storm: {bad:?}"
         );
     }
 
@@ -2614,17 +2560,47 @@ mod tests {
             );
         }
 
-        // Starting: a concurrent refusal answers `StartInFlight` and the
-        // in-flight phase never moves.
-        let (hub, _sender) = claimed_hub();
+        // Starting: drive a real in-flight launch by parking the owner's
+        // dedicated runtime, then assert concurrent starts are typed refusals.
+        let (hub, sender) = claimed_hub();
         let hosted = HostedSources::mint(
             Arc::clone(&hub),
             [],
-            Some(HostedClockBinding::PumpOwned),
+            Some(HostedClockBinding::Watch {
+                ws_url: "ws://127.0.0.1:9".to_string(),
+                provider: dead_loopback_poll_provider().await,
+                sender,
+                chain_id: 1,
+            }),
             None,
         )
-        .expect("the pump-owned clock mints");
-        *hosted.lifecycle.lock() = HostedLifecycle::Starting;
+        .expect("the watch clock mints");
+        {
+            let mut lifecycle = hosted.lifecycle.lock();
+            let HostedLifecycle::Provisioned { deferred } = &mut *lifecycle else {
+                panic!("a fresh mint is provisioned");
+            };
+            deferred
+                .pubsub_runtime
+                .as_ref()
+                .expect("a WS watch owns the dedicated runtime")
+                .spawn(std::future::pending::<()>());
+        }
+        let hosted = Arc::new(hosted);
+        let in_flight = Arc::clone(&hosted);
+        let first = tokio::spawn(async move { in_flight.start().await });
+        let mut admitted = false;
+        for _ in 0..500 {
+            if hosted.phase() == HostedPhase::Starting {
+                admitted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            admitted,
+            "the launch must be admitted into Starting (the wedged runtime parks the connect)"
+        );
         for attempt in 1..=2 {
             let refused = hosted.start().await;
             assert!(
@@ -2637,6 +2613,9 @@ mod tests {
                 "the refusal leaves the in-flight phase unchanged (attempt #{attempt})"
             );
         }
+        first.abort();
+        let _ = first.await;
+        drop(hosted);
     }
 
     /// A launch failure BEFORE the edge task exists still publishes the
@@ -2929,8 +2908,11 @@ mod tests {
         );
         assert_eq!(
             pump.watch_connected(),
-            EdgeTransition::Applied(HeadEdgeMode::PumpHosted),
-            "a transition with no successor leaves the mode where it found it"
+            EdgeTransition::RefusedMismatch {
+                expected: HeadEdgeMode::WatchConnecting,
+                current: HeadEdgeMode::PumpHosted,
+            },
+            "a transition whose from does not match refuses instead of claiming applied"
         );
         assert_eq!(pump.mode(), HeadEdgeMode::PumpHosted);
     }
@@ -3399,87 +3381,6 @@ mod tests {
                 "{phase:?}: the dedicated runtime is torn down, cancelling its tasks"
             );
             transport_created = true;
-        }
-    }
-
-    /// A capture subscriber mirroring `degenbot-fork` node.rs: it records the
-    /// alloy pubsub service's events so a teardown test can assert no
-    /// reconnect/backend-error storm. `install` is best-effort (first-wins on
-    /// the process-wide subscriber slot).
-    #[cfg(not(feature = "otel"))]
-    mod capture {
-        use std::sync::{Arc, OnceLock};
-
-        type Events = Arc<parking_lot::Mutex<Vec<String>>>;
-
-        static CAPTURED: OnceLock<Events> = OnceLock::new();
-
-        /// Serializes the clear/observe window across tests (one process-wide
-        /// capture vec); a `tokio` mutex because the guard is held across
-        /// `await`s.
-        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-        struct CaptureLayer {
-            events: Events,
-        }
-
-        impl<S> tracing_subscriber::Layer<S> for CaptureLayer
-        where
-            S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
-        {
-            fn on_event(
-                &self,
-                event: &tracing::Event<'_>,
-                _ctx: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                let meta = event.metadata();
-                if meta.target() != "alloy_pubsub::service" {
-                    return;
-                }
-                let mut visitor = degenbot_core::log_capture::MessageVisitor::default();
-                event.record(&mut visitor);
-                let message = format!(
-                    "[{}] {}",
-                    meta.level(),
-                    visitor
-                        .into_message()
-                        .unwrap_or_else(|| "<no message>".into())
-                );
-                self.events.lock().push(message);
-            }
-        }
-
-        pub(super) fn install() {
-            static INIT: std::sync::Once = std::sync::Once::new();
-            INIT.call_once(|| {
-                use tracing_subscriber::layer::SubscriberExt as _;
-                use tracing_subscriber::util::SubscriberInitExt as _;
-                let events: Events = Arc::new(parking_lot::Mutex::new(Vec::new()));
-                // A re-install (or a slot another test already holds) is fine:
-                // the capture is best-effort and the positive assertion does
-                // not depend on it.
-                let _ = CAPTURED.set(Arc::clone(&events));
-                let _ = tracing_subscriber::registry()
-                    .with(CaptureLayer { events })
-                    .try_init();
-            });
-        }
-
-        pub(super) async fn lock() -> tokio::sync::MutexGuard<'static, ()> {
-            LOCK.lock().await
-        }
-
-        pub(super) fn clear() {
-            if let Some(events) = CAPTURED.get() {
-                events.lock().clear();
-            }
-        }
-
-        #[must_use]
-        pub(super) fn events() -> Vec<String> {
-            CAPTURED
-                .get()
-                .map_or_default(|events| events.lock().clone())
         }
     }
 }

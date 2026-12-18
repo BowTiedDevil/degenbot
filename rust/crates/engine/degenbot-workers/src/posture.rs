@@ -742,21 +742,21 @@ impl PostureOwner {
         }
     }
 
-    /// Swap the policy (the Part B operator channel's entry point). The
-    /// swap is atomic under the machine lock and keeps the state + the
-    /// trailing sample window; the feed re-publishes the current posture
-    /// so it mirrors the machine post-swap (a no-op unless the posture
-    /// itself changed — the feed carries only real transitions, and the
-    /// next `observe_throttle` re-derives the posture under the new
-    /// thresholds). Semantic validation of the new policy is the caller's
-    /// job.
-    pub fn retune(&self, new_policy: PosturePolicy) {
+    /// Swap the policy (the Part B operator channel's entry point), then wake
+    /// the fleet hosts through `wake`. The swap is atomic under the machine
+    /// lock and keeps the state + the trailing sample window. The feed
+    /// publishes only posture transitions, so a threshold-only swap does not
+    /// bump the watch sequence, but it can still change the admission guard:
+    /// `wake` runs on EVERY retune so no host stays parked on the stale
+    /// thresholds. Semantic validation of the new policy is the caller's job.
+    pub fn retune(&self, new_policy: PosturePolicy, wake: impl FnOnce()) {
         let posture = {
             let mut machine = self.machine.lock();
             machine.set_policy(new_policy);
             machine.state()
         };
         self.publish(posture);
+        wake();
     }
 
     /// Whether the posture admits new lease intake for `class` right now
@@ -805,10 +805,50 @@ impl PostureOwner {
     }
 }
 
+/// The first-wins holder for one posture owner: the process global and any
+/// hermetic test instance share the same install/get invariant. Owning the
+/// holder as a type keeps "the first install wins and later installs keep
+/// the existing owner" testable without touching the process global.
+#[derive(Default)]
+pub struct PostureOwnerSlot {
+    owner: OnceLock<PostureOwner>,
+}
+
+impl PostureOwnerSlot {
+    /// A fresh, uninstalled slot.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            owner: OnceLock::new(),
+        }
+    }
+
+    /// Install the owner with `policy` (first wins; later calls log at debug
+    /// and return the existing owner).
+    #[must_use]
+    pub fn install(&self, policy: PosturePolicy) -> &PostureOwner {
+        if self.owner.set(PostureOwner::new(policy)).is_err() {
+            diag!(
+                domain = pump,
+                "process owner already installed — first-wins, keeping the existing owner"
+            );
+        }
+        self.get()
+    }
+
+    /// The installed owner, or a doc-default owner when nothing was installed
+    /// yet.
+    #[must_use]
+    pub fn get(&self) -> &PostureOwner {
+        self.owner
+            .get_or_init(|| PostureOwner::new(PosturePolicy::doc_defaults()))
+    }
+}
+
 /// The process-level posture owner (the holder pattern): ONE
 /// instance per process, installed by the FIRST fleet boot (first-wins —
 /// later installs log at debug and return the existing owner).
-static PROCESS_OWNER: OnceLock<PostureOwner> = OnceLock::new();
+static PROCESS_OWNER: PostureOwnerSlot = PostureOwnerSlot::new();
 
 /// Install the process-level owner with `policy` (first-wins: the first
 /// fleet boot wins; later calls log at debug and return the existing
@@ -817,13 +857,7 @@ static PROCESS_OWNER: OnceLock<PostureOwner> = OnceLock::new();
 /// this: they inject fresh owners via `FleetBoot::owner`.
 #[must_use]
 pub fn install_process_owner(policy: PosturePolicy) -> &'static PostureOwner {
-    if PROCESS_OWNER.set(PostureOwner::new(policy)).is_err() {
-        diag!(
-            domain = pump,
-            "process owner already installed — first-wins, keeping the existing owner"
-        );
-    }
-    process_owner()
+    PROCESS_OWNER.install(policy)
 }
 
 /// The process-level owner, or a doc-default owner when nothing was
@@ -833,7 +867,7 @@ pub fn install_process_owner(policy: PosturePolicy) -> &'static PostureOwner {
 /// production feed never lands on the doc-default stance.
 #[must_use]
 pub fn process_owner() -> &'static PostureOwner {
-    PROCESS_OWNER.get_or_init(|| PostureOwner::new(PosturePolicy::doc_defaults()))
+    PROCESS_OWNER.get()
 }
 
 #[cfg(test)]
@@ -1119,7 +1153,7 @@ mod tests {
     #[test]
     fn retune_with_a_narrow_duty_window_does_not_widen_the_duty_evidence() {
         let owner = PostureOwner::new(policy());
-        owner.retune(narrow_duty_policy());
+        owner.retune(narrow_duty_policy(), || {});
         for t in 0..5_u64 {
             assert_eq!(
                 owner.observe_throttle(t * 500, sample(0, 0, 500_000)),
@@ -1297,8 +1331,9 @@ mod tests {
 
     #[test]
     fn first_wins_process_install_keeps_the_existing_owner() {
-        let first = install_process_owner(policy());
-        let second = install_process_owner(PosturePolicy {
+        let slot = PostureOwnerSlot::new();
+        let first = slot.install(policy());
+        let second = slot.install(PosturePolicy {
             enter_events: 99,
             ..policy()
         });
@@ -1306,7 +1341,7 @@ mod tests {
             std::ptr::eq(first, second),
             "first-wins: a later install returns the existing owner"
         );
-        assert!(std::ptr::eq(first, process_owner()));
+        assert!(std::ptr::eq(first, slot.get()));
         assert_eq!(
             second.policy().enter_events,
             first.policy().enter_events,
@@ -1323,10 +1358,13 @@ mod tests {
         assert_eq!(owner.current(), FleetPosture::Nominal);
         // Retune to a 1-event trigger: no posture change, no edge — but
         // the next lone (clean) sample cordons under the new thresholds.
-        owner.retune(PosturePolicy {
-            enter_events: 1,
-            ..policy()
-        });
+        owner.retune(
+            PosturePolicy {
+                enter_events: 1,
+                ..policy()
+            },
+            || {},
+        );
         assert_eq!(owner.policy().enter_events, 1, "the retune swapped");
         assert!(!watch.has_changed(), "a no-effect retune is not an edge");
         owner.observe_throttle(2_000, sample(1, 0, 100_000));
@@ -1543,11 +1581,36 @@ mod tests {
         };
         assert_eq!(patch.validate(), Ok(()), "the channel validated the patch");
         let effective = owner.policy().patched_with(patch);
-        owner.retune(effective);
+        owner.retune(effective, || {});
         assert!(
             (owner.policy().duty_percent - 5.0).abs() < f64::EPSILON,
             "the retuned duty percent is live"
         );
         assert_eq!(owner.policy().enter_events, policy().enter_events);
+    }
+
+    #[test]
+    fn retune_wakes_the_fleet_even_when_only_thresholds_move() {
+        let owner = PostureOwner::new(policy());
+        let watch = owner.subscribe();
+        let mut wakes = 0;
+        owner.retune(
+            PosturePolicy {
+                enter_events: 9,
+                ..policy()
+            },
+            || wakes += 1,
+        );
+        assert_eq!(wakes, 1, "a threshold-only retune must wake the hosts");
+        assert!(!watch.has_changed(), "no posture transition is published");
+
+        owner.retune(
+            PosturePolicy {
+                enter_events: 9,
+                ..policy()
+            },
+            || wakes += 1,
+        );
+        assert_eq!(wakes, 2, "every retune wakes, change or not");
     }
 }

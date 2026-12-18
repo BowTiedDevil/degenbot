@@ -136,14 +136,16 @@ impl<L: NonceLedger> LaneRegistry<L> {
         let filed = entries
             .iter()
             .position(|entry| entry.scope == scope && Arc::ptr_eq(&entry.lane, &lane));
-        match filed {
-            Some(index) => entries[index].stakes += 1,
-            None => entries.push(Entry {
+        if let Some(index) = filed {
+            entries[index].stakes += 1;
+        } else {
+            lane.file_in_registry();
+            entries.push(Entry {
                 scope: scope.clone(),
                 lane: Arc::clone(&lane),
                 account: None,
                 stakes: 1,
-            }),
+            });
         }
         LaneStake {
             registry: Arc::downgrade(self),
@@ -152,12 +154,14 @@ impl<L: NonceLedger> LaneRegistry<L> {
         }
     }
 
-    /// The lane this filing holds, without naming an operator account.
+    /// The filed lane as a READ handle, without naming an operator account.
     ///
     /// The registration's existence is checked; nothing claims the account's
-    /// authority. A host that may issue a nonce through the lane takes the
-    /// claiming [`Self::resolve`] instead — a host that never issues (a dry
-    /// run) never claims, so it neither contends for nor blocks the account.
+    /// authority, and the returned lane cannot issue until a host claims its
+    /// account through [`Self::resolve`]: a filed-but-unclaimed lane answers
+    /// [`crate::nonce::DeclineKind::LaneAccountUnclaimed`] at the sign seam.
+    /// A host that never issues (a dry run) uses this read handle and neither
+    /// contends for nor blocks the account.
     ///
     /// # Errors
     ///
@@ -217,6 +221,8 @@ impl<L: NonceLedger> LaneRegistry<L> {
                 account
             }
         };
+        lane.claim_registry_account(account)
+            .map_err(|bound| LaneRefusal::AccountBound { bound })?;
         for entry in entries
             .iter_mut()
             .filter(|entry| Arc::ptr_eq(&entry.lane, &lane))
@@ -249,18 +255,33 @@ impl<L: NonceLedger> LaneRegistry<L> {
             .and_then(|entry| entry.account)
     }
 
-    /// Drop one share of the filing, removing it with the last.
+    /// Drop one share of the filing, removing it with the last. A missing
+    /// filing (double release) or a zero stake count is reported instead of
+    /// silently disappearing as normal teardown.
     fn release(&self, scope: &LaneScope, lane: &Arc<NonceLane<L>>) {
         let mut entries = self.entries.lock();
         let Some(index) = entries
             .iter()
             .position(|entry| entry.scope == *scope && Arc::ptr_eq(&entry.lane, lane))
         else {
+            tracing::error!(
+                "lane registry release found no matching filing (double release or stale lane)"
+            );
             return;
         };
         match entries[index].stakes.checked_sub(1) {
-            Some(remaining) if remaining > 0 => entries[index].stakes = remaining,
-            _ => {
+            Some(remaining) => {
+                if remaining > 0 {
+                    entries[index].stakes = remaining;
+                } else {
+                    entries.remove(index);
+                }
+            }
+            None => {
+                tracing::error!(
+                    stakes = entries[index].stakes,
+                    "lane registry filing had a zero stake count on release; removing it loudly"
+                );
                 entries.remove(index);
             }
         }
@@ -311,7 +332,7 @@ mod tests {
     use alloy::primitives::B256;
 
     use super::*;
-    use crate::nonce::{HoldWindow, LanePolicy, NonceAuthority};
+    use crate::nonce::{DeclineKind, HeldFees, HoldWindow, LanePolicy, NonceAuthority};
 
     #[derive(Debug)]
     struct NoopLedger;
@@ -575,6 +596,40 @@ mod tests {
         registry
             .lane(&dry)
             .expect("the dry-run filing still resolves");
+    }
+
+    /// The cheaper read door cannot issue: a filed lane is read-only until a
+    /// host claims its account through `resolve`, so a new issuing path cannot
+    /// bypass the one-authority-per-account rule by taking `lane()`.
+    #[test]
+    fn a_filed_but_unclaimed_lane_cannot_issue_until_resolved() {
+        let registry = Arc::new(LaneRegistry::new());
+        let authority = Arc::new(NonceAuthority::new(0));
+        let stake = registry.install(scope("/state"), lane(&authority));
+
+        let read = registry.lane(&stake).expect("the filing is readable");
+        assert_eq!(
+            read.stamp(),
+            Err(DeclineKind::LaneAccountUnclaimed),
+            "taking the read handle must not mint an unclaimed issuer"
+        );
+        assert_eq!(
+            read.replace(HeldFees::new(1, 1)),
+            Err(DeclineKind::LaneAccountUnclaimed),
+            "a replacement signs through the same account authority"
+        );
+
+        let live_authority = Arc::new(NonceAuthority::new(0));
+        let live = registry.install(scope("/state"), lane(&live_authority));
+        let claimed = registry
+            .resolve(&live, account(0x01))
+            .expect("the live host claims the account");
+        assert!(claimed.stamp().is_ok(), "the claimed lane issues");
+        assert_eq!(
+            read.stamp(),
+            Err(DeclineKind::LaneAccountUnclaimed),
+            "the separate dry filing stays a read handle even after a live host claims"
+        );
     }
 
     /// A filing composed by another registry (another process's composition

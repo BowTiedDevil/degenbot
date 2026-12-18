@@ -231,17 +231,16 @@ pub(crate) struct ConfigEventResolution {
 }
 
 /// Resolve ONE transaction log's configuration event: decode it via
-/// [`decode_aave_log`] and, for the 10 enum-covered config event types,
-/// resolve its ids into a [`ConfigurationEffect`]. Non-config events
-/// (Supply/Borrow/Mint/Burn/Transfer — the Operation events
-/// `OperationReducer::reduce_transaction` handles) are skipped. The six upgrade-transition
-/// events (`Upgraded`/`PoolUpdated`/`PoolConfiguratorUpdated`/
-/// `PoolDataProviderUpdated`/`AddressSet`/`ProxyCreated`) all route through
-/// [`resolve_missing_variant_event`]: the upgrade-transition resolvers
-/// fetch revisions, `PoolDataProviderUpdated` + the `AddressSet` name decode
-/// are pure decode, and `ProxyCreated` resolves the filtered proxy.
-/// `AddressSet` covers BOTH shapes — a registration (an insert) and an
-/// address rotation (an in-place replace through [`ChunkContext`]).
+/// [`decode_aave_log`] and route it through [`dispatch_single_config_event`].
+/// Non-config operation events (Supply/Borrow/Mint/Burn/Transfer — handled by
+/// `OperationReducer::reduce_transaction`) resolve to `None`. The six
+/// upgrade-transition events (`Upgraded`/`PoolUpdated`/
+/// `PoolConfiguratorUpdated`/`PoolDataProviderUpdated`/`AddressSet`/
+/// `ProxyCreated`) route through [`resolve_missing_variant_event`]:
+/// `PoolDataProviderUpdated` and the `AddressSet` name decode are pure decode,
+/// `ProxyCreated` resolves the filtered proxy, and the rest fetch revisions.
+/// `AddressSet` covers both a registration (an insert) and an address rotation
+/// (an in-place replace through [`ChunkContext`]).
 pub(crate) async fn resolve_config_log(
     ctx: &mut ChunkContext<'_>,
     log: &alloy::rpc::types::Log,
@@ -266,34 +265,36 @@ pub(crate) async fn resolve_config_log(
 }
 
 /// Resolve the `PRICE_ORACLE` contract address for `ReserveInitialized`
-/// dispatch, FRESH from `conn` on EVERY event: the row is registered OR
-/// replaced by a `PriceOracleUpdated` apply (mainnet: block 16291126,
-/// chunk 1 registers it mid-loop; a supported replacement updates it in
-/// place) — mid-chunk and cross-chunk — so a run-start or chunk-start
-/// snapshot would serve a stale oracle. Read-your-own-writes within the
-/// chunk + prior chunks' committed writes are both visible on `conn`;
-/// initial absence (no row yet) stays the loud error.
+/// dispatch from the chunk substrate overlay. The chunk seed loads the address
+/// and `PriceOracleUpdated`/`ContractAddressChanged` projections update it in
+/// place, so the read sees the current chunk's writes and prior committed state;
+/// absence stays the loud `DecodeShape` error.
 fn resolve_reserve_oracle_address(
     ctx: &mut ChunkContext<'_>,
 ) -> Result<Address, ConfigDispatchError> {
     let projected = ctx.substrate_mut().contract_address("PRICE_ORACLE")?;
-    projected.and_then(|s| s.parse().ok()).ok_or_else(|| {
-        ConfigDispatchError::DecodeShape(
+    let Some(raw) = projected else {
+        return Err(ConfigDispatchError::DecodeShape(
             "ReserveInitialized: no PRICE_ORACLE contract resolved".to_string(),
-        )
+        ));
+    };
+    raw.parse::<Address>().map_err(|error| {
+        ConfigDispatchError::DecodeShape(format!(
+            "ReserveInitialized: stored PRICE_ORACLE address {raw:?} is not an address: {error}"
+        ))
     })
 }
 
-/// Dispatch a single decoded config event to its handler + return the emitted
-/// [`ConfigurationEffect`] (`None` for skipped/non-config events). Extracted from
-/// [`dispatch_config_events`] to keep the loop fn under the 100-line
-/// `clippy::too_many_lines` limit (the 14-arm match is naturally one unit).
+/// Dispatch a single decoded config event to its handler and return the
+/// emitted [`ConfigurationEffect`] (`None` for skipped/non-config events). The
+/// single dispatch seam: one match arm per handled event variant plus the
+/// upgrade-transition fallback.
 async fn dispatch_single_config_event(
     decoded: &DecodedAaveEvent,
     ctx: &mut ChunkContext<'_>,
 ) -> Result<Option<ConfigurationEffect>, ConfigDispatchError> {
     let ev = match decoded {
-        // ── the 8 sync handlers (no RPC) ──
+        // ── sync config handlers ──
         DecodedAaveEvent::ReserveDataUpdated(ev) => Some(dispatch_reserve_data_updated(ctx, ev)?),
         DecodedAaveEvent::UserEModeSet(ev) => Some(dispatch_user_e_mode_set(ctx, ev)?),
         DecodedAaveEvent::ReserveUsedAsCollateralEnabled(ev) => Some(
@@ -318,7 +319,7 @@ async fn dispatch_single_config_event(
         DecodedAaveEvent::DiscountRateStrategyUpdated(ev) => {
             dispatch_discount_rate_strategy_updated(ctx, ev)?
         }
-        // ── the 2 async RPC handlers ──
+        // ── async RPC config handlers ──
         DecodedAaveEvent::CollateralConfigurationChanged(ev) => {
             Some(resolve_collateral_configuration(ctx, ev).await?)
         }
@@ -333,8 +334,9 @@ async fn dispatch_single_config_event(
         // (harmless, available for future classification). Balance mutation
         // flows through the Transfer arm below. ──
         DecodedAaveEvent::Staked(_) | DecodedAaveEvent::Redeem(_) => None,
-        // ── stkAAVE `Transfer` arm (covers the zero-leg arms + the
-        // neither-zero case via Option<i64>; scoped to the discount token). ──
+        // ── async RPC handler: stkAAVE `Transfer` (parent-block balanceOf
+        // backfill when a balance column is NULL; covers both zero-leg arms and
+        // the neither-zero case via Option<i64>; scoped to the discount token). ──
         DecodedAaveEvent::Erc20Transfer(ev) => dispatch_stk_aave_transfer(ctx, ev).await?,
         // ── upgrade-transition config events ──────────────────
         // Delegated to `resolve_missing_variant_event` to keep this fn under
@@ -356,8 +358,7 @@ async fn dispatch_single_config_event(
 /// ownership census is the caller that needs this distinction.
 #[must_use]
 pub(super) fn tracks_proxy_id(id: &alloy::primitives::B256) -> bool {
-    id.as_slice() == revision::POOL_PROXY_ID
-        || id.as_slice() == revision::POOL_CONFIGURATOR_PROXY_ID
+    revision::TrackedProxy::from_id(id).is_some()
 }
 
 /// Resolve the upgrade-transition config events (`Upgraded`,
@@ -685,7 +686,7 @@ mod tests {
     /// An in-memory writeable DB seeded with: a market (id=1, chain=1) + 1
     /// asset (underlying `0xUND`, aToken `0xATK`, vToken `0xVTK`) + 1 user
     /// (`0xUSR`, gho_discount=15) + a PRICE_ORACLE contract.
-    fn db_seeded() -> (FixtureDb, Vec<u8>) {
+    fn db_seeded() -> FixtureDb {
         let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let conn = db.lock();
         conn.execute(
@@ -732,9 +733,7 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        // Return the underlying address bytes for test fixture building.
-        let _ = (underlying, a_token, v_token);
-        (db, vec![])
+        db
     }
 
     /// Build a dispatch context over `conn` + `substrate` for the unit tests:
@@ -753,6 +752,28 @@ mod tests {
             Address::ZERO,
             substrate,
         )
+    }
+
+    #[test]
+    fn a_transaction_outside_the_chunk_span_refuses_at_scope_entry() {
+        let mut substrate = ChunkSubstrate::lazy(1);
+        let span = crate::config_dispatch::ChunkSpan::new(100, 105);
+        let mut ctx =
+            ChunkContext::for_chunk(&span, dummy_provider(), 1, 1, Address::ZERO, &mut substrate);
+        let error = ctx
+            .begin_transaction_at(200)
+            .expect_err("a transaction outside the chunk span is refused at entry");
+        assert!(
+            matches!(
+                error,
+                ConfigDispatchError::OutsideChunkSpan {
+                    block_number: 200,
+                    chunk_start: 100,
+                    chunk_end: 105,
+                }
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -887,7 +908,7 @@ mod tests {
         // path #1: the user exists in aave_v3_users with gho_discount=15.
         // The snapshot should hold that value without any RPC (no provider
         // needed). We build a Mint log for the GHO vToken + the user.
-        let (db, _seed) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let vtoken_addr =
             Address::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
@@ -922,6 +943,7 @@ mod tests {
                 &[&log],
                 Some(vtoken_addr),
                 Some(2),
+                1,
                 &mut seed(&conn, &[user_addr]),
             ))
             .unwrap();
@@ -931,7 +953,7 @@ mod tests {
 
     #[test]
     fn build_discount_snapshot_no_vtoken_returns_empty() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let provider = dummy_provider();
         let snapshot = degenbot_core::runtime::get_runtime()
@@ -940,17 +962,41 @@ mod tests {
                 &[],
                 None,
                 Some(2),
+                1,
                 &mut seed(&conn, &[]),
             ))
             .unwrap();
         assert!(snapshot.is_empty());
     }
 
+    /// A GHO vToken whose revision cannot be resolved refuses the pre-pass
+    /// instead of returning an empty snapshot that reduces every user at 0.
+    #[test]
+    fn build_discount_snapshot_refuses_an_unresolved_revision() {
+        let db = db_seeded();
+        let conn = db.lock();
+        let provider = dummy_provider();
+        let err = degenbot_core::runtime::get_runtime()
+            .block_on(build_discount_snapshot(
+                &fixture_reads(&provider, 100),
+                &[],
+                Some(Address::repeat_byte(0x03)),
+                None,
+                7,
+                &mut seed(&conn, &[]),
+            ))
+            .expect_err("an unresolved revision must refuse");
+        assert!(
+            matches!(err, ConfigDispatchError::MissingVtokenRevision(7)),
+            "got {err:?}"
+        );
+    }
+
     #[test]
     fn build_discount_snapshot_v4_plus_zeros_path3() {
         // path #3: vtoken_revision >= 4 → discount deprecated → 0. The user
         // doesn't exist in DB (path #1 fails) → path #3 (not path #2 RPC).
-        let (db, _seed) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let vtoken_addr =
             Address::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
@@ -978,6 +1024,7 @@ mod tests {
                 &[&log],
                 Some(vtoken_addr),
                 Some(4), // V4+ — discount deprecated.
+                1,
                 &mut seed(&conn, &[fresh_user]),
             ))
             .unwrap();
@@ -990,7 +1037,7 @@ mod tests {
     /// never record a zero discount.
     #[test]
     fn build_discount_snapshot_short_discount_return_aborts_naming_read_and_target() {
-        let (db, _seed) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let vtoken_addr =
             Address::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
@@ -1025,6 +1072,7 @@ mod tests {
                 &[&log],
                 Some(vtoken_addr),
                 Some(2),
+                1,
                 &mut seed(&conn, &[fresh_user]),
             ))
             .expect_err("a short getDiscountPercent return must abort, never record zero");
@@ -1043,7 +1091,6 @@ mod tests {
     #[test]
     #[expect(clippy::too_many_lines)]
     fn captured_rev1_stk_aave_burn_applies_its_parent_balance_observation_first() {
-        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let discount_token: Address = "0x4da27a545c0c5B758a6BA100e3a049001de870f5"
             .parse()
             .unwrap();
@@ -1051,21 +1098,7 @@ mod tests {
             .parse()
             .unwrap();
         let amount = U256::from(205_695_339_213_386_432_596_u128);
-        {
-            let conn = db.lock();
-            conn.execute(
-                "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) \
-                 VALUES (1, 1, 'm', 1, NULL)",
-                [],
-            )
-            .unwrap();
-            seed_gho_row(&conn, Some(Address::repeat_byte(0xa0)));
-            conn.execute(
-                "UPDATE aave_gho_tokens SET v_gho_discount_token = ?1 WHERE id = 1",
-                params![checksum(&discount_token)],
-            )
-            .unwrap();
-        }
+        let db = market_with_gho_db(Some(Address::repeat_byte(0xa0)), Some(discount_token));
         let conn = db.lock();
         let parent = B256::repeat_byte(0xaa);
         let key = eth_call_hash_key(
@@ -1073,17 +1106,8 @@ mod tests {
             &format!("0x{}", alloy::hex::encode(discount_token)),
             &format!("{parent}"),
         );
-        let transport = CassetteReplayTransport::new(test_cassette_values(vec![
-            ("[\"eth_chainId\",null]".to_string(), "\"0x1\"".to_string()),
-            (
-                header_key(17_699_304),
-                format!(
-                    "{{\"number\":\"17699304\",\"hash\":\"{parent}\",\"parentHash\":\"{}\"}}",
-                    B256::repeat_byte(0x9f)
-                ),
-            ),
-            (key, format!("\"0x{amount:064x}\"")),
-        ]));
+        let transport =
+            parent_balance_cassette(17_699_304, parent, key, format!("\"0x{amount:064x}\""));
         let mut substrate = seed(&conn, &[from_user]);
         let mut ctx = ChunkContext::for_chunk(
             super::context::whole_range_span(),
@@ -1093,7 +1117,7 @@ mod tests {
             Address::ZERO,
             &mut substrate,
         );
-        ctx.begin_transaction_at(17_699_305);
+        ctx.begin_transaction_at(17_699_305).unwrap();
         let log = Log {
             inner: AlloyLog::new_unchecked(
                 discount_token,
@@ -1127,7 +1151,8 @@ mod tests {
                 1,
                 1,
                 fixture_tx(17_699_305),
-            );
+            )
+            .unwrap();
         let deltas = degenbot_core::runtime::get_runtime()
             .block_on(resolution.apply_configuration(&[&log]))
             .unwrap();
@@ -1158,26 +1183,11 @@ mod tests {
     /// never backfill a zero balance.
     #[test]
     fn stk_aave_transfer_short_balance_return_aborts_naming_read_and_target() {
-        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let gho_vtoken = Address::from([0xa0; 20]);
         let discount_token = Address::from([0xd1; 20]);
         let from_user = Address::repeat_byte(0x51);
         let to_user = Address::repeat_byte(0x52);
-        {
-            let conn = db.lock();
-            conn.execute(
-                "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) \
-                 VALUES (1, 1, 'm', 1, NULL)",
-                [],
-            )
-            .unwrap();
-            seed_gho_row(&conn, Some(gho_vtoken));
-            conn.execute(
-                "UPDATE aave_gho_tokens SET v_gho_discount_token = ?1 WHERE id = 1",
-                params![checksum(&discount_token)],
-            )
-            .unwrap();
-        }
+        let db = market_with_gho_db(Some(gho_vtoken), Some(discount_token));
         let conn = db.lock();
         // The stkAAVE seed reads at the transaction's exact PARENT anchor, so
         // the ledger carries the parent header plus the hash-pinned balance.
@@ -1187,17 +1197,7 @@ mod tests {
             &format!("0x{}", alloy::hex::encode(discount_token)),
             &format!("{parent}"),
         );
-        let transport = CassetteReplayTransport::new(test_cassette_values(vec![
-            ("[\"eth_chainId\",null]".to_string(), "\"0x1\"".to_string()),
-            (
-                header_key(99),
-                format!(
-                    "{{\"number\":\"99\",\"hash\":\"{parent}\",\"parentHash\":\"{}\"}}",
-                    B256::repeat_byte(0x9f)
-                ),
-            ),
-            (key, "\"0x01\"".to_string()),
-        ]));
+        let transport = parent_balance_cassette(99, parent, key, "\"0x01\"".to_string());
         let mut substrate = seed(&conn, &[from_user, to_user]);
         let mut ctx = ChunkContext::for_chunk(
             super::context::whole_range_span(),
@@ -1207,7 +1207,7 @@ mod tests {
             Address::ZERO,
             &mut substrate,
         );
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let ev = AaveV3Erc20TransferEvent {
             token_address: discount_token,
             from: from_user,
@@ -1230,8 +1230,8 @@ mod tests {
     }
 
     /// A dummy `AlloyProvider` pointing at a dead URL. Used for path #1 / #3
-    /// tests (which short-circuit before any `eth_call`). Path #2 tests need
-    /// a live node + are `#[ignore]`-gated.
+    /// tests, which short-circuit before any `eth_call`. Path #2 tests run
+    /// offline against a cassette.
     fn dummy_provider() -> AlloyProvider {
         // Construct pointing at a dead URL; the path #1 / #3 tests never RPC.
         // Rides the shared process runtime — tests are exactly the callers
@@ -1245,7 +1245,7 @@ mod tests {
 
     #[test]
     fn dispatch_reserve_data_updated_resolves_asset_id() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let underlying =
             Address::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -1260,7 +1260,7 @@ mod tests {
         };
         let mut substrate = seed(&conn, &[]);
         let mut ctx = ctx_for(&mut substrate);
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let chunk_ev = dispatch_reserve_data_updated(&mut ctx, &ev).unwrap();
         match chunk_ev {
             ConfigurationEffect::ReserveDataUpdated {
@@ -1284,7 +1284,7 @@ mod tests {
 
     #[test]
     fn dispatch_reserve_data_updated_missing_asset_errors() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let ev = degenbot_decoders::aave_event_decoder::AaveV3ReserveDataUpdatedEvent {
             pool_address: Address::ZERO,
@@ -1297,7 +1297,7 @@ mod tests {
         };
         let mut substrate = seed(&conn, &[]);
         let mut ctx = ctx_for(&mut substrate);
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         assert!(dispatch_reserve_data_updated(&mut ctx, &ev).is_err());
     }
 
@@ -1307,7 +1307,7 @@ mod tests {
     /// event itself, and the seed holds no row to position it against.
     #[test]
     fn dispatch_asset_source_updated_for_an_uninterned_asset_refuses() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let asset = Address::repeat_byte(0xff);
         let ev = degenbot_decoders::aave_event_decoder::AaveV3AssetSourceUpdatedEvent {
@@ -1341,7 +1341,7 @@ mod tests {
     /// event instead of dropping it and relying on a later read.
     #[test]
     fn dispatch_asset_source_updated_before_its_reserve_initialized_states_the_interned_asset() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let underlying = reserve_init_tokens()[0].0;
         let source = Address::repeat_byte(0x81);
@@ -1376,7 +1376,7 @@ mod tests {
     /// dispatches normally (the later-update case), never over-skipping.
     #[test]
     fn dispatch_asset_source_updated_existing_asset_dispatches() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let underlying =
             Address::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -1402,7 +1402,7 @@ mod tests {
 
     #[test]
     fn dispatch_user_e_mode_set_creates_user_and_sets_emode() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let fresh_user = Address::repeat_byte(0xab);
         let ev = degenbot_decoders::aave_event_decoder::AaveV3UserEModeSetEvent {
@@ -1421,7 +1421,7 @@ mod tests {
 
     #[test]
     fn dispatch_price_oracle_updated_emits_new_address() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let new_oracle = Address::repeat_byte(0x55);
         let ev = degenbot_decoders::aave_event_decoder::AaveV3ConfigAddressPairEvent {
@@ -1452,7 +1452,7 @@ mod tests {
     /// run-start cache is a loud fixture miss, never a silent success.
     #[test]
     fn price_oracle_updated_mid_run_repoints_the_next_reserve_initializeds_source_read() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let replacement_oracle = Address::repeat_byte(0xaa);
         FixtureDb::apply_price_oracle_updated_on_conn(&conn, 1, &checksum(&replacement_oracle))
@@ -1471,7 +1471,7 @@ mod tests {
             Address::ZERO,
             &mut substrate,
         );
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let decoded = DecodedAaveEvent::ReserveInitialized(reserve_initialized_event());
         let ev = degenbot_core::runtime::get_runtime()
             .block_on(super::dispatch_single_config_event(&decoded, &mut ctx))
@@ -1493,7 +1493,7 @@ mod tests {
 
     #[test]
     fn dispatch_e_mode_category_added_emits_full_fields() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let oracle = Address::repeat_byte(0x33);
         let ev = degenbot_decoders::aave_event_decoder::AaveV3EModeCategoryAddedEvent {
@@ -1542,7 +1542,7 @@ mod tests {
         // Without this, Rust stores NULL — a 1-row byte-divergence vs Python
         // gold on `aave_v3_emode_categories.price_source` (surfaced by the
         // full-schema-diff at the 16591070 parity gate).
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let ev = degenbot_decoders::aave_event_decoder::AaveV3EModeCategoryAddedEvent {
             pool_configurator_address: Address::ZERO,
@@ -1570,7 +1570,7 @@ mod tests {
 
     #[test]
     fn dispatch_discount_percent_updated_clamps_to_i64() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let user = Address::repeat_byte(0x42);
         let ev = degenbot_decoders::aave_event_decoder::AaveV3DiscountPercentUpdatedEvent {
@@ -1581,7 +1581,7 @@ mod tests {
         };
         let mut substrate = seed(&conn, &[]);
         let mut ctx = ctx_for(&mut substrate);
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let chunk_ev = dispatch_discount_percent_updated(&mut ctx, &ev).unwrap();
         match chunk_ev {
             ConfigurationEffect::GhoDiscountPercentUpdated {
@@ -1669,12 +1669,12 @@ mod tests {
     /// RPC on this path).
     #[test]
     fn address_set_registration_inserts_a_contract_row() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let new_addr = Address::repeat_byte(0x71);
         let mut substrate = seed(&conn, &[]);
         let mut ctx = ctx_for(&mut substrate);
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let decoded = DecodedAaveEvent::AddressSet(AaveV3AddressSetEvent {
             address_provider: Address::ZERO,
             id: ascii_id("POOL"),
@@ -1717,7 +1717,7 @@ mod tests {
     /// untouched, and NO second row appears (no supersede/duplicate).
     #[test]
     fn address_set_rotation_replaces_the_row_address_in_place() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let old_addr = Address::repeat_byte(0x51);
         let new_addr = Address::repeat_byte(0x52);
@@ -1729,7 +1729,7 @@ mod tests {
         .unwrap();
         let mut substrate = seed(&conn, &[]);
         let mut ctx = ctx_for(&mut substrate);
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let decoded = DecodedAaveEvent::AddressSet(AaveV3AddressSetEvent {
             address_provider: Address::ZERO,
             id: ascii_id("POOL"),
@@ -1787,13 +1787,13 @@ mod tests {
     /// the read-your-own-writes order the dispatch loop enforces.
     #[test]
     fn address_set_registration_then_rotation_in_tx_order() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let first = Address::repeat_byte(0x61);
         let second = Address::repeat_byte(0x62);
         let mut substrate = seed(&conn, &[]);
         let mut ctx = ctx_for(&mut substrate);
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let registration = DecodedAaveEvent::AddressSet(AaveV3AddressSetEvent {
             address_provider: Address::ZERO,
             id: ascii_id("POOL"),
@@ -1837,7 +1837,7 @@ mod tests {
     /// row carrying that revision.
     #[test]
     fn proxy_created_resolvable_id_inserts_a_contract_row() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let proxy_addr = Address::repeat_byte(0x71);
         let implementation_addr = Address::repeat_byte(0x72);
@@ -1859,7 +1859,7 @@ mod tests {
             Address::ZERO,
             &mut substrate,
         );
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let decoded = DecodedAaveEvent::ProxyCreated(AaveV3ProxyCreatedEvent {
             address_provider: Address::ZERO,
             id: B256::from(POOL_PROXY_ID),
@@ -1901,14 +1901,14 @@ mod tests {
     /// An unrelated proxy component produces no event and no RPC.
     #[test]
     fn proxy_created_unrelated_id_is_ignored() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let proxy_addr = Address::repeat_byte(0x81);
         let implementation_addr = Address::repeat_byte(0x82);
         let unknown_id = B256::from([0x11u8; 32]);
         let mut substrate = seed(&conn, &[]);
         let mut ctx = ctx_for(&mut substrate);
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let decoded = DecodedAaveEvent::ProxyCreated(AaveV3ProxyCreatedEvent {
             address_provider: Address::ZERO,
             id: unknown_id,
@@ -1948,6 +1948,58 @@ mod tests {
             params![v_token_id],
         )
         .unwrap();
+        if v_token_id.is_some() {
+            conn.execute(
+                "INSERT INTO aave_v3_assets (id, market_id, underlying_asset_id, a_token_id, \
+                 a_token_revision, v_token_id, v_token_revision, liquidity_index, liquidity_rate, \
+                 borrow_index, borrow_rate) SELECT 1, 1, 10, 10, 1, 11, 1, '0', '0', '0', '0' \
+                 WHERE EXISTS (SELECT 1 FROM aave_v3_markets WHERE id = 1)",
+                [],
+            )
+            .unwrap();
+        }
+    }
+
+    /// An in-memory writeable DB with the GHO row seeded (optionally linked to
+    /// a stkAAVE discount token). `with_market` inserts market id=1 first when
+    /// the test reads the GHO asset through a market-scoped accessor.
+    fn gho_db_inner(
+        with_market: bool,
+        v_token_address: Option<Address>,
+        discount_token: Option<Address>,
+    ) -> FixtureDb {
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
+        {
+            let conn = db.lock();
+            if with_market {
+                conn.execute(
+                    "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) \
+                     VALUES (1, 1, 'm', 1, NULL)",
+                    [],
+                )
+                .unwrap();
+            }
+            seed_gho_row(&conn, v_token_address);
+            if let Some(token) = discount_token {
+                conn.execute(
+                    "UPDATE aave_gho_tokens SET v_gho_discount_token = ?1 WHERE id = 1",
+                    params![checksum(&token)],
+                )
+                .unwrap();
+            }
+        }
+        db
+    }
+
+    fn gho_db(v_token_address: Option<Address>, discount_token: Option<Address>) -> FixtureDb {
+        gho_db_inner(false, v_token_address, discount_token)
+    }
+
+    fn market_with_gho_db(
+        v_token_address: Option<Address>,
+        discount_token: Option<Address>,
+    ) -> FixtureDb {
+        gho_db_inner(true, v_token_address, discount_token)
     }
 
     /// The ctx-owned accessor re-resolves the GHO asset FRESH on every call
@@ -2016,10 +2068,9 @@ mod tests {
 
     #[test]
     fn dispatch_discount_token_updated_returns_none_when_emitter_mismatches() {
-        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
-        let conn = db.lock();
         let gho_vtoken = Address::from([0xa0; 20]);
-        seed_gho_row(&conn, Some(gho_vtoken));
+        let db = gho_db(Some(gho_vtoken), None);
+        let conn = db.lock();
         // An off-market emitter (any other contract) — the chain-wide fetch can
         // surface these; the Python guard drops them.
         let off_emitter = Address::from([0xb; 20]);
@@ -2037,10 +2088,9 @@ mod tests {
 
     #[test]
     fn dispatch_discount_token_updated_returns_none_when_vtoken_fk_missing() {
-        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
+        // gho_asset.v_token is None — the accessor's first guard.
+        let db = gho_db(None, None);
         let conn = db.lock();
-        // gho_asset.v_token is None — the Python's first guard.
-        seed_gho_row(&conn, None);
         let ev = AaveV3DiscountTokenUpdatedEvent {
             v_token_address: Address::from([0xa0; 20]),
             old_discount_token: Address::ZERO,
@@ -2055,10 +2105,9 @@ mod tests {
 
     #[test]
     fn dispatch_discount_token_updated_emits_when_emitter_matches() {
-        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
-        let conn = db.lock();
         let gho_vtoken = Address::from([0xa0; 20]);
-        seed_gho_row(&conn, Some(gho_vtoken));
+        let db = gho_db(Some(gho_vtoken), None);
+        let conn = db.lock();
         let new_tok = Address::from([0xc; 20]);
         let ev = AaveV3DiscountTokenUpdatedEvent {
             v_token_address: gho_vtoken,
@@ -2084,10 +2133,9 @@ mod tests {
 
     #[test]
     fn dispatch_discount_rate_strategy_updated_returns_none_when_emitter_mismatches() {
-        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
-        let conn = db.lock();
         let gho_vtoken = Address::from([0xa0; 20]);
-        seed_gho_row(&conn, Some(gho_vtoken));
+        let db = gho_db(Some(gho_vtoken), None);
+        let conn = db.lock();
         let off_emitter = Address::from([0xb; 20]);
         let ev = AaveV3DiscountRateStrategyUpdatedEvent {
             v_token_address: off_emitter,
@@ -2103,10 +2151,9 @@ mod tests {
 
     #[test]
     fn dispatch_discount_rate_strategy_updated_emits_when_emitter_matches() {
-        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
-        let conn = db.lock();
         let gho_vtoken = Address::from([0xa0; 20]);
-        seed_gho_row(&conn, Some(gho_vtoken));
+        let db = gho_db(Some(gho_vtoken), None);
+        let conn = db.lock();
         let new_strat = Address::from([0xd; 20]);
         let ev = AaveV3DiscountRateStrategyUpdatedEvent {
             v_token_address: gho_vtoken,
@@ -2143,39 +2190,24 @@ mod tests {
     /// reference-vector precedent (computed with a DIFFERENT ABI encoder).
     const AGGREGATE3_RETURN_2_SUCCESSES: &str = "00000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000c0000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000002a000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000002b";
 
-    /// An in-memory cassette from `(ledger key, result hex)` pairs — the
-    /// recorder's JSON format parsed through the crate's own parser, with
-    /// the write digest computed over the same compact response JSON the
-    /// recorder digests.
-    fn test_cassette(entries: Vec<(String, String)>) -> Cassette {
+    /// An in-memory cassette from `(ledger key, result)` pairs — the
+    /// recorder's JSON format parsed through the crate's own parser, with the
+    /// write digest computed over the same compact response JSON the recorder
+    /// digests. `result` is a JSON string for [`test_cassette`] and a raw JSON
+    /// value for [`test_cassette_values`].
+    fn test_cassette_entries(entries: Vec<(String, String)>, raw_values: bool) -> Cassette {
         let body: Vec<String> = entries
             .into_iter()
-            .map(|(key, result_hex)| {
-                let response_json = format!(r#"{{"result":"{result_hex}"}}"#);
+            .map(|(key, result)| {
+                let response_json = if raw_values {
+                    format!(r#"{{"result":{result}}}"#)
+                } else {
+                    format!(r#"{{"result":"{result}"}}"#)
+                };
                 let digest = alloy::primitives::keccak256(response_json.as_bytes()).to_string();
                 // The ledger key is itself a JSON STRING in the file form —
                 // the embedded quotes escape (the keys are pure ASCII, so
                 // `escape_default` produces exactly the recorder's `\"`).
-                let escaped_key = key.escape_default().to_string();
-                format!(r#""{escaped_key}": {{"response": {response_json}, "digest": "{digest}"}}"#)
-            })
-            .collect();
-        let json = format!(
-            "{{\"schema\":\"degenbot.cassette/v1\",\"chain_id\":1,             \"provenance\":{{\"source\":\"test\",\"recorded_at\":\"1970-01-01T00:00:00Z\",             \"span\":{{\"from_block\":0,\"to_block\":0}}}},\"entries\":{{{}}}}}",
-            body.join(",")
-        );
-        Cassette::from_json_str(&json).expect("the in-memory test cassette parses")
-    }
-
-    /// An in-memory cassette from `(ledger key, raw JSON result)` pairs: the
-    /// string-result [`test_cassette`] cannot carry a header object or a
-    /// chain-id quantity.
-    fn test_cassette_values(entries: Vec<(String, String)>) -> Cassette {
-        let body: Vec<String> = entries
-            .into_iter()
-            .map(|(key, result)| {
-                let response_json = format!(r#"{{"result":{result}}}"#);
-                let digest = alloy::primitives::keccak256(response_json.as_bytes()).to_string();
                 let escaped_key = key.escape_default().to_string();
                 format!(r#""{escaped_key}": {{"response": {response_json}, "digest": "{digest}"}}"#)
             })
@@ -2187,9 +2219,43 @@ mod tests {
         Cassette::from_json_str(&json).expect("the in-memory test cassette parses")
     }
 
+    /// An in-memory cassette from `(ledger key, result hex)` pairs (string
+    /// results).
+    fn test_cassette(entries: Vec<(String, String)>) -> Cassette {
+        test_cassette_entries(entries, false)
+    }
+
+    /// An in-memory cassette from `(ledger key, raw JSON result)` pairs: the
+    /// string-result [`test_cassette`] cannot carry a header object or a
+    /// chain-id quantity.
+    fn test_cassette_values(entries: Vec<(String, String)>) -> Cassette {
+        test_cassette_entries(entries, true)
+    }
+
     /// The canonical ledger key for a header read of one height.
     fn header_key(block: u64) -> String {
         format!("[\"eth_getBlockByNumber\",[\"{block}\",false]]")
+    }
+
+    /// A replay transport carrying the chain-id, one parent header, and one
+    /// hash-pinned balance call — the stkAAVE backfill's minimum corpus.
+    fn parent_balance_cassette(
+        parent_block: u64,
+        parent_hash: B256,
+        key: String,
+        result: String,
+    ) -> CassetteReplayTransport {
+        CassetteReplayTransport::new(test_cassette_values(vec![
+            ("[\"eth_chainId\",null]".to_string(), "\"0x1\"".to_string()),
+            (
+                header_key(parent_block),
+                format!(
+                    "{{\"number\":\"{parent_block}\",\"hash\":\"{parent_hash}\",\"parentHash\":\"{}\"}}",
+                    B256::repeat_byte(0x9f)
+                ),
+            ),
+            (key, result),
+        ]))
     }
 
     /// The canonical ledger key for an `eth_call`: the compact JSON pair the
@@ -2402,62 +2468,12 @@ mod tests {
         });
     }
 
-    #[test]
-    fn batched_calls_fall_back_to_sequential_when_the_batch_is_unrecorded() {
-        // The degradation contract: on a chain (or against a ledger) without
-        // the aggregate3 entry, the batch request misses and the per-call
-        // fallback serves the DIRECT entries — values correct, but the
-        // request set carries the failed wrapper (requests 3, served 2).
-        // This is why the batch only fires where 2+ calls are pending: the
-        // recorded shapes of single-call dispatches never change.
-        let a = Address::repeat_byte(0xaa);
-        let b = Address::repeat_byte(0xbb);
-        let calls = vec![
-            (a, encode_no_arg_call("ATOKEN_REVISION()")),
-            (b, encode_no_arg_call("DEBT_TOKEN_REVISION()")),
-        ];
-        // Each direct entry's key carries the selector's CANONICAL form (the
-        // short-hex precision rule: `ATOKEN_REVISION()`'s leading-zero
-        // selector stays verbatim, `DEBT_TOKEN_REVISION()`'s decimalizes).
-        let sigs = ["ATOKEN_REVISION()", "DEBT_TOKEN_REVISION()"];
-        let direct_keys: Vec<(String, String)> = calls
-            .iter()
-            .zip(sigs)
-            .map(|((t, _), sig)| {
-                (
-                    eth_call_key(
-                        &canonical_selector_input(sig),
-                        &format!("0x{}", alloy::hex::encode(*t)),
-                        100,
-                    ),
-                    word_result_hex(5),
-                )
-            })
-            .collect();
-        let transport = CassetteReplayTransport::new(test_cassette(direct_keys));
-        let provider = transport.as_alloy_provider();
-        degenbot_core::runtime::get_runtime().block_on(async {
-            let rets = eth_calls_batched_or_direct(&fixture_reads(&provider, 100), &calls)
-                .await
-                .unwrap();
-            assert_eq!(rets.len(), 2);
-            assert_eq!(word0_to_u256(&rets[0]), Some(U256::from(5)));
-            assert_eq!(word0_to_u256(&rets[1]), Some(U256::from(5)));
-            let snap = transport.served_snapshot();
-            assert_eq!(
-                snap.requests, 3,
-                "the failed aggregate3 attempt + the two fallback eth_calls"
-            );
-            assert_eq!(snap.served, 2, "both direct entries served");
-        });
-    }
-
     /// A revision read whose successful response carries a short return word
     /// is malformed data for a `uint256` read — it must abort naming the read
     /// + target, never decode as zero.
     #[test]
     fn read_revision_short_return_aborts_naming_read_and_target() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let target = Address::repeat_byte(0x11);
         let key = eth_call_key(
@@ -2476,7 +2492,7 @@ mod tests {
             Address::ZERO,
             &mut substrate,
         );
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let err = degenbot_core::runtime::get_runtime()
             .block_on(ctx.read_revision(&target, "ATOKEN_REVISION()"))
             .expect_err("a short revision return must abort, never decode as zero");
@@ -2527,7 +2543,7 @@ mod tests {
     /// would select the wrong rounding row for the market.
     #[test]
     fn revision_read_past_the_column_domain_refuses_naming_read_and_target() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let target = Address::repeat_byte(0x22);
         let key = eth_call_key(
@@ -2547,7 +2563,7 @@ mod tests {
             Address::ZERO,
             &mut substrate,
         );
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let err = degenbot_core::runtime::get_runtime()
             .block_on(resolve_contract_revision_updated(
                 &mut ctx,
@@ -2729,11 +2745,14 @@ mod tests {
     }
 
     fn seed_with_reserve(conn: &Connection, users: &[Address]) -> ChunkSubstrate {
-        let substrate =
-            crate::updater::run::seed::ChunkSeed::for_tests_reserve(conn, 1, 1, &[reserve_facts()])
-                .into_substrate();
-        let _ = users;
-        substrate
+        crate::updater::run::seed::ChunkSeed::for_tests_reserve_with_users(
+            conn,
+            1,
+            1,
+            &[reserve_facts()],
+            users,
+        )
+        .into_substrate()
     }
 
     fn reserve_init_entries(with_metadata: bool) -> Vec<(String, String)> {
@@ -2812,7 +2831,7 @@ mod tests {
 
     #[test]
     fn reserve_initialized_fetches_the_token_metadata_into_the_erc20_rows() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let t = reserve_init_tokens();
         let transport = CassetteReplayTransport::new(test_cassette(reserve_init_entries(true)));
@@ -2825,7 +2844,7 @@ mod tests {
             Address::ZERO,
             &mut substrate,
         );
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let ev = degenbot_core::runtime::get_runtime()
             .block_on(resolve_reserve_initialized(
                 &mut ctx,
@@ -2907,7 +2926,7 @@ mod tests {
             Address::ZERO,
             substrate,
         );
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         ctx
     }
 
@@ -2917,7 +2936,7 @@ mod tests {
     /// zero source nor a NULL.
     #[test]
     fn reserve_initialized_malformed_source_answer_refuses_the_chunk() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let transport = CassetteReplayTransport::new(test_cassette(
             reserve_init_entries_oracle_source(true, &reserve_init_oracle(), "0x01"),
@@ -2952,7 +2971,7 @@ mod tests {
     /// share one encoding.
     #[test]
     fn reserve_initialized_zero_source_answer_is_the_zero_address_value() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let transport =
             CassetteReplayTransport::new(test_cassette(reserve_init_entries_oracle_source(
@@ -2996,7 +3015,7 @@ mod tests {
     /// (the `get_or_create` null-only backfill), never a duplicate row.
     #[test]
     fn reserve_initialized_metadata_second_pass_keeps_the_populated_rows() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let t = reserve_init_tokens();
         let transport = CassetteReplayTransport::new(test_cassette(reserve_init_entries(true)));
@@ -3009,7 +3028,7 @@ mod tests {
             Address::ZERO,
             &mut substrate,
         );
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let runtime = degenbot_core::runtime::get_runtime();
         let first = runtime
             .block_on(resolve_reserve_initialized(
@@ -3079,11 +3098,11 @@ mod tests {
             ),
         );
         match result {
-            Err(ConfigDispatchError::DecodeShape(reason)) => assert!(
-                reason.contains("metadata"),
-                "the abort must name the metadata burst, got: {reason}"
+            Err(ConfigDispatchError::Rpc(error)) => assert!(
+                error.to_string().contains("fixture gap"),
+                "the abort must propagate the metadata read outage, got: {error}"
             ),
-            Err(other) => panic!("expected the metadata shape error, got {other:?}"),
+            Err(other) => panic!("expected the metadata read outage, got {other:?}"),
             Ok(_) => panic!("an all-absent metadata burst must abort the acquisition"),
         }
     }
@@ -3226,7 +3245,7 @@ mod tests {
             Address::ZERO,
             &mut substrate,
         );
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let ri_log = reserve_initialized_log(85);
         let mint_log = gho_vtoken_mint_log(91, t[2].0, Address::repeat_byte(0x42));
         let logs = vec![&ri_log, &mint_log];
@@ -3241,12 +3260,15 @@ mod tests {
                 1,
                 1,
                 fixture_tx(100),
-            );
+            )
+            .unwrap();
         degenbot_core::runtime::get_runtime()
             .block_on(resolution.apply_configuration(&logs))
             .unwrap();
         drop(resolution);
-        let identity = ctx.resolve_operation_identity();
+        let identity = ctx
+            .resolve_operation_identity()
+            .expect("fixture GHO addresses parse");
         assert_eq!(
             identity.gho_vtoken_address,
             Some(t[2].0),
@@ -3337,7 +3359,7 @@ mod tests {
             Address::ZERO,
             &mut substrate,
         );
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let mint_log = gho_vtoken_mint_log(5, t[2].0, Address::repeat_byte(0x42));
         let logs = vec![&mint_log];
         let prelude = degenbot_core::runtime::get_runtime()
@@ -3351,7 +3373,8 @@ mod tests {
                 1,
                 1,
                 fixture_tx(100),
-            );
+            )
+            .unwrap();
         let deltas = degenbot_core::runtime::get_runtime()
             .block_on(resolution.apply_configuration(&logs))
             .unwrap();
@@ -3360,7 +3383,9 @@ mod tests {
             deltas.is_empty(),
             "the mint is an operation event: the configuration stage resolves nothing"
         );
-        let identity = ctx.resolve_operation_identity();
+        let identity = ctx
+            .resolve_operation_identity()
+            .expect("fixture GHO addresses parse");
         assert_eq!(
             identity.gho_vtoken_address,
             Some(t[2].0),
@@ -3401,7 +3426,7 @@ mod tests {
             Address::ZERO,
             &mut substrate,
         );
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let ri_log = reserve_initialized_log(85);
         let mint_log = gho_vtoken_mint_log(91, t[2].0, Address::repeat_byte(0x42));
         let logs = vec![&ri_log, &mint_log];
@@ -3420,13 +3445,16 @@ mod tests {
                 1,
                 1,
                 fixture_tx(100),
-            );
+            )
+            .unwrap();
         degenbot_core::runtime::get_runtime()
             .block_on(resolution.apply_configuration(&logs))
             .unwrap();
         drop(resolution);
         assert_eq!(
-            ctx.resolve_operation_identity().gho_vtoken_address,
+            ctx.resolve_operation_identity()
+                .expect("fixture GHO addresses parse")
+                .gho_vtoken_address,
             Some(t[2].0),
             "the operation parser still resolves POST-config after the sequencer's configuration stage"
         );
@@ -3438,7 +3466,7 @@ mod tests {
     /// and the stage applies both before the rotation's delta is reduced.
     #[test]
     fn the_sequencer_configuration_stage_projects_and_repoints() {
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let old_addr = Address::repeat_byte(0x51);
         let new_addr = Address::repeat_byte(0x52);
@@ -3450,7 +3478,7 @@ mod tests {
         .unwrap();
         let mut substrate = seed(&conn, &[]);
         let mut ctx = ctx_for(&mut substrate);
-        ctx.begin_transaction_at(100);
+        ctx.begin_transaction_at(100).unwrap();
         let rotation = Log {
             inner: AlloyLog::new_unchecked(
                 Address::repeat_byte(0x77),
@@ -3500,7 +3528,8 @@ mod tests {
                 1,
                 1,
                 fixture_tx(100),
-            );
+            )
+            .unwrap();
         let deltas = degenbot_core::runtime::get_runtime()
             .block_on(resolution.apply_configuration(&[&rotation]))
             .unwrap();
@@ -3529,7 +3558,7 @@ mod tests {
             ScaledTokenPosition,
         };
 
-        let (db, _) = db_seeded();
+        let db = db_seeded();
         let conn = db.lock();
         let mut substrate = seed(&conn, &[]);
         let mut view = ProjectionView::new();

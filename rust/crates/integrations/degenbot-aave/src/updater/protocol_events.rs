@@ -309,10 +309,9 @@ pub struct ReportCatalogEntry {
 /// emitter role that states it and the role the market gives it.
 ///
 /// The Pool's position-manager authorization reports state the revisions the
-/// tree's captured audits recorded (approved at Pool revision 9, revoked at 11);
-/// every other report states revision 1, the range the captured blame-era
-/// receipts prove and the earliest revision any of them is read at — no earlier
-/// revision is claimed and no upper bound is stated.
+/// audits recorded (approved at Pool revision 9, revoked at 11); every other
+/// report is introduced at revision 1, the open-ended lower bound, so the
+/// boundary tests read `introduced`.
 pub const REPORT_CATALOG: [ReportCatalogEntry; 25] = [
     ReportCatalogEntry {
         report: ProtocolReport::FlashLoan,

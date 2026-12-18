@@ -131,9 +131,10 @@ impl SessionEnd {
         }
     }
 
-    /// The detection spelling the driver shells exchange: a session that
-    /// resolved without its own detection fact reads as the plain
-    /// pump-finished end.
+    /// The detection spelling the driver shells exchange: a recorded end keeps
+    /// its cause; a still-Running slot reads as the plain pump-finished end.
+    /// Production callers reach an end through `EngineDriver::wait_session_end`,
+    /// which back-fills `pump_lost` whenever the slot is still Running.
     #[must_use]
     pub const fn detection(self) -> SessionEndCause {
         match self {

@@ -15,36 +15,16 @@
 //!
 //! ## Sync-only surface
 //!
-//! The 12 dev methods are **sync** at the `PyO3` boundary, mirroring the
-//! `PyAlloyProvider` precedent (its async counterpart is a separate
-//! `PyAsyncAlloyProvider` pyclass over the same `Arc<AlloyProvider>`).
-//! An async twin can be added later along the same shape if a consumer
-//! needs it — the underlying tokio runtime is already shared.
-//!
-//! ## No `provider` property
-//!
-//! The Python-visible surface is `ipc_path` / `http_url` / `ws_url`, not a
-//! Web3-style provider handle. A companion `provider` property, if added,
-//! is either:
-//!
-//! 1. a re-constructed `AlloyProvider` over `ipc_path` (the same path the
-//!    core `DynProvider` is already connected over — IPC supports
-//!    multiple connection handles), or
-//! 2. a thin wrapper around the core `DynProvider` itself.
-//!
-//! Either way the companion shell already has everything it needs:
-//! `ipc_path`.
-//!
+//! The 12 dev methods are **sync** at the `PyO3` boundary. The
+//! Python-visible surface is `ipc_path` / `http_url` / `ws_url`, not a
+//! Web3-style provider handle.
 //! ## No constructor override kwargs
 //!
 //! Post-spawn overrides (`balance_overrides` / `code_overrides` /
 //! `nonce_overrides` / `storage_overrides`) are applied by calling the
 //! registered `set_balance`/`set_code`/`set_nonce`/`set_storage_at` methods
 //! directly after construction — the same action, explicit at the
-//! companion-shell layer. Keeping them off the constructor keeps
-//! `arg-extraction` out of the borrow-lifetime trap that arises when
-//! passing `&Bound<PyAny>` references across the GIL-release boundary
-//! into a `Send`-bound closure.
+//! companion-shell layer.
 
 use crate::address_utils::parse_address;
 use crate::conversion::alloy::{extract_python_u256, u256_to_py};

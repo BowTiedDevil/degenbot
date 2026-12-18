@@ -122,8 +122,8 @@ refusal, cycle) or 3 (classification mismatch) with nothing on stdout. The
 planner still performs no network I/O: the audit is the only index reader,
 and its stream is the only live input here.
 
-Consumers and migration
------------------------
+Consumers
+---------
 
 - `just check-publication-plan` (the CLI's ``--check`` mode) is the plan's
   own report surface: cycle and lockstep findings with the plan's exit
@@ -132,7 +132,7 @@ Consumers and migration
 
 - `scripts/crates_io_pending.sh` (the live audit) is a shell adapter over
   this module's CLI (`--eligible`): the audit never re-states the publish
-  rule. Consumer-visible behavior is unchanged.
+  rule.
 
 - `scripts/publish_verify.py` (the verify oracle) consumes the same plan
   object over metadata it already loaded, so the eligibility, resolution,
@@ -143,30 +143,23 @@ Consumers and migration
   member from coverage.
 
 - `.github/workflows/release.yml` provisions this module beside the audit
-  script, so a resumed older tag cannot be left with an audit whose planner
-  is missing. Its preflight, pre-publish verification, and publish rounds
-  each re-run the audit at their own point of use and pipe that exact
-  classification through ``--release-plan`` once, consuming only the JSON
-  projection above -- no shell in the workflow re-derives live, pending,
-  withheld, or exclusion membership. The tag/version step runs the plan
-  check before packaging, so the cycle and shared-version invariants have
-  one enforcement point there too and no shell in the workflow owns either
-  comparison.
+  script. Its preflight, pre-publish verification, and publish rounds each
+  run the audit and pipe that classification through ``--release-plan`` once,
+  consuming only the JSON projection above -- no shell in the workflow
+  re-derives live, pending, withheld, or exclusion membership. The
+  tag/version step runs the plan check before packaging, so the cycle and
+  shared-version invariants have one enforcement point there too.
 
-Consumer-visible transitions of the static audit/oracle migration: none. Every set, message, and exit code each of those consumers produced
-before is produced by the same consumer now; the only new fact there is
-shared ownership. The live ``--release-plan`` projection is the one new
-consumer-visible surface, and its behavior is by design, not inherited:
-``publish_excludes`` keeps withheld members out of real ``cargo publish``
-rounds -- they are excluded from upload, not merely from oracle coverage --
-and ``fully_live`` concerns resolution members only: a withheld member
-neither makes it false nor counts toward its scope.
+The live ``--release-plan`` projection: ``publish_excludes`` keeps withheld
+members out of real ``cargo publish`` rounds -- they are excluded from upload,
+not merely from oracle coverage -- and ``fully_live`` concerns resolution
+members only: a withheld member neither makes it false nor counts toward its
+scope.
 
 The CLI's `--eligible` mode prints the eligible set for shell callers -- the
 live audit's seam -- and `--check` prints the check's report. The withheld,
 resolution, and allowlisted facts live on the `PublicationPlan` object for
-Python consumers; the withheld set is a fact no consumer withholds against.
-The CLI reports facts and refuses uncertifiable workspaces.
+Python consumers. The CLI reports facts and refuses uncertifiable workspaces.
 """
 
 from __future__ import annotations
@@ -583,7 +576,15 @@ def _lockstep_drift(
         version = requirement.get("version")
         if not isinstance(package, str) or package not in member_names:
             continue
-        if not isinstance(version, str) or version == shared:
+        if version is None:
+            continue
+        if not isinstance(version, str):
+            msg = (
+                f"malformed [workspace.dependencies].{row}: version is not a string "
+                f"(got {type(version).__name__})"
+            )
+            raise PublicationRefusal(msg)
+        if version == shared:
             continue
         drift.append(LockstepDrift(row=row, package=package, required=version, shared=shared))
     return tuple(sorted(drift, key=lambda finding: finding.row))
@@ -693,7 +694,7 @@ def _source_kind(dep: Json) -> str | None:
 
 
 def _stripped(dep: Json) -> bool:
-    """Rule 1: the dependency leaves the published manifest at packaging.
+    """Whether the dependency leaves the published manifest at packaging.
 
     Args:
         dep: The cargo metadata dependency entry.
@@ -707,8 +708,46 @@ def _stripped(dep: Json) -> bool:
     )
 
 
+def _member_dependency_facts(
+    eligible: dict[str, Json], member_names: set[str]
+) -> tuple[dict[str, list[str]], dict[str, set[str]], set[str]]:
+    """The one member-to-member dependency derivation for withholding sites, retained edges, and unavailable members.
+
+    Args:
+        eligible: The eligible members' package metadata keyed by name.
+        member_names: The names of every workspace member, eligible or not.
+
+    Returns:
+        The per-member withholding sites, the retained member-to-member
+        adjacency (self-edges excluded), and the unavailable member names.
+
+    """
+    sites: dict[str, list[str]] = {}
+    edges: dict[str, set[str]] = {}
+    unavailable = {name for name in member_names if name not in eligible}
+    for member in eligible.values():
+        name = member["name"]
+        site_labels: list[tuple[str, str]] = []
+        targets: set[str] = set()
+        for dep in member["dependencies"]:
+            if _stripped(dep):
+                continue
+            kind = _source_kind(dep)
+            if kind == "git" or (kind == "path" and dep["name"] not in member_names):
+                # An off-workspace path dependency is rewritten the same way.
+                site_labels.append((dep["name"], f"{kind} dep {_dep_label(dep)}"))
+                continue
+            if dep["name"] in member_names and dep["name"] != name:
+                targets.add(dep["name"])
+        if site_labels:
+            sites[name] = [label for _, label in sorted(site_labels)]
+        if targets:
+            edges[name] = targets
+    return sites, edges, unavailable
+
+
 def _withheld_population(eligible: dict[str, Json], member_names: set[str]) -> dict[str, str]:
-    """Compute the withheld population and its per-member reason (rules 1-4).
+    """Compute the withheld population and its per-member reason (direct sites plus transitively blocked dependents).
 
     Args:
         eligible: The eligible members' package metadata keyed by name.
@@ -718,31 +757,10 @@ def _withheld_population(eligible: dict[str, Json], member_names: set[str]) -> d
         One entry per withheld member: the reason the manifests imply.
 
     """
-    sites: dict[str, list[str]] = {}
-    edges: dict[str, list[str]] = {}
-    # publish = false, or not a member: a requirement target no upload of
-    # this workspace can ever satisfy.
-    unavailable = {name for name in member_names if name not in eligible}
-    for member in eligible.values():
-        site_labels: list[tuple[str, str]] = []
-        requires: list[str] = []
-        for dep in member["dependencies"]:
-            if _stripped(dep):
-                continue
-            kind = _source_kind(dep)
-            if kind == "git" or (kind == "path" and dep["name"] not in member_names):
-                # An off-workspace path dependency is rewritten the same way.
-                site_labels.append((dep["name"], f"{kind} dep {_dep_label(dep)}"))
-                continue
-            if dep["name"] in member_names:
-                requires.append(dep["name"])
-        if site_labels:
-            sites[member["name"]] = [label for _, label in sorted(site_labels)]
-        if requires:
-            edges[member["name"]] = sorted(set(requires))
+    sites, edges, unavailable = _member_dependency_facts(eligible, member_names)
 
     blocked: dict[str, list[str]] = {name: list(labels) for name, labels in sites.items()}
-    # Rule 4 closes over dependents until the population is stable.
+    # Close over dependents until the population is stable.
     changed = True
     while changed:
         changed = False
@@ -758,10 +776,10 @@ def _withheld_population(eligible: dict[str, Json], member_names: set[str]) -> d
         reasons: list[str] = []
         if name in sites:
             reasons.append(", ".join(sites[name]))
-        required_blocked = sorted(t for t in edges.get(name, []) if t in blocked)
+        required_blocked = sorted(t for t in edges.get(name, set()) if t in blocked)
         if required_blocked:
             reasons.append(f"depends on blocked {', '.join(required_blocked)}")
-        required_unavailable = sorted(t for t in edges.get(name, []) if t in unavailable)
+        required_unavailable = sorted(t for t in edges.get(name, set()) if t in unavailable)
         if required_unavailable:
             reasons.append(f"depends on non-publishable {', '.join(required_unavailable)}")
         rows[name] = "; ".join(reasons)
@@ -769,7 +787,7 @@ def _withheld_population(eligible: dict[str, Json], member_names: set[str]) -> d
 
 
 def _retained_edges(eligible: dict[str, Json], member_names: set[str]) -> dict[str, set[str]]:
-    """Collect the upload-ordering edges among eligible members (rules 1 and 3).
+    """Collect the upload-ordering edges among eligible members.
 
     A dependency orders its dependent after its target exactly when the
     published manifest retains it: every non-stripped dependency on another
@@ -784,16 +802,7 @@ def _retained_edges(eligible: dict[str, Json], member_names: set[str]) -> dict[s
         The adjacency: member name -> the members it requires.
 
     """
-    edges: dict[str, set[str]] = {}
-    for member in eligible.values():
-        name = member["name"]
-        targets = {
-            dep["name"]
-            for dep in member["dependencies"]
-            if dep["name"] in member_names and dep["name"] != name and not _stripped(dep)
-        }
-        if targets:
-            edges[name] = targets
+    _, edges, _ = _member_dependency_facts(eligible, member_names)
     return edges
 
 
@@ -843,12 +852,12 @@ def main(argv: list[str]) -> int:
         argv: The command-line arguments, without the program name.
 
     Returns:
-        The process exit code: 0 with the facts on stdout, 1 when `--check`
+        The process exit code: 0 with the facts on stdout; 1 when `--check`
         finds a retained-edge cycle or a lockstep drift (the report is on
-        stdout), 2 when the workspace cannot be certified or its release
-        graph is cyclic (the refusal message is on stderr), 3 in
-        `--release-plan` mode when the classification stream does not match
-        the static plan.
+        stdout); 2 when the workspace cannot be certified, or in
+        `--release-plan` mode when the workspace refusal is a cyclic release
+        graph (the refusal message is on stderr); 3 in `--release-plan` mode
+        when the classification stream does not match the static plan.
 
     """
     parser = argparse.ArgumentParser(

@@ -38,7 +38,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             amount: ev.value,
             balance_increase: Some(ev.balance_increase),
             index: Some(ev.index),
-            log_index: log_idx_value(log),
+            log_index: log_idx_value(log)?,
         })
     }
 
@@ -69,7 +69,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             amount: ev.value,
             balance_increase: Some(ev.balance_increase),
             index: Some(ev.index),
-            log_index: log_idx_value(log),
+            log_index: log_idx_value(log)?,
         })
     }
 
@@ -104,7 +104,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             amount: ev.value,
             balance_increase: Some(U256::ZERO),
             index: Some(ev.index),
-            log_index: log_idx_value(log),
+            log_index: log_idx_value(log)?,
         })
     }
 
@@ -148,7 +148,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             amount: ev.value,
             balance_increase: None,
             index: None,
-            log_index: log_idx_value(log),
+            log_index: log_idx_value(log)?,
         }))
     }
 

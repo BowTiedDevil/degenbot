@@ -315,6 +315,11 @@ pub enum ReadError {
     #[error("the in-memory handle carries no run record or fence to admit a current read")]
     UntrackedHandle,
 
+    /// A position read resolved no market for its pool address, so a market
+    /// property such as its oracle cannot be answered as "the market names none".
+    #[error("the position read resolved no market for this pool address")]
+    NoMarket,
+
     /// The evidence is older than the policy's bound. The policy reads the
     /// scope's status first, so this refusal carries the snapshot the stale
     /// evidence would have judged.

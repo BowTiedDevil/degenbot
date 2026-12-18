@@ -1,5 +1,3 @@
-//! all-V2 any-N chain shape (block 1 of the derive_plan dispatcher).
-
 use super::super::{fits_i128, mechanics, HopFacts};
 use crate::composers::ComposerInputs;
 use crate::encoders::{AddressTable, SENTINEL_SELF};
@@ -17,6 +15,11 @@ pub(crate) fn derive(
     let n = facts.len();
     let optimal_input = inputs.optimal_input;
     let closing = facts[n - 1].out_currency;
+    // The shape closes the cycle it funds: the last hop's output must be the
+    // first pool's input, or SelfFund/flash would seed the wrong currency.
+    if facts[0].in_currency != closing {
+        return None;
+    }
     // No zero-capital pre-check here: solvency is the LedgerValidator's ONE
     // `InitialCapital` evaluation (a losing zero-capital chain surfaces as a
     // typed `InsolventZeroCapital` deficit), never a per-family guard.

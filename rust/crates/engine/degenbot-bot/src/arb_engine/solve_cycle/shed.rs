@@ -18,10 +18,12 @@ use degenbot_substrate::EpochDelta;
 use hashbrown::HashSet;
 
 /// The admission DRAW - the SINGLE consumption decision of the
-/// epoch ledger. `budget = max(0, target - in-flight)` keys freshest-first,
-/// the overflow RETAINED for a later cycle; a zero budget is the SHED
-/// verdict, carried on the returned [`CycleTicket`] (never stashed on the
-/// cycle) so only the epoch that consumes that ticket can act on it.
+/// epoch ledger. Leads older than `admission_retention_blocks` expire first;
+/// `budget = max(0, target - in-flight)` keys the rest freshest-first, so the
+/// overflow inside the retention window is RETAINED for a later cycle. A zero
+/// budget is the SHED verdict, carried on the returned [`CycleTicket`] (never
+/// stashed on the cycle) so only the epoch that consumes that ticket can act
+/// on it.
 ///
 /// The draw precedes the epoch (the Resolved stage row mints the ticket the
 /// Solved row's epoch consumes), so the stance and the machine arrive as

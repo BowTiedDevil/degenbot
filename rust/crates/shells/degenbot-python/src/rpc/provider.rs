@@ -10,7 +10,8 @@
 
 use crate::conversion::cache::to_py_bytes;
 use crate::conversion::rpc_types::{
-    block_to_py_dict, json_to_py_with_hexbytes, log_to_py_dict, FieldSchema,
+    block_to_py_dict, json_to_py_with_hexbytes, log_to_py_dict, receipt_to_py_dict,
+    transaction_to_py_dict, FieldSchema,
 };
 use crate::prelude::*;
 use crate::provider::{AlloyProvider, LogFetcher, LogFilter};
@@ -442,18 +443,8 @@ impl PyAlloyProvider {
 
         match tx {
             Some(tx_typed) => {
-                // The core returns alloy's typed `Transaction`; serialize
-                // to JSON at the FFI boundary for `json_to_py_with_hexbytes`.
-                let tx_json = serde_json::to_value(&tx_typed).map_err(|e| {
-                    PyValueError::new_err(format!("Failed to serialize transaction: {e}"))
-                })?;
-                // The transaction shape's own field kinds — not a name table
-                // shared with every other method.
-                let py_obj = json_to_py_with_hexbytes(py, tx_json, FieldSchema::TRANSACTION)
-                    .map_err(|e| {
-                        PyValueError::new_err(format!("Failed to convert transaction: {e}"))
-                    })?;
-                Ok(Some(py_obj))
+                let py_dict = transaction_to_py_dict(py, &tx_typed)?;
+                Ok(Some(py_dict.into_any()))
             }
             None => Ok(None),
         }
@@ -476,17 +467,8 @@ impl PyAlloyProvider {
 
         match receipt {
             Some(receipt_typed) => {
-                // The core returns alloy's typed `TransactionReceipt`;
-                // serialize to JSON at the FFI boundary.
-                let receipt_json = serde_json::to_value(&receipt_typed).map_err(|e| {
-                    PyValueError::new_err(format!("Failed to serialize transaction receipt: {e}"))
-                })?;
-                // The receipt shape's own field kinds (log rows included).
-                let py_obj = json_to_py_with_hexbytes(py, receipt_json, FieldSchema::RECEIPT)
-                    .map_err(|e| {
-                        PyValueError::new_err(format!("Failed to convert receipt: {e}"))
-                    })?;
-                Ok(Some(py_obj))
+                let py_dict = receipt_to_py_dict(py, &receipt_typed)?;
+                Ok(Some(py_dict.into_any()))
             }
             None => Ok(None),
         }

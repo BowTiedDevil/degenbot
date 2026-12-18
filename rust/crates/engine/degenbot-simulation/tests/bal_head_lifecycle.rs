@@ -109,7 +109,7 @@ fn assert_same_snapshot(control: &DeltaHub, lifecycle: &DeltaHub) {
 /// compaction shape — and the apply itself fetches nothing.
 #[tokio::test]
 async fn applying_a_prepared_list_matches_the_synchronous_advance_item_for_item() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     stub.serve_at(HEIGHT, address(0x11), U256::from(2u64), 2);
@@ -200,7 +200,7 @@ async fn applying_a_prepared_list_matches_the_synchronous_advance_item_for_item(
 /// answered dynamically, and only the apply makes the parent chain visible.
 #[tokio::test]
 async fn a_delivered_head_serves_the_cold_path_until_its_bal_applies() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(2u64), 9);
     stub.serve_at(HEIGHT + 1, address(0x11), U256::from(3u64), 77);
@@ -272,7 +272,7 @@ async fn a_delivered_head_serves_the_cold_path_until_its_bal_applies() {
 /// free to settle with its own list.
 #[tokio::test]
 async fn a_prepared_list_applies_only_to_the_head_it_was_prepared_for() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     let parent_hash = B256::new([0xaa; 32]);
@@ -338,7 +338,7 @@ async fn a_prepared_list_applies_only_to_the_head_it_was_prepared_for() {
 /// later head settles from the parent the abandoned one never replaced.
 #[tokio::test]
 async fn a_late_preparation_for_a_superseded_head_installs_nothing() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     let parent_hash = B256::new([0xaa; 32]);
@@ -409,7 +409,7 @@ async fn a_late_preparation_for_a_superseded_head_installs_nothing() {
 /// branch's settled values.
 #[tokio::test]
 async fn a_same_height_reorg_settles_cold_and_the_next_head_carries_only_the_new_branch() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT + 1, address(0x11), U256::from(1u64), 11);
     stub.serve_at(HEIGHT + 1, address(0x11), U256::from(2u64), 12);
@@ -487,7 +487,7 @@ async fn a_same_height_reorg_settles_cold_and_the_next_head_carries_only_the_new
 /// A gap cannot carry, and the next consecutive head re-establishes the chain.
 #[tokio::test]
 async fn a_gap_settles_cold_and_the_next_consecutive_head_re_establishes_the_chain() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     let parent_hash = B256::new([0xaa; 32]);
@@ -567,7 +567,7 @@ async fn a_gap_settles_cold_and_the_next_consecutive_head_re_establishes_the_cha
 /// reads the dynamic path.
 #[tokio::test]
 async fn a_number_only_query_answers_cold_and_takes_the_dynamic_path() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT + 1, address(0x11), U256::from(1u64), 5);
     let parent_hash = B256::new([0xaa; 32]);
@@ -624,7 +624,7 @@ enum ColdSkip {
 /// One unreadable-list case: the head settles cold, reports the skip, and serves
 /// the dynamic word rather than a parent value.
 async fn cold_list_case(skip: ColdSkip) {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     stub.serve_at(HEIGHT + 1, address(0x11), U256::from(1u64), 77);
@@ -686,7 +686,7 @@ async fn cold_list_case(skip: ColdSkip) {
 /// delivery hands back the same ticket, and a settled head never fetches again.
 #[tokio::test]
 async fn an_idempotent_delivery_and_advance_repeat_no_bal_work() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -731,7 +731,7 @@ async fn an_idempotent_delivery_and_advance_repeat_no_bal_work() {
 /// while the new head stays cold until its own list applies.
 #[tokio::test]
 async fn a_settled_head_keeps_answering_after_the_next_head_arrives() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 7);
     let parent_hash = B256::new([0xaa; 32]);
@@ -787,7 +787,7 @@ async fn a_settled_head_keeps_answering_after_the_next_head_arrives() {
 /// re-delivered installed block repeats no BAL work and answers ready.
 #[tokio::test]
 async fn a_delivery_of_the_installed_head_settles_without_bal_work() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -834,7 +834,7 @@ async fn a_delivery_of_the_installed_head_settles_without_bal_work() {
 /// transition and therefore cannot substitute `Ready` for the one that happened.
 #[tokio::test]
 async fn a_redelivered_installed_cold_head_keeps_its_settle_derived_readiness() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let cold_hash = B256::new([0xbb; 32]);
@@ -923,7 +923,7 @@ async fn a_redelivered_installed_cold_head_keeps_its_settle_derived_readiness() 
 /// still unprepared afterwards, and a later advance prepares and settles it.
 #[tokio::test]
 async fn a_cancelled_preparation_releases_the_claim_and_the_head_retries() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -965,7 +965,7 @@ async fn a_cancelled_preparation_releases_the_claim_and_the_head_retries() {
 /// is told the preparation is already owned instead of duplicating the request.
 #[tokio::test]
 async fn a_concurrent_advance_joins_the_claimed_preparation_without_a_second_fetch() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -998,7 +998,7 @@ async fn a_concurrent_advance_joins_the_claimed_preparation_without_a_second_fet
 /// hub's single flight still holds: one slot, two readers, one dispatched member.
 #[tokio::test]
 async fn concurrent_reads_at_an_unprepared_head_share_one_cold_generation() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT + 1, address(0x11), U256::from(1u64), 3);
     let parent_hash = B256::new([0xaa; 32]);
@@ -1031,7 +1031,7 @@ async fn concurrent_reads_at_an_unprepared_head_share_one_cold_generation() {
 /// held handle keeps its own value.
 #[tokio::test]
 async fn a_settle_into_an_unprepared_head_stays_handle_local() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT + 1, address(0x11), U256::from(1u64), 4);
     let parent_hash = B256::new([0xaa; 32]);
@@ -1074,7 +1074,7 @@ async fn a_settle_into_an_unprepared_head_stays_handle_local() {
 /// the bound, and the oldest settled value survives every compaction.
 #[tokio::test]
 async fn the_lifecycle_compacts_on_the_control_threshold() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let max_depth = 1u32;
     let control = DeltaSnapshotCache::with_max_depth(&provider, max_depth);
@@ -1157,7 +1157,7 @@ async fn the_lifecycle_compacts_on_the_control_threshold() {
 /// window through the same hub round.
 #[tokio::test]
 async fn the_lifecycle_applies_the_callers_retention_policy() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     stub.serve_at(HEIGHT + 2, address(0x11), U256::from(1u64), 9);
@@ -1397,7 +1397,7 @@ async fn the_real_coverage_capture_settles_every_head_with_zero_divergence() {
 /// itself.
 #[tokio::test]
 async fn the_full_clone_control_agrees_with_the_lifecycle_transition() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     let parent_hash = B256::new([0xaa; 32]);
@@ -1446,7 +1446,7 @@ async fn the_full_clone_control_agrees_with_the_lifecycle_transition() {
 /// the cold path.
 #[tokio::test]
 async fn the_previous_anchor_answers_from_the_generation_that_was_installed_there() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let h0 = B256::new([0xa0; 32]);
     let h1 = B256::new([0xa1; 32]);
@@ -1515,7 +1515,7 @@ async fn the_previous_anchor_answers_from_the_generation_that_was_installed_ther
 #[tokio::test]
 async fn an_anchor_two_below_the_installed_head_is_cold_and_never_served_from_the_newer_generation()
 {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let hashes: Vec<B256> = (0..5u8)
         .map(|index| B256::new([0xb0 + index; 32]))
@@ -1599,7 +1599,7 @@ async fn an_anchor_two_below_the_installed_head_is_cold_and_never_served_from_th
 /// head settles — with the settled generation's exact values.
 #[tokio::test]
 async fn a_waiter_joins_the_in_flight_preparation_and_resolves_with_the_settled_values() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(2u64), 9);
     let parent_hash = B256::new([0xaa; 32]);
@@ -1681,7 +1681,7 @@ async fn a_waiter_joins_the_in_flight_preparation_and_resolves_with_the_settled_
 /// duplicated the preparation.
 #[tokio::test]
 async fn several_waiters_share_one_terminal_completion_and_one_fetch() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(2u64), 9);
     let parent_hash = B256::new([0xaa; 32]);
@@ -1745,7 +1745,7 @@ async fn several_waiters_share_one_terminal_completion_and_one_fetch() {
 /// cancellation.
 #[tokio::test]
 async fn dropping_one_waiter_never_strands_the_others_or_cancels_the_preparation() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -1798,7 +1798,7 @@ async fn dropping_one_waiter_never_strands_the_others_or_cancels_the_preparation
 /// under the same lock hold that reads the head's state.
 #[tokio::test]
 async fn a_settle_between_the_first_look_and_the_registration_resolves_the_wait_immediately() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -1830,7 +1830,7 @@ async fn a_settle_between_the_first_look_and_the_registration_resolves_the_wait_
 /// waiter resolves once, with the skip reported and no parent value served.
 #[tokio::test]
 async fn a_waiter_at_a_head_whose_list_cannot_be_read_resolves_with_the_real_cold_reason() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(2u64), 9);
     let parent_hash = B256::new([0xaa; 32]);
@@ -1886,7 +1886,7 @@ async fn a_waiter_at_a_head_whose_list_cannot_be_read_resolves_with_the_real_col
 /// the waiter resolves with that reason and serves nothing carried.
 #[tokio::test]
 async fn a_waiter_at_a_lineage_refused_head_resolves_with_the_lineage_reason() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_bal_at(B256::new([0xbb; 32]), bal_bytes(&[]));
     let driver = BalHeadDriver::new(&provider);
@@ -1931,7 +1931,7 @@ async fn a_waiter_at_a_lineage_refused_head_resolves_with_the_lineage_reason() {
 /// abandoned branch is ever served.
 #[tokio::test]
 async fn a_waiter_on_a_superseded_head_resolves_and_never_serves_the_abandoned_branch() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let abandoned = B256::new([0xa1; 32]);
@@ -2013,7 +2013,7 @@ async fn a_waiter_on_a_superseded_head_resolves_and_never_serves_the_abandoned_b
 /// and the head above the gap settles its own chain.
 #[tokio::test]
 async fn a_waiter_across_a_gap_resolves_with_the_actual_current_reason() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let skipped = B256::new([0xb1; 32]);
@@ -2067,7 +2067,7 @@ async fn a_waiter_across_a_gap_resolves_with_the_actual_current_reason() {
 /// exact anchor — no retry, no re-registration, and no stranded waiter.
 #[tokio::test]
 async fn an_abandoned_prepare_claim_wakes_its_waiters_with_the_terminal_abandonment() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(2u64), 9);
     let parent_hash = B256::new([0xaa; 32]);
@@ -2135,7 +2135,7 @@ async fn an_abandoned_prepare_claim_wakes_its_waiters_with_the_terminal_abandonm
 /// decided and nothing is left to wait for.
 #[tokio::test]
 async fn a_waiter_arriving_after_an_abandonment_resolves_immediately() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -2174,7 +2174,7 @@ async fn a_waiter_arriving_after_an_abandonment_resolves_immediately() {
 /// flight.
 #[tokio::test]
 async fn a_delivered_head_with_no_preparation_owner_resolves_abandoned_without_parking() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -2223,7 +2223,7 @@ async fn a_delivered_head_with_no_preparation_owner_resolves_abandoned_without_p
 /// already resolved `abandoned` is never retroactively changed.
 #[tokio::test]
 async fn a_later_explicit_retry_settles_the_head_for_new_callers_only() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -2292,7 +2292,7 @@ async fn a_later_explicit_retry_settles_the_head_for_new_callers_only() {
 /// reports the current attempt's `settled` and the snapshot is ready.
 #[tokio::test]
 async fn an_abandoned_claims_waiter_resolves_abandoned_even_when_the_retry_settles_first() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(2u64), 9);
     let parent_hash = B256::new([0xaa; 32]);
@@ -2386,7 +2386,7 @@ async fn an_abandoned_claims_waiter_resolves_abandoned_even_when_the_retry_settl
 /// unchanged — one fetch, one attempt, one terminal result.
 #[tokio::test]
 async fn a_repeat_delivery_of_a_live_preparation_reuses_its_claim_attempt_and_waiters() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -2459,7 +2459,7 @@ async fn a_repeat_delivery_of_a_live_preparation_reuses_its_claim_attempt_and_wa
 /// visible through `completion(anchor)`.
 #[tokio::test]
 async fn a_cancelled_retry_is_terminal_for_its_own_waiters() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -2526,7 +2526,7 @@ async fn a_cancelled_retry_is_terminal_for_its_own_waiters() {
 /// over the attempt that owns the head.
 #[tokio::test]
 async fn an_apply_settles_the_current_attempt_and_never_rewrites_an_earlier_abandonment() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -2610,7 +2610,7 @@ async fn an_apply_settles_the_current_attempt_and_never_rewrites_an_earlier_aban
 /// attempt's terminal answer over another's.
 #[tokio::test]
 async fn a_supersession_of_a_retried_attempt_leaves_the_earlier_abandonment_terminal() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -2682,7 +2682,7 @@ async fn a_supersession_of_a_retried_attempt_leaves_the_earlier_abandonment_term
 /// lifecycle.
 #[tokio::test]
 async fn a_redelivery_with_a_different_parent_never_rewrites_an_abandoned_attempt() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -2782,7 +2782,7 @@ async fn a_redelivery_with_a_different_parent_never_rewrites_an_abandoned_attemp
 /// attempt N's waiters' answer.
 #[tokio::test]
 async fn an_out_of_band_apply_settles_an_abandoned_heads_current_completion() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xaa; 32]);
     let child_hash = B256::new([0xbb; 32]);
@@ -2866,7 +2866,7 @@ async fn an_out_of_band_apply_settles_an_abandoned_heads_current_completion() {
 /// nothing is abandoned, and the head's current completion is the settle.
 #[tokio::test]
 async fn a_direct_prepare_settles_an_unclaimed_head_without_a_claim_attempt() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, address(0x11), U256::from(1u64), 1);
     let parent_hash = B256::new([0xaa; 32]);
@@ -2937,7 +2937,7 @@ async fn a_direct_prepare_settles_an_unclaimed_head_without_a_claim_attempt() {
 /// `undelivered`, and every abandoned head's late list installs nothing.
 #[tokio::test]
 async fn a_distant_supersession_keeps_only_the_last_abandoned_anchor() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let hashes = [
         B256::new([0xc0; 32]),
@@ -3005,7 +3005,7 @@ async fn a_distant_supersession_keeps_only_the_last_abandoned_anchor() {
 /// once a child it links installs over it.
 #[tokio::test]
 async fn the_previous_window_reports_the_cold_readiness_its_generation_settled_with() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let base_hash = B256::new([0xd5; 32]);
     let cold_hash = B256::new([0xd6; 32]);
@@ -3068,7 +3068,7 @@ async fn the_previous_window_reports_the_cold_readiness_its_generation_settled_w
 /// per refusal, and one view per snapshot answer.
 #[tokio::test]
 async fn the_lifecycle_counters_count_exactly_the_transitions_it_ran() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let base_hash = B256::new([0xe0; 32]);
     let skipped_hash = B256::new([0xe1; 32]);
@@ -3189,7 +3189,7 @@ fn assert_head_reports(settled: &Arc<DeltaReport>, driver: &BalHeadDriver, ancho
 /// caller just got, and the head names the generation that settle installed.
 #[tokio::test]
 async fn an_advance_stores_the_report_it_settled_with() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let hash = B256::new([0xa8; 32]);
     stub.serve_bal_at(hash, bal_bytes(&[]));
@@ -3204,7 +3204,7 @@ async fn an_advance_stores_the_report_it_settled_with() {
 /// the retry's transition.
 #[tokio::test]
 async fn a_retry_settles_an_abandoned_head_with_its_own_report() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xa9; 32]);
     let child_hash = B256::new([0xaa; 32]);
@@ -3238,7 +3238,7 @@ async fn a_retry_settles_an_abandoned_head_with_its_own_report() {
 /// ran, on the fresh private attempt epoch, with the public ticket unchanged.
 #[tokio::test]
 async fn an_out_of_band_apply_stores_the_report_it_settled_with() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let parent_hash = B256::new([0xab; 32]);
     let child_hash = B256::new([0xac; 32]);
@@ -3269,7 +3269,7 @@ async fn an_out_of_band_apply_stores_the_report_it_settled_with() {
 /// generation keeps the readiness its own settle derived.
 #[tokio::test]
 async fn an_installed_redelivery_stores_no_report_of_its_own() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let hash = B256::new([0xae; 32]);
     stub.serve_bal_at(hash, bal_bytes(&[]));
@@ -3306,7 +3306,7 @@ async fn an_installed_redelivery_stores_no_report_of_its_own() {
 /// a settle lands in a generation a child already sealed.
 #[tokio::test]
 async fn an_unbounded_chain_reports_held_equal_to_live_at_every_head() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let max_depth = 1u32;
     let driver = BalHeadDriver::with_config(&provider, max_depth, Retention::Unbounded);
@@ -3390,7 +3390,7 @@ async fn an_unbounded_chain_reports_held_equal_to_live_at_every_head() {
 /// settle left them — only the view counters advance.
 #[tokio::test]
 async fn repeated_reads_at_the_installed_head_share_one_handle_and_move_nothing() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let base_hash = B256::new([0xa0; 32]);
     let head_hash = B256::new([0xa1; 32]);
@@ -3462,7 +3462,7 @@ async fn repeated_reads_at_the_installed_head_share_one_handle_and_move_nothing(
 /// instead of installed for the next reader.
 #[tokio::test]
 async fn a_cold_read_at_an_undelivered_anchor_installs_and_evicts_nothing() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let base_hash = B256::new([0xb0; 32]);
     let head_hash = B256::new([0xb1; 32]);
@@ -3522,7 +3522,7 @@ async fn a_cold_read_at_an_undelivered_anchor_installs_and_evicts_nothing() {
 /// and never a freshly minted one.
 #[tokio::test]
 async fn the_apply_captures_the_parent_handle_it_seals() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let h0 = B256::new([0xc0; 32]);
     let h1 = B256::new([0xc1; 32]);

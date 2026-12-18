@@ -58,8 +58,7 @@ pub(crate) trait SeedingHost {
     fn journal_mut(&mut self) -> &mut ReorgJournal<V3BlockDelta>;
 }
 
-/// `V3PoolState::unknown_boundary_word` / `V4PoolState::unknown_boundary_word`
-/// — the first boundary bitmap word of a liquidity event whose region this
+/// The first boundary bitmap word of a liquidity event whose region this
 /// pool has not checked yet, or `None` when every boundary word is known or
 /// the pool is `Tracked` (in a complete bitmap an absent word is known-empty).
 ///
@@ -68,11 +67,11 @@ pub(crate) trait SeedingHost {
 /// fetched. Applying a Mint/Burn over such a word writes the event's boundary
 /// ticks into it and leaves the region's other initialized ticks absent, so
 /// the reorg journal's per-tick priors for that region would be wrong — a
-/// rollback would restore a state the chain never had. The strict apply gate
-/// in the event path (`degenbot-substrate`, `pump.strict_sparse_apply`) is
-/// the caller.
+/// rollback would restore a state the chain never had. This predicate is the
+/// owner-internal half of the checked `apply_liquidity_update` door, which
+/// consumes it before any write (the lazy door names its opt-out explicitly).
 #[must_use]
-pub(crate) fn unknown_boundary_word<H: SeedingHost>(
+pub(crate) fn first_unknown_boundary_word<H: SeedingHost>(
     host: &H,
     tick_lower: i32,
     tick_upper: i32,
@@ -128,12 +127,11 @@ pub(crate) fn seed_checked_bitmap_words<H: SeedingHost>(
 /// The delta records the current scalars + both clocks as its "before" priors,
 /// so a restore pops to the exact seeded state.
 ///
-/// It deliberately advances no clock: it is the split-seed replacement for the
-/// builder's old `apply_swap`-genesis, which (a) would backward-panic the
-/// price clock when registration seeds `update_block` at HEAD past the DB map
-/// block, and (b) would advance `tick_data_block` and falsely claim the tick
-/// map reaches head. Because `before == after` it is safe; call once at
-/// registration time, mirroring the V2/Curve genesis-anchor pattern.
+/// It deliberately advances no clock: a registration seed at HEAD past the DB
+/// map block must not backward-move the price clock or advance
+/// `tick_data_block` to claim a tick map that does not reach head. Because
+/// `before == after` it is safe; call once at registration time, mirroring the
+/// V2/Curve genesis-anchor pattern.
 pub(crate) fn seed_genesis<H: SeedingHost>(host: &mut H, block: u64) {
     let scalars = ScalarPriors {
         sqrt_price_x96_before: host.sqrt_price_x96(),

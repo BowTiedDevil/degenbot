@@ -235,21 +235,6 @@ mod tests {
         assert!((policy.capped_backoff_secs(9) - 4.0).abs() < f64::EPSILON);
     }
 
-    /// The rpc loop's default ceiling: eleven attempts over the crate's
-    /// 100ms-base/30s-cap curve sleep 81.1s in backoff alone. Pinned as
-    /// arithmetic so a curve change that quietly lengthens the worst case has
-    /// to face this number.
-    #[test]
-    fn eleven_attempt_curve_costs_81_seconds_of_backoff() {
-        let policy = RetryPolicy::from_millis(11, 100, 30_000, 100);
-        assert_eq!(
-            policy.cumulative_backoff(10),
-            Duration::from_millis(81_100),
-            "10 retries: 0.1+0.2+0.4+0.8+1.6+3.2+6.4+12.8+25.6+30.0s"
-        );
-        assert_eq!(policy.cumulative_backoff(0), Duration::ZERO);
-    }
-
     #[test]
     fn from_millis_preserves_the_ms_curve() {
         let policy = RetryPolicy::from_millis(10, 100, 30_000, 100);

@@ -1,17 +1,15 @@
-//! The evm2 port of `BotStateDb` (`sim::evm::bot_state_db`) — a thin
-//! `Database` wrapper forwarding every read to the cold-miss fallback, with
-//! the tracked-pool code-less tripwire layered on the membership oracle.
+//! `BotStateDb` — a thin `Database` wrapper forwarding every read to the
+//! cold-miss fallback, with the tracked-pool code-less tripwire layered on the
+//! membership oracle.
 //!
 //! Scope: the forwarding shape + the invariant tripwire (a tracked pool
 //! resolving non-existent or code-less is an impossibility — fail loudly at
 //! the value-origin point so the poisoned read can never be simulated or
-//! cached) + the revm-side original's read-path diagnostics: the storage view
-//! and the divergence observer (both engine-neutral — the view is the
-//! `storage_view` seam over the per-anchor memo or over a delta generation,
-//! the probe `sim::evm::divergence_probe`). The
-//! false-empty provenance probe stays cutover scope. The trait is evm2's
-//! mutable `Database` for the same composition reason documented in
-//! `warm_code_cache`.
+//! cached) + the read-path diagnostics: the storage view and the divergence
+//! observer (both engine-neutral — the view is the `storage_view` seam over the
+//! per-anchor memo or over a delta generation; the probe is
+//! `crate::sim::divergence_probe`). The trait is evm2's mutable `Database` for
+//! the same composition reason documented in `warm_code_cache`.
 
 use std::sync::Arc;
 
@@ -33,18 +31,16 @@ pub struct BotStateDb<'bot, ExtDb>
 where
     ExtDb: Database,
 {
-    /// The typed oracle backing the code-less tripwire (membership). Same
-    /// borrow shape as the revm-side original — the snapshot is owned by the
-    /// caller and outlives the per-block wrapper.
+    /// The typed oracle backing the code-less tripwire (membership). The
+    /// snapshot is owned by the caller and outlives the per-block wrapper.
     pub oracle: &'bot dyn SimAnchorOracle,
     /// The RPC cold-miss fallback (the `AlloyProvider` adapter in the target
     /// stack).
     pub fallback: ExtDb,
     /// The cache `get_storage` reads through (see [`StorageView`]): consulted
-    /// before the fallback, and populated from the fallback's own answers. The
-    /// legacy spelling is the per-anchor `sim::evm::StorageMemo`; a delta
-    /// generation serves the same shape. Either way the view belongs to one
-    /// anchor, and the owner recreates it on every block advance.
+    /// before the fallback, and populated from the fallback's own answers. A
+    /// per-anchor memo or a delta generation serves the same shape. The view
+    /// belongs to one anchor, and the owner recreates it on every block advance.
     pub storage_view: Option<Arc<dyn StorageView + 'bot>>,
     /// The per-sim on-demand divergence-probe arm (a sim-failure
     /// re-verify or a random spot-check), skipping the env gate.
@@ -91,16 +87,15 @@ where
         }
     }
 
-    /// Layer the legacy per-anchor storage memo onto `get_storage` (mirrors
-    /// the revm-side `with_storage_memo`) — the memo-backed view.
+    /// Layer the legacy per-anchor storage memo onto `get_storage` — the
+    /// memo-backed view.
     #[must_use]
     pub fn with_storage_memo(self, memo: Arc<crate::sim::StorageMemo>) -> Self {
         self.with_storage_view(memo)
     }
 
-    /// The `Option`-carrying form (mirrors the revm-side
-    /// `with_storage_memo_opt` — the handle passes its optional memo
-    /// through).
+    /// The `Option`-carrying form: the handle passes its optional memo
+    /// through.
     #[must_use]
     pub fn with_storage_memo_opt(self, memo: Option<&Arc<crate::sim::StorageMemo>>) -> Self {
         match memo {
@@ -110,8 +105,7 @@ where
     }
 
     /// Arm (or disarm) the on-demand divergence probe for this wrapper
-    /// (the armed form skips the env gate; mirrors the revm-side
-    /// `with_divergence_probe(bool)`).
+    /// (the armed form skips the env gate).
     #[must_use]
     pub fn with_divergence_probe(mut self, arm: bool) -> Self {
         self.divergence_probe = arm;
@@ -175,8 +169,9 @@ where
         self.fallback.get_code_by_hash(code_hash)
     }
 
-    /// Forward to the fallback — the revm-side original's serving seam was
-    /// retired (ADR-056); the fallback's value is the sim's value.
+    /// Read a storage word: the anchor's view first (a hit returns that memoized
+    /// fallback answer), else the fallback with the value cached into the view.
+    /// The fallback is the authority, and the view never serves another anchor.
     fn get_storage(&mut self, address: &Address, key: &Word) -> Result<Word, Self::Error> {
         // The view first — a hit is the same anchor's own earlier fallback
         // answer (the fallback remains the authority; no view serves engine

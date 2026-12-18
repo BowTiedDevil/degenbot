@@ -25,6 +25,7 @@ The predicate is a pluggable protocol: callers inject a
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import sys
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -38,6 +39,7 @@ from degenbot.exceptions import (
     HopCountExceededError,
     HopCountInsufficientError,
     InsufficientLiquidityError,
+    LiquidityUnmeasuredError,
     TokenDenylistedError,
 )
 from degenbot.uniswap.v2_liquidity_pool import UniswapV2Pool
@@ -172,6 +174,39 @@ def _hop_facts(
     return facts
 
 
+def _hop_direction_tokens(pool: ArbPathPool, zfo: bool) -> tuple[str, str]:  # ruff:ignore[boolean-type-hint-positional-argument]
+    """Return one hop's direction-filtered ``(token_in, token_out)`` wire pair.
+
+    Returns:
+        The input and output token wire spellings for the hop orientation.
+
+    """
+    token0, token1 = _hop_wire_tokens(pool)
+    return (token0, token1) if zfo else (token1, token0)
+
+
+def _validate_hop_continuity(
+    pools_and_zfos: Sequence[tuple[ArbPathPool, bool]],
+) -> None:
+    """Refuse a driver path whose hops do not chain.
+
+    Raises:
+        DegenbotValueError: When one hop's output token differs from the next
+            hop's input token.
+
+    """
+    hops = list(pools_and_zfos)
+    for index, ((pool, zfo), (next_pool, next_zfo)) in enumerate(itertools.pairwise(hops)):
+        _token_in, token_out = _hop_direction_tokens(pool, zfo)
+        next_in, _next_out = _hop_direction_tokens(next_pool, next_zfo)
+        if get_checksum_address(token_out) != get_checksum_address(next_in):
+            msg = (
+                f"Path hops do not chain at hop {index}: output {token_out} "
+                f"does not match next input {next_in}"
+            )
+            raise DegenbotValueError(message=msg)
+
+
 def _composition_view(
     pools_and_zfos: Sequence[tuple[ArbPathPool, bool]],
     liquidity_of: Callable[[ArbPathPool], int] | None = None,
@@ -182,6 +217,7 @@ def _composition_view(
         The view the core evaluates and reads touched tokens from.
 
     """
+    _validate_hop_continuity(pools_and_zfos)
     return PathCompositionView.from_hops([
         _hop_facts(pool, zfo, liquidity_of) for pool, zfo in pools_and_zfos
     ])
@@ -222,6 +258,8 @@ def _raise_refusal(refusal: dict[str, object]) -> None:
         DuplicatePoolError: The path repeats a pool identity.
         InsufficientLiquidityError: A hop's liquidity reading is below the
             floor.
+        LiquidityUnmeasuredError: The floor was configured but a hop carried
+            no liquidity reading.
         DegenbotValueError: The core answered a refusal this driver does not
             know.
 
@@ -252,6 +290,8 @@ def _raise_refusal(refusal: dict[str, object]) -> None:
             liquidity=int(str(refusal["liquidity"])),
             min_liquidity=int(str(refusal["min"])),
         )
+    if kind == "liquidity-unmeasured":
+        raise LiquidityUnmeasuredError(pool_id=int(str(refusal["pool_id"])))
     msg = f"The core answered a path verdict this driver does not know: {refusal!r}"
     raise DegenbotValueError(message=msg)
 
@@ -278,8 +318,11 @@ class PathPolicy:
     The library deliberately does NOT encode pool-type-specific liquidity
     math (V2 reserves vs. V3/V4 ``liquidity``/``sqrt_price_x96``). Supply a
     ``liquidity_of`` callable that returns the liquidity proxy for a pool, or
-    leave it ``None`` to skip the gate; the callable's answer crosses as each
-    hop's liquidity reading.
+    leave it ``None`` to disable the gate explicitly (the no-extractor
+    policy sends no floor to the core). When an extractor IS supplied, every
+    hop must be measured: an extractor returning ``None`` leaves the hop
+    unmeasured and the configured floor refuses it
+    (``LiquidityUnmeasuredError``).
     """
 
     disallowed_tokens: frozenset[str] = frozenset()
@@ -321,6 +364,8 @@ class PathPolicy:
                 if self.allowed_tokens is None
                 else sorted(_policy_address(token) for token in self.allowed_tokens)
             ),
-            "min_liquidity": self.min_liquidity,
+            # No extractor => the gate is explicitly off: omit the floor
+            # instead of shipping min_liquidity with unmeasured hops.
+            "min_liquidity": self.min_liquidity if self.liquidity_of is not None else 0,
             "reject_duplicate_pools": self.reject_duplicate_pools,
         }

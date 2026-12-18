@@ -103,8 +103,8 @@ EXPECTATION_BY_CAPITAL = {
     CAPITAL_ZERO_BALANCE: "insolvent",
 }
 
-#: Default probe amount (wei): the value the operator wire has always fallen
-#: back to, stated explicitly here so a report names the vector it probed.
+#: Default probe amount (wei), stated explicitly so a report names the vector
+#: it probed.
 DEFAULT_FIXED_INPUT = 10**15
 DEFAULT_CHAIN_ID = 1
 DEFAULT_RELEASE_ID = "cmd_executor/2"

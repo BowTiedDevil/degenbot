@@ -42,9 +42,9 @@ pub(super) fn concentrated_liquidity_hop_min_input_for_output(
 /// a preempted upstream exit skips the candidate). `None` = terminal piece
 /// (no hop bounds the region).
 ///
-/// This is the *exact* realized-chain inversion under the floor-cancel
-/// lemma; the loop-15 census measures how often it agrees with the bisection
-/// ground truth on captured states.
+/// The inversion routes through each hop's `min-input-for-output` tables;
+/// `WalkEventCensus` records how often it agrees with the bisection ground
+/// truth on captured states.
 pub(super) fn walk_event_first_above_predicted(
     hops: &[PieceView],
     ks: &[usize],
@@ -107,26 +107,31 @@ pub(super) fn piece_window_left_edge(
     ks: &[usize],
     hint: U256,
     tally: &mut WalkTally,
-) -> U256 {
+) -> Option<U256> {
     if ks.iter().all(|&k| k == 0) {
-        return U256::ZERO;
+        return Some(U256::ZERO);
     }
     // Predicate: every landed component ≥ ks. lo = 0 is false (landed(0) is
     // all-zeros and ks has a positive component).
     let mut lo = U256::ZERO;
     let mut hi = hint.max(U256::ONE);
     let mut outcome = WalkPathOutcome::default();
+    let mut confirmed = false;
     for _ in 0..256 {
         tally.bump_left_edge_sims(1);
         simulate_walk_path_into(hi, hops, tally, &mut outcome);
         if !outcome.landed.iter().zip(ks.iter()).any(|(a, &b)| *a < b) {
+            confirmed = true;
             break; // predicate true
         }
         lo = hi;
         hi = match hi.checked_mul(U256::from(2u64)) {
             Some(v) => v,
-            None => break, // domain edge; treat the bracket as terminal
+            None => break, // domain edge: predicate never became true
         };
+    }
+    if !confirmed {
+        return None; // unbounded/exhausted bracket, never a fabricated edge
     }
     // Bisect [lo (predicate false), hi (predicate true)] to a ≤64 bracket,
     // then scan for the exact first in-window input.
@@ -145,11 +150,11 @@ pub(super) fn piece_window_left_edge(
         tally.bump_left_edge_sims(1);
         simulate_walk_path_into(x, hops, tally, &mut outcome);
         if !outcome.landed.iter().zip(ks.iter()).any(|(a, &b)| *a < b) {
-            return x;
+            return Some(x);
         }
         x += U256::from(1u64);
     }
-    hi
+    Some(hi)
 }
 
 /// Last input of the `≤ ks` region: the largest `x` whose landed tuple is
@@ -282,10 +287,9 @@ pub(super) fn build_crossing_table(seq: &IntV3TickRangeSequence) -> Vec<IntTickR
 /// paths (7-17k word steps/path in release replay); profile queries collapse
 /// each sim to a partition search against cumulative constants + ONE live
 /// landing step, and full landings return constants with zero wide math.
-/// Build is O(K) once per (pool, direction) per state resolve.
-/// Q3: dense word-boundary profiles are load-bearing on real sparse pools —
-/// when a range reaches this many boundaries the walk reports
-/// `WalkStats::max_dense_words` and the CONSUMER decides to alert.
+/// Build is O(K) once per (pool, direction) per state resolve. When a range
+/// reaches this many word boundaries the walk records it in
+/// `WalkStats::max_dense_words`.
 pub const DENSE_OBSERVE_THRESHOLD: usize = 64;
 
 /// Precomputed forward word-boundary profiles, parallel to `crossings`. A dense
@@ -302,11 +306,6 @@ pub(super) fn build_word_profiles(
     for c in crossings {
         let n = c.ending_range.word_boundary_prices.len();
         tally.observe_max_dense_words(n);
-        // KEEP ledger (Stage-1 sharing): a dense profile builds ONCE per
-        // (pool, direction) and is Arc-shared across every path reusing the
-        // projection — build cost amortized over paths, O(1) clone per path,
-        // memory bounded to one profile per dense range. That amortization is
-        // the cost-accounted basis for KEEP given the M=27 live dense pools.
     }
     crossings
         .iter()
@@ -381,4 +380,31 @@ pub(super) fn concentrated_liquidity_walk_hop<'a>(
     profiles: Option<&Arc<ConcentratedLiquidityProfileTable>>,
 ) -> PieceView<'a> {
     concentrated_liquidity_walk_hop_cached(seq, None, profiles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use degenbot_math::v2::IntHopState;
+
+    #[test]
+    fn left_edge_returns_none_when_bracket_never_confirms() {
+        let hop = IntHopState::new(
+            U256::from(1_000_000u64),
+            U256::from(1_000_000u64),
+            997,
+            1_000,
+        );
+        let hops = [PieceView::constant_product(&hop)];
+        let mut tally = WalkTally::default();
+        assert_eq!(
+            piece_window_left_edge(&hops, &[1], U256::from(1u64), &mut tally),
+            None,
+            "an unconfirmed bracket is unbounded, never a fabricated left edge"
+        );
+        assert_eq!(
+            piece_window_left_edge(&hops, &[0], U256::from(1u64), &mut tally),
+            Some(U256::ZERO)
+        );
+    }
 }

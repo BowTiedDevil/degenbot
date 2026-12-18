@@ -61,10 +61,11 @@ pub mod error_reason {
 /// # Convention
 ///
 /// Every failure seam calls this EXACTLY ONCE per distinct failure, BEFORE
-/// any exit/continue decision. Callers own dedup (see the failure-policy
-/// task): an error storm must not become a counter/event storm. Errors use
-/// [`DIAGNOSTIC_TARGET`]'s uncapped sibling treatment — they are emitted at
-/// ERROR level, which passes EVERY sink including the console cap.
+/// any exit/continue decision. Dedup is caller-owned (use
+/// [`record_exception_keyed`] for storm throttling): an error storm must not
+/// become a counter/event storm. Errors use [`DIAGNOSTIC_TARGET`]'s uncapped
+/// sibling treatment — they are emitted at ERROR level, which passes EVERY
+/// sink including the console cap.
 #[cfg(feature = "otel")]
 pub fn record_exception(kind: &'static str, err: impl std::fmt::Display) {
     let span = tracing::Span::current();
@@ -171,8 +172,7 @@ pub fn flush_before_exit() {}
 /// of the same fingerprint neither the exception event nor the counter fires
 /// again — trace spans still carry every occurrence. Returns `true` when the
 /// failure WAS surfaced (first sighting / window elapsed), `false` when
-/// suppressed; abort-seam callers combine this with
-/// [`crate::failure_policy::failure_mode`] to decide what happens next.
+/// suppressed.
 #[must_use]
 pub fn record_exception_keyed(
     kind: &'static str,
@@ -465,8 +465,8 @@ pub fn attach_lineage(_span: &tracing::Span, _lineage: &BlockLineage) {}
 /// Build the `degenbot.simulate.dispatch` span for one deployment lane's
 /// simulate fan-out, parented to `lineage`'s block span — the SOLVE block the
 /// candidates were produced for, never the consumer's clock (which can
-/// already be one block ahead). Attribute parity with the historical inline
-/// span is exact (`current_block`, `phase_candidate_count`).
+/// already be one block ahead). Carries `current_block` and
+/// `phase_candidate_count`.
 #[must_use]
 pub fn simulate_dispatch_span(
     lineage: &BlockLineage,

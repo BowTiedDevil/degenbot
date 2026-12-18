@@ -1061,6 +1061,67 @@ def test_concurrent_requests_for_one_artifact_coalesce(
     ]
 
 
+def test_a_slow_leader_body_does_not_time_out_its_followers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: a follower waits for a healthy slow leader, never fails early."""
+    module = _oracle_module()
+    payload = b"slow shared bytes"
+    overlay = tmp_path / "overlay"
+    index = overlay / "index" / module.index_rel("pubfix-leaf")
+    index.parent.mkdir(parents=True)
+    index.write_text(
+        json.dumps({
+            "name": "pubfix-leaf",
+            "vers": "0.1.0",
+            "cksum": hashlib.sha256(payload).hexdigest(),
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    registry = module.LoopbackRegistry(
+        overlay,
+        token=module.DUMMY_TOKEN,
+        externals={"pubfix-leaf": {"0.1.0"}},
+        dl_cache=tmp_path / "dl-cache",
+        dl_base="http://127.0.0.1:9/dl",
+        timeout=0.05,
+        attempts=1,
+        backoff=0.0,
+        caller_cache=tmp_path / "caller-cache",
+    )
+    started = threading.Event()
+
+    def slow_fetch(url: str, *, timeout: float, attempts: int, backoff: float) -> bytes:
+        del url, timeout, attempts, backoff
+        started.set()
+        time.sleep(0.25)
+        return payload
+
+    monkeypatch.setattr(module, "fetch_bytes", slow_fetch)
+    results: list[tuple[int, bytes]] = []
+    results_lock = threading.Lock()
+
+    def request() -> None:
+        result = _loopback_get(_registry_port(registry), "/dl/pubfix-leaf/0.1.0/download")
+        with results_lock:
+            results.append(result)
+
+    registry.start()
+    try:
+        first = threading.Thread(target=request)
+        first.start()
+        assert started.wait(2.0), "the leader entered the slow fetch"
+        second = threading.Thread(target=request)
+        second.start()
+        first.join()
+        second.join()
+    finally:
+        registry.close()
+    assert len(results) == 2
+    assert all(status == 200 and body == payload for status, body in results)
+
+
 def test_a_failed_download_fails_the_request_loudly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

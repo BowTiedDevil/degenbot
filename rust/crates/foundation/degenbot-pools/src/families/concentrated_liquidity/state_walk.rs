@@ -14,17 +14,21 @@
 
 use std::sync::Arc;
 
-use alloy::primitives::{U160, U256};
-use hashbrown::HashMap;
+use alloy::primitives::{I256, U160, U256};
+use hashbrown::{HashMap, HashSet};
 
+use crate::sim::tick_fetch::word_of;
 use crate::state::int_v3_hop::{IntV3TickRangeHop, IntV3TickRangeSequence, RangeExitKind};
-use crate::state::tick_bitmap::{compute_tick_ranges, V3TickRangeForSolver};
+use crate::state::tick_bitmap::{compute_tick_ranges, gen_ticks_iter, V3TickRangeForSolver};
+use crate::state::v3_state::{PoolTickCoverage, SimulateSwapError, V3SwapOutcome};
 use crate::TickInfo;
 use degenbot_math::concentrated_liquidity::swap_math::{
-    calculate_swap_fee, protocol_fee_one_for_zero, protocol_fee_zero_for_one,
+    calculate_swap_fee, compute_swap_step_v3, compute_swap_step_v4, protocol_fee_one_for_zero,
+    protocol_fee_zero_for_one, SwapStepResult,
 };
 use degenbot_math::concentrated_liquidity::tick_math::{
-    get_sqrt_ratio_at_tick_internal, MAX_SQRT_RATIO, MIN_SQRT_RATIO,
+    get_sqrt_ratio_at_tick_internal, get_tick_at_sqrt_ratio_internal, MAX_SQRT_RATIO,
+    MIN_SQRT_RATIO,
 };
 
 /// Cached state of a tick-range computation for one direction.
@@ -35,7 +39,7 @@ use degenbot_math::concentrated_liquidity::tick_math::{
 /// since the last failed walk — the dominant cost in live solve cycles
 /// (1300-9600 `SequenceUnavailable` rejections per cycle, each re-walking
 /// O(tick-walk) from scratch). `invalidate_tick_range_cache` resets both
-/// slots to `StillEmpty` on every Swap/Mint/Burn .
+/// slots to `StillEmpty` on every Swap/Mint/Burn.
 #[derive(Clone, Debug, Default)]
 pub enum CachedTickRanges {
     /// Not computed since the last invalidation — the next call must walk.
@@ -52,6 +56,9 @@ pub enum CachedTickRanges {
 pub struct TickRangeCache {
     pub(crate) zfo: CachedTickRanges,
     pub(crate) ofz: CachedTickRanges,
+    /// Bumped by every invalidation. A compute that started before an
+    /// invalidation must not publish its stale ranges into the reset slot.
+    generation: u64,
 }
 
 /// The field seam the shared walk verbs read and write through — implemented
@@ -89,6 +96,352 @@ pub(crate) trait WalkHost {
     fn set_tick_data_block(&mut self, block: u64);
 }
 
+/// The state seam the shared concentrated-liquidity crossing walk reads:
+/// the slot0 scalars, tick map, and sparse-coverage word set each design's
+/// state carries under the same shape.
+pub(crate) trait SwapWalkHost {
+    fn sqrt_price_x96(&self) -> U256;
+    fn liquidity(&self) -> u128;
+    fn tick(&self) -> i32;
+    fn tick_data(&self) -> &HashMap<i32, TickInfo>;
+    fn coverage(&self) -> PoolTickCoverage;
+    fn known_bitmap_words(&self) -> &HashSet<i32>;
+}
+
+/// The sign and accounting convention one design's swap loop uses. V3 treats
+/// `amount_specified > 0` as exact input and keeps `amount_calculated`
+/// negative for output; V4 uses `amount_specified < 0` and the opposite
+/// accumulated sign. The crossing walk is otherwise shared verbatim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwapConvention {
+    V3,
+    V4,
+}
+
+impl SwapConvention {
+    fn exact_in(self, amount_specified: I256) -> bool {
+        match self {
+            Self::V3 => amount_specified.is_positive(),
+            Self::V4 => amount_specified.is_negative(),
+        }
+    }
+
+    fn swap_step(
+        self,
+        sqrt_price_x96: U256,
+        sqrt_price_target: U256,
+        liquidity: i128,
+        amount_specified_remaining: I256,
+        fee_pips: U256,
+    ) -> Result<SwapStepResult, SimulateSwapError> {
+        let step = match self {
+            Self::V3 => compute_swap_step_v3(
+                sqrt_price_x96,
+                sqrt_price_target,
+                liquidity,
+                amount_specified_remaining,
+                fee_pips,
+            ),
+            Self::V4 => compute_swap_step_v4(
+                sqrt_price_x96,
+                sqrt_price_target,
+                liquidity,
+                amount_specified_remaining,
+                fee_pips,
+            ),
+        };
+        step.map_err(|_| SimulateSwapError::NotComputable)
+    }
+
+    fn account_step(
+        self,
+        exact_in: bool,
+        step: &SwapStepResult,
+        amount_specified_remaining: I256,
+        amount_calculated: I256,
+    ) -> Result<(I256, I256), SimulateSwapError> {
+        let gross_input = I256::try_from(step.amount_in.saturating_add(step.fee_amount))
+            .map_err(|_| SimulateSwapError::NotComputable)?;
+        let amount_out =
+            I256::try_from(step.amount_out).map_err(|_| SimulateSwapError::NotComputable)?;
+        match (self, exact_in) {
+            (Self::V3, true) => {
+                let remaining = amount_specified_remaining
+                    .checked_sub(gross_input)
+                    .ok_or(SimulateSwapError::NotComputable)?;
+                let calculated = amount_calculated
+                    .checked_sub(amount_out)
+                    .ok_or(SimulateSwapError::NotComputable)?;
+                Ok((remaining, calculated))
+            }
+            (Self::V3, false) => {
+                let remaining = amount_specified_remaining
+                    .checked_add(amount_out)
+                    .ok_or(SimulateSwapError::NotComputable)?;
+                let calculated = amount_calculated
+                    .checked_add(gross_input)
+                    .ok_or(SimulateSwapError::NotComputable)?;
+                Ok((remaining, calculated))
+            }
+            (Self::V4, true) => {
+                let remaining = amount_specified_remaining
+                    .checked_add(gross_input)
+                    .ok_or(SimulateSwapError::NotComputable)?;
+                let calculated = amount_calculated
+                    .checked_add(amount_out)
+                    .ok_or(SimulateSwapError::NotComputable)?;
+                Ok((remaining, calculated))
+            }
+            (Self::V4, false) => {
+                let remaining = amount_specified_remaining
+                    .checked_sub(amount_out)
+                    .ok_or(SimulateSwapError::NotComputable)?;
+                let calculated = amount_calculated
+                    .checked_sub(gross_input)
+                    .ok_or(SimulateSwapError::NotComputable)?;
+                Ok((remaining, calculated))
+            }
+        }
+    }
+
+    fn assemble_deltas(
+        self,
+        zero_for_one: bool,
+        exact_in: bool,
+        input_consumed: I256,
+        amount_calculated: I256,
+    ) -> (I256, I256) {
+        match self {
+            Self::V3 => {
+                if zero_for_one == exact_in {
+                    (input_consumed, -amount_calculated)
+                } else {
+                    (-amount_calculated, input_consumed)
+                }
+            }
+            Self::V4 => {
+                if zero_for_one == exact_in {
+                    (input_consumed, amount_calculated)
+                } else {
+                    (amount_calculated, input_consumed)
+                }
+            }
+        }
+    }
+}
+
+/// The one concentrated-liquidity crossing walk shared by
+/// `v3_simulate_swap` and `v4_simulate_swap`: the tick-by-tick loop over
+/// `gen_ticks_iter`, sparse-word miss detection (starting word, crossing
+/// word, and the amount-capped price-derived tick), liquidity-net crossings,
+/// and the final delta assembly. The policy owns only the fee pips and the
+/// design's sign/accounting convention.
+///
+/// # Errors
+///
+/// Same discipline as the per-design doors: [`SimulateSwapError::NotComputable`]
+/// for zero amount / overflow / invariant violations, and
+/// [`SimulateSwapError::MissingTickWord`] when sparse coverage enters an
+/// unfetched tick-bitmap word (the caller fetches and retries).
+#[expect(clippy::too_many_lines)]
+pub(crate) fn simulate_concentrated_swap<H: SwapWalkHost>(
+    state: &H,
+    tick_spacing: i32,
+    zero_for_one: bool,
+    amount_specified: I256,
+    sqrt_price_limit: U256,
+    fee_pips: U256,
+    convention: SwapConvention,
+) -> Result<V3SwapOutcome, SimulateSwapError> {
+    if amount_specified.is_zero() {
+        return Err(SimulateSwapError::NotComputable); // AS: zero amount (pool reverts)
+    }
+    let exact_in = convention.exact_in(amount_specified);
+
+    let mut amount_specified_remaining = amount_specified;
+    let mut amount_calculated = I256::ZERO;
+    let mut sqrt_price_x96 = state.sqrt_price_x96();
+    let mut tick = state.tick();
+    let mut liquidity =
+        i128::try_from(state.liquidity()).map_err(|_| SimulateSwapError::NotComputable)?;
+
+    // Sparse-map miss detection (ADR-005): a region is unknown unless its word
+    // key is in `known_bitmap_words`. Check the starting word before trusting
+    // any per-step result derived from `gen_ticks` (which, lacking a bitmap
+    // store, would otherwise silently produce a wrong amount).
+    let sparse = state.coverage() == PoolTickCoverage::Sparse;
+    if sparse
+        && !state
+            .known_bitmap_words()
+            .contains(&word_of(tick, tick_spacing))
+    {
+        return Err(SimulateSwapError::MissingTickWord(word_of(
+            tick,
+            tick_spacing,
+        )));
+    }
+
+    // Walk initialized + word-boundary ticks in the swap direction. gen_ticks
+    // yields ticks in swap order (descending for zfo, ascending for ofz).
+    // Cap iterations to bound pathological loops; the contract's loop also
+    // terminates at MIN/MAX_TICK.
+    let ticks = gen_ticks_iter(
+        state.tick_data(),
+        tick,
+        tick_spacing,
+        zero_for_one, // less_than_or_equal matches swap direction
+        30_000,
+    )
+    .map_err(|_| SimulateSwapError::NotComputable)?;
+
+    #[cfg(test)]
+    let mut census_words = std::collections::BTreeSet::new();
+    #[cfg(test)]
+    let mut census_crossings = 0usize;
+
+    for tick_along_path in ticks {
+        if amount_specified_remaining.is_zero() || sqrt_price_x96 == sqrt_price_limit {
+            break;
+        }
+        #[cfg(test)]
+        census_words.insert(word_of(
+            if zero_for_one { tick } else { tick + 1 },
+            tick_spacing,
+        ));
+
+        let mut tick_next = tick_along_path.tick;
+        let initialized = tick_along_path.is_initialized;
+
+        // Clamp to the tick bounds (mirrors `_calculate_swap`).
+        tick_next = if zero_for_one {
+            tick_next.max(-887_272)
+        } else {
+            tick_next.min(887_272)
+        };
+
+        let sqrt_price_next = U256::from(
+            get_sqrt_ratio_at_tick_internal(tick_next)
+                .map_err(|_| SimulateSwapError::NotComputable)?,
+        );
+
+        // Target price: clamp to the swap price-limit if the next tick would
+        // cross it.
+        let sqrt_price_target = if (zero_for_one && sqrt_price_next < sqrt_price_limit)
+            || (!zero_for_one && sqrt_price_next > sqrt_price_limit)
+        {
+            sqrt_price_limit
+        } else {
+            sqrt_price_next
+        };
+
+        let sqrt_price_start = sqrt_price_x96;
+        let step = convention.swap_step(
+            sqrt_price_x96,
+            sqrt_price_target,
+            liquidity,
+            amount_specified_remaining,
+            fee_pips,
+        )?;
+
+        sqrt_price_x96 = step.sqrt_price_next;
+
+        (amount_specified_remaining, amount_calculated) = convention.account_step(
+            exact_in,
+            &step,
+            amount_specified_remaining,
+            amount_calculated,
+        )?;
+
+        if sqrt_price_x96 == sqrt_price_next {
+            // The walk reached `tick_next` — crossing into its word. In sparse
+            // mode an unfetched word means the result past this crossing would
+            // be untrustworthy, so signal a fetchable miss rather than reading
+            // potentially-absent tick_data or proceeding on an unknown region.
+            // The check is gated on an actual crossing so a merely-proposed
+            // (unreached) boundary tick in a neighbouring word does not
+            // false-trigger.
+            if sparse
+                && !state
+                    .known_bitmap_words()
+                    .contains(&word_of(tick_next, tick_spacing))
+            {
+                return Err(SimulateSwapError::MissingTickWord(word_of(
+                    tick_next,
+                    tick_spacing,
+                )));
+            }
+            #[cfg(test)]
+            if initialized {
+                census_crossings += 1;
+            }
+            if initialized {
+                if let Some(info) = state.tick_data().get(&tick_next) {
+                    let liquidity_net = info.liquidity_net;
+                    let net = if zero_for_one {
+                        -liquidity_net
+                    } else {
+                        liquidity_net
+                    };
+                    liquidity = liquidity
+                        .checked_add(net)
+                        .ok_or(SimulateSwapError::NotComputable)?;
+                    if liquidity < 0 {
+                        return Err(SimulateSwapError::NotComputable); // LO: invariant violated
+                    }
+                }
+            }
+            tick = if zero_for_one {
+                tick_next - 1
+            } else {
+                tick_next
+            };
+        } else if sqrt_price_x96 != sqrt_price_start {
+            // Price moved but didn't reach tick_next — recompute tick from price.
+            tick = get_tick_at_sqrt_ratio_internal(sqrt_price_x96.to::<U160>())
+                .map_err(|_| SimulateSwapError::NotComputable)?
+                .as_i32();
+            // An amount-capped step can land inside an UNFETCHED word whose
+            // initialized ticks `gen_ticks` never proposed (absent from
+            // `tick_data`). The CROSS branch above guards its `tick_next`, but
+            // this branch derived `tick` from the price with no word-knownness
+            // check — so the walk could terminate having skipped that word's
+            // liquidity-nets, producing a short output. Raise `MissingTickWord`
+            // so the fetch+retry loop backfills the word; on re-run `gen_ticks`
+            // proposes its ticks as `init=true` and they are crossed + applied
+            // like the dense path.
+            if sparse
+                && !state
+                    .known_bitmap_words()
+                    .contains(&word_of(tick, tick_spacing))
+            {
+                return Err(SimulateSwapError::MissingTickWord(word_of(
+                    tick,
+                    tick_spacing,
+                )));
+            }
+        }
+    }
+
+    let input_consumed = amount_specified
+        .checked_sub(amount_specified_remaining)
+        .ok_or(SimulateSwapError::NotComputable)?;
+
+    let (amount0_signed, amount1_signed) =
+        convention.assemble_deltas(zero_for_one, exact_in, input_consumed, amount_calculated);
+
+    let liquidity = u128::try_from(liquidity).map_err(|_| SimulateSwapError::NotComputable)?;
+    #[cfg(test)]
+    crate::state::v3_state::swap_loop_census::record(census_words.len(), census_crossings);
+    Ok(V3SwapOutcome {
+        amount0: amount0_signed.unsigned_abs(),
+        amount1: amount1_signed.unsigned_abs(),
+        sqrt_price_x96,
+        liquidity,
+        tick,
+        input_consumed: input_consumed.unsigned_abs(),
+    })
+}
+
 /// `V3PoolState::swap_is_viable` / `V4PoolState::swap_is_viable` — directional
 /// swap viability: can this pool host a swap in the given direction with its
 /// CURRENT state?
@@ -107,9 +460,8 @@ pub(crate) trait WalkHost {
 ///    and needs one above).
 ///
 /// NOTE: unlike `build_int_v3_sequence`, this does NOT consult or populate
-/// the tick-range cache — it is safe to call under contention and costs
-/// two hashmap-extreme scans at worst (amortized O(1) via BTreeMap-free
-/// iteration over keys; tick maps are small).
+/// the tick-range cache — it is safe to call under contention and costs two
+/// O(n) key scans over the tick map, acceptable because tick maps are small.
 #[must_use]
 pub(crate) fn swap_is_viable<H: WalkHost>(host: &H, zero_for_one: bool) -> bool {
     if host.sqrt_price_x96().is_zero() {
@@ -194,6 +546,7 @@ pub(crate) fn invalidate_tick_range_cache<H: WalkHost>(host: &H) {
     let mut cache = host.tick_range_cache().lock();
     cache.zfo = CachedTickRanges::StillEmpty;
     cache.ofz = CachedTickRanges::StillEmpty;
+    cache.generation = cache.generation.wrapping_add(1);
 }
 
 /// `V3PoolState::get_cached_tick_ranges` / `V4PoolState::get_cached_tick_ranges`
@@ -206,7 +559,7 @@ pub(crate) fn get_cached_tick_ranges<H: WalkHost>(
     tick_spacing: i32,
     zero_for_one: bool,
 ) -> Option<Arc<[V3TickRangeForSolver]>> {
-    {
+    let generation = {
         let cache = host.tick_range_cache().lock();
         let slot = if zero_for_one { &cache.zfo } else { &cache.ofz };
         match slot {
@@ -214,7 +567,8 @@ pub(crate) fn get_cached_tick_ranges<H: WalkHost>(
             CachedTickRanges::Miss => return None, // cached negative
             CachedTickRanges::StillEmpty => {}     // fall through to compute
         }
-    }
+        cache.generation
+    };
 
     // Not cached — compute and store
     let ranges = compute_tick_ranges(
@@ -224,12 +578,19 @@ pub(crate) fn get_cached_tick_ranges<H: WalkHost>(
         host.liquidity(),
         zero_for_one,
     )
+    .ok()
+    .flatten()
     .map(|(ranges, _)| Arc::<[V3TickRangeForSolver]>::from(ranges));
 
     // Cache the result regardless of Some/None (caching None
     // avoids re-walking pools whose state hasn't changed since the last
-    // failed walk).
+    // failed walk) — unless an invalidation landed while we computed, in
+    // which case the computed ranges describe superseded state and must not be
+    // published into the reset slot.
     let mut cache = host.tick_range_cache().lock();
+    if cache.generation != generation {
+        return None;
+    }
     match ranges {
         Some(ref r) => {
             if zero_for_one {
@@ -266,11 +627,52 @@ pub(crate) fn build_int_v3_sequence<H: WalkHost>(
     fee: u32,
     zero_for_one: bool,
 ) -> Option<IntV3TickRangeSequence> {
+    let gamma_numer = u64::from(1_000_000 - fee);
+    build_int_range_sequence(host, tick_spacing, zero_for_one, gamma_numer, 1_000_000u64)
+}
+
+/// `V4PoolState::build_int_v4_sequence` — build an integer tick-range
+/// sequence for the V4 pool. The type is named `IntV3TickRangeSequence` but
+/// applies equally to V4 hops. The walk is [`build_int_v3_sequence`]'s, with
+/// V4's fee convention in place of V3's `lp_fee` — including on the
+/// current-tick leading segment, which is modeled here exactly as the V3 verb
+/// models it (see below) because `Pool.sol` crosses ticks with the same
+/// semantics. `protocol_fee` is V4's packed `slot0.protocolFee`, passed by the
+/// V4 adapter (V3 has no protocol fee).
+///
+/// Returns `None` if insufficient tick data.
+#[must_use]
+pub(crate) fn build_int_v4_sequence<H: WalkHost>(
+    host: &H,
+    protocol_fee: u32,
+    tick_spacing: i32,
+    fee: u32,
+    zero_for_one: bool,
+) -> Option<IntV3TickRangeSequence> {
+    // V4 charges the COMBINED `swapFee = calculateSwapFee(protocol_fee_dir,
+    // lp_fee)`, NOT `lp_fee` alone, when `slot0.protocolFee > 0`.
+    let direction_protocol_fee = if zero_for_one {
+        protocol_fee_zero_for_one(protocol_fee)
+    } else {
+        protocol_fee_one_for_zero(protocol_fee)
+    };
+    let swap_fee = calculate_swap_fee(direction_protocol_fee, fee).ok()?;
+    let gamma_numer = u64::from(1_000_000u32.checked_sub(swap_fee)?);
+    let fee_denom = 1_000_000u64;
+    build_int_range_sequence(host, tick_spacing, zero_for_one, gamma_numer, fee_denom)
+}
+/// Shared builder for the V3 and V4 integer tick-range sequences: the two
+/// family entries differ only in how the fee becomes `(gamma_numer, fee_denom)`.
+fn build_int_range_sequence<H: WalkHost>(
+    host: &H,
+    tick_spacing: i32,
+    zero_for_one: bool,
+    gamma_numer: u64,
+    fee_denom: u64,
+) -> Option<IntV3TickRangeSequence> {
+    crate::state::spec_bounds::validate_tick_spacing(tick_spacing).ok()?;
     let ranges = get_cached_tick_ranges(host, tick_spacing, zero_for_one)?;
     let use_ranges: &[V3TickRangeForSolver] = &ranges;
-
-    let gamma_numer = u64::from(1_000_000 - fee);
-    let fee_denom = 1_000_000u64;
 
     // Net at the current tick (zfo only). For a zfo swap the V3 swap
     // loop's first `nextInitializedTickWithinOneWord(lte=true)` resolves
@@ -328,8 +730,7 @@ pub(crate) fn build_int_v3_sequence<H: WalkHost>(
     // [current, sqrt(currentTick)] as a leading hop at stored liquidity.
     // The below computed ranges then apply the net at the crossing.
     if has_leading_current_segment {
-        let tick_sqrt =
-            U256::from(get_sqrt_ratio_at_tick_internal(host.tick()).unwrap_or(U160::ZERO));
+        let tick_sqrt = sqrt_ratio_for_tick(host.tick())?;
         int_ranges.push(IntV3TickRangeHop {
             liquidity: host.liquidity(),
             sqrt_price_x96: host.sqrt_price_x96(),
@@ -351,7 +752,7 @@ pub(crate) fn build_int_v3_sequence<H: WalkHost>(
             host.sqrt_price_x96(),
             host.tick(),
             use_ranges,
-        );
+        )?;
         let range_liquidity = int_range_liquidity(i, base_liquidity, zero_for_one, use_ranges);
 
         int_ranges.push(IntV3TickRangeHop {
@@ -362,134 +763,7 @@ pub(crate) fn build_int_v3_sequence<H: WalkHost>(
             gamma_numer,
             fee_denom,
             zero_for_one,
-            word_boundary_prices: word_boundary_prices(r),
-        });
-        exits.push(r.exit_kind);
-    }
-
-    IntV3TickRangeSequence::with_exits(int_ranges, exits).ok()
-}
-
-/// `V4PoolState::build_int_v4_sequence` — build an integer tick-range
-/// sequence for the V4 pool. The type is named `IntV3TickRangeSequence` but
-/// applies equally to V4 hops. The walk is [`build_int_v3_sequence`]'s, with
-/// V4's fee convention in place of V3's `lp_fee` — including on the
-/// current-tick leading segment, which is modeled here exactly as the V3 verb
-/// models it (see below) because `Pool.sol` crosses ticks with the same
-/// semantics. `protocol_fee` is V4's packed `slot0.protocolFee`, passed by the
-/// V4 adapter (V3 has no protocol fee).
-///
-/// Returns `None` if insufficient tick data.
-#[must_use]
-pub(crate) fn build_int_v4_sequence<H: WalkHost>(
-    host: &H,
-    protocol_fee: u32,
-    tick_spacing: i32,
-    fee: u32,
-    zero_for_one: bool,
-) -> Option<IntV3TickRangeSequence> {
-    let ranges = get_cached_tick_ranges(host, tick_spacing, zero_for_one)?;
-    let use_ranges: &[V3TickRangeForSolver] = &ranges;
-
-    // V4 charges the COMBINED `swapFee = calculateSwapFee(protocol_fee_dir,
-    // lp_fee)`, NOT `lp_fee` alone, when `slot0.protocolFee > 0`. See
-    // `v4_simulate_swap` + the sim_v4_swap_step_rounding diagnosis (removed
-    // in the stale-docs cleanup `71ec78b2`).
-    let direction_protocol_fee = if zero_for_one {
-        protocol_fee_zero_for_one(protocol_fee)
-    } else {
-        protocol_fee_one_for_zero(protocol_fee)
-    };
-    let swap_fee = calculate_swap_fee(direction_protocol_fee, fee).ok()?;
-    let gamma_numer = u64::from(1_000_000u32.checked_sub(swap_fee)?);
-    let fee_denom = 1_000_000u64;
-
-    // The current-tick net (zfo only) — same semantics as the V3 case: the
-    // PoolManager swap loop resolves `tickNext = current tick` (lte,
-    // inclusive) for zfo, a zero-amount step that crosses the tick and
-    // applies `liquidity -= liquidityNet(currentTick)`. See the V3 sibling in
-    // `build_int_v3_sequence`. ofz uses `gt` (exclusive) and does NOT re-cross
-    // the current tick.
-    //
-    // The crossing is modeled as the V3 verb models it: the segment the swap
-    // sweeps BEFORE reaching sqrt(currentTick) is a leading hop at the
-    // pre-drain stored liquidity, and the net is applied to the ranges below.
-    // Folding the net into range 0 unconditionally prices that segment at the
-    // post-drain liquidity — an over-prediction for a shallow swap that
-    // partial-fills inside it (the `CurrencyNotSettled` direction) and a
-    // zero-liquidity first range when the drain equals the stored liquidity
-    // (a silent missed opportunity).
-    let current_tick_net: i128 = if zero_for_one {
-        host.tick_data()
-            .get(&host.tick())
-            .map_or(0, |info| info.liquidity_net)
-    } else {
-        0
-    };
-    let base_liquidity: i128 = host.liquidity().cast_signed() - current_tick_net;
-
-    let has_leading_current_segment = zero_for_one && host.tick_data().contains_key(&host.tick());
-
-    // A `zero_for_one` walk whose price sits exactly on the bitmap word's
-    // minimum consumes a zero-length first step at the current tick and
-    // continues in the next word down. When the current tick is initialized
-    // the leading hop below IS that step (`Tick.cross` plus the word advance);
-    // when it is not, `compute_tick_ranges` already re-inserted it as the first
-    // interior word boundary of the computed range 0 (the step-0 floor), so the
-    // advance is counted there.
-    let current_on_word_min =
-        zero_for_one && host.tick().div_euclid(tick_spacing).rem_euclid(256) == 0;
-    let leading_exit_kind = if current_on_word_min {
-        RangeExitKind::InitializedTickAtWordEdge
-    } else {
-        RangeExitKind::InitializedTick
-    };
-
-    let mut int_ranges = Vec::with_capacity(use_ranges.len() + 1);
-    let mut exits: Vec<RangeExitKind> = Vec::with_capacity(use_ranges.len() + 1);
-
-    // Contract-faithful leading segment (zfo + initialized current tick only),
-    // fee included: the swap's first step targets sqrt(currentTick) while
-    // `state.liquidity` is still the stored (pre-drain) value, so model
-    // [current, sqrt(currentTick)] as a leading hop at stored liquidity. The
-    // below computed ranges then apply the net at the crossing.
-    if has_leading_current_segment {
-        let tick_sqrt =
-            U256::from(get_sqrt_ratio_at_tick_internal(host.tick()).unwrap_or(U160::ZERO));
-        int_ranges.push(IntV3TickRangeHop {
-            liquidity: host.liquidity(),
-            sqrt_price_x96: host.sqrt_price_x96(),
-            sqrt_price_lower_x96: tick_sqrt,
-            sqrt_price_upper_x96: tick_sqrt,
-            gamma_numer,
-            fee_denom,
-            zero_for_one,
-            word_boundary_prices: Vec::new(),
-        });
-        exits.push(leading_exit_kind);
-    }
-
-    for (i, r) in use_ranges.iter().enumerate() {
-        let sqrt_price_x96 = int_range_entry_sqrt_price(
-            i,
-            has_leading_current_segment,
-            zero_for_one,
-            host.sqrt_price_x96(),
-            host.tick(),
-            use_ranges,
-        );
-
-        let range_liquidity = int_range_liquidity(i, base_liquidity, zero_for_one, use_ranges);
-
-        int_ranges.push(IntV3TickRangeHop {
-            liquidity: range_liquidity,
-            sqrt_price_x96,
-            sqrt_price_lower_x96: r.sqrt_price_lower,
-            sqrt_price_upper_x96: r.sqrt_price_upper,
-            gamma_numer,
-            fee_denom,
-            zero_for_one,
-            word_boundary_prices: word_boundary_prices(r),
+            word_boundary_prices: word_boundary_prices(r)?,
         });
         exits.push(r.exit_kind);
     }
@@ -508,6 +782,10 @@ pub(crate) fn build_int_v4_sequence<H: WalkHost>(
 /// hands the ending range. Reading the other neighbour instead stores the
 /// previous range's ENTRY, so `max_gross_input_in_range` /
 /// `to_int_hop_state` on a raw range would span two ranges.
+fn sqrt_ratio_for_tick(tick: i32) -> Option<U256> {
+    get_sqrt_ratio_at_tick_internal(tick).ok().map(U256::from)
+}
+
 fn int_range_entry_sqrt_price(
     i: usize,
     has_leading_current_segment: bool,
@@ -515,19 +793,19 @@ fn int_range_entry_sqrt_price(
     current_sqrt_price_x96: U256,
     current_tick: i32,
     use_ranges: &[V3TickRangeForSolver],
-) -> U256 {
+) -> Option<U256> {
     if i == 0 {
         if has_leading_current_segment {
             // leading hop already starts at current; this first computed
             // range enters at sqrt(currentTick)
-            U256::from(get_sqrt_ratio_at_tick_internal(current_tick).unwrap_or(U160::ZERO))
+            sqrt_ratio_for_tick(current_tick)
         } else {
-            current_sqrt_price_x96
+            Some(current_sqrt_price_x96)
         }
     } else if zero_for_one {
-        use_ranges[i - 1].sqrt_price_lower
+        Some(use_ranges[i - 1].sqrt_price_lower)
     } else {
-        use_ranges[i - 1].sqrt_price_upper
+        Some(use_ranges[i - 1].sqrt_price_upper)
     }
 }
 
@@ -570,10 +848,10 @@ fn int_range_liquidity(
 /// out of this range into sqrt prices (swap order) so the solver's
 /// `compute_crossing` / `simulate_v3_range_swap` can re-walk them per
 /// boundary, restoring the per-step `computeSwapStep` flooring.
-fn word_boundary_prices(r: &V3TickRangeForSolver) -> Vec<U256> {
+fn word_boundary_prices(r: &V3TickRangeForSolver) -> Option<Vec<U256>> {
     r.interior_boundaries
         .iter()
-        .map(|&t| U256::from(get_sqrt_ratio_at_tick_internal(t).unwrap_or(U160::ZERO)))
+        .map(|&t| sqrt_ratio_for_tick(t))
         .collect()
 }
 

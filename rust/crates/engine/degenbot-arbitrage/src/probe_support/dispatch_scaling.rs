@@ -93,8 +93,8 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use alloy::primitives::{address, Address, Bytes, B256, U256};
 use alloy::rpc::types::AccessList;
@@ -103,8 +103,7 @@ use alloy_eip7928::{AccountChanges, BlockAccessIndex, SlotChanges, StorageChange
 
 use crate::{
     dispatch_profitable_results, BlockPriorityFees, CmdExecutorBinding, DispatchCandidate,
-    DispatchOutcome, FeeOnTransferRegistry, PoolDivergence, SimulateContext, SimulationBlock,
-    SimulationDeployment, SolveStep,
+    DispatchOutcome, SimulateContext, SimulationBlock, SimulationDeployment, SolveStep,
 };
 use degenbot_execution::{CandidateId, DeploymentId, HopInfo, PathInfo, V2HopInfo};
 use degenbot_executor::composers::EncodeOptions;
@@ -116,12 +115,10 @@ use degenbot_simulation::sim::evm2::warm_code_cache::{
 };
 use degenbot_simulation::sim::prefetch::{path_relevance_addresses, PrefetchFacts};
 use degenbot_simulation::sim::{sim_metrics, ReadAnchor};
-use degenbot_submission::PathSuppression;
-use degenbot_substrate::state_lock::StateLock;
-use degenbot_substrate::BotState;
 
 use super::dispatch_probe::{
-    settle_head, BalMode, DeltaRecorder, StorageLatency, WireCensus, BLOCK,
+    settle_head, BalMode, DeltaRecorder, SessionFilters, StorageLatency, WireCensus, BLOCK,
+    UNREADABLE_BAL,
 };
 
 /// The owner + executor + settlement identities the built-in `cmd_executor`
@@ -488,26 +485,6 @@ pub fn bal_bytes(writes: &[((Address, U256), U256)]) -> Vec<u8> {
     alloy::rlp::encode(Bal::from(accounts))
 }
 
-/// The session-scoped handles one fan-out mutates. Fresh per run, so one leg's
-/// suppression/divergence feedback can never reach another's.
-struct Filters {
-    suppression: Arc<Mutex<PathSuppression>>,
-    divergence: Arc<Mutex<PoolDivergence>>,
-    fot: Arc<Mutex<FeeOnTransferRegistry>>,
-    bot_state: Arc<StateLock<BotState>>,
-}
-
-impl Filters {
-    fn fresh() -> Self {
-        Self {
-            suppression: Arc::new(Mutex::new(PathSuppression::new())),
-            divergence: Arc::new(Mutex::new(PoolDivergence::new())),
-            fot: Arc::new(Mutex::new(FeeOnTransferRegistry::new())),
-            bot_state: Arc::new(StateLock::new(BotState::new())),
-        }
-    }
-}
-
 /// One fan-out through the production entry point, over `cache`.
 fn fan_out(
     provider: &AlloyProvider,
@@ -515,7 +492,7 @@ fn fan_out(
     candidates: &[DispatchCandidate],
     cache: Option<Arc<parking_lot::RwLock<WarmCodeCacheInner>>>,
 ) -> DispatchOutcome {
-    let filters = Filters::fresh();
+    let filters = SessionFilters::fresh();
     let block = SimulationBlock {
         provider,
         base_fee_next: 1_000_000_000u128,
@@ -546,69 +523,7 @@ fn fan_out(
     .expect("the fixture carries one row per candidate identity")
 }
 
-/// One candidate's verdict: the bucket that claimed it, or the priced figures
-/// that decided it — plus the post-execution access list the frame's own
-/// storage loads left behind. Two lanes agree only when every row matches.
-#[must_use]
-pub fn verdicts(outcome: &DispatchOutcome) -> Vec<(String, String)> {
-    let mut rows: Vec<(String, String)> = outcome
-        .gas_profitable
-        .iter()
-        .map(|result| {
-            (
-                result.candidate_id.to_string(),
-                format!(
-                    "profitable gross={} net={} gas={} passed={} reads={}",
-                    result.gross_profit,
-                    result.net_profit,
-                    result.gas_used,
-                    result.passed,
-                    read_set(result.access_list.as_ref())
-                ),
-            )
-        })
-        .chain(outcome.gas_unprofitable.iter().map(|result| {
-            (
-                result.candidate_id.to_string(),
-                format!(
-                    "unprofitable gross={} net={} gas={} passed={} reads={}",
-                    result.gross_profit,
-                    result.net_profit,
-                    result.gas_used,
-                    result.passed,
-                    read_set(result.access_list.as_ref())
-                ),
-            )
-        }))
-        .chain(
-            outcome
-                .failures
-                .iter()
-                .map(|failure| (failure.candidate_id.to_string(), failure.bucket.clone())),
-        )
-        .collect();
-    rows.sort();
-    rows
-}
-
-/// The storage identities a candidate's post-execution access list names, as
-/// `<address>:<slot>` strings, ascending. Empty when the frame recorded none.
-#[must_use]
-pub fn read_set(access_list: Option<&AccessList>) -> String {
-    let mut reads: Vec<String> = access_list.map_or_default(|list| {
-        list.0
-            .iter()
-            .flat_map(|item| {
-                item.storage_keys
-                    .iter()
-                    .map(|slot| format!("{}:{}", item.address, slot))
-                    .collect::<Vec<String>>()
-            })
-            .collect()
-    });
-    reads.sort();
-    format!("[{}]", reads.join(","))
-}
+pub use crate::dispatch::{read_set, verdicts};
 
 /// Whether an access list names the storage identity `(address, slot)`.
 #[must_use]
@@ -709,17 +624,19 @@ impl RunMeasure {
     }
 }
 
-/// A leg's census is a delta over the recorder's cumulative counters.
-fn census_delta(before: WireCensus, after: WireCensus) -> WireCensus {
-    WireCensus {
-        header_reads: after.header_reads.saturating_sub(before.header_reads),
-        storage_batches: after.storage_batches.saturating_sub(before.storage_batches),
-        storage_members: after.storage_members.saturating_sub(before.storage_members),
-        storage_singles: after.storage_singles.saturating_sub(before.storage_singles),
-        bal_fetches: after.bal_fetches.saturating_sub(before.bal_fetches),
-        other_requests: after.other_requests.saturating_sub(before.other_requests),
-        packets: after.packets.saturating_sub(before.packets),
-    }
+/// A leg's census is a delta over the recorder's cumulative counters: `None`
+/// when any counter moved backwards (a reset landed inside the leg), the same
+/// typed absence the sim-count interval reports.
+fn census_delta(before: WireCensus, after: WireCensus) -> Option<WireCensus> {
+    Some(WireCensus {
+        header_reads: after.header_reads.checked_sub(before.header_reads)?,
+        storage_batches: after.storage_batches.checked_sub(before.storage_batches)?,
+        storage_members: after.storage_members.checked_sub(before.storage_members)?,
+        storage_singles: after.storage_singles.checked_sub(before.storage_singles)?,
+        bal_fetches: after.bal_fetches.checked_sub(before.bal_fetches)?,
+        other_requests: after.other_requests.checked_sub(before.other_requests)?,
+        packets: after.packets.checked_sub(before.packets)?,
+    })
 }
 
 /// A fresh delta session cache: the opt-in on, nothing delivered, prepared or
@@ -1036,7 +953,9 @@ async fn measure_leg(
     );
     let wall_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let sims_after = sim_metrics::snapshot();
-    let census = census_delta(before, recorder.census());
+    let Some(census) = census_delta(before, recorder.census()) else {
+        return LegMeasure::Unmeasurable { leg };
+    };
     let lane = lane_label(session.provider, &session.cache, session.anchor).await;
     let sims = match leg_interval(leg, sim_metrics::delta(sims_after, sims_before)) {
         Ok(sims) => sims,
@@ -1225,6 +1144,7 @@ impl Point {
 /// A chain that cannot settle a head fails the whole bench: a point measured on
 /// a broken fixture is not a result.
 pub fn run(
+    runtime: &tokio::runtime::Runtime,
     counts: &[usize],
     words: &[ScriptedWord],
     models: &[StorageLatency],
@@ -1234,7 +1154,7 @@ pub fn run(
     for &count in counts {
         for &word in words {
             for &model in models {
-                points.push(run_point(count, word, model, reps)?);
+                points.push(run_point(runtime, count, word, model, reps)?);
             }
         }
     }
@@ -1272,9 +1192,11 @@ fn discover_prefetch(
 /// batch carries at that width, so a live probe can price that packet over the
 /// existing corpus's own members.
 #[must_use]
-pub fn prefetch_identity_set(count: usize) -> Vec<(Address, U256)> {
+pub fn prefetch_identity_set(
+    runtime: &tokio::runtime::Runtime,
+    count: usize,
+) -> Vec<(Address, U256)> {
     let corpus = corpus(count);
-    let runtime = super::dispatch_probe::runtime();
     runtime.block_on(async {
         let recorder = DeltaRecorder::default();
         recorder.serve_head(BLOCK - 2, GRANDPARENT, GENESIS);
@@ -1292,13 +1214,13 @@ pub fn prefetch_identity_set(count: usize) -> Vec<(Address, U256)> {
 ///
 /// See [`run_leg`].
 fn run_point(
+    runtime: &tokio::runtime::Runtime,
     count: usize,
     word: ScriptedWord,
     model: StorageLatency,
     reps: usize,
 ) -> Result<Point, String> {
     let corpus = corpus(count);
-    let runtime = super::dispatch_probe::runtime();
     runtime.block_on(async move {
         let recorder = DeltaRecorder::with_latency(model);
         recorder.serve_head(BLOCK - 2, GRANDPARENT, GENESIS);
@@ -1397,13 +1319,13 @@ pub struct PlantedControl {
 /// A scripted chain that cannot settle the planted heads is a broken fixture,
 /// never a result.
 pub fn planted_divergence(
+    runtime: &tokio::runtime::Runtime,
     count: usize,
     chain_word: ScriptedWord,
     model: StorageLatency,
 ) -> Result<PlantedControl, String> {
     let planted_word = chain_word.other();
     let corpus = corpus(count);
-    let runtime = super::dispatch_probe::runtime();
     runtime.block_on(async move {
         let recorder = DeltaRecorder::with_latency(model);
         recorder.serve_head(BLOCK - 2, GRANDPARENT, GENESIS);
@@ -2077,8 +1999,7 @@ pub struct WaitShape {
 ///
 /// A scripted chain that cannot settle the heads a shape needs is a broken
 /// fixture, never a result.
-pub fn wait_shapes() -> Result<Vec<WaitShape>, String> {
-    let runtime = super::dispatch_probe::runtime();
+pub fn wait_shapes(runtime: &tokio::runtime::Runtime) -> Result<Vec<WaitShape>, String> {
     runtime.block_on(async {
         let recorder = DeltaRecorder::default();
         let provider = super::dispatch_probe::provider(&recorder);
@@ -2114,7 +2035,7 @@ pub fn wait_shapes() -> Result<Vec<WaitShape>, String> {
             let failed = shape == "explicit-failure";
             recorder.set_bal_mode(BalMode::Slow);
             if failed {
-                recorder.set_bal_payload(vec![0xff, 0x00]);
+                recorder.set_bal_payload(UNREADABLE_BAL.to_vec());
             }
             let ticket = driver.deliver(anchored(ReadAnchor::identified(BLOCK, CURRENT), PREVIOUS));
             let head = Arc::clone(&driver);
@@ -2125,9 +2046,13 @@ pub fn wait_shapes() -> Result<Vec<WaitShape>, String> {
             });
             // The shape's selection must find the claim live: it starts only
             // once the preparation's fetch is genuinely in flight.
-            while recorder.bal_in_flight() == 0 {
-                tokio::task::yield_now().await;
-            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while recorder.bal_in_flight() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .map_err(|_| format!("{shape}: the preparation never parked its BAL fetch"))?;
 
             let anchor = if shape == "previous-block" {
                 ReadAnchor::identified(BLOCK - 1, PREVIOUS)
@@ -2224,8 +2149,7 @@ pub fn render_cost_attribution(bench: &Bench, shapes: &[WaitShape]) -> String {
          In this harness the settled list scales with the corpus (it carries the derived\n\
          prefetch identities), so a head's prepare/apply grow with the count; a real\n\
          head's list is the block's own content, priced live at one fixed historical\n\
-         anchor in the matrix the sibling `tests/bal_dispatch_scaling.rs` pins (the result\n\
-         doc was removed in the stale-docs cleanup `9e8db621e`). `wait_us` is 0 on\n\
+         anchor in the matrix the sibling `tests/bal_dispatch_scaling.rs` pins. `wait_us` is 0 on\n\
          every matrix leg by construction — the generation settles before the fan-out,\n\
          so the wait path is untaken — and the nonzero waits are the shapes' own rows.\n\n"
     );
@@ -2455,6 +2379,60 @@ mod tests {
         let ran = required_control_row(&[], &[])
             .expect_err("a control whose leg never ran states nothing either");
         assert!(ran.contains("never ran"), "{ran}");
+    }
+
+    /// A wire-counter reset inside a leg yields the typed absence rather than a
+    /// saturating zero delta, and a monotonic census measures exactly.
+    #[test]
+    fn a_wire_census_reset_is_the_typed_absence_not_a_zero() {
+        let before = WireCensus {
+            header_reads: 5,
+            storage_batches: 2,
+            storage_members: 8,
+            storage_singles: 3,
+            bal_fetches: 1,
+            other_requests: 4,
+            packets: 15,
+        };
+        let after = WireCensus {
+            header_reads: 7,
+            storage_batches: 3,
+            storage_members: 10,
+            storage_singles: 4,
+            bal_fetches: 2,
+            other_requests: 6,
+            packets: 22,
+        };
+        assert_eq!(
+            census_delta(before, after),
+            Some(WireCensus {
+                header_reads: 2,
+                storage_batches: 1,
+                storage_members: 2,
+                storage_singles: 1,
+                bal_fetches: 1,
+                other_requests: 2,
+                packets: 7,
+            })
+        );
+        let rollbacks: [fn(&mut WireCensus); 7] = [
+            |c| c.header_reads = 4,
+            |c| c.storage_batches = 1,
+            |c| c.storage_members = 7,
+            |c| c.storage_singles = 2,
+            |c| c.bal_fetches = 0,
+            |c| c.other_requests = 3,
+            |c| c.packets = 14,
+        ];
+        for rollback in rollbacks {
+            let mut rolled = after;
+            rollback(&mut rolled);
+            assert_eq!(
+                census_delta(before, rolled),
+                None,
+                "a counter below its start is an unusable interval, never a zero"
+            );
+        }
     }
 
     /// The interval a leg brackets yields the typed absence when a reset landed

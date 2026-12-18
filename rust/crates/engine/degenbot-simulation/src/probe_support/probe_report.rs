@@ -43,23 +43,42 @@ impl HitSplit {
 /// call the snapshot already held (and the writes did not overwrite) is a
 /// carried hit, and the hub's counter minus those two is the UNEXPLAINED
 /// residual — a figure the report prints as such, never as a hit class.
-#[must_use]
+/// # Errors
+///
+/// When the classified hits exceed the hub's `memo_hits` counter: a
+/// classification/counter contradiction is an unusable measurement, never a
+/// zero residual.
 pub fn classify_hits(
     read_calls: &BTreeMap<(Address, U256), u64>,
     final_write_keys: &BTreeSet<(Address, U256)>,
     carried_keys: &BTreeSet<(Address, U256)>,
     memo_hits: u64,
-) -> HitSplit {
+) -> Result<HitSplit, String> {
     let mut split = HitSplit::default();
     for (key, calls) in read_calls {
         if final_write_keys.contains(key) {
-            split.final_write += calls;
+            split.final_write = split
+                .final_write
+                .checked_add(*calls)
+                .ok_or_else(|| "classified final-write hits overflow u64".to_owned())?;
         } else if carried_keys.contains(key) {
-            split.carried += calls;
+            split.carried = split
+                .carried
+                .checked_add(*calls)
+                .ok_or_else(|| "classified carried hits overflow u64".to_owned())?;
         }
     }
-    split.unexplained = memo_hits.saturating_sub(split.final_write + split.carried);
-    split
+    let classified = split
+        .final_write
+        .checked_add(split.carried)
+        .ok_or_else(|| "classified hit total overflows u64".to_owned())?;
+    if classified > memo_hits {
+        return Err(format!(
+            "classified hits {classified} exceed the hub's memo_hits {memo_hits}: the classification contradicts the counter"
+        ));
+    }
+    split.unexplained = memo_hits - classified;
+    Ok(split)
 }
 
 /// One anchor's storage accounting in the LIVE probe's shape: the anchor's
@@ -152,9 +171,6 @@ pub fn eliminable_ceiling(
     if cold.wall_ns == 0 {
         return Err("the cold leg's wall is zero".to_string());
     }
-    // ONE refusal for the empty input, and the minimum is a TOTAL fold over the
-    // list this refusal just proved non-empty — no second error arm exists
-    // between the check and the number (it could never be taken).
     let Some(first) = policies.first() else {
         return Err("the ceiling needs at least one measured policy".to_string());
     };
@@ -166,10 +182,22 @@ pub fn eliminable_ceiling(
             best = report;
         }
     }
-    let eliminated_ns = cold.bucket(storage).saturating_sub(best.bucket(storage));
-    let eliminated_gross_ns = cold
-        .gross_bucket(storage)
-        .saturating_sub(best.gross_bucket(storage));
+    let cold_storage = cold.bucket(storage);
+    let best_storage = best.bucket(storage);
+    if best_storage > cold_storage {
+        return Err(format!(
+            "best policy {policy} storage wait {best_storage}ns exceeds the cold leg's {cold_storage}ns: the measurement is inconsistent"
+        ));
+    }
+    let cold_gross = cold.gross_bucket(storage);
+    let best_gross = best.gross_bucket(storage);
+    if best_gross > cold_gross {
+        return Err(format!(
+            "best policy {policy} gross storage wait {best_gross}ns exceeds the cold leg's {cold_gross}ns: the measurement is inconsistent"
+        ));
+    }
+    let eliminated_ns = cold_storage - best_storage;
+    let eliminated_gross_ns = cold_gross - best_gross;
     let share = |ns: u64| -> u64 { ns.saturating_mul(1_000) / cold.wall_ns };
     Ok(CeilingReport {
         policy,
@@ -199,6 +227,15 @@ pub fn identity_gate(baseline: &Digests, legs: &[(String, Digests)]) -> Vec<Stri
                     mismatches.push(format!("{label}: {key:?} digest {got} != baseline {want}"));
                 }
                 Some(_) => {}
+            }
+        }
+        // The equality is two-directional: a leg that replayed only a strict
+        // subset of the baseline's candidates silently dropped rows.
+        for key in baseline.keys() {
+            if !digests.contains_key(key) {
+                mismatches.push(format!(
+                    "{label}: baseline candidate {key:?} is missing from the leg"
+                ));
             }
         }
     }

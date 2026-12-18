@@ -1,6 +1,5 @@
-//! The shared test fixture for the concentrated liquidity state modules' merged test suites
-//! (ADR-080 D4). The former V3/V4 twin batteries converge at the state
-//! modules' interface: every shared behavior is written ONCE, generic over
+//! The shared test fixture for the concentrated liquidity state modules' merged
+//! test suites (ADR-080 D4). Every shared behavior is written ONCE, generic over
 //! [`ClStateFixture`], in the three state modules' `tests` mods. Each adapter
 //! supplies only its construction + event-application fixture — the
 //! `impl ClStateFixture for V3PoolState` / `for V4PoolState` blocks live in
@@ -132,15 +131,17 @@ pub(crate) enum Ev {
     Liq { lower: i32, upper: i32, delta: i128 },
 }
 
-/// Zip a kind sequence into a script on strictly-increasing blocks
-/// (`REG + 1`, `REG + 2`, ...) so a live apply never trips the monotonic
-/// clock guard.
+/// Zip a kind sequence into a script that pairs consecutive events on the
+/// same block (`REG + 1`, `REG + 1`, `REG + 2`, ...): same-block updates are
+/// legal and normal for the pump, and the journal/clock/stamp behavior for a
+/// multi-event block must rewind and replay identically. The monotonic clock
+/// guard only rejects a block strictly older than the current stamp.
 pub(crate) fn script_from_kinds(kinds: &[u8]) -> Vec<(u64, Ev)> {
     kinds
         .iter()
         .enumerate()
         .map(|(i, k)| {
-            let block = REG + 1 + i as u64;
+            let block = REG + 1 + (i as u64 / 2);
             let ev = match k % 6 {
                 0 => Ev::Swap {
                     sqrt: 1u128 << 96,
@@ -171,8 +172,10 @@ pub(crate) fn script_from_kinds(kinds: &[u8]) -> Vec<(u64, Ev)> {
                     delta: 3_000,
                 },
                 _ => Ev::Liq {
-                    lower: 120,
-                    upper: 240,
+                    // Seeded position [-60, 60) has gross LIQ, so a burn here is
+                    // always a valid on-chain replay (never a gross underflow).
+                    lower: -60,
+                    upper: 60,
                     delta: -3_000,
                 },
             };
@@ -196,7 +199,10 @@ pub(crate) fn apply_ev<F: ClStateFixture>(state: &mut F, block: u64, ev: &Ev) {
                     (
                         *t,
                         TickInfo {
-                            liquidity_gross: U128::from(u128::try_from(*net).unwrap_or(0)),
+                            liquidity_gross: U128::from(
+                                u128::try_from(*net)
+                                    .expect("scripted tick net must fit u128 gross"),
+                            ),
                             liquidity_net: *net,
                             block,
                         },
@@ -212,6 +218,28 @@ pub(crate) fn apply_ev<F: ClStateFixture>(state: &mut F, block: u64, ev: &Ev) {
         } => {
             state.apply_liquidity_update(*lower, *upper, *delta, block);
         }
+    }
+}
+
+#[cfg(test)]
+mod fixture_guard_tests {
+    use super::*;
+    use crate::state::v3_state::V3PoolState;
+
+    #[test]
+    #[should_panic(expected = "scripted tick net must fit u128 gross")]
+    fn negative_scripted_tick_net_panics_instead_of_zero_gross() {
+        let mut state = V3PoolState::with_position(LIQ);
+        apply_ev(
+            &mut state,
+            REG + 1,
+            &Ev::Swap {
+                sqrt: 1u128 << 96,
+                liq: LIQ,
+                tick: 0,
+                new_tick: Some((120, -1)),
+            },
+        );
     }
 }
 

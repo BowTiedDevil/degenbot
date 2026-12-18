@@ -13,9 +13,18 @@
 )]
 
 use degenbot_substrate::nonce::{
-    DeclineKind, HeldFees, HoldPhase, HoldWindow, NonceAuthority, NonceLease, NonceOccupant,
-    StrategyId,
+    BroadcastExpiryVerdict, DeclineKind, HeldFees, HoldPhase, HoldWindow, NonceAuthority,
+    NonceLease, NonceOccupant, StrategyId,
 };
+
+/// The monitor verdict capability this matrix's release event carries.
+struct TestVerdict(u64);
+
+impl BroadcastExpiryVerdict for TestVerdict {
+    fn nonce(&self) -> u64 {
+        self.0
+    }
+}
 
 /// The strategy every matrix row names as the slot's owner.
 const OWNER: &str = "a";
@@ -832,7 +841,7 @@ fn run(authority: &NonceAuthority, handle: &NonceLease, event: Event) -> Observe
             .release_lease(handle)
             .map_or_else(Observed::Declined, Observed::Freed),
         Event::ReleaseBroadcast => authority
-            .release_broadcast(&sid(OWNER), SLOT)
+            .release_broadcast(&sid(OWNER), &TestVerdict(SLOT))
             .map_or_else(Observed::Declined, Observed::Freed),
         Event::ReleaseStrategy => Observed::FreedAll(authority.release_strategy(&sid(OWNER))),
         Event::AdvanceHead => {

@@ -147,10 +147,8 @@ fn parse_u256(
     range: usize,
     field: &'static str,
 ) -> Result<U256, CaptureError> {
-    // One strict read in the OLD `text.trim().parse::<U256>()` domain
-    // (degenbot_core::hex_utils::parse_prefixed_quantity): 0x/0o/0b select their
-    // radix and an unprefixed body is DECIMAL, around this door's historical
-    // outer trim. A digit-free body refuses — ruint answered it as zero.
+    // One strict read: 0x/0o/0b prefixes select their radix and an unprefixed
+    // body is decimal; an empty or digit-free body is refused.
     degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text.trim())
         .map_err(|error| CaptureError::new(hop, Some(range), field, error.to_string()))
 }

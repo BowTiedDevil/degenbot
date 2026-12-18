@@ -284,6 +284,8 @@ pub enum PyAssemblyVerdict {
     SkipThinMargin,
     SkipDivergentPool,
     SkipFeeOnTransfer,
+    SkipOverCap,
+    SkipStale,
 }
 
 impl PyAssemblyVerdict {
@@ -309,6 +311,8 @@ impl PyAssemblyVerdict {
             degenbot_batch_executor::record::AssemblyVerdict::SkipFeeOnTransfer => {
                 Self::SkipFeeOnTransfer
             }
+            degenbot_batch_executor::record::AssemblyVerdict::SkipOverCap => Self::SkipOverCap,
+            degenbot_batch_executor::record::AssemblyVerdict::SkipStale => Self::SkipStale,
         }
     }
 }
@@ -383,9 +387,9 @@ impl PyFailureKind {
     }
 }
 
-/// Stage 3 — the submit receipt or typed failure (the core's typed enum; no
-/// drain reads inside this slot today — the raw submit-lane records the
-/// Python renderers consume ride `BatchOutcomeSet.submit_records`).
+/// Stage 3 — the submit receipt or typed failure (the core's typed enum; raw
+/// submit-lane records the Python renderers consume ride
+/// `BatchOutcomeSet.submit_records`).
 #[pyclass(name = "SubmitVerdict", module = "degenbot._ffi.simulation")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PySubmitVerdict {
@@ -667,9 +671,8 @@ impl PyBatchExecutor {
 ///
 /// # Errors
 ///
-/// `ValueError` on malformed addresses/args, an unknown `target_selection` or
-/// `capital` spelling, or when the composed registry is refused: a deployment
-/// reusing an
+/// `ValueError` on malformed addresses/args, an unknown `target_selection`
+/// spelling, or when the composed registry is refused: a deployment reusing an
 /// existing identity (including the built-in
 /// [`crate::simulation::deployment::builtin_deployment_id`]) makes every
 /// post-target row ambiguous, and — when `dry_run` is false — a deployment whose

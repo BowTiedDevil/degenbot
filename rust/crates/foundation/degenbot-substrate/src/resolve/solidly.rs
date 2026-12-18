@@ -28,7 +28,7 @@ fn token_decimals(
             U256::from(10u64).pow(U256::from(t0.decimals)),
             U256::from(10u64).pow(U256::from(t1.decimals)),
         )),
-        _ => Err(MissingHopReason::MissingTokenPair), // Missing token entry → invalid
+        _ => Err(MissingHopReason::MissingTokenPair),
     }
 }
 
@@ -57,6 +57,13 @@ pub(crate) fn project_solidly(
         );
         Ok((ResolvedHop::SolidlyStable { state: hop }, state.state_nonce))
     } else if let Some(id) = core.pool_slice::<degenbot_pools::V2PoolIdentity>(pool_ref.pool_key) {
+        // A volatile V2 identity routed to the Solidly-stable arm must be
+        // refused here, matching the sibling read door's defensive check; the
+        // Camelot fee inversion would otherwise price a volatile pool with
+        // the wrong fee convention.
+        if !id.stable_swap {
+            return Err(MissingHopReason::MissingIdentity);
+        }
         let state = core
             .pool_slice::<degenbot_pools::V2PoolState>(pool_ref.pool_key)
             .ok_or(MissingHopReason::MissingState)?;
@@ -90,10 +97,7 @@ mod tests {
 
     // -----------------------------------------------------------------
     // Per-family projection tests: assert against the
-    // `project_solidly` seam directly — the interface IS the test
-    // surface. Ported from the engine-level `resolve_path_*solidly*` tests
-    // in `arb_engine/tests.rs`; assertions unchanged, harness simplified
-    // to one pool per module (no engine, no 2-hop path).
+    // `project_solidly` seam directly — the interface IS the test surface.
     // -----------------------------------------------------------------
 
     fn solidly_ref(pool_key: u64, zero_for_one: bool) -> MixedPoolRef {
@@ -218,6 +222,32 @@ mod tests {
         // gamma 9970/10000 retained → fee = (10000-9970, 10000) = (30, 10000).
         assert_eq!(hop1.fee_numer, U256::from(30u64));
         assert_eq!(hop1.fee_denom, U256::from(10000u64));
+    }
+
+    #[test]
+    fn project_solidly_refuses_a_volatile_v2_identity_in_the_camelot_arm() {
+        let mut core = BotState::new();
+        tokens_usdc_weth(&mut core);
+        let volatile_id = core
+            .register_v2_pool(&RegisterV2PoolParams {
+                address: Address::from([0xc2u8; 20]),
+                token0: Address::from([0x01u8; 20]),
+                token1: Address::from([0x02u8; 20]),
+                reserve0: U112::from(1_000_000u64),
+                reserve1: U112::from(2_000_000u64),
+                fee_token0: fee_ratio(9970, 10000),
+                fee_token1: fee_ratio(9970, 10000),
+                factory: Address::from([0xfbu8; 20]),
+                deployer: Address::from([0xfbu8; 20]),
+                init_hash: alloy::primitives::B256::ZERO,
+                update_block: 0,
+                variant: DexVariant::CamelotV2Volatile,
+                stable_swap: false,
+            })
+            .expect("test setup: volatile V2 registration");
+        let err = project_solidly(&core, &solidly_ref(volatile_id, true))
+            .expect_err("a volatile V2 identity must not project as SolidlyStable");
+        assert_eq!(err, MissingHopReason::MissingIdentity);
     }
 
     #[test]

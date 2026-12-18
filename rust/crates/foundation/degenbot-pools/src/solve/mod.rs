@@ -96,7 +96,7 @@ pub use gas_floor::{path_gas_floor_wei, GasFloorModel, HopGasProfile, MEASURED_G
 // The walk's winning value (amounts + the gas census it was priced off): a
 // consumer that only needs the solved amount reads `WalkSolution`, never the
 // kernel module beneath this door.
-pub use concentrated_liquidity::WalkSolution;
+pub use concentrated_liquidity::{WalkRefusal, WalkSolution};
 pub use mixed::solve::{composes_families, solve_path, solve_path_with_min_profit, SolveOutcome};
 pub use mixed::{
     BalancerStableHopState, BalancerWeightedHopState, CurveStableswapHopState, HopType, MixedPath,

@@ -178,6 +178,22 @@ async def test_concurrent_v4_registrations_dispatch_one_core_lifecycle_each() ->
     assert set(results) == {V4_POOL_ID}
 
 
+async def test_typed_lifecycle_doors_refuse_a_mode_mismatch() -> None:
+    """The async/blocking split is by method, so the wrong mode refuses."""
+    import pytest
+
+    from degenbot.arbitrage import RegistrationLifecycle
+
+    registry = EngineRegistry(engine=_CountingFakeEngine())  # type: ignore[arg-type]
+    async_value = RegistrationLifecycle(family="v3", mode="async", address=V3_ADDR)
+    blocking_value = RegistrationLifecycle(family="v3", mode="blocking", address=V3_ADDR)
+
+    with pytest.raises(ValueError, match="blocking"):
+        registry.run_registration_lifecycle_blocking(async_value)
+    with pytest.raises(ValueError, match="async"):
+        await registry.run_registration_lifecycle_async(blocking_value)
+
+
 async def test_v4_registration_passes_the_manager_and_pool_id_pair() -> None:
     """The claim key the core builds needs the pair, so the adapter passes both."""
     seen: list[tuple[str | None, str | None]] = []

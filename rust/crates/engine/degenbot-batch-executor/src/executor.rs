@@ -388,6 +388,26 @@ impl SubmitLeaf<BatchWork, SimStageOutput> for EngineLeaves {
 /// `next_outcome` (the unbounded receiver is not `Clone`, so both lock the
 /// same mutex-guarded receiver — the `PyO3` seam's drain task owns one handle
 /// and never touches the executor itself).
+///
+/// # Cancel safety
+///
+/// **Cancel-safe**: no message can be lost. `UnboundedReceiver::recv` is
+/// documented cancel-safe by Tokio — dropping this future leaves any
+/// un-consumed message queued on the receiver, so a retry observes it.
+///
+/// **Fairness caveat**: cancelling the `lock()` future (before it
+/// resolves) forfeits the place in the mutex's wait queue — a cancelled
+/// waiter re-queues on the next call. This seam has two consumers (the
+/// executor's own [`BatchExecutor::next_outcome`] and this `PyO3`-owned
+/// drain handle), so interleaved drains may interleave outcome sets. That
+/// interleaving is the sharing intent, not a defect: the stream is a
+/// single ordered lane and either consumer may take the next set.
+///
+/// **The fence**: this lock guards ONLY a channel receiver. Extending it to
+/// invariant-bearing state would hold a `tokio::sync::Mutex` across an
+/// `.await` while that state is temporarily invalid — the workspace
+/// `await_holding_lock` deny covers `std`/`parking_lot` guards and this
+/// seam is not an exception to the no-lock-across-await rule.
 pub struct BatchDrain {
     rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<BatchOutcomeSet>>>,
 }
@@ -396,27 +416,8 @@ impl BatchDrain {
     /// Await the next batch's outcome set (`None` when the lane is closed
     /// and drained).
     ///
-    /// # Cancel safety
-    ///
-    /// **Cancel-safe**: no message can be lost. `UnboundedReceiver::recv` is
-    /// documented cancel-safe by Tokio — dropping this future leaves any
-    /// un-consumed message queued on the receiver, so a retry observes it.
-    ///
-    /// **Fairness caveat**: cancelling the `lock()` future (before it
-    /// resolves) forfeits the place in the mutex's wait queue — a cancelled
-    /// waiter re-queues on the next call. This seam has two consumers (the
-    /// executor's own [`BatchExecutor::next_outcome`] and this `PyO3`-owned
-    /// drain handle), so interleaved drains may interleave outcome sets. That
-    /// interleaving is the sharing intent documented on [`BatchDrain`], not a
-    /// defect: the stream is a single ordered lane and either consumer may
-    /// take the next set.
-    ///
-    /// **The fence**: this lock guards ONLY a channel receiver. It must NOT be
-    /// extended to invariant-bearing state — a `tokio::sync::Mutex` held
-    /// across an `.await` while the guarded state is temporarily invalid is
-    /// the Oxide RFD 397 bug class (see the workspace `await_holding_lock`
-    /// deny, which covers the `std`/`parking_lot` guards and for which this
-    /// seam is not the exception).
+    /// See [`BatchDrain`] for the shared receiver's cancel-safety, fairness,
+    /// and lock-fence contract.
     pub async fn next(&mut self) -> Option<BatchOutcomeSet> {
         self.rx.lock().await.recv().await
     }
@@ -581,51 +582,19 @@ impl BatchExecutor {
     /// Await the next batch's outcome set (`None` when the lane is closed
     /// and drained).
     ///
-    /// # Cancel safety
-    ///
-    /// **Cancel-safe**: no message can be lost. `UnboundedReceiver::recv` is
-    /// documented cancel-safe by Tokio — dropping this future leaves any
-    /// un-consumed message queued on the receiver, so a retry observes it.
-    ///
-    /// **Fairness caveat**: cancelling the `lock()` future (before it
-    /// resolves) forfeits the place in the mutex's wait queue — a cancelled
-    /// waiter re-queues on the next call. This receiver is shared with the
-    /// `PyO3` seam's drain handle (see [`BatchDrain`], the sharing intent
-    /// documented on the struct), so interleaved drains may interleave outcome
-    /// sets. That interleaving is the seam's intent, not a defect: the stream
-    /// is a single ordered lane and either consumer may take the next set.
-    ///
-    /// **The fence**: this lock guards ONLY a channel receiver. It must NOT be
-    /// extended to invariant-bearing state — a `tokio::sync::Mutex` held
-    /// across an `.await` while the guarded state is temporarily invalid is
-    /// the Oxide RFD 397 bug class (see the workspace `await_holding_lock`
-    /// deny, which covers the `std`/`parking_lot` guards and for which this
-    /// seam is not the exception).
+    /// See [`BatchDrain`] for the shared receiver's cancel-safety, fairness,
+    /// and lock-fence contract.
     pub async fn next_outcome(&self) -> Option<BatchOutcomeSet> {
         self.outcome_rx.lock().await.recv().await
     }
 
     /// Poll for the next batch's outcome set without awaiting.
     ///
-    /// # Cancel safety
+    /// `try_recv` never suspends and consumes only on `Ok`, so a dropped
+    /// future leaves the queue untouched.
     ///
-    /// **Cancel-safe**: no message can be lost — `try_recv` never suspends
-    /// and consumes only on `Ok`, so a dropped future leaves the queue
-    /// untouched.
-    ///
-    /// **Fairness caveat**: cancelling the `lock()` future (before it
-    /// resolves) forfeits the place in the mutex's wait queue — a cancelled
-    /// waiter re-queues on the next call. The receiver is shared with the
-    /// `PyO3` seam's drain handle (see [`BatchDrain`]), so a poll may observe
-    /// a set the other consumer interleaved; that is the seam's sharing
-    /// intent, not a defect.
-    ///
-    /// **The fence**: this lock guards ONLY a channel receiver. It must NOT be
-    /// extended to invariant-bearing state — a `tokio::sync::Mutex` held
-    /// across an `.await` while the guarded state is temporarily invalid is
-    /// the Oxide RFD 397 bug class (see the workspace `await_holding_lock`
-    /// deny, which covers the `std`/`parking_lot` guards and for which this
-    /// seam is not the exception).
+    /// See [`BatchDrain`] for the shared receiver's cancel-safety, fairness,
+    /// and lock-fence contract.
     #[must_use]
     pub async fn try_next_outcome(&self) -> Option<BatchOutcomeSet> {
         self.outcome_rx.lock().await.try_recv().ok()
@@ -746,14 +715,34 @@ mod tests {
     /// order — the ordering the lane must NOT submit in.
     struct ReversedFinishSim {
         fail_block: Option<u64>,
+        /// How many batches this fixture runs; the completion barrier forces
+        /// reverse completion order deterministically (no sleep ladder).
+        remaining: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl ReversedFinishSim {
+        fn new(fail_block: Option<u64>, total_batches: u64) -> Self {
+            Self {
+                fail_block,
+                remaining: Arc::new(std::sync::atomic::AtomicU64::new(total_batches)),
+            }
+        }
     }
 
     impl SimLeaf<BatchWork, SimStageOutput> for ReversedFinishSim {
         fn simulate<'a>(&'a self, work: &'a BatchWork) -> SimFuture<'a, SimStageOutput> {
             let batch = work.execution_block - BASE_BLOCK;
             let fail_block = self.fail_block;
+            let remaining = Arc::clone(&self.remaining);
             Box::pin(async move {
-                tokio::time::sleep(Duration::from_millis(40 - 10 * batch)).await;
+                // Completion barrier: batch N runs only once every later batch
+                // has completed (remaining counts down from total to 1), so the
+                // reverse finish order is a causal fact rather than a sleep
+                // race.
+                while remaining.load(std::sync::atomic::Ordering::Acquire) != batch + 1 {
+                    tokio::task::yield_now().await;
+                }
+                remaining.fetch_sub(1, std::sync::atomic::Ordering::Release);
                 if fail_block == Some(work.execution_block) {
                     return Err(format!("sim leaf failed at block {}", work.execution_block));
                 }
@@ -839,7 +828,7 @@ mod tests {
     #[tokio::test]
     async fn submit_lane_runs_in_nonce_order_not_sim_completion_order() {
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let executor = executor_with(ReversedFinishSim { fail_block: None }, Arc::clone(&order));
+        let executor = executor_with(ReversedFinishSim::new(None, 4), Arc::clone(&order));
         for batch in 0_u64..4 {
             accepted(&executor, batch_work(BASE_BLOCK + batch));
         }
@@ -872,9 +861,7 @@ mod tests {
     async fn sim_leaf_failure_is_reraised_in_the_caller_frame() {
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let executor = executor_with(
-            ReversedFinishSim {
-                fail_block: Some(BASE_BLOCK),
-            },
+            ReversedFinishSim::new(Some(BASE_BLOCK), 2),
             Arc::clone(&order),
         );
         accepted(&executor, batch_work(BASE_BLOCK));
@@ -893,19 +880,17 @@ mod tests {
     #[tokio::test]
     async fn raise_if_failed_surfaces_the_stored_failure_once() {
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let executor = executor_with(
-            ReversedFinishSim {
-                fail_block: Some(BASE_BLOCK + 1),
-            },
-            order,
-        );
+        let executor = executor_with(ReversedFinishSim::new(Some(BASE_BLOCK + 1), 2), order);
         accepted(&executor, batch_work(BASE_BLOCK));
         accepted(&executor, batch_work(BASE_BLOCK + 1));
-        // Batch 0 submits; batch 1's sim failure stops the lane.
-        let _ = executor.try_next_outcome().await;
-        while executor.submitted() < 1 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // Batch 0 submits; batch 1's sim failure stops the lane. Awaiting the
+        // first outcome set is the causal completion barrier: the submit leaf
+        // published it, so the failure is stored before raise_if_failed reads.
+        let first = executor
+            .next_outcome()
+            .await
+            .expect("batch 0's submitted outcome is published");
+        assert_eq!(first.records[0].block, BASE_BLOCK);
         let failure = executor.raise_if_failed().expect_err("stored failure");
         assert_eq!(failure.detail, "sim leaf failed at block 101");
         assert!(executor.raise_if_failed().is_ok());
@@ -937,7 +922,7 @@ mod tests {
     #[tokio::test]
     async fn block_only_drain_reads_just_the_heartbeat() {
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let executor = executor_with(ReversedFinishSim { fail_block: None }, order);
+        let executor = executor_with(ReversedFinishSim::new(None, 3), order);
         for batch in 0_u64..3 {
             accepted(&executor, batch_work(BASE_BLOCK + batch));
         }
@@ -1254,7 +1239,7 @@ mod tests {
     /// Cap 1 and `[stale, fresh]`: the caller's cap runs in INPUT order and
     /// BEFORE the projection's staleness gate, so the kept row is the STALE one.
     /// The gate then drops it and the fresh sibling never had a slot — nobody
-    /// simulates, and the stale row earns no record (the drain-invisible drop).
+    /// simulates, and the stale row earns a typed `SkipStale` record.
     /// One slot more and the fresh sibling is what rides, which is what makes the
     /// cap's position observable here.
     #[test]
@@ -1273,9 +1258,20 @@ mod tests {
             at_cap_one.candidates.is_empty(),
             "the cap's one slot went to the stale row, which the gate then dropped"
         );
-        assert!(
-            at_cap_one.outcomes.is_empty(),
-            "a stale row is drain-invisible — no record"
+        let by_path: std::collections::HashMap<u64, crate::record::AssemblyVerdict> = at_cap_one
+            .outcomes
+            .iter()
+            .map(|outcome| (outcome.candidate_id.path_id(), outcome.assembly))
+            .collect();
+        assert_eq!(
+            by_path.get(&1),
+            Some(&crate::record::AssemblyVerdict::SkipStale),
+            "the stale kept row emits SkipStale"
+        );
+        assert_eq!(
+            by_path.get(&2),
+            Some(&crate::record::AssemblyVerdict::SkipOverCap),
+            "the fresh row the cap starved emits SkipOverCap"
         );
 
         let with_a_slot_for_both = assemble_lane(&rows, &p, 2, 0, Some(&state));
@@ -1307,15 +1303,22 @@ mod tests {
             vec![CandidateId::new(3, test_deployment_id())],
             "only the stale row left the transport"
         );
+        let by_path: std::collections::HashMap<u64, crate::record::AssemblyVerdict> = lane
+            .outcomes
+            .iter()
+            .map(|outcome| (outcome.candidate_id.path_id(), outcome.assembly))
+            .collect();
         assert_eq!(
-            lane.outcomes.len(),
-            1,
-            "the sibling's thin-margin record is not a stale record"
+            by_path.get(&1),
+            Some(&crate::record::AssemblyVerdict::SkipThinMargin),
+            "the sibling's thin-margin record survives untouched"
         );
         assert_eq!(
-            lane.outcomes[0].candidate_id,
-            CandidateId::new(1, test_deployment_id())
+            by_path.get(&2),
+            Some(&crate::record::AssemblyVerdict::SkipStale),
+            "the stale row emits its typed SkipStale record"
         );
+        assert_eq!(lane.outcomes.len(), 2);
     }
 
     /// A gate-clearing candidate fixture for the forensic emission: the
@@ -1415,7 +1418,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_is_idempotent_and_closes_the_outcome_stream_once() {
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let executor = executor_with(ReversedFinishSim { fail_block: None }, order);
+        let executor = executor_with(ReversedFinishSim::new(None, 2), order);
         for batch in 0_u64..2 {
             accepted(&executor, batch_work(BASE_BLOCK + batch));
         }

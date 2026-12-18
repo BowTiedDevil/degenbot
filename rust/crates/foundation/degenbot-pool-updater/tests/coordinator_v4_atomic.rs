@@ -876,7 +876,7 @@ fn a_refused_v4_delta_rolls_back_its_receipt_and_coverage() {
     assert_eq!(synced_through(&path), Some(90), "coverage did not move");
 }
 
-/// RRR2AK: the scan frontier is part of the same atomic chunk. A frontier
+/// The scan frontier is part of the same atomic chunk. A frontier
 /// refusal after the family delta, receipt and coverage writes roll all of
 /// them back and leave the stored frontier unchanged.
 #[test]

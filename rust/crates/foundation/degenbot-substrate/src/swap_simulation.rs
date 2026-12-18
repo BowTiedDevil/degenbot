@@ -4,14 +4,14 @@
 //! Every simulation read goes through [`BotState::swap_simulation`] —
 //! replacing the former `*_miss_aware` / `*_with_fetch` method twins,
 //! `calculate_tokens_in`, and the override path's ad-hoc retry shell. This
-//! module owns three things:
+//! module owns two things:
 //!
 //! 1. the **request** shape ([`SwapRequest`], signed user-perspective),
 //! 2. the **outcome** shapes ([`SwapRead`] / [`SwapOutcome`], typed failure
-//!    modes instead of silent `U256::ZERO`),
-//! 3. the single **fetch → merge → retry** policy for sparse tick-map misses
-//!    ([`ComputeMerge`] / [`drive`]), generic over the merge target so the
-//!    override path can reuse it without touching registered state.
+//!    modes instead of silent `U256::ZERO`).
+//!
+//! The sparse tick-map fetch → merge → retry policy lives in the family read
+//! module (ADR-073 D1).
 //!
 //! The pure family math stays in `degenbot-pools` (`simulate_swap`,
 //! `v3_simulate_swap`, `v4_simulate_swap`).
@@ -297,7 +297,6 @@ pub(crate) fn concentrated_liquidity_payload(
     }
 }
 
-/// `(reserve_in, reserve_out)` for a V2 swap direction, widened to U256.
 /// Exact-output across an explicit token pair (standalone-driver N-token
 /// surface). The per-family dispatch is one row (ADR-073 D2): each
 /// balance-vector family's `GIVEN_OUT` read lives behind its read module's
@@ -493,34 +492,18 @@ impl BotState {
                 self.pools.journal_depth(),
             ),
         };
-        Some(
-            concentrated_liquidity::read_swap(
-                source,
-                SwapReadRequest::ConcentratedLiquidity {
-                    zero_for_one: request.zero_for_one,
-                    amount_specified: request.amount_specified,
-                    sqrt_price_limit: request.sqrt_price_limit,
-                },
-                concentrated_liquidity::FetchMode::Discovery,
-            )
-            .missing_words(),
+        concentrated_liquidity::read_swap(
+            source,
+            SwapReadRequest::ConcentratedLiquidity {
+                zero_for_one: request.zero_for_one,
+                amount_specified: request.amount_specified,
+                sqrt_price_limit: request.sqrt_price_limit,
+            },
+            concentrated_liquidity::FetchMode::Discovery,
         )
+        .missing_words()
     }
 
-    /// Simulate a swap over a HYPOTHETICAL (override) pool state with the
-    /// shared fetch+retry policy (ADR-037). Builds a transient V3/V4 state
-    /// from the override scalars + tick data, reusing the registered pool's
-    /// immutable params and stored fetcher.
-    ///
-    /// INVARIANT: fetched words merge into the TRANSIENT state only — the
-    /// override is a hypothetical that cannot pollute registered `BotState`.
-    ///
-    /// The override sim with miss recovery DISARMED - a missing word
-    /// surfaces as `Ok(None)` (the legacy Option contract) instead of an
-    /// inline fetch under the caller read guard. The pooled caller pre-stages
-    /// through [`Self::override_missing_words`] + the lock-free fetch
-    /// choreography before entering.
-    ///
     /// The registered pool's tick-word READ HANDLE: the descriptor key (its
     /// own identity) paired with the stored source, if any. The staged
     /// pre-pass fetches through the source OUTSIDE any state lock (the
@@ -605,18 +588,16 @@ impl BotState {
             ),
             _ => return Some(Vec::new()),
         };
-        Some(
-            concentrated_liquidity::read_swap(
-                source,
-                SwapReadRequest::ConcentratedLiquidity {
-                    zero_for_one: over.request.zero_for_one,
-                    amount_specified: over.request.amount_specified,
-                    sqrt_price_limit: over.request.sqrt_price_limit,
-                },
-                concentrated_liquidity::FetchMode::Discovery,
-            )
-            .missing_words(),
+        concentrated_liquidity::read_swap(
+            source,
+            SwapReadRequest::ConcentratedLiquidity {
+                zero_for_one: over.request.zero_for_one,
+                amount_specified: over.request.amount_specified,
+                sqrt_price_limit: over.request.sqrt_price_limit,
+            },
+            concentrated_liquidity::FetchMode::Discovery,
         )
+        .missing_words()
     }
 
     /// The override read with miss recovery ARMED (the stored fetcher merges
@@ -790,6 +771,7 @@ impl BotState {
                 Some(OverrideOutcome::ConcentratedLiquidity(outcome))
             }
             ReadOutcome::NotComputable
+            | ReadOutcome::ZeroInput
             | ReadOutcome::Refused(_)
             | ReadOutcome::FetchFailed { .. }
             | ReadOutcome::FetchExhausted { .. } => None,
@@ -1054,7 +1036,9 @@ impl BotState {
                     SwapOutcomeFamily::V4 => SwapOutcome::V4(payload),
                 })
             }
-            ReadOutcome::NotComputable | ReadOutcome::Refused(_) => SwapRead::NotComputable,
+            ReadOutcome::NotComputable | ReadOutcome::ZeroInput | ReadOutcome::Refused(_) => {
+                SwapRead::NotComputable
+            }
             ReadOutcome::FetchFailed { word } => SwapRead::FetchFailed { word },
             ReadOutcome::FetchExhausted { word } => SwapRead::FetchExhausted { word },
             ReadOutcome::Amount(_) | ReadOutcome::Stateless(_) | ReadOutcome::MissingWords(_) => {

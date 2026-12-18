@@ -18,6 +18,11 @@ class AbstractSimulationResult:
     final_state: AbstractPoolState
 
 
+@dataclasses.dataclass(slots=True, frozen=True)
+class UniswapSimulationResult(AbstractSimulationResult):
+    """Common attributes for Uniswap V2 & V3 simulations."""
+
+
 class AbstractRegistry:
     """Abstract base for pool and token registries."""
 
@@ -29,4 +34,5 @@ __all__ = (
     "AbstractPoolState",
     "AbstractRegistry",
     "AbstractSimulationResult",
+    "UniswapSimulationResult",
 )

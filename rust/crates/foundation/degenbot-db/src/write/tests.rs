@@ -69,7 +69,8 @@ fn bit_decode_known_bitmap_round_trips_each_field() {
     // decimals=6, active(56)=1, frozen(57)=0, borrowing(58)=1,
     // stable(59)=0, reserve_factor=1000, borrow_cap=2^32-1,
     // supply_cap=12345, debt_ceiling=999, liq_proto_fee=500,
-    // unbacked_mint_cap=7, e_mode_category=2 (bits 168-175),
+    // unbacked_mint_cap=7, e_mode_category=7 (the decoder reads both from
+    // the bit-168 low byte),
     // flash_loan(63)=1, isolation(62)=1, borrowable_in_isolation(61)=1.
     let mut b = U256::ZERO;
     b |= U256::from(7500_u64); // ltv bits 0-15
@@ -471,7 +472,7 @@ fn apply_collateral_configuration_changed_creates_then_updates() {
         .unwrap();
     assert_eq!(id, id2, "update returns the existing row id");
     let conn = db.lock();
-    let (ltv, is_frozen): (i64, bool) = conn
+    let (ltv, isolation_mode): (i64, bool) = conn
         .query_row(
             "SELECT ltv, isolation_mode FROM aave_v3_asset_configs WHERE id = ?1",
             params![id],
@@ -479,10 +480,10 @@ fn apply_collateral_configuration_changed_creates_then_updates() {
         )
         .unwrap();
     assert_eq!(ltv, 8000);
-    // note: isolation_mode is bit 62, not 57 — bit 57 is frozen (not stored
-    // on asset_config; the Python handler doesn't persist `is_frozen` to
-    // asset_config). So isolation_mode is False here.
-    assert!(!is_frozen);
+    assert!(
+        !isolation_mode,
+        "bit 57 is frozen; isolation_mode is bit 62"
+    );
 }
 
 #[test]
@@ -571,15 +572,14 @@ fn apply_emode_asset_category_changed_unconditional_set() {
 }
 
 #[test]
-fn apply_asset_collateral_in_emode_changed_gated_set() {
+fn apply_asset_collateral_in_emode_changed_sets_and_clears() {
     let db = write_db_with_market();
     let asset = seed_asset(&db);
 
     // is_collateral=true, category=3 → set
     db.apply_asset_collateral_in_emode_changed(asset, 3, true)
         .unwrap();
-    // is_collateral=false → leave UNCHANGED (the Python elif gap), even
-    // though category=9
+    // is_collateral=false is the protocol's removal signal → clear
     db.apply_asset_collateral_in_emode_changed(asset, 9, false)
         .unwrap();
     let conn = db.lock();
@@ -590,14 +590,13 @@ fn apply_asset_collateral_in_emode_changed_gated_set() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(
-        emode,
-        Some(3),
-        "is_collateral=false leaves the category unchanged"
-    );
+    assert_eq!(emode, None, "is_collateral=false clears the category");
     drop(conn);
 
-    // category_id=0 + is_collateral=true → leave unchanged (the `> 0` gate)
+    // is_collateral=true, category=4 → set
+    db.apply_asset_collateral_in_emode_changed(asset, 4, true)
+        .unwrap();
+    // category_id=0 + is_collateral=true → clear (no category)
     db.apply_asset_collateral_in_emode_changed(asset, 0, true)
         .unwrap();
     let conn = db.lock();
@@ -608,11 +607,7 @@ fn apply_asset_collateral_in_emode_changed_gated_set() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(
-        emode,
-        Some(3),
-        "category_id=0 leaves the category unchanged"
-    );
+    assert_eq!(emode, None, "category_id=0 clears the category");
     drop(conn);
 
     // is_collateral=true, category=4 → set
@@ -756,6 +751,17 @@ fn lookup_position_balance_index_reads_debt_position() {
             .unwrap();
     assert_eq!(balance, alloy::primitives::U256::from(1_000u64));
     assert_eq!(last_index, Some(alloy::primitives::U256::from(123u64)));
+}
+
+#[test]
+fn lookup_position_balance_index_refuses_malformed_last_index() {
+    let db = write_db_with_market();
+    let pid = seed_debt_position_with_balance(&db, "1000", Some("not-a-number"));
+    let conn = db.lock();
+    let err =
+        DegenbotDb::lookup_position_balance_index_on_conn(&conn, ScaledTokenPosition::Debt, pid)
+            .unwrap_err();
+    assert!(matches!(err, DbError::Decode(_)), "got {err:?}");
 }
 
 #[test]
@@ -985,6 +991,40 @@ fn apply_scaled_burn_clamps_to_zero_when_delta_exceeds_balance() {
 
 /// Partial burn: delta magnitude is LESS than the stored balance → the
 /// clamp must NOT fire; the remainder is written back unchanged.
+#[test]
+fn apply_scaled_balance_above_i256_refuses_instead_of_clamping_to_max() {
+    let db = write_db_with_market();
+    let pid = seed_debt_position_with_balance(&db, "1000", Some("123"));
+    let conn = db.lock();
+    let err = DegenbotDb::apply_scaled_token_balance_delta_with_current_on_conn(
+        &conn,
+        ScaledTokenPosition::Debt,
+        pid,
+        alloy::primitives::U256::MAX,
+        Some(alloy::primitives::U256::from(123u64)),
+        alloy::primitives::I256::try_from(1_i64).unwrap(),
+        alloy::primitives::U256::from(200u64),
+    )
+    .unwrap_err();
+    assert!(matches!(err, DbError::Decode(_)), "got {err:?}");
+}
+
+#[test]
+fn lookup_asset_row_refuses_revision_outside_u32() {
+    let db = write_db_with_market();
+    seed_asset(&db);
+    {
+        let conn = db.lock();
+        conn.execute(
+            "UPDATE aave_v3_assets SET a_token_revision = 4294967296 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        let err = DegenbotDb::lookup_asset_row_on_conn(&conn, 1).unwrap_err();
+        assert!(matches!(err, DbError::Decode(_)), "got {err:?}");
+    }
+}
+
 #[test]
 fn apply_scaled_burn_partial_does_not_clamp() {
     let db = write_db_with_market();

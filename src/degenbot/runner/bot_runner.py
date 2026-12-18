@@ -86,12 +86,6 @@ class BotRunner:
                 (tests pass ``False`` to avoid a process-global handler).
 
         """
-        # Strategy admission is host-owned (ADR-057): the runner carries no
-        # Python-side arm gate. The host boot registers each configured facet
-        # and `enable_strategy` surfaces the typed refusal
-        # (`UnknownStrategyError` / `UnconfiguredStrategyError`), so there is
-        # one admission authority and no env check that can disagree with the
-        # host's configured-ness.
         self.session = Session(
             cfg=cfg,
             injected=actors if actors is not None else InjectedActors(),
@@ -157,14 +151,15 @@ class BotRunner:
         """
         return await self.session.enqueue_path(path_steps, directions)
 
-    async def trigger_discovery(self, *, bound: int | None = None) -> int:
+    async def trigger_discovery(self, *, bound: int | None = None) -> tuple[str, int, bool]:
         """Trigger a bounded one-shot discovery sweep over a running session.
 
         Args:
             bound: The maximum number of paths the sweep processes.
 
         Returns:
-            The number of paths processed by the sweep.
+            `(kind, processed, latched)` — `"already_covered"` or `"swept"`,
+            the processed path count, and whether the edition latch landed.
 
         """
         return await self.session.trigger_discovery(bound=bound)

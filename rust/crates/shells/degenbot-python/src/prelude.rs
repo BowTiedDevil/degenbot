@@ -22,3 +22,16 @@
 pub use crate::conversion::{alloy as alloy_py, cache, json, rpc_types};
 pub use crate::{address_utils, errors, runtime};
 pub use pyo3::prelude::*;
+
+/// The three non-list spellings every list slot refuses: a dict, a string and
+/// empty bytes all iterate to nothing, so a door that accepts any iterable
+/// reads malformed input as a measured-empty sequence.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn not_lists(py: Python<'_>) -> [Bound<'_, PyAny>; 3] {
+    [
+        pyo3::types::PyDict::new(py).into_any(),
+        pyo3::types::PyString::new(py, "").into_any(),
+        pyo3::types::PyBytes::new(py, &[]).into_any(),
+    ]
+}

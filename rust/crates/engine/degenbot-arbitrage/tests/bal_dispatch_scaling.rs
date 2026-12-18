@@ -35,7 +35,8 @@ const COUNTS: [usize; 2] = [1, 4];
 const ZERO: StorageLatency = StorageLatency::ZERO;
 
 fn slice(words: &[ScriptedWord]) -> Vec<Point> {
-    run(&COUNTS, words, &[ZERO], 1)
+    let runtime = probe::runtime();
+    run(&runtime, &COUNTS, words, &[ZERO], 1)
         .expect("the chain settles every head")
         .points
 }
@@ -229,7 +230,8 @@ fn a_planted_one_word_divergence_in_the_delta_generation_fails_the_parity_check(
     // delta lane must answer the planted word and the legacy lane the chain's —
     // a difference the matrix's own parity check has to report.
     for chain_word in ScriptedWord::ALL {
-        let control = scaling::planted_divergence(COUNTS[1], chain_word, ZERO)
+        let runtime = probe::runtime();
+        let control = scaling::planted_divergence(&runtime, COUNTS[1], chain_word, ZERO)
             .expect("the scripted chain settles the planted heads");
         let planted = chain_word.other();
         let off = control
@@ -444,7 +446,9 @@ fn the_unknown_read_falls_back_to_one_dynamic_read_with_the_right_value() {
 #[test]
 fn the_latency_model_is_the_recorded_wire_s_own_arithmetic() {
     let model = StorageLatency::STORAGE_400US;
-    let bench = run(&[4], &ScriptedWord::ALL, &[model], 1).expect("the chain settles every head");
+    let runtime = probe::runtime();
+    let bench =
+        run(&runtime, &[4], &ScriptedWord::ALL, &[model], 1).expect("the chain settles every head");
     for point in &bench.points {
         let identities = u64::try_from(point.prefetch_identities).expect("a member count");
 
@@ -483,7 +487,9 @@ fn the_latency_model_is_the_recorded_wire_s_own_arithmetic() {
     }
 
     // The zero point charges nothing, whatever the wire did.
-    let bench = run(&[4], &ScriptedWord::ALL, &[ZERO], 1).expect("the chain settles every head");
+    let runtime = probe::runtime();
+    let bench =
+        run(&runtime, &[4], &ScriptedWord::ALL, &[ZERO], 1).expect("the chain settles every head");
     for point in &bench.points {
         for run in &point.runs {
             assert_eq!(run.modeled_us, 0, "{} models no wall", run.leg.label());

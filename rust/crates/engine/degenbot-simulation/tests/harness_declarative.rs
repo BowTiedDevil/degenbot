@@ -2419,3 +2419,40 @@ fn zero_balance_posture_forces_the_in_path_flash_stream_axis() {
         "the stream axes differ, so the posture's choice is observable"
     );
 }
+
+/// Regression (SP-4): the declarative harness stamps each V4 hop with the
+/// pool's own pool id and hook address, never the 0x0 / ZERO placeholders.
+#[test]
+fn v4_declarative_path_stamps_the_pools_true_identity() {
+    let mut h = Harness::new().unwrap();
+    let t = h.add_token().unwrap();
+    let v4 = h
+        .add_v4_pool(h.weth, t, 3000, 60, q96_one(), 1_000_000, 0, 0)
+        .unwrap();
+    let expected = degenbot_pools::v4_pool_id(&degenbot_pools::V4PoolKey {
+        currency0: h.weth,
+        currency1: t,
+        fee: 3000,
+        tick_spacing: 60,
+        hooks: v4.hook_address,
+    });
+    let hops = vec![Hop {
+        src: h.weth,
+        dst: t,
+        pool: HopPool::V4(v4),
+    }];
+    let (path, _, _) = h.path_and_amounts(&hops, 1_000);
+    let degenbot_execution::HopInfo::V4(hop) = &path.hops[0] else {
+        panic!("the path carries a V4 hop");
+    };
+    assert_eq!(
+        hop.pool_id_hex,
+        expected.to_string(),
+        "the hop carries the pool key's own keccak id"
+    );
+    assert_ne!(hop.pool_id_hex, "0x0", "never the placeholder id");
+    assert_eq!(
+        hop.hook_address, v4.hook_address,
+        "the hop carries the key's own hook address"
+    );
+}

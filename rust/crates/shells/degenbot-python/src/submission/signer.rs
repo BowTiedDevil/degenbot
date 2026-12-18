@@ -61,7 +61,7 @@ impl PyTxSigner {
         Ok(Self { signer })
     }
 
-    /// The derived operator address (EIP-55 checksummed hex string).
+    /// The derived operator address (lowercase `0x`-hex string).
     #[getter]
     fn address(&self) -> String {
         format!("{:#x}", self.signer.address())
@@ -91,14 +91,15 @@ impl PyTxSigner {
     ///     The raw signed transaction bytes (ready for `eth_sendRawTransaction`).
     ///
     /// Raises:
-    ///     `ValueError`: If ECDSA signing fails (never for a validly-constructed
-    ///         signer — only on key corruption).
+    ///     `ValueError`: If `tx_params` fees are not finalized, or if ECDSA
+    ///         signing fails (never for a validly-constructed signer — only on
+    ///         key corruption).
     fn sign_eip1559<'py>(
         &self,
         py: Python<'py>,
         tx_params: &PyTxParams,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let params = tx_params.inner.clone();
+        let params = tx_params.signable_inner()?.clone();
         // Release the GIL for the CPU-bound ECDSA signing. No async runtime
         // needed (signing is sync / no I/O).
         let raw = py.detach(move || self.signer.sign_eip1559(&params))?;
@@ -108,14 +109,14 @@ impl PyTxSigner {
     /// Recover the sender address from a raw signed transaction.
     ///
     /// Decodes the bytes produced by [`sign_eip1559`](Self::sign_eip1559) and
-    /// recovers the signer. Used by the submission loop's receipt-validation
-    /// path + the parity-gate round-trip test.
+    /// recovers the signer. Used by the parity-gate round-trip test; receipt
+    /// validation runs in Rust through `PyReceiptProbe`.
     ///
     /// Args:
     ///     `raw_signed`: The raw signed transaction bytes.
     ///
     /// Returns:
-    ///     The recovered sender address (EIP-55 checksummed hex string).
+    ///     The recovered sender address (lowercase `0x`-hex string).
     ///
     /// Raises:
     ///     `ValueError`: If the bytes do not decode or the signature does not

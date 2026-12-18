@@ -73,7 +73,7 @@ __all__ = ("AbstractExchangeDeployment",)
 
 @dataclass(slots=True, frozen=True)
 class UniswapFactoryDeployment:
-    """UniswapFactoryDeployment class."""
+    """A Uniswap-style factory's CREATE2 identity: address, deployer, and init hash."""
 
     address: ChecksummedAddress
     deployer: ChecksummedAddress | None
@@ -82,35 +82,35 @@ class UniswapFactoryDeployment:
 
 @dataclass(slots=True, frozen=True)
 class UniswapPoolManagerDeployment:
-    """UniswapPoolManagerDeployment class."""
+    """A V4 PoolManager singleton address."""
 
     address: ChecksummedAddress
 
 
 @dataclass(slots=True, frozen=True)
 class UniswapStateViewDeployment:
-    """UniswapStateViewDeployment class."""
+    """A V4 StateView singleton address."""
 
     address: ChecksummedAddress
 
 
 @dataclass(slots=True, frozen=True)
 class UniswapV2ExchangeDeployment(AbstractExchangeDeployment):
-    """UniswapV2ExchangeDeployment class."""
+    """A deployed Uniswap V2 exchange: its factory identity."""
 
     factory: UniswapFactoryDeployment
 
 
 @dataclass(slots=True, frozen=True)
 class UniswapV3ExchangeDeployment(AbstractExchangeDeployment):
-    """UniswapV3ExchangeDeployment class."""
+    """A deployed Uniswap V3 exchange: its factory identity."""
 
     factory: UniswapFactoryDeployment
 
 
 @dataclass(slots=True, frozen=True)
 class UniswapV4ExchangeDeployment(AbstractExchangeDeployment):
-    """UniswapV4ExchangeDeployment class."""
+    """A deployed Uniswap V4 exchange: its pool manager and state view."""
 
     pool_manager: UniswapPoolManagerDeployment
     state_view: UniswapStateViewDeployment

@@ -18,16 +18,6 @@ def decode(types: list, data: bytes, checksum: bool = True) -> Any:
     """
     Decode ABI-encoded data for multiple types.
 
-    # Arguments
-
-    * `types` - List of ABI type strings
-    * `data` - Raw ABI-encoded bytes
-    * `checksum` - If true (default), returns checksummed addresses
-
-    # Returns
-
-    A list of decoded Python values.
-
     Decoding runs entirely without the GIL (so parallel decodes never contend
     for it), then results are converted to Python objects in a single pass.
     """

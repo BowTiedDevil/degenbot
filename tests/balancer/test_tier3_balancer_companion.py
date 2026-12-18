@@ -19,12 +19,13 @@ that touches the Balancer companions keeps this green.
 from __future__ import annotations
 
 from fractions import Fraction
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from degenbot.exceptions import DegenbotValueError
-from degenbot.exceptions.pool import StaleRateResult
+from degenbot.balancer.types import BalancerV2StablePoolExternalUpdate
+from degenbot.exceptions import DegenbotValueError, SwapMathOverflowError
+from degenbot.exceptions.pool import ExternalUpdateError, StaleRateResult
 from tests.helpers.balancer_pool_factory import (
     make_balancer_stable_pool,
     make_balancer_weighted_pool,
@@ -60,6 +61,37 @@ def _token(bot: Bot, decimals: int, tag: int) -> Any:
 
 def _sf(decimals: int) -> int:
     return 10 ** (18 - decimals)
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+def _assert_stable_quote_parity(
+    engine_call: Callable[[], int],
+    companion_call: Callable[[], int],
+    *,
+    context: str,
+    unwrap_stale: bool = False,
+) -> None:
+    """Assert numeric parity, or both sides refuse with SwapMathOverflowError."""
+
+    def _companion() -> int:
+        try:
+            return companion_call()
+        except StaleRateResult as stale:
+            if not unwrap_stale:
+                raise
+            return stale.amount_out
+
+    try:
+        engine = engine_call()
+    except SwapMathOverflowError:
+        with pytest.raises(SwapMathOverflowError):
+            _companion()
+        return
+    companion = _companion()
+    assert companion == engine, f"{context}: py={companion} engine={engine}"
 
 
 class TestWeightedCompanionVsEngine:
@@ -209,19 +241,20 @@ class TestStableCompanionVsEngine:
             t_in, t_out = tokens[i], tokens[1 - i]
             for mult in _MULTS:
                 amount = int(balances[i] * mult)
-                engine = lp._py_pool.calculate_tokens_out(zero_for_one=zfo, amount_in=amount)
-                py_unwrapped: int
-                try:
-                    py_unwrapped = lp.calculate_tokens_out_from_tokens_in(
-                        token_in=t_in,
-                        token_out=t_out,
-                        token_in_quantity=amount,
-                    )
-                except StaleRateResult as stale:
-                    # The wrap preserves the computed amounts (shell behavior).
-                    py_unwrapped = stale.amount_out
-                assert py_unwrapped == engine, (
-                    f"composable V1 zfo={zfo} mult={mult}: py={py_unwrapped} engine={engine}"
+                _assert_stable_quote_parity(
+                    lambda zfo=zfo, amount=amount: lp._py_pool.calculate_tokens_out(
+                        zero_for_one=zfo,
+                        amount_in=amount,
+                    ),
+                    lambda t_in=t_in, t_out=t_out, amount=amount: (
+                        lp.calculate_tokens_out_from_tokens_in(
+                            token_in=t_in,
+                            token_out=t_out,
+                            token_in_quantity=amount,
+                        )
+                    ),
+                    context=f"composable V1 zfo={zfo} mult={mult}",
+                    unwrap_stale=True,
                 )
 
     def test_metastable_v2_matches_engine(self) -> None:
@@ -245,14 +278,19 @@ class TestStableCompanionVsEngine:
             t_in, t_out = tokens[i], tokens[1 - i]
             for mult in _MULTS:
                 amount = int(balances[i] * mult)
-                engine = lp._py_pool.calculate_tokens_out(zero_for_one=zfo, amount_in=amount)
-                calc = lp.calculate_tokens_out_from_tokens_in(
-                    token_in=t_in,
-                    token_out=t_out,
-                    token_in_quantity=amount,
-                )
-                assert calc == engine, (
-                    f"metastable V2 zfo={zfo} mult={mult}: py={calc} engine={engine}"
+                _assert_stable_quote_parity(
+                    lambda zfo=zfo, amount=amount: lp._py_pool.calculate_tokens_out(
+                        zero_for_one=zfo,
+                        amount_in=amount,
+                    ),
+                    lambda t_in=t_in, t_out=t_out, amount=amount: (
+                        lp.calculate_tokens_out_from_tokens_in(
+                            token_in=t_in,
+                            token_out=t_out,
+                            token_in_quantity=amount,
+                        )
+                    ),
+                    context=f"metastable V2 zfo={zfo} mult={mult}",
                 )
 
     def test_plain_2021_v2_multitoken_matches_engine(self) -> None:
@@ -281,35 +319,73 @@ class TestStableCompanionVsEngine:
         for i, j in ((0, 1), (1, 0), (1, 2), (2, 1)):
             for mult in _MULTS:
                 amount_in = int(balances[i] * mult)
-                engine_out = lp._py_pool.calculate_tokens_out_for_pair(
-                    index_in=i,
-                    index_out=j,
-                    amount_in=amount_in,
-                )
-                calc_out = lp.calculate_tokens_out_from_tokens_in(
-                    token_in=tokens[i],
-                    token_out=tokens[j],
-                    token_in_quantity=amount_in,
-                )
-                assert calc_out == engine_out, (
-                    f"plain 2021 V2 given-in pair({i},{j}) mult={mult}: "
-                    f"py={calc_out} engine={engine_out}"
+                _assert_stable_quote_parity(
+                    lambda i=i, j=j, amount_in=amount_in: lp._py_pool.calculate_tokens_out_for_pair(
+                        index_in=i,
+                        index_out=j,
+                        amount_in=amount_in,
+                    ),
+                    lambda i=i, j=j, amount_in=amount_in: lp.calculate_tokens_out_from_tokens_in(
+                        token_in=tokens[i],
+                        token_out=tokens[j],
+                        token_in_quantity=amount_in,
+                    ),
+                    context=f"plain 2021 V2 given-in pair({i},{j}) mult={mult}",
                 )
                 amount_out = int(balances[j] * mult)
-                engine_in = lp._py_pool.calculate_tokens_in_for_pair(
-                    index_in=i,
-                    index_out=j,
-                    amount_out=amount_out,
+                _assert_stable_quote_parity(
+                    lambda i=i, j=j, amount_out=amount_out: (
+                        lp._py_pool.calculate_tokens_in_for_pair(
+                            index_in=i,
+                            index_out=j,
+                            amount_out=amount_out,
+                        )
+                    ),
+                    lambda i=i, j=j, amount_out=amount_out: lp.calculate_tokens_in_from_tokens_out(
+                        token_in=tokens[i],
+                        token_out=tokens[j],
+                        token_out_quantity=amount_out,
+                    ),
+                    context=f"plain 2021 V2 given-out pair({i},{j}) mult={mult}",
                 )
-                calc_in = lp.calculate_tokens_in_from_tokens_out(
-                    token_in=tokens[i],
-                    token_out=tokens[j],
-                    token_out_quantity=amount_out,
-                )
-                assert calc_in == engine_in, (
-                    f"plain 2021 V2 given-out pair({i},{j}) mult={mult}: "
-                    f"py={calc_in} engine={engine_in}"
-                )
+
+
+def test_stable_external_update_refuses_an_amp_change() -> None:
+    """An update carrying a new A is refused, never applied with A dropped."""
+    bot = Bot()
+    tokens = [_token(bot, 18, 40), _token(bot, 18, 41)]
+    balances = [100_000 * 10**18, 100_000 * 10**18]
+    lp = make_balancer_stable_pool(
+        _addr(0xBB05),
+        pool_id=b"\x05" + bytes(range(31)),
+        vault=_VAULT,
+        tokens=tokens,
+        balances=balances,
+        fee=Fraction(1, 1000),
+        amp=1000 * 1000,
+        scaling_factors=[_sf(18), _sf(18)],
+        bpt_idx=None,
+        invariant_version=INVARIANT_V2,
+    )
+    new_balances = [balances[0] + 1, balances[1]]
+    with pytest.raises(ExternalUpdateError, match="amp"):
+        lp.external_update(
+            BalancerV2StablePoolExternalUpdate(
+                block_number=1,
+                balances=new_balances,
+                amp=2000 * 1000,
+            )
+        )
+    assert lp.amp == 1000 * 1000
+    assert lp.balances == tuple(balances)
+    lp.external_update(
+        BalancerV2StablePoolExternalUpdate(
+            block_number=1,
+            balances=new_balances,
+            amp=1000 * 1000,
+        )
+    )
+    assert lp.balances == tuple(new_balances)
 
 
 def test_weighted_companion_refuses_an_unknown_pow_version() -> None:

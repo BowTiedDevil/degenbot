@@ -1307,9 +1307,15 @@ fn an_over_cap_assembly_keeps_the_input_prefix_and_the_leaf_truncates_nobody() {
         (1..=cap_u64).collect::<Vec<u64>>(),
         "the assembly cap keeps the INPUT prefix, whatever the profits are"
     );
+    assert_eq!(
+        assembled.outcomes.len(),
+        usize::try_from(over - cap_u64).expect("the drop count fits usize"),
+        "each cap-dropped row emits a typed record"
+    );
     assert!(
-        assembled.outcomes.is_empty(),
-        "a cap-dropped row holds no record"
+        assembled.outcomes.iter().all(|outcome| outcome.assembly
+            == degenbot_batch_executor::record::AssemblyVerdict::SkipOverCap),
+        "every cap-dropped row carries SkipOverCap"
     );
 
     let outcome = run_admitted_fanout(&registry, assembled.candidates, &arcs);

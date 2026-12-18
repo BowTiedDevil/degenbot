@@ -23,12 +23,11 @@ use degenbot_executor::{
 use crate::address_utils::{parse_address, to_checksum_address_str};
 use crate::conversion::alloy::u256_to_py;
 
-/// A U256 text at the executor's Python boundary under the boundary's own
-/// dispatch: the text is TRIMMED (both baseline arms trimmed) and then a
-/// LOWERCASE `0x` prefix selects hex, otherwise the text is decimal — an
-/// uppercase `0X` was never the hex arm and falls to the decimal read's
-/// refusal. The family's no-trim body readers own the digits and the
-/// digit-free rule (`""`, `"_"`, `"0x"` refuse rather than fabricating zero).
+/// Parse a `U256` text at the executor's Python boundary: surrounding
+/// whitespace is trimmed; a LOWERCASE `0x` prefix selects hex, otherwise the
+/// text is decimal. An uppercase `0X` is not the hex prefix and refuses as
+/// decimal. The no-trim body readers own digit validation (`""`, `"_"`,
+/// `"0x"` refuse rather than fabricating zero).
 fn parse_u256_text(text: &str) -> PyResult<U256> {
     let text = text.trim();
     if text.starts_with("0x") {
@@ -40,7 +39,8 @@ fn parse_u256_text(text: &str) -> PyResult<U256> {
     }
 }
 
-/// Extract a `U256` from a Python int-like object (`int`, `float`, `str`).
+/// Extract a `U256` from a Python `int` or `str`; a `float` refuses with
+/// `TypeError`.
 fn extract_u256(obj: &Bound<'_, PyAny>) -> PyResult<U256> {
     if let Ok(i) = obj.extract::<i128>() {
         if i < 0 {
@@ -220,15 +220,15 @@ mod u256_text_tests {
             alloy::primitives::U256::from(255u64)
         );
 
-        // The baseline dispatch trimmed and then stripped a LOWERCASE `0x` only:
-        // an uppercase prefix fell to the radix-10 arm and refused.
+        // Only a lowercase `0x` prefix selects hex; an uppercase prefix falls
+        // to the decimal body reader and refuses.
         for text in ["0X12", "0Xff", "0x0x12"] {
             assert!(
                 parse_u256_text(text).is_err(),
                 "{text:?} must refuse a non-lowercase prefix"
             );
         }
-        // Both baseline arms trimmed, so a padded spelling reads.
+        // Surrounding whitespace is trimmed, so a padded spelling reads.
         assert_eq!(
             parse_u256_text(" 12 ").unwrap(),
             alloy::primitives::U256::from(12u64)

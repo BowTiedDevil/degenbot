@@ -1,14 +1,12 @@
 //! The owned walk-telemetry value: the per-solve accumulator the walk threads
 //! by `&mut`, and the engine-owned collector it merges into once per solve.
 //!
-//! These are the owned successors to the ambient counters in `concentrated_liquidity/telemetry.rs`:
-//! a solve-scoped stack value replaces the thread-local cells, and one
-//! `parking_lot`-guarded collector under an `Arc` replaces the process-global
-//! timing statics. The collector type is deliberately not feature-gated — it
-//! exists, and its signatures stay single, in every build; only the
-//! accumulator's writer bodies ride the crate's default-off `telemetry`
-//! feature, so a default build's bumps compile to no-ops and every value reads
-//! as zero.
+//! The solve-scoped accumulator rides the stack, and one `parking_lot`-guarded
+//! collector under an `Arc` carries the merged census. The collector type is
+//! deliberately not feature-gated — it exists, and its signatures stay single,
+//! in every build; only the accumulator's writer bodies ride the crate's
+//! default-off `telemetry` feature, so a default build's bumps compile to
+//! no-ops and every value reads as zero.
 //!
 //! This channel is the solver-internal case of the observability standard in
 //! [ADR-043](../../../../../../docs/adr/ADR-043-observability-standard.md) —
@@ -28,50 +26,30 @@ use super::telemetry::WalkEventCensus;
 
 /// Process-cumulative walk wall-time census, in nanoseconds.
 ///
-/// The owned successor to the process-global timing statics: nineteen `u64`
-/// counters, split into the whole-solve entry timer, three phase timers
-/// (sim / anchor / prediction), and the four `(wall, sims, sim-ns)` section
-/// triples the section helper commits. Merge adds; [`WalkTelemetry::drain_ns`]
-/// swaps the whole census back to zero.
+/// Nineteen `u64` counters, split into the whole-solve entry timer, three phase
+/// timers (sim / anchor / prediction), and the four `(wall, sims, sim-ns)`
+/// section triples the section helper commits. Merge adds;
+/// [`WalkTelemetry::drain_ns`] swaps the whole census back to zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WalkNsCensus {
-    /// Wall time inside full-path simulations.
     pub sim: u64,
-    /// Wall time in per-piece anchor computation.
     pub anchor: u64,
-    /// Wall time in event-solver prediction.
     pub pred: u64,
-    /// Wall time of the whole active-set walk entry.
     pub solve: u64,
-    /// Left-window-edge determination wall time.
     pub edge_wall: u64,
-    /// Sims consumed inside the left-edge section.
     pub edge_sims: u64,
-    /// Walk-sim wall time inside the left-edge section.
     pub edge_simns: u64,
-    /// Right-window-edge determination wall time.
     pub redge_wall: u64,
-    /// Sims consumed inside the right-edge section.
     pub redge_sims: u64,
-    /// Walk-sim wall time inside the right-edge section.
     pub redge_simns: u64,
-    /// Direction test + advancement wall time.
     pub dir_wall: u64,
-    /// Sims consumed inside the direction section.
     pub dir_sims: u64,
-    /// Walk-sim wall time inside the direction section.
     pub dir_simns: u64,
-    /// Terminal-refinement wall time.
     pub refine_wall: u64,
-    /// Sims consumed inside the refinement section.
     pub refine_sims: u64,
-    /// Walk-sim wall time inside the refinement section.
     pub refine_simns: u64,
-    /// Anchor hop-construction wall time.
     pub anchor_build: u64,
-    /// Anchor coefficient-compose wall time.
     pub anchor_compose: u64,
-    /// Anchor model-argmax wall time.
     pub anchor_argmax: u64,
 }
 
@@ -268,67 +246,56 @@ impl WalkTally {
         let _ = (ns, section, wall_ns, sims, sim_ns);
     }
 
-    /// Counts pieces visited by the monotone walk.
     #[inline]
     pub fn bump_pieces(&mut self, by: usize) {
         Self::bump(&mut self.pieces, by);
     }
 
-    /// Counts full-path simulations (was `bump_path_simulations`).
     #[inline]
     pub fn bump_sims(&mut self, by: usize) {
         Self::bump(&mut self.sims, by);
     }
 
-    /// Counts word-boundary steps inside every simulation.
     #[inline]
     pub fn bump_word_steps(&mut self, by: usize) {
         Self::bump(&mut self.word_steps, by);
     }
 
-    /// Counts stop-time refinement probes.
     #[inline]
     pub fn bump_refine_sims(&mut self, by: usize) {
         Self::bump(&mut self.refine_sims, by);
     }
 
-    /// Counts ternary-narrowing phase sims.
     #[inline]
     pub fn bump_ternary_sims(&mut self, by: usize) {
         Self::bump(&mut self.ternary_sims, by);
     }
 
-    /// Counts final grid / dense-sweep phase sims.
     #[inline]
     pub fn bump_grid_sims(&mut self, by: usize) {
         Self::bump(&mut self.grid_sims, by);
     }
 
-    /// Counts left-window-edge bisection/scan probes.
     #[inline]
     pub fn bump_left_edge_sims(&mut self, by: usize) {
         Self::bump(&mut self.left_edge_sims, by);
     }
 
-    /// Counts right-window-edge (seeded) bisection probes.
     #[inline]
     pub fn bump_right_edge_sims(&mut self, by: usize) {
         Self::bump(&mut self.right_edge_sims, by);
     }
 
-    /// Counts transitional-anchor sweep probes.
     #[inline]
     pub fn bump_anchor_sims(&mut self, by: usize) {
         Self::bump(&mut self.anchor_sims, by);
     }
 
-    /// Counts event-solver pieces accepted on the verify probes.
     #[inline]
     pub fn bump_event_solver_ok(&mut self, by: usize) {
         Self::bump(&mut self.event_solver_ok, by);
     }
 
-    /// Counts event-solver pieces that fell back to grow + bisection.
     #[inline]
     pub fn bump_event_solver_fallbacks(&mut self, by: usize) {
         Self::bump(&mut self.event_solver_fallbacks, by);
@@ -437,6 +404,7 @@ impl WalkTally {
             event_solver_ok: self.event_solver_ok,
             event_solver_fallbacks: self.event_solver_fallbacks,
             max_dense_words: self.max_dense_words,
+            measured: cfg!(feature = "telemetry"),
             census: self.census,
         }
     }
@@ -499,5 +467,24 @@ impl WalkTelemetry {
     #[must_use]
     pub fn take_census_pieces(&self) -> Vec<(Vec<usize>, U256)> {
         std::mem::take(&mut self.inner.lock().census_pieces)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walk_stats_distinguish_unmeasured_zeros_from_measured_zeros() {
+        let stats = WalkTally::default().walk_stats();
+        assert_eq!(stats.measured, cfg!(feature = "telemetry"));
+        if stats.measured {
+            assert_eq!(stats.sims, 0, "a measured zero is real");
+        } else {
+            assert_eq!(
+                stats.sims, 0,
+                "an unmeasured build reports zero by construction"
+            );
+        }
     }
 }

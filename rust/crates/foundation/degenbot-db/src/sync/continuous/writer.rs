@@ -35,7 +35,7 @@ use crate::sync::continuous::retained::{retained_evidence, RetainedEvidence};
 use crate::sync::continuous::{
     ContinuousDriver, DriverError, EvidenceError, ObservationRound, RoundOutcome, StopOutcome,
 };
-use crate::sync::error::{ChunkRefusal, SyncError};
+use crate::sync::error::{ChunkRefusal, SyncError, SyncField};
 use crate::sync::fence::{FenceIdentity, ProjectionWriterGuard};
 use crate::sync::identity::ProjectionId;
 use crate::sync::lifecycle::{Lifecycle, StopReason};
@@ -817,7 +817,7 @@ fn round_status(
 
 fn observed_column(finalized: u64) -> Result<i64, SyncError> {
     crate::integer_column::integer_column(finalized).map_err(|_| SyncError::Unknown {
-        field: "observed_finalized",
+        field: SyncField::ObservedFinalized,
         value: finalized.to_string(),
     })
 }

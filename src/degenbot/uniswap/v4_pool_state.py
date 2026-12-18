@@ -1,16 +1,8 @@
 """State mixin for Uniswap V4 concentrated-liquidity pools.
 
-Holds all data attributes (immutable and mutable) and read-only properties
-that access them. No calculation logic — calculations live in
+Holds the pair's token companions and their read-only accessors. V4 pool
+identity and fee fields live on :class:`UniswapV4Pool`; calculations live in
 UniswapV4PoolCalc.
-
-V4-specific state:
-- pool_id: the pool identifier tracked by the V4 PoolManager contract
-- pool_key: the V4 PoolKey struct (currency0, currency1, fee, tick_spacing, hooks)
-- hook_address: the hooks contract address
-- active_hooks: which hook flags are set
-- protocol_fee: directional protocol fees
-- lp_fee: the LP fee
 """
 
 from __future__ import annotations
@@ -29,9 +21,6 @@ class V4PoolState(ConcentratedLiquidityPoolState):
     Immutable data set at construction:
     - _token0, _token1: the paired token companions (an ERC-20 or the
       conceptual native token on a V4 pair — ADR-097)
-    - _pool_id: the pool identifier (bytes)
-    - _pool_key: the V4 PoolKey struct
-    (sparseness is no longer stored here — Rust coverage is the fact)
     """
 
     # Immutable — set once at construction

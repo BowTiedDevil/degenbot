@@ -26,10 +26,9 @@ pub struct BatchOutcome {
     pub block: u64,
     /// Stage 1 — the assembly verdict.
     pub assembly: AssemblyVerdict,
-    /// Stage 2 — the simulate verdict (`None` only when the candidate never
-    /// reached the sim stage, or the fan-out dropped it post-assembly — the
-    /// solve-snapshot staleness gate and the per-batch cap drop rows the way
-    /// today's dispatch outcome does: silently, with no record).
+    /// Stage 2 — the simulate verdict (`None` for an assembly-stage skip
+    /// record; the assembly stage emits a typed record for every drop it
+    /// projects, including the cap and pre-selection staleness drops).
     pub simulate: Option<SimulateVerdict>,
     /// Stage 3 — the submit receipt or typed failure (`Some` only after a
     /// gas-profitable sim reaches the submit lane). No drain reads inside
@@ -75,6 +74,11 @@ pub enum AssemblyVerdict {
     SkipDivergentPool,
     /// A hop's input token is FoT-confirmed.
     SkipFeeOnTransfer,
+    /// The caller's per-lane cap left no room for the row (input-order tail).
+    SkipOverCap,
+    /// The projection's PRE-SELECTION staleness gate dropped the row: its
+    /// hop-nonce snapshot was no longer live.
+    SkipStale,
 }
 
 impl AssemblyVerdict {
@@ -90,6 +94,8 @@ impl AssemblyVerdict {
             Self::SkipThinMargin => "skip-thin-margin",
             Self::SkipDivergentPool => "skip-divergent-pool",
             Self::SkipFeeOnTransfer => "skip-fee-on-transfer",
+            Self::SkipOverCap => "skip-over-cap",
+            Self::SkipStale => "skip-stale",
         }
     }
 }
@@ -143,8 +149,8 @@ pub enum SubmitVerdict {
     Failed(FailureKind),
 }
 
-/// The typed submit-failure taxonomy (the settlement bot's `FailureKind` —
-/// the in-repo precedent; that local copy re-points here at its cut-over).
+/// The typed submit-failure taxonomy — the only submit-failure
+/// classification; `from_bucket` maps the shared revert-bucket labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FailureKind {
     /// A revert label produced by `classify_revert`.
@@ -174,7 +180,11 @@ impl FailureKind {
             "rpc-failed" => Self::RpcFailed,
             "stale" => Self::Stale,
             "empty" | "numeric-revert" => Self::Revert,
+            "halt" => Self::Revert,
             other => {
+                if other.starts_with("halt:") {
+                    return Self::Revert;
+                }
                 // The taxonomy's custom-error + Error(string) + Panic labels
                 // are all non-orchestration strings; treat them as reverts.
                 if other.starts_with("unknown:0x")
@@ -196,8 +206,6 @@ impl FailureKind {
     /// The lane's typed skips (pools already claimed, dry-run, inject-code
     /// guard, and a nonce-contended block) are orchestration outcomes, not sim
     /// failures — `Other` carries them; a broadcast RPC failure is `RpcFailed`.
-    /// No drain reads inside the submit slot today (the spike's attribution
-    /// table), so this mapping is the contract, not a parity surface.
     #[must_use]
     pub fn from_skip_reason(reason: &degenbot_submission::SkipReason) -> Self {
         match reason {
@@ -348,6 +356,8 @@ mod tests {
             AssemblyVerdict::SkipFeeOnTransfer.label(),
             "skip-fee-on-transfer"
         );
+        assert_eq!(AssemblyVerdict::SkipOverCap.label(), "skip-over-cap");
+        assert_eq!(AssemblyVerdict::SkipStale.label(), "skip-stale");
     }
 
     #[test]
@@ -367,6 +377,11 @@ mod tests {
         );
         assert_eq!(FailureKind::from_bucket("stale"), FailureKind::Stale);
         assert_eq!(FailureKind::from_bucket("empty"), FailureKind::Revert);
+        assert_eq!(FailureKind::from_bucket("halt"), FailureKind::Revert);
+        assert_eq!(
+            FailureKind::from_bucket("halt:OutOfGas"),
+            FailureKind::Revert
+        );
         assert_eq!(
             FailureKind::from_bucket("CurrencyNotSettled"),
             FailureKind::Revert

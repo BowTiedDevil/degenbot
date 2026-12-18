@@ -4,34 +4,26 @@
 //! matches into the constructor-parsed values of `degenbot-cli-core` and never
 //! re-encodes semantics: every arm, flag, prompt and exit code lives there.
 //!
-//! # Where clap's shape differs from the retired click tree
+//! # Command-tree shape (ADR-051)
 //!
-//! - **`exchange` (ADR-051 D5, 34 click verbs -> one data-driven command).**
-//!   Python declared one verb per `(chain, DEX)` pair (`base_aerodrome_v2`,
-//!   `ethereum_uniswap_v3`, …). cli-core models that as
+//! - **`exchange` (ADR-051 D5):** one data-driven command,
 //!   `exchange activate|deactivate --chain <slug|id> --name <dex>`, resolving
 //!   the pair against [`RETIRED_EXCHANGES`](degenbot_cli_core::RETIRED_EXCHANGES).
-//! - **`aave activate|deactivate`.** Python spelled the market as a verb
-//!   (`aave activate ethereum_aave_v3`); cli-core takes `chain_id` and resolves
-//!   the deployment from [`AAVE_DEPLOYMENTS`](degenbot_cli_core::AAVE_DEPLOYMENTS),
-//!   so the tree is `aave activate [--chain-id <id>]` with Python's Ethereum
+//! - **`aave activate|deactivate`:** takes `chain_id` and resolves the
+//!   deployment from [`AAVE_DEPLOYMENTS`](degenbot_cli_core::AAVE_DEPLOYMENTS),
+//!   so the tree is `aave activate [--chain-id <id>]` with the Ethereum
 //!   default (1) when no chain layer supplied a value.
-//! - **`aave position show <ADDRESS>`.** The click shape is kept, except that
-//!   its chain selector IS the global `--chain-id` (ADR-051 D8) rather than a
-//!   second, position-local spelling of the same thing; cli-core's arm takes
-//!   the resolved session chain id.
-//! - **`--socket`.** cli-core resolves the operator socket through the cascade
+//! - **`aave position show <ADDRESS>`:** its chain selector IS the global
+//!   `--chain-id` (ADR-051 D8); cli-core's arm takes the resolved session
+//!   chain id.
+//! - **`--socket`:** cli-core resolves the operator socket through the cascade
 //!   `--socket` > `DEGENBOT_OPERATOR_SOCKET` > `~/.config/degenbot/operator.sock`
-//!   ([`resolve_socket`](degenbot_cli_core::resolve_socket)); click declared
-//!   `--socket` required. The flag is therefore optional here - cli-core owns
-//!   the cascade.
-//! - **`database reset`.** Python marks it `hidden=True`. The command is
-//!   present and visible here (cli-core carries the arm; hiding it would make
-//!   the Rust tree the only place the arm is unreachable).
-//! - **Flag help text** is the Python help text, so the two surfaces read the
-//!   same. The per-flag click `envvar=` fallbacks (`DEGENBOT_CHUNK_SIZE`, …) are
-//!   NOT re-added: cli-core models these inputs as argv only, and the only env
-//!   vocabulary the console owns is the driver-domain set of ADR-051 D8.
+//!   ([`resolve_socket`](degenbot_cli_core::resolve_socket)); the flag is
+//!   optional here because cli-core owns the cascade.
+//! - **`database reset`:** present and visible here (cli-core carries the arm).
+//! - **Flag help text** is the console's public help text. Inputs are argv-only:
+//!   the only env vocabulary the console owns is the driver-domain set of
+//!   ADR-051 D8.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -470,9 +462,13 @@ pub struct MarketVerifyFlags {
 
 impl MarketVerifyFlags {
     /// The market-wide gate value: default OFF, `--verify-all` turns it on.
-    #[must_use]
-    pub const fn all_gate(&self) -> bool {
-        self.verify_all && !self.no_verify_all
+    ///
+    /// # Errors
+    ///
+    /// A non-clap construction that sets both flags is refused here rather than
+    /// silently resolving the contradiction differently at each call site.
+    pub fn all_gate(&self) -> Result<bool, CliError> {
+        verify_gate(self.verify_all, self.no_verify_all, false, "verify-all")
     }
 }
 
@@ -503,15 +499,39 @@ pub struct VerifyFlags {
 
 impl VerifyFlags {
     /// The per-chunk gate value: default ON, `--no-verify-chunk` turns it off.
-    #[must_use]
-    pub const fn chunk_gate(&self) -> bool {
-        self.verify_chunk || !self.no_verify_chunk
+    ///
+    /// # Errors
+    ///
+    /// A non-clap construction that sets both flags is refused by the owner.
+    pub fn chunk_gate(&self) -> Result<bool, CliError> {
+        verify_gate(
+            self.verify_chunk,
+            self.no_verify_chunk,
+            true,
+            "verify-chunk",
+        )
     }
 
     /// The market-wide gate value: default OFF, `--verify-all` turns it on.
-    #[must_use]
-    pub const fn all_gate(&self) -> bool {
-        self.verify_all && !self.no_verify_all
+    ///
+    /// # Errors
+    ///
+    /// A non-clap construction that sets both flags is refused by the owner.
+    pub fn all_gate(&self) -> Result<bool, CliError> {
+        verify_gate(self.verify_all, self.no_verify_all, false, "verify-all")
+    }
+}
+
+/// Resolve one mutually-overriding flag pair in its owner: both set is a
+/// refusal, never a per-site expression with its own idea of which wins.
+fn verify_gate(enable: bool, disable: bool, default: bool, name: &str) -> Result<bool, CliError> {
+    match (enable, disable) {
+        (true, true) => Err(CliError::InvalidArgument(format!(
+            "--{name} and --no-{name} are mutually exclusive"
+        ))),
+        (true, false) => Ok(true),
+        (false, true) => Ok(false),
+        (false, false) => Ok(default),
     }
 }
 
@@ -987,8 +1007,8 @@ pub fn context<'a>(cli: &Cli, env: &'a dyn EnvVars) -> CliContext<'a> {
 
 /// The console surfaces this invocation asked for.
 ///
-/// `aave sync` alone declares `--silent`, and it never reaches the command
-/// model: a surface is rendering, and rendering is the façade's (ADR-051
+/// `pool update --silent` and `aave sync|update --silent` select the silent
+/// surface. A surface is rendering, and rendering is the façade's (ADR-051
 /// D1/D2), so the flag is read here — before `boot` installs the painter the
 /// run's own events are reported through.
 #[must_use]
@@ -1252,8 +1272,8 @@ fn aave(command: &AaveSub, cli: &Cli, ctx: &CliContext<'_>) -> Result<AaveComman
             checkpoint_cadence: *checkpoint_cadence,
             max_unfinalized_blocks: *max_unfinalized_blocks,
             max_evidence_bytes: *max_evidence_bytes,
-            verify_chunk: verify.chunk_gate(),
-            verify_all: verify.all_gate(),
+            verify_chunk: verify.chunk_gate()?,
+            verify_all: verify.all_gate()?,
             verify_all_interval: *verify_all_interval,
         }),
         AaveSub::Update {
@@ -1274,12 +1294,12 @@ fn aave(command: &AaveSub, cli: &Cli, ctx: &CliContext<'_>) -> Result<AaveComman
             chunk_size: *chunk_size,
             max_block_range: *max_block_range,
             to_block: to_block.clone(),
-            verify_chunk: verify.chunk_gate(),
-            verify_all: verify.all_gate(),
+            verify_chunk: verify.chunk_gate()?,
+            verify_all: verify.all_gate()?,
             verify_all_interval: *verify_all_interval,
             stop_after_one_chunk: *stop_after_one_chunk,
             dry_run: *dry_run,
-            enable_backup: *backup && !*no_backup,
+            enable_backup: verify_gate(*backup, *no_backup, false, "backup")?,
         }),
         AaveSub::Reset {
             market_name,
@@ -1475,6 +1495,42 @@ mod tests {
             panic!("expected a pool command");
         };
         pool(command)
+    }
+
+    #[test]
+    fn verify_flags_refuse_a_both_set_contradiction() {
+        let contradictory = VerifyFlags {
+            verify_chunk: true,
+            no_verify_chunk: true,
+            verify_all: true,
+            no_verify_all: true,
+        };
+        assert!(contradictory.chunk_gate().is_err());
+        assert!(contradictory.all_gate().is_err());
+
+        let chunk_off = VerifyFlags {
+            verify_chunk: false,
+            no_verify_chunk: true,
+            verify_all: false,
+            no_verify_all: false,
+        };
+        assert!(!chunk_off.chunk_gate().expect("one flag is decisive"));
+        assert!(!chunk_off.all_gate().expect("default off"));
+
+        let chunk_default = VerifyFlags {
+            verify_chunk: false,
+            no_verify_chunk: false,
+            verify_all: false,
+            no_verify_all: false,
+        };
+        assert!(
+            chunk_default.chunk_gate().expect("default on"),
+            "the per-chunk gate defaults ON"
+        );
+        assert!(
+            super::verify_gate(true, true, false, "backup").is_err(),
+            "the backup pair refuses a both-set contradiction through the same owner"
+        );
     }
 
     #[test]

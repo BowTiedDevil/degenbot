@@ -9,8 +9,9 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use crate::nonce::StrategyId;
 
@@ -18,8 +19,8 @@ use crate::nonce::StrategyId;
 ///
 /// A strategy that owns process-lifetime artifacts writes them under its own
 /// name so two drivers on one host cannot collide on a shared path. The value
-/// carries only the root; each consumer appends its own file names, so the
-/// host stays free of the submission crate's file vocabulary.
+/// carries the lane root and its standard session and quarantine subdirectories;
+/// each consumer appends its own file names under those directories.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneNamespace {
     root: PathBuf,
@@ -81,6 +82,10 @@ pub enum DriverStopRefusal {
     /// own window, never a steady state.
     #[error("the lane has not declared its stop posture yet")]
     NotYetDeclared,
+    /// The latch carries a posture byte that is neither "not declared" nor a
+    /// declared posture: corruption, never the transient boot window.
+    #[error("the stop latch carries unknown posture code {0}")]
+    CorruptPosture(u8),
 }
 
 /// What a driver's loop does with a stop request, as the lane declares it when its
@@ -106,11 +111,12 @@ impl StopPosture {
         }
     }
 
-    const fn from_code(code: u8) -> Option<Self> {
+    const fn from_code(code: u8) -> Result<Option<Self>, u8> {
         match code {
-            1 => Some(Self::Drained),
-            2 => Some(Self::SessionEndOnly),
-            _ => None,
+            0 => Ok(None),
+            1 => Ok(Some(Self::Drained)),
+            2 => Ok(Some(Self::SessionEndOnly)),
+            other => Err(other),
         }
     }
 }
@@ -123,26 +129,40 @@ impl StopPosture {
 /// latch, which is what makes a request after the return a typed refusal rather
 /// than a resurrection of a dead lane.
 ///
-/// The closed flag is a PUBLISHED CONSEQUENCE of that terminal write, never a
-/// second source of truth: a lane that records its own end sets both in one call
-/// (see the backrun loop's `LoopShared::finish`), so the end it reports and the
-/// refusal it gives can never disagree; and the driving edge repeats the write
-/// only after it has observed the loop's exit, which cannot invent a
-/// disagreement either. Where the lane's own record is available, it is the
-/// authority; the flag is the fast path a stopping caller reads.
+/// The terminal state is owned by one locked phase machine inside the latch:
+/// `close()` is a single one-way `Live -> Ended` transition, so a second close
+/// from the driving edge after observing the loop's exit observes the same
+/// terminal fact rather than writing a second one. The end the lane reports and
+/// the refusal the request gives therefore read one state.
 #[derive(Debug, Clone, Default)]
 pub struct StopLatch {
-    inner: Arc<StopLatchState>,
+    inner: Arc<StopState>,
 }
 
-#[derive(Debug, Default)]
-struct StopLatchState {
-    stop: AtomicBool,
-    ended: AtomicBool,
-    /// `0` until the lane declares its [`StopPosture`], then that posture's code:
-    /// "not declared" and "declared drained" are different answers, and this is
-    /// the one place that difference lives.
-    posture: AtomicU8,
+#[derive(Debug)]
+struct StopState {
+    phase: Mutex<LatchPhase>,
+}
+
+impl Default for StopState {
+    fn default() -> Self {
+        Self {
+            phase: Mutex::new(LatchPhase::Live {
+                stop: false,
+                posture: 0,
+            }),
+        }
+    }
+}
+
+/// The latch's one phase machine. `posture` is `0` until the lane declares its
+/// [`StopPosture`], then that posture's code: "not declared" and "declared
+/// drained" are different answers, and this is the one place that difference
+/// lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LatchPhase {
+    Live { stop: bool, posture: u8 },
+    Ended { stop: bool, posture: u8 },
 }
 
 impl StopLatch {
@@ -162,16 +182,18 @@ impl StopLatch {
     /// what it does with a request, and [`DriverStopRefusal::NotDrained`] for a
     /// lane that declared [`StopPosture::SessionEndOnly`].
     pub fn request(&self) -> Result<(), DriverStopRefusal> {
-        if self.inner.ended.load(Ordering::Acquire) {
+        let mut state = self.inner.phase.lock();
+        let LatchPhase::Live { stop, posture } = &mut *state else {
             return Err(DriverStopRefusal::AlreadyEnded);
-        }
-        match self.posture() {
-            None => Err(DriverStopRefusal::NotYetDeclared),
-            Some(StopPosture::SessionEndOnly) => Err(DriverStopRefusal::NotDrained),
-            Some(StopPosture::Drained) => {
-                self.inner.stop.store(true, Ordering::Release);
+        };
+        match StopPosture::from_code(*posture) {
+            Ok(None) => Err(DriverStopRefusal::NotYetDeclared),
+            Ok(Some(StopPosture::SessionEndOnly)) => Err(DriverStopRefusal::NotDrained),
+            Ok(Some(StopPosture::Drained)) => {
+                *stop = true;
                 Ok(())
             }
+            Err(code) => Err(DriverStopRefusal::CorruptPosture(code)),
         }
     }
 
@@ -183,31 +205,58 @@ impl StopLatch {
     /// no evidence that the lane would serve one — a lane that ends on its own
     /// clock declares [`StopPosture::SessionEndOnly`] and is refused instead.
     pub fn declare(&self, posture: StopPosture) {
-        self.inner.posture.store(posture.code(), Ordering::Release);
+        let mut state = self.inner.phase.lock();
+        if let LatchPhase::Live { posture: slot, .. } = &mut *state {
+            *slot = posture.code();
+        }
     }
 
     /// The posture the lane declared, if its boot has declared one.
-    #[must_use]
-    pub fn posture(&self) -> Option<StopPosture> {
-        StopPosture::from_code(self.inner.posture.load(Ordering::Acquire))
+    ///
+    /// # Errors
+    ///
+    /// The raw posture byte when it is neither `0` (not declared) nor a declared
+    /// posture code: corruption is reported rather than read as "not declared".
+    pub fn posture(&self) -> Result<Option<StopPosture>, u8> {
+        let state = self.inner.phase.lock();
+        let posture = match *state {
+            LatchPhase::Live { posture, .. } | LatchPhase::Ended { posture, .. } => posture,
+        };
+        StopPosture::from_code(posture)
     }
 
     /// Whether a stop has been requested.
     #[must_use]
     pub fn requested(&self) -> bool {
-        self.inner.stop.load(Ordering::Acquire)
+        let state = self.inner.phase.lock();
+        match *state {
+            LatchPhase::Live { stop, .. } | LatchPhase::Ended { stop, .. } => stop,
+        }
     }
 
     /// The loop's terminal write: the loop closes it when it returns, and the
-    /// host's exiting edge closes the token it minted. Idempotent.
+    /// host's exiting edge closes the token it minted. Idempotent: the first
+    /// close performs the one `Live -> Ended` transition, a repeat observes it.
     pub fn close(&self) {
-        self.inner.ended.store(true, Ordering::Release);
+        let _ = self.terminate();
+    }
+
+    /// The latch's one terminal transition: `Live -> Ended`. Returns whether
+    /// this call performed the transition; a repeated close observes the
+    /// terminal fact without writing it again.
+    fn terminate(&self) -> bool {
+        let mut state = self.inner.phase.lock();
+        let LatchPhase::Live { stop, posture } = *state else {
+            return false;
+        };
+        *state = LatchPhase::Ended { stop, posture };
+        true
     }
 
     /// Whether the loop that owns this latch has returned.
     #[must_use]
     pub fn ended(&self) -> bool {
-        self.inner.ended.load(Ordering::Acquire)
+        matches!(*self.inner.phase.lock(), LatchPhase::Ended { .. })
     }
 }
 
@@ -244,3 +293,53 @@ pub type DriverFuture = Pin<Box<dyn Future<Output = DriverExit> + 'static>>;
 /// the driving edge, a lane that keeps the process-global root is told so
 /// explicitly, and every lane receives the stop latch its loop drains.
 pub type DriverSpawnFactory = Box<dyn FnOnce(DriverStart) -> DriverFuture + Send>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_undeclared_latch_is_not_yet_declared() {
+        let latch = StopLatch::new();
+        assert_eq!(latch.posture(), Ok(None));
+        assert_eq!(latch.request(), Err(DriverStopRefusal::NotYetDeclared));
+    }
+
+    #[test]
+    fn a_corrupt_posture_byte_is_reported_not_read_as_undeclared() {
+        let latch = StopLatch::new();
+        *latch.inner.phase.lock() = LatchPhase::Live {
+            stop: false,
+            posture: 9,
+        };
+        assert_eq!(latch.posture(), Err(9));
+        assert_eq!(
+            latch.request(),
+            Err(DriverStopRefusal::CorruptPosture(9)),
+            "a corrupt byte must not silently present as the boot window"
+        );
+    }
+
+    #[test]
+    fn close_is_one_one_way_terminal_transition_not_a_duplicate_write() {
+        let latch = StopLatch::new();
+        latch.declare(StopPosture::Drained);
+        assert_eq!(latch.request(), Ok(()));
+        assert!(
+            latch.terminate(),
+            "the first transition writes the terminal state"
+        );
+        assert!(
+            !latch.terminate(),
+            "a repeated transition from the driving edge observes the same terminal fact"
+        );
+        latch.close();
+        assert!(
+            latch.ended(),
+            "the public close reaches the same terminal state"
+        );
+        assert!(latch.ended());
+        assert_eq!(latch.request(), Err(DriverStopRefusal::AlreadyEnded));
+        assert_eq!(latch.posture(), Ok(Some(StopPosture::Drained)));
+    }
+}

@@ -159,7 +159,6 @@ simulate anything.
 | BalancerWeighted | yes | none | none | unreachable | Vault is a session fact, never reached |
 | BalancerStable | yes | none | none | unreachable | same |
 | CurveStableswap | yes | none | none | unreachable | pool addresses per chain, never reached |
-| LfjBinned | no | none | none | unreachable | roadmap-only (ADR-059 D8) |
 
 How to read it:
 

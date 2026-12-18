@@ -68,28 +68,15 @@ const V4_MANAGER: Address = Address::new([0x44; 20]);
 const V4_POOL_ID: V4PoolId = [0xee; 32];
 
 fn v4_registration() -> PoolRegistration {
-    PoolRegistration::V4(Box::new(RegisterV4PoolParams {
-        pool_manager: V4_MANAGER,
-        pool_id: V4_POOL_ID,
-        pool_key: V4PoolKey {
-            currency0: Address::ZERO,
-            currency1: Address::from([0x01; 20]),
-            fee: 500,
-            tick_spacing: 10,
-            hooks: Address::ZERO,
-        },
-        state_view: Address::ZERO,
-        protocol_fee: 0,
-        sqrt_price_x96: U256::from(1u128) << 96,
-        liquidity: 1_000_000,
-        tick: 0,
-        tick_data: HashMap::new(),
-        update_block: 6,
-        tick_data_block: None,
-        coverage: PoolTickCoverage::Sparse,
-        fetcher: None,
-        known_bitmap_words: Vec::new(),
-    }))
+    PoolRegistration::V4(Box::new(v4_pool_params(
+        V4_MANAGER,
+        V4_POOL_ID,
+        500,
+        10,
+        6,
+        PoolTickCoverage::Sparse,
+        HashMap::new(),
+    )))
 }
 
 fn curve_params(address: Address) -> RegisterCurvePoolParams {
@@ -165,20 +152,7 @@ fn balancer_stable_params(address: Address) -> RegisterBalancerStablePoolParams 
 }
 
 fn aerodrome_params(address: Address) -> RegisterAerodromeV2PoolParams {
-    RegisterAerodromeV2PoolParams {
-        address,
-        token0: make_token0(),
-        token1: make_token1(),
-        factory: make_factory(),
-        variant: degenbot_uniswap::dex_identity::DexVariant::AerodromeV2Volatile,
-        fee: FEE_FRACTION_03,
-        token0_decimals: 18,
-        token1_decimals: 18,
-        reserve0: U112::from(1_000),
-        reserve1: U112::from(2_000),
-        update_block: 2,
-        stable: false,
-    }
+    aerodrome_pool_params(address, 2)
 }
 
 /// One registration per family with the identity it claims, at a contract
@@ -238,6 +212,36 @@ fn register_one(state: &mut BotState, registration: PoolRegistration) -> u64 {
     verdict
         .pool_id()
         .unwrap_or_else(|| panic!("a first registration must register, got {verdict:?}"))
+}
+
+/// The family partition is one entry-to-key / entry-to-tick-map projection over
+/// `PoolEntry::v3`/`v4`: every concentrated-liquidity family resolves its key
+/// and tick map, and every other registered family answers `None` for both
+/// without an explicit per-variant list going stale.
+#[test]
+fn every_family_projects_the_concentrated_lookup_and_tick_map_owner() {
+    let mut state = BotState::new();
+    for (registration, key, family) in every_family() {
+        let pool_id = register_one(&mut state, registration);
+        let expected = matches!(family, RegisteredPoolFamily::V3 | RegisteredPoolFamily::V4);
+        let lookup = PoolLookup::from_pool_id(&state, pool_id);
+        assert_eq!(
+            lookup.is_some(),
+            expected,
+            "{family:?}: concentrated-liquidity key presence"
+        );
+        if expected {
+            assert_eq!(lookup, Some(key), "{family:?}: key round-trip");
+        }
+        let tick_map = key
+            .resolve(&state)
+            .and_then(|_| key.tick_map_snapshot(&state));
+        assert_eq!(
+            tick_map.is_some(),
+            expected,
+            "{family:?}: concentrated-liquidity tick-map presence"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -432,7 +436,25 @@ fn an_arm_claim_is_the_tables_claim() {
         PoolLookup::from_address(address),
         RegisteredPoolFamily::Curve,
     );
+    assert_eq!(claim.family, RegisteredPoolFamily::Curve);
+    assert_eq!(state.registered_family(pool_id), Some(claim.family));
     assert_eq!(state.pools.pool_id_for(&claim.key), Some(pool_id));
+
+    let arm_refusal = state
+        .register_curve_pool(&params)
+        .expect_err("a duplicate arm registration refuses");
+    let table_refusal = match state.register_pool(PoolRegistration::Curve(Box::new(params))) {
+        RegistrationVerdict::Refused { family, refusal } => {
+            assert_eq!(family, claim.family);
+            refusal
+        }
+        other => panic!("the table must refuse the duplicate, got {other:?}"),
+    };
+    assert_eq!(
+        arm_refusal, table_refusal,
+        "the arm and the table answer the duplicate with one refusal policy"
+    );
+    assert_eq!(state.pools.len(), 1, "the duplicate inserted nothing");
 }
 
 // ---------------------------------------------------------------------------

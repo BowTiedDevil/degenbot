@@ -29,11 +29,12 @@ class ChainlinkPriceContract:
     ``int256`` answer + ``decimals``, preserving the prior ``float(answer / 10**decimals)``
     behavior exactly, fractional part included.
 
-    Feed-data validation belongs to the Rust reader, and ``price`` applies it
-    before dividing: the reader's no-RPC ``validate`` runs over the round tuple
-    already decoded here, so a negative answer or an unscalable ``decimals``
-    raises (a ``ValueError`` naming the feed, answer, and decimals) instead of
-    yielding a price.
+    Feed-data and freshness validation belong to the Rust reader: its
+    ``latest_round_data`` refuses a stale, future-dated, or carried-over round
+    (a ``ValueError`` naming the feed and the violated invariant), and its
+    no-RPC ``validate`` runs over the answer/decimals pair already decoded
+    here so a negative answer or an unscalable ``decimals`` raises before
+    dividing instead of yielding a price.
     """
 
     def __init__(
@@ -84,7 +85,8 @@ class ChainlinkPriceContract:
         """Decimals.
 
         Raises:
-            ValueError: See function documentation.
+            ValueError: If no ``bot`` was set, so the provider cannot fetch the
+                feed's decimals.
 
         """
         if self._decimals is None:
@@ -99,18 +101,20 @@ class ChainlinkPriceContract:
         """Price.
 
         Raises:
-            ValueError: If no ``bot`` was set, or if the feed reports malformed
-                data (a negative answer, or a ``decimals`` the reader cannot
-                scale). The message names the feed, answer, and decimals.
+            ValueError: If no ``bot`` was set, if the reader refuses the
+                round as stale, future-dated, or carried over, or if the feed
+                reports malformed data (a negative answer, or a ``decimals``
+                the reader cannot scale).
 
         """
         if self._bot is None:
             msg = "ChainlinkPriceContract requires a `bot` to fetch price"
             raise ValueError(msg)
         # Delegate latestRoundData + decimals to the Rust reader (eth_call +
-        # canonical ABI decode in Rust). The float division stays Python
-        # (display layer), preserving the prior float-exact behavior including
-        # the fractional part (the Rust `price()` truncates to whole units).
+        # canonical ABI decode + round currentness checks in Rust). The float
+        # division stays Python (display layer), preserving the prior
+        # float-exact behavior including the fractional part (the Rust
+        # `price()` truncates to whole units).
         _round_id, answer, _started_at, _updated_at, _answered_in_round = (
             self._get_py_feed().latest_round_data()
         )

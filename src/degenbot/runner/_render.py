@@ -27,6 +27,7 @@ from degenbot.dispatch import (
     SimulateVerdict,
     candidate_id_from_mapping,
 )
+from degenbot.exceptions import DegenbotValueError
 from degenbot.logging import logger as bot_logger
 from degenbot.pathfinding import FAMILY_TAG_TO_POOL_KIND, POOL_KIND_LABEL, PoolKind
 
@@ -105,6 +106,63 @@ class _RenderCandidate:
         return self.candidate.deployment_id
 
 
+def _assembly_disposition(rec: Any) -> str | None:
+    """Classify one record's assembly verdict for the render fold.
+
+    Returns:
+        ``"suppressed"`` for a suppression skip, ``"skip"`` for the other
+        pre-assembly skips (after their display-only ``[sim-none]`` log), or
+        ``None`` when the record is an assembled row.
+
+    Raises:
+        DegenbotValueError: When a record carries an assembly verdict this
+            renderer has no arm for (wire/vocabulary drift).
+
+    """
+    match rec.assembly:
+        case AssemblyVerdict.SkipEmptyHops:
+            bot_logger.debug(f"[sim-none] path={rec.candidate_id.path_id}: empty hop_outputs")
+            return "skip"
+        case AssemblyVerdict.SkipResolveMiss:
+            # A solved path the assembler could not encode leaves the batch
+            # here: either a hop family with no command-stream encoder arm
+            # (Solidly/Balancer/Curve can never be assembled) or a pool
+            # de-registered between solve and dispatch. The record's own label
+            # names the class and the path id names the victim, so a family no
+            # encoder arm can carry leaves a rendered outcome instead of
+            # dropping out of the batch fold.
+            bot_logger.debug(
+                f"[sim-none] path={rec.candidate_id.path_id}: "
+                f"{rec.assembly_label} (no path_info — a hop family with "
+                "no command-stream encoder arm, or a pool de-registered "
+                "between solve and dispatch)"
+            )
+            return "skip"
+        case (
+            AssemblyVerdict.SkipPayloadServed
+            | AssemblyVerdict.SkipThinMargin
+            | AssemblyVerdict.SkipDivergentPool
+            | AssemblyVerdict.SkipFeeOnTransfer
+        ):
+            return "skip"
+        case AssemblyVerdict.SkipSuppressed:
+            return "suppressed"
+        case AssemblyVerdict.SkipOverCap | AssemblyVerdict.SkipStale:
+            # The cap and pre-selection staleness drops are typed records now:
+            # name them so an operator can tell an empty solve from a cap ate
+            # the rows or every row was stale.
+            bot_logger.debug(f"[sim-none] path={rec.candidate_id.path_id}: {rec.assembly_label}")
+            return "skip"
+        case AssemblyVerdict.Assembled:
+            return None
+        case unknown:
+            raise DegenbotValueError(
+                message=(
+                    f"Unhandled assembly verdict {unknown!r} for path {rec.candidate_id.path_id}"
+                )
+            )
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class MergedOutcome:
     """The named sim/submit render view over one drained batch.
@@ -172,39 +230,13 @@ class MergedOutcome:
         path_infos: dict[int, dict[str, Any]] = {}
         suppressed = 0
         for rec in records:
-            match rec.assembly:
-                case AssemblyVerdict.SkipEmptyHops:
-                    bot_logger.debug(
-                        f"[sim-none] path={rec.candidate_id.path_id}: empty hop_outputs"
-                    )
-                    continue
-                case AssemblyVerdict.SkipResolveMiss:
-                    # A solved path the assembler could not encode leaves the
-                    # batch here: either a hop family with no command-stream
-                    # encoder arm (Solidly/Balancer/Curve can never be
-                    # assembled) or a pool de-registered between solve and
-                    # dispatch. The record's own label names the class and the
-                    # path id names the victim, so a family no encoder arm can
-                    # carry leaves a rendered outcome instead of dropping out of
-                    # the batch fold.
-                    bot_logger.debug(
-                        f"[sim-none] path={rec.candidate_id.path_id}: "
-                        f"{rec.assembly_label} (no path_info — a hop family with "
-                        "no command-stream encoder arm, or a pool de-registered "
-                        "between solve and dispatch)"
-                    )
-                    continue
-                case (
-                    AssemblyVerdict.SkipPayloadServed
-                    | AssemblyVerdict.SkipThinMargin
-                    | AssemblyVerdict.SkipDivergentPool
-                    | AssemblyVerdict.SkipFeeOnTransfer
-                ):
-                    continue
-                case AssemblyVerdict.SkipSuppressed:
+            match _assembly_disposition(rec):
+                case "suppressed":
                     suppressed += 1
                     continue
-                case _:
+                case "skip":
+                    continue
+                case None:
                     pass
             # Assembled: the display context + the sim verdict fold.
             path_infos[rec.candidate_id.path_id] = rec.path_info_dict()
@@ -436,14 +468,10 @@ def _hop_token_summary(hops: list[dict[str, Any]] | tuple[dict[str, Any], ...]) 
 
 
 def _render_sim_summary(outcome: MergedOutcome) -> None:
-    """Render the ``[sim]`` line from the folded batch outcome (D4 stay-Python).
+    """Render the ``[sim]`` line from the folded batch outcome.
 
-    Ports the prior ``[sim] N candidates: X ok (Y profitable, Z below
-
-    threshold), W failed, V exceptions …`` summary. Appends the
-
-    suppressed drop count when non-zero.
-
+    Emits ``[sim] N candidates: X ok (Y profitable, Z below threshold), W failed,
+    V exceptions …`` and appends the suppressed drop count when non-zero.
     """
     profitable = outcome.gas_profitable
 
@@ -699,9 +727,9 @@ def _render_sim_failures(
     ``sim_exit_on_fail`` and ``exit_ignore_buckets`` are the resolved
     ``simulation.*`` values the caller threads down: the tripwire never reads
     the process verdict, so the arm/disarm decision is a value at the
-    consumption boundary rather than an ambient reach. ``sim_failure_action``
-    is the resolved ``sim_failure`` bucket action handed down the same way;
-    ``None`` (production) consults the Rust policy matrix at trap time.
+    consumption boundary rather than an ambient reach. ``sim_failure_action`` is
+    a test-only injection seam: the production caller leaves it ``None``, so the
+    trap consults the Rust policy matrix at trap time.
 
     When the operator has armed the sim-failure trap
     (``simulation.sim_exit_on_fail``), dump the full hop-detail for the FIRST
@@ -887,14 +915,10 @@ def _render_fot_tokens(dispatcher: Dispatcher, current_block: int) -> None:
 def format_failure_breakdown(buckets: dict[str, int]) -> str:
     """Render a ``name=count`` breakdown, highest count first (name breaks ties).
 
-    Returns ``""`` for an empty tally so the caller can skip the suffix when no
-
-    failures were classified.
-
-
     Returns:
-        ``"name=count name=count…"`` ordered by descending count, or ``""``.
-
+        ``"name=count name=count…"`` ordered by descending count, or ``""`` for
+        an empty tally so the caller can skip the suffix when no failures were
+        classified.
 
     """
     if not buckets:
@@ -903,9 +927,6 @@ def format_failure_breakdown(buckets: dict[str, int]) -> str:
     ordered = sorted(buckets.items(), key=lambda kv: (-kv[1], kv[0]))
 
     return " ".join(f"{name}={count}" for name, count in ordered)
-
-
-# Basis points denominator (10_000 = 100%).
 
 
 @dataclasses.dataclass(frozen=True)
@@ -926,49 +947,30 @@ def format_sim_diag_line(
 ) -> str:
     """Render one always-on ``[sim-diag]`` JSON line per reverted candidate.
 
-    Compares the inspector's captured
-
-    swap amounts (the ACTUAL amounts the in-process EVM emitted) vs the
-
-    solver's reported ``hop_outputs`` (the EXPECTED amounts). No
-
-    ``fetch_onchain``, no ``recompute`` — the captured swaps ARE the ground
-
-    truth (proven byte-exact against mainnet receipts by the
-
-    ``swap_capture_correctness`` probe).
-
+    Compares the inspector's captured swap amounts (the ACTUAL amounts the
+    in-process EVM emitted) against the solver's reported ``hop_outputs`` (the
+    EXPECTED amounts). No ``fetch_onchain``, no ``recompute`` — the captured
+    swaps ARE the ground truth (proven byte-exact against mainnet receipts by
+    the ``swap_capture_correctness`` probe).
 
     The line is one compact, machine-parseable JSON object (``json.loads`` on
-
-    the text after the ``[sim-diag] `` prefix) carrying: ``candidate`` (the
-    path + the deployment that executed it),
-
-    ``path_type``, ``solve_block``, ``block``, ``age``, ``revert_info``
-
-    (the reverting-frame label — the ``failure["bucket"]``), ``optimal_input``
-
-    (the solver's expected input), ``hop_outputs`` (the solver's expected
-
-    per-hop outputs), and ``captured_swaps`` (the inspector-captured actual
-
-    per-swap amounts). The expected-vs-actual gap between ``hop_outputs[i]``
-
-    and the i-th captured swap's output amount is the SolverCalc / Encoding /
-
-    Unknown verdict's basis. Every figure STATES its measurement: a key the
-    record does not carry (or carries as ``None``) renders ``"unset"``, while an
-    explicit empty list renders ``[]`` — "the solver reported nothing" is never
-    spelled as "the solver reported zero". Never raises — a malformed
-
-    failure emits a best-effort line with the fields it has, so emission never
-
-    blocks the revert path.
-
+    the text after the ``[sim-diag] `` prefix) carrying ``candidate`` (the path
+    and deployment that executed it), ``path_type``, ``solve_block``, ``block``,
+    ``age``, ``revert_info`` (the reverting-frame label — the
+    ``failure["bucket"]``), ``optimal_input`` (the solver's expected input),
+    ``hop_outputs`` (the solver's expected per-hop outputs), and
+    ``captured_swaps`` (the inspector-captured actual per-swap amounts). The
+    expected-vs-actual gap between ``hop_outputs[i]`` and the i-th captured
+    swap's output amount is the SolverCalc / Encoding / Unknown verdict's
+    basis. Every figure STATES its measurement: a key the record does not carry
+    (or carries as ``None``) renders ``"unset"``, while an explicit empty list
+    renders ``[]`` — "the solver reported nothing" is never spelled as "the
+    solver reported zero". Never raises — a malformed failure emits a
+    best-effort line with the fields it has, so emission never blocks the
+    revert path.
 
     Returns:
         The full ``[sim-diag] ``-prefixed JSON line string.
-
 
     """
     payload = {

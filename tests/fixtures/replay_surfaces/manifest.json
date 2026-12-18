@@ -14,7 +14,7 @@
         "response_bytes": 121513
       },
       "sql": {
-        "statements": 140
+        "statements": 142
       },
       "applied": {
         "events_applied": 5
@@ -33,7 +33,7 @@
         "response_bytes": 391403
       },
       "sql": {
-        "statements": 221
+        "statements": 228
       },
       "applied": {
         "events_applied": 20
@@ -48,11 +48,11 @@
         "to_block": 19091059
       },
       "rpc": {
-        "round_trips": 30,
-        "response_bytes": 393192
+        "round_trips": 27,
+        "response_bytes": 347678
       },
       "sql": {
-        "statements": 196
+        "statements": 200
       },
       "applied": {
         "events_applied": 32
@@ -71,7 +71,7 @@
         "response_bytes": 212968
       },
       "sql": {
-        "statements": 227
+        "statements": 231
       },
       "applied": {
         "events_applied": 16

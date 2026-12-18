@@ -39,7 +39,7 @@ use degenbot_db::sync::{
     StartupObservation, StartupOutcome, StopReason, StopRefusal, WriterError, RETRY_DELAY_MS,
 };
 use degenbot_db::AaveUpdaterDb;
-use degenbot_rpc::chain_evidence::resolve_anchor_at;
+use degenbot_rpc::chain_evidence::resolve_anchor_at_for_chain;
 use degenbot_rpc::provider::AlloyProvider;
 
 use super::{
@@ -289,7 +289,8 @@ impl<'a, 'db: 'a> ContinuousSyncRunner<'a, 'db> {
         // end of work the run actually did (ADR-111 D4).
         let ran_from = starting.cursor().height();
         let now_ms = spec.now_ms;
-        let startup = match startup_observation(&spec, &starting).await {
+        let chain = starting.cursor().chain_id();
+        let startup = match startup_observation(&spec, &starting, chain).await {
             Ok(startup) => startup,
             Err(error) => return Err(close_run(starting, error, now_ms)),
         };
@@ -456,6 +457,7 @@ async fn observe(spec: &ContinuousSyncSpec) -> Result<Observation, ContinuousSyn
 /// so a null watermark refuses before any run is established.
 async fn startup_finalized(
     spec: &ContinuousSyncSpec,
+    chain: u64,
     observation: Observation,
 ) -> Result<degenbot_core::canonical_head::ChainAnchor, ContinuousSyncError> {
     let watermark = observation
@@ -464,7 +466,7 @@ async fn startup_finalized(
             reason: StopReason::FinalizedUnsupported,
             message: "the provider reported no finalized watermark".to_string(),
         })?;
-    match resolve_anchor_at(&spec.provider, watermark).await {
+    match resolve_anchor_at_for_chain(&spec.provider, chain, watermark).await {
         Ok(anchor) => Ok(anchor),
         Err(error) => {
             let error = RunError::TerminalAnchor(error);
@@ -507,9 +509,15 @@ async fn resume_verdict(
 async fn startup_observation(
     spec: &ContinuousSyncSpec,
     starting: &StartingWriter<'_>,
+    chain: u64,
 ) -> Result<StartupObservation, ContinuousSyncError> {
     let observation = observe(spec).await?;
-    let finalized = startup_finalized(spec, observation).await?;
+    if let Err(error) = spec.provider.bind_to_chain(chain).await {
+        let error = RunError::Provider(error);
+        let reason = error.stop_reason();
+        return Err(ContinuousSyncError::Run { reason, error });
+    }
+    let finalized = startup_finalized(spec, chain, observation).await?;
     let resume = resume_verdict(spec, starting).await?;
     StartupObservation::new(observation, finalized, resume).map_err(|error: StartupError| {
         ContinuousSyncError::Refused {
@@ -675,7 +683,7 @@ async fn catch_up_to_baseline<'db>(
 #[derive(Default)]
 struct CatchUpCommit {
     /// The cursor the run STARTED from: the no-op classification reads this and
-    /// nothing else (IMFA7P), so a catch-up's own progress never turns a
+    /// nothing else, so a catch-up's own progress never turns a
     /// completed target into `AlreadyAdvanced`.
     started_at: Option<u64>,
     /// What the report states as the run's first block: the first block the
@@ -902,13 +910,14 @@ async fn drive_follow(
                 }),
             };
         };
-        if let Err(end) = prove_branch(engine, observation, state).await {
+        let canonical = match prove_branch(engine, observation, state).await {
+            Ok(canonical) => canonical,
+            Err(end) => return end,
+        };
+        if let Err(end) = resume_canonical_round(engine, observation, state, canonical) {
             return end;
         }
         if let Err(end) = reap_watermark(engine, observation, state) {
-            return end;
-        }
-        if let Err(end) = resume_struck_pause(engine, observation, state) {
             return end;
         }
         let branch = engine.branch().height();
@@ -962,7 +971,7 @@ async fn drive_span(
         if spec.cancel.load(Ordering::Acquire) {
             return Some(FollowEnd::Reached(StopReason::Cancelled));
         }
-        let anchor = match resolve_anchor_at(&spec.provider, number).await {
+        let anchor = match resolve_anchor_at_for_chain(&spec.provider, engine.chain, number).await {
             Ok(anchor) => anchor,
             Err(error) => {
                 let error = RunError::TerminalAnchor(error);
@@ -1166,7 +1175,7 @@ async fn prove_branch(
     engine: &mut ContinuousBlockEngine<'_, '_>,
     observation: Observation,
     state: &mut LoopState,
-) -> Result<(), FollowEnd> {
+) -> Result<bool, FollowEnd> {
     let verdict = if state.recover {
         state.recover = false;
         BranchVerdict::Noncanonical
@@ -1183,7 +1192,7 @@ async fn prove_branch(
         }
     };
     if verdict == BranchVerdict::Canonical {
-        return establish_proven_lifecycle(engine, observation);
+        return Ok(true);
     }
     match engine.recover(observation).await {
         Ok(ContinuousRecovery::Recovered(outcome)) => {
@@ -1200,7 +1209,7 @@ async fn prove_branch(
                 retained_rows = outcome.retained().rows(),
                 "aave continuous: branch recovered"
             );
-            Ok(())
+            Ok(false)
         }
         Ok(ContinuousRecovery::ResetRequired(reset)) => {
             degenbot_core::op_error!(
@@ -1228,22 +1237,20 @@ async fn prove_branch(
     }
 }
 
-/// Establish the run's lifecycle from the canonical proof a pass just made.
-///
-/// A startup classification whose resume verdict was `Noncanonical` proves
-/// nothing: it hands the runtime a `Starting` run over the stored branch, and
-/// the recovery pass that follows is what records the branch's first claim. When
-/// the next observation finds that branch canonical there is nothing to recover,
-/// so the canonical round the proof states is what persists the run's
-/// `Following`/`CatchingUp` lifecycle before any new work — the same door the
-/// block path's own canonical round takes. A run that already holds an admitted
-/// lifecycle writes nothing here: its block commit, strike resume, or recovery
-/// owns that write.
-fn establish_proven_lifecycle(
+/// Persist the ONE canonical round a pass owes before any new work: the
+/// startup proof (`Starting` with a canonical branch) and a strike resume are
+/// the same write, so they share one round, never two in a pass. A run that
+/// already holds an admitted lifecycle and no strike pause writes nothing
+/// here: its block commit or recovery owns that write.
+fn resume_canonical_round(
     engine: &mut ContinuousBlockEngine<'_, '_>,
     observation: Observation,
+    state: &mut LoopState,
+    canonical: bool,
 ) -> Result<(), FollowEnd> {
-    if engine.lifecycle() != Lifecycle::Starting {
+    let establish = canonical && engine.lifecycle() == Lifecycle::Starting;
+    let resume_strike = state.strike_pause;
+    if !establish && !resume_strike {
         return Ok(());
     }
     let round = match engine
@@ -1260,7 +1267,12 @@ fn establish_proven_lifecycle(
         }
     };
     match engine.advance_round(ObservationRound::Canonical(round)) {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            if resume_strike {
+                state.strike_pause = false;
+            }
+            Ok(())
+        }
         Err(error) => {
             let reason = error.stop_reason();
             Err(FollowEnd::Failure {
@@ -1309,54 +1321,6 @@ fn reap_watermark(
         "aave continuous: evidence reaped"
     );
     Ok(())
-}
-
-/// Resume a run one of this runner's strike rounds paused: the canonical round
-/// this observation states, over the branch the run already holds. A run an
-/// evidence cap paused is not this runner's to resume — the engine's own reap
-/// resume and the admitted block path own that.
-fn resume_struck_pause(
-    engine: &mut ContinuousBlockEngine<'_, '_>,
-    observation: Observation,
-    state: &mut LoopState,
-) -> Result<(), FollowEnd> {
-    if !state.strike_pause {
-        return Ok(());
-    }
-    let cursor = match engine.cursor_height() {
-        Ok(cursor) => cursor,
-        Err(error) => {
-            let reason = error.stop_reason();
-            return Err(FollowEnd::Failure {
-                reason,
-                error: Box::new(ContinuousSyncError::Run { reason, error }),
-            });
-        }
-    };
-    let round = match CanonicalRound::new(observation, cursor) {
-        Ok(round) => round,
-        Err(refusal) => {
-            let error = RunError::Round(refusal);
-            let reason = error.stop_reason();
-            return Err(FollowEnd::Failure {
-                reason,
-                error: Box::new(ContinuousSyncError::Run { reason, error }),
-            });
-        }
-    };
-    match engine.advance_round(ObservationRound::Canonical(round)) {
-        Ok(_) => {
-            state.strike_pause = false;
-            Ok(())
-        }
-        Err(error) => {
-            let reason = error.stop_reason();
-            Err(FollowEnd::Failure {
-                reason,
-                error: Box::new(ContinuousSyncError::Run { reason, error }),
-            })
-        }
-    }
 }
 
 /// Wait one poll in cancel-bounded slices; `false` means the cooperative cancel

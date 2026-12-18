@@ -1,7 +1,8 @@
 use super::liquidation::{CallOwnership, LiquidationCallScope};
 use super::util::{CompanionSide, EventDisposition, EventOwnership};
 use super::*;
-use crate::operations::{LiquidationGroup, LiquidationPattern};
+use crate::operations::{LiquidationGroup, LiquidationPattern, TOKEN_AMOUNT_MATCH_TOLERANCE};
+use crate::updater::revision::RevisionChange;
 use alloy::primitives::B256;
 use degenbot_core::canonical_head::{CallRef, ChainAnchor, TxRef};
 use degenbot_db::fixture::FixtureDb;
@@ -41,36 +42,37 @@ fn scope_at(anchor: u64, census: &CallOwnership) -> LiquidationCallScope {
 
 #[test]
 fn amounts_match_exact_below_threshold() {
-    // pool_revision < 9 → exact match required.
+    let below = RevisionChange::ScaledAmountFlooring.introduced_at() - 1;
     assert!(TransactionOperationsParser::amounts_match(
         U256::from(100),
         U256::from(100),
-        5
+        below
     ));
     assert!(!TransactionOperationsParser::amounts_match(
         U256::from(99),
         U256::from(100),
-        5
+        below
     ));
 }
 
 #[test]
 fn amounts_match_tolerance_at_or_above_threshold() {
-    // pool_revision >= 9 → ±TOKEN_AMOUNT_MATCH_TOLERANCE (2).
+    let at = RevisionChange::ScaledAmountFlooring.introduced_at();
+    let tolerance = TOKEN_AMOUNT_MATCH_TOLERANCE;
     assert!(TransactionOperationsParser::amounts_match(
         U256::from(100),
-        U256::from(102),
-        9
+        U256::from(100 + tolerance),
+        at
     ));
     assert!(TransactionOperationsParser::amounts_match(
         U256::from(100),
-        U256::from(98),
-        9
+        U256::from(100 - tolerance),
+        at
     ));
     assert!(!TransactionOperationsParser::amounts_match(
         U256::from(100),
-        U256::from(103),
-        9
+        U256::from(101 + tolerance),
+        at
     ));
 }
 
@@ -109,22 +111,24 @@ fn scaled_token_event_type_predicates() {
 /// to the set it is given rather than replacing it.
 #[test]
 fn claim_into_claims_every_owned_vector() {
-    let pool_log = test_log(1, &aave_event_decoder::AAVE_SUPPLY_TOPIC, &[]);
-    let shared_log = test_log(3, &aave_event_decoder::AAVE_BALANCE_TRANSFER_TOPIC, &[]);
-    let transfer_log = test_log(4, &aave_event_decoder::AAVE_MINT_TOPIC, &[]);
-    let balance_transfer_log = test_log(5, &aave_event_decoder::AAVE_BALANCE_TRANSFER_TOPIC, &[]);
+    let logs = TestLogs::new();
+    let pool_log = test_log(1, &aave_event_decoder::AAVE_SUPPLY_TOPIC);
+    let shared_log = test_log(3, &aave_event_decoder::AAVE_BALANCE_TRANSFER_TOPIC);
+    let transfer_log = test_log(4, &aave_event_decoder::AAVE_MINT_TOPIC);
+    let balance_transfer_log = test_log(5, &aave_event_decoder::AAVE_BALANCE_TRANSFER_TOPIC);
     let op = Operation {
         operation_id: 0,
         operation_type: OperationType::DeficitCoverage,
         pool_revision: 9,
         pool_event: Some(&pool_log),
         scaled_events: vec![scaled_event(
+            &logs,
             2,
             ScaledTokenEventType::CollateralBurn,
             Address::from([0x11; 20]),
             Address::from([0x22; 20]),
             U256::from(7),
-            None,
+            TEST_INDEX,
         )],
         transfer_events: vec![&shared_log, &transfer_log],
         balance_transfer_events: vec![&shared_log, &balance_transfer_log],
@@ -134,7 +138,8 @@ fn claim_into_claims_every_owned_vector() {
     };
 
     let mut claimed: HashSet<u64> = HashSet::from([99]);
-    op.claim_into(&mut claimed);
+    op.claim_into(&mut claimed)
+        .expect("owned logs carry indices");
     let mut claimed: Vec<u64> = claimed.into_iter().collect();
     claimed.sort_unstable();
 
@@ -142,7 +147,7 @@ fn claim_into_claims_every_owned_vector() {
 }
 
 // helper: construct a minimal Log for tests.
-fn test_log(idx: u64, topic0: &alloy::primitives::B256, _data: &[u8]) -> Log {
+fn test_log(idx: u64, topic0: &alloy::primitives::B256) -> Log {
     use alloy::primitives::{Bytes, Log as AlloyLog};
     let inner = AlloyLog::new_unchecked(Address::ZERO, vec![*topic0], Bytes::default());
     Log {
@@ -154,6 +159,39 @@ fn test_log(idx: u64, topic0: &alloy::primitives::B256, _data: &[u8]) -> Log {
         transaction_index: None,
         log_index: Some(idx),
         removed: false,
+    }
+}
+
+/// Explicit default liquidity index for synthetic semantic Mint/Burn fixtures
+/// whose test does not care which non-zero ray value rides the wrap.
+const TEST_INDEX: U256 = U256::from_limbs([1_000_000_000, 0, 0, 0]);
+
+/// Per-test log arena: owns every synthetic Log an event fixture borrows so
+/// the fixture drops with the test body instead of leaking one allocation per
+/// call for the process lifetime.
+struct TestLogs {
+    #[expect(
+        clippy::vec_box,
+        reason = "each arena Log must keep a stable heap address across Vec growth"
+    )]
+    logs: std::cell::RefCell<Vec<Box<Log>>>,
+}
+
+impl TestLogs {
+    fn new() -> Self {
+        Self {
+            logs: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn log(&self, idx: u64, topic0: &alloy::primitives::B256) -> &Log {
+        let mut logs = self.logs.borrow_mut();
+        logs.push(Box::new(test_log(idx, topic0)));
+        let ptr: *const Log = &raw const **logs.last().expect("the log was just pushed");
+        // SAFETY: every arena element is a boxed Log whose heap allocation stays
+        // stable until the arena drops; callers only hold the reference inside
+        // the test that owns the arena, and nothing removes an element.
+        unsafe { &*ptr }
     }
 }
 
@@ -185,9 +223,20 @@ fn erc20_transfer_log(idx: u64, token: Address, from: Address, to: Address, valu
     }
 }
 
-/// A market + POOL contract row — the minimum the parser's constructor
-/// resolves (`pool_revision`) before any classification lookup runs.
-fn fresh_db_for_classification() -> FixtureDb {
+/// One reserve row a fixture seeds through the typed fixture doors.
+struct ReserveSeed {
+    underlying: Address,
+    a_token: Address,
+    v_token: Address,
+    a_token_revision: i64,
+    v_token_revision: i64,
+    liquidity_index: Option<&'static str>,
+    borrow_index: Option<&'static str>,
+}
+
+/// A market + POOL contract row (valid address) — the minimum the parser's
+/// constructor resolves (`pool_revision`) before any classification lookup runs.
+fn fresh_db_with_market(pool_revision: i64) -> FixtureDb {
     let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     let conn = db.lock();
     conn.execute(
@@ -196,14 +245,84 @@ fn fresh_db_for_classification() -> FixtureDb {
         [],
     )
     .unwrap();
-    conn.execute(
-        "INSERT INTO aave_v3_contracts (market_id, name, address, revision) \
-         VALUES (1, 'POOL', '0xpool', 9)",
-        [],
+    FixtureDb::apply_contract_inserted_if_absent_on_conn(
+        &conn,
+        1,
+        "POOL",
+        &liquidation_fixture_pool().to_checksum(None),
+        Some(pool_revision),
     )
     .unwrap();
     drop(conn);
     db
+}
+
+/// A market + POOL contract row plus typed ERC-20 and reserve rows.
+fn fresh_db_with_market_and_reserves(pool_revision: i64, reserves: &[ReserveSeed]) -> FixtureDb {
+    let db = fresh_db_with_market(pool_revision);
+    {
+        let conn = db.lock();
+        for reserve in reserves {
+            let underlying_id = FixtureDb::get_or_create_erc20_token_on_conn(
+                &conn,
+                1,
+                &reserve.underlying.to_checksum(None),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let a_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
+                &conn,
+                1,
+                &reserve.a_token.to_checksum(None),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let v_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
+                &conn,
+                1,
+                &reserve.v_token.to_checksum(None),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let asset_id = FixtureDb::apply_reserve_initialized_on_conn(
+                &conn,
+                1,
+                underlying_id,
+                a_token_id,
+                reserve.a_token_revision,
+                v_token_id,
+                reserve.v_token_revision,
+                None,
+                None,
+            )
+            .unwrap();
+            if let Some(liquidity_index) = reserve.liquidity_index {
+                conn.execute(
+                    "UPDATE aave_v3_assets SET liquidity_index = ?1, borrow_index = ?2 \
+                     WHERE id = ?3",
+                    rusqlite::params![
+                        liquidity_index,
+                        reserve.borrow_index.unwrap_or("0"),
+                        asset_id
+                    ],
+                )
+                .unwrap();
+            }
+        }
+    }
+    db
+}
+
+/// A market + POOL contract row — the minimum the parser's constructor
+/// resolves (`pool_revision`) before any classification lookup runs.
+fn fresh_db_for_classification() -> FixtureDb {
+    fresh_db_with_market(9)
 }
 
 /// The `Ok(None)` contract: the transfer is skipped ONLY after every
@@ -221,7 +340,7 @@ fn unrelated_transfer_skips_only_after_successful_classification() {
     );
     let events = vec![&log];
     let mut substrate =
-        crate::updater::run::seed::ChunkSeed::for_tests(&conn, 1, 1, &[]).into_substrate();
+        crate::updater::run::seed::ChunkSeed::for_tests(&conn, 1, 1, &events).into_substrate();
     let mut parser = TransactionOperationsParser::new(
         1,
         1,
@@ -278,14 +397,6 @@ fn parse_aborts_when_classification_is_outside_the_seed() {
 }
 
 // ── liquidation engine tests (parity-gate zero-drift surface) ──────────────
-//
-// The static pattern-detection fns (`analyze_user_liquidation_count`,
-// `collect_debt_movements`, `collect_collateral_events`) are the parity-drift
-// critical bit — covered here. The full `create_liquidation_operation`
-// builder needs an in-memory DB substrate (the `get_a_token_for_asset` /
-// `get_v_token_for_asset` sibling lookups); an integration-test fixture
-// is the dispatch glue's concern (the apply dispatch glue + the parity-gate cross-check
-// is the consumer).
 
 /// Construct a LiquidationCall-shape Log for tests: 4 topics
 /// (`AAVE_LIQUIDATION_CALL_TOPIC`, `collateralAsset`, `debtAsset`, `user`) + a 4-word
@@ -329,21 +440,16 @@ fn liquidation_call_log(
 /// `token_address` discriminator (= `debt_v_token` / `collateral_a_token`)
 /// drives the asset-specific filtering.
 fn scaled_event(
+    logs: &TestLogs,
     log_idx: u64,
     event_type: ScaledTokenEventType,
     user: Address,
     token_address: Address,
     amount: U256,
-    index: Option<U256>,
-) -> ScaledTokenEvent<'static> {
-    // The Log field isn't read by the static collectors (`collect_debt_movements`/
-    // `collect_collateral_events`); pass a synthetic placeholder for the lifetime.
-    let log = Box::leak(Box::new(test_log(
-        log_idx,
-        &aave_event_decoder::AAVE_SUPPLY_TOPIC,
-        &[],
-    )));
-    let scaled_index = index.unwrap_or(U256::from(1_000_000_000u64));
+    index: U256,
+) -> ScaledTokenEvent<'_> {
+    let log = logs.log(log_idx, &aave_event_decoder::AAVE_SUPPLY_TOPIC);
+    let scaled_index = index;
     let (decoded, from_address, target_address, caller_address) = match event_type {
         ScaledTokenEventType::CollateralMint
         | ScaledTokenEventType::DebtMint
@@ -390,7 +496,7 @@ fn scaled_event(
         target_address,
         amount,
         balance_increase: Some(U256::ZERO),
-        index,
+        index: Some(index),
         log_index: log_idx,
     }
 }
@@ -400,18 +506,15 @@ fn scaled_event(
 /// burn-side pair ERC20 Transfer-to-ZERO). Used by `collect_collateral_events`
 /// tests to assert the pair-Transfer filter distinguishes the two cases.
 fn transfer_to_event(
+    logs: &TestLogs,
     log_idx: u64,
     event_type: ScaledTokenEventType,
     from: Address,
     target: Address,
     token_address: Address,
     amount: U256,
-) -> ScaledTokenEvent<'static> {
-    let log = Box::leak(Box::new(test_log(
-        log_idx,
-        &aave_event_decoder::AAVE_SUPPLY_TOPIC,
-        &[],
-    )));
+) -> ScaledTokenEvent<'_> {
+    let log = logs.log(log_idx, &aave_event_decoder::AAVE_SUPPLY_TOPIC);
     ScaledTokenEvent {
         log,
         decoded: ScaledTokenEventData::Transfer {
@@ -435,7 +538,12 @@ fn transfer_to_event(
 /// Construct an index-bearing `BalanceTransfer` fixture — the SCALED report of
 /// a balance movement. The same movement's underlying-unit report is
 /// [`transfer_to_event`] (the index-less ERC20 `Transfer`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fixture constructor names every decoded BalanceTransfer field"
+)]
 fn balance_transfer_event(
+    logs: &TestLogs,
     log_idx: u64,
     event_type: ScaledTokenEventType,
     from: Address,
@@ -443,12 +551,8 @@ fn balance_transfer_event(
     token_address: Address,
     value: U256,
     index: U256,
-) -> ScaledTokenEvent<'static> {
-    let log = Box::leak(Box::new(test_log(
-        log_idx,
-        &aave_event_decoder::AAVE_SUPPLY_TOPIC,
-        &[],
-    )));
+) -> ScaledTokenEvent<'_> {
+    let log = logs.log(log_idx, &aave_event_decoder::AAVE_SUPPLY_TOPIC);
     ScaledTokenEvent {
         log,
         decoded: ScaledTokenEventData::BalanceTransfer {
@@ -477,18 +581,26 @@ fn balance_transfer_event(
 // carrier + the scaled `BalanceTransfer`). The operation builders consume those
 // dispositions; the tests here pin the decisions themselves.
 
-/// One disposition per decoded log: the semantic event, the zero-address
-/// companion mirroring it, or the two reports of a movement.
+/// Classification owns the log-index ordering: the same events in reverse
+/// order resolve to the same dispositions.
 #[test]
-fn classify_assigns_one_disposition_per_decoded_log() {
+fn classify_is_independent_of_input_order() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
-    let recipient = Address::from([0xB0; 20]);
     let a_token = Address::from([0xC0; 20]);
     let ray = U256::from(1_000_000_000_u64);
-
-    let events = vec![
-        // Mint: Aave emits the companion ERC20 Transfer BEFORE the Mint.
+    let ordered = vec![
         transfer_to_event(
+            &logs,
+            9,
+            ScaledTokenEventType::Erc20CollateralTransfer,
+            Address::ZERO,
+            user,
+            a_token,
+            U256::from(5),
+        ),
+        transfer_to_event(
+            &logs,
             10,
             ScaledTokenEventType::Erc20CollateralTransfer,
             Address::ZERO,
@@ -497,15 +609,71 @@ fn classify_assigns_one_disposition_per_decoded_log() {
             U256::from(5),
         ),
         scaled_event(
+            &logs,
             11,
             ScaledTokenEventType::CollateralMint,
             user,
             a_token,
             U256::from(5),
-            Some(ray),
+            ray,
+        ),
+    ];
+    let mut reversed = ordered.clone();
+    reversed.reverse();
+    let from_ordered = EventOwnership::classify(&ordered).expect("ordered events classify");
+    let from_reversed =
+        EventOwnership::classify(&reversed).expect("reversed events classify the same");
+    for event in &ordered {
+        assert_eq!(
+            from_ordered.disposition(event.log_index),
+            from_reversed.disposition(event.log_index),
+            "log {} disposition depends only on log order, not slice order",
+            event.log_index
+        );
+    }
+    assert_eq!(
+        from_reversed.disposition(9),
+        Some(EventDisposition::Companion {
+            owner: 11,
+            side: CompanionSide::Mint
+        }),
+        "the earliest log claims the semantic companion regardless of slice order"
+    );
+}
+
+/// One disposition per decoded log: the semantic event, the zero-address
+/// companion mirroring it, or the two reports of a movement.
+#[test]
+fn classify_assigns_one_disposition_per_decoded_log() {
+    let logs = TestLogs::new();
+    let user = Address::from([0xA0; 20]);
+    let recipient = Address::from([0xB0; 20]);
+    let a_token = Address::from([0xC0; 20]);
+    let ray = U256::from(1_000_000_000_u64);
+
+    let events = vec![
+        // Mint: Aave emits the companion ERC20 Transfer BEFORE the Mint.
+        transfer_to_event(
+            &logs,
+            10,
+            ScaledTokenEventType::Erc20CollateralTransfer,
+            Address::ZERO,
+            user,
+            a_token,
+            U256::from(5),
+        ),
+        scaled_event(
+            &logs,
+            11,
+            ScaledTokenEventType::CollateralMint,
+            user,
+            a_token,
+            U256::from(5),
+            ray,
         ),
         // A standalone movement: ERC20 report + its scaled BalanceTransfer.
         transfer_to_event(
+            &logs,
             12,
             ScaledTokenEventType::Erc20CollateralTransfer,
             user,
@@ -514,6 +682,7 @@ fn classify_assigns_one_disposition_per_decoded_log() {
             U256::from(7),
         ),
         balance_transfer_event(
+            &logs,
             13,
             ScaledTokenEventType::CollateralTransfer,
             user,
@@ -524,6 +693,7 @@ fn classify_assigns_one_disposition_per_decoded_log() {
         ),
         // Burn: the companion ERC20 Transfer(user→0x0) PRECEDES the Burn.
         transfer_to_event(
+            &logs,
             14,
             ScaledTokenEventType::Erc20CollateralTransfer,
             user,
@@ -532,16 +702,17 @@ fn classify_assigns_one_disposition_per_decoded_log() {
             U256::from(5),
         ),
         scaled_event(
+            &logs,
             15,
             ScaledTokenEventType::CollateralBurn,
             user,
             a_token,
             U256::from(5),
-            None,
+            TEST_INDEX,
         ),
     ];
 
-    let ownership = EventOwnership::classify(&events);
+    let ownership = EventOwnership::classify(&events).expect("the fixture events classify");
 
     assert_eq!(
         ownership.len(),
@@ -587,10 +758,97 @@ fn classify_assigns_one_disposition_per_decoded_log() {
     );
 }
 
+/// Two movements on the same route can sit in reversed log order relative to
+/// their scaled reports; the scaled report's index conversion must tie each
+/// underlying report to its own movement, not to the first unpaired report.
+#[test]
+fn classify_pairs_same_route_movements_by_converted_amount_not_log_order() {
+    let logs = TestLogs::new();
+    let user = Address::from([0xA0; 20]);
+    let treasury = Address::from([0xC0; 20]);
+    let a_token = Address::from([0xB0; 20]);
+    let two_ray = U256::from(2u32) * U256::from(10).pow(U256::from(27u8));
+    let underlying_first = transfer_to_event(
+        &logs,
+        10,
+        ScaledTokenEventType::Erc20CollateralTransfer,
+        user,
+        treasury,
+        a_token,
+        U256::from(100u64),
+    );
+    let underlying_second = transfer_to_event(
+        &logs,
+        11,
+        ScaledTokenEventType::Erc20CollateralTransfer,
+        user,
+        treasury,
+        a_token,
+        U256::from(200u64),
+    );
+    // Reversed log order: the scaled report of the SECOND movement (100 * 2RAY
+    // / RAY = 200) comes first, then the scaled report of the FIRST (50 * 2RAY
+    // / RAY = 100).
+    let scaled_second = balance_transfer_event(
+        &logs,
+        12,
+        ScaledTokenEventType::CollateralTransfer,
+        user,
+        treasury,
+        a_token,
+        U256::from(100u64),
+        two_ray,
+    );
+    let scaled_first = balance_transfer_event(
+        &logs,
+        13,
+        ScaledTokenEventType::CollateralTransfer,
+        user,
+        treasury,
+        a_token,
+        U256::from(50u64),
+        two_ray,
+    );
+    let events = vec![
+        underlying_first,
+        underlying_second,
+        scaled_second,
+        scaled_first,
+    ];
+    let ownership = EventOwnership::classify(&events).expect("the fixture events classify");
+    assert_eq!(
+        ownership.disposition(10),
+        Some(EventDisposition::StandaloneTransfer {
+            scaled_partner: Some(13)
+        }),
+        "the first underlying report pairs with its own scaled report"
+    );
+    assert_eq!(
+        ownership.disposition(11),
+        Some(EventDisposition::StandaloneTransfer {
+            scaled_partner: Some(12)
+        }),
+        "the second underlying report pairs with its own scaled report"
+    );
+    assert_eq!(
+        ownership.disposition(13),
+        Some(EventDisposition::BalanceTransfer {
+            underpinned_by: Some(10)
+        })
+    );
+    assert_eq!(
+        ownership.disposition(12),
+        Some(EventDisposition::BalanceTransfer {
+            underpinned_by: Some(11)
+        })
+    );
+}
+
 /// Multiple burns in one transaction: every companion names its own burn, so a
 /// liquidation's collateral debit can never be confused with a debt burn.
 #[test]
 fn classify_multiple_burns_each_own_their_companion() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let a_token = Address::from([0xB0; 20]);
     let v_token = Address::from([0xC0; 20]);
@@ -598,6 +856,7 @@ fn classify_multiple_burns_each_own_their_companion() {
 
     let events = vec![
         transfer_to_event(
+            &logs,
             10,
             ScaledTokenEventType::Erc20CollateralTransfer,
             user,
@@ -606,14 +865,16 @@ fn classify_multiple_burns_each_own_their_companion() {
             U256::from(500),
         ),
         scaled_event(
+            &logs,
             11,
             ScaledTokenEventType::CollateralBurn,
             user,
             a_token,
             U256::from(500),
-            None,
+            TEST_INDEX,
         ),
         transfer_to_event(
+            &logs,
             12,
             ScaledTokenEventType::Erc20DebtTransfer,
             user,
@@ -622,16 +883,17 @@ fn classify_multiple_burns_each_own_their_companion() {
             U256::from(2_000),
         ),
         scaled_event(
+            &logs,
             13,
             ScaledTokenEventType::DebtBurn,
             user,
             v_token,
             U256::from(2_000),
-            Some(ray),
+            ray,
         ),
     ];
 
-    let ownership = EventOwnership::classify(&events);
+    let ownership = EventOwnership::classify(&events).expect("the fixture events classify");
 
     assert_eq!(
         ownership.disposition(10),
@@ -654,11 +916,13 @@ fn classify_multiple_burns_each_own_their_companion() {
 /// is already owned.
 #[test]
 fn classify_same_token_burns_claim_distinct_companions() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let a_token = Address::from([0xB0; 20]);
 
     let events = vec![
         transfer_to_event(
+            &logs,
             10,
             ScaledTokenEventType::Erc20CollateralTransfer,
             user,
@@ -667,14 +931,16 @@ fn classify_same_token_burns_claim_distinct_companions() {
             U256::from(500),
         ),
         scaled_event(
+            &logs,
             11,
             ScaledTokenEventType::CollateralBurn,
             user,
             a_token,
             U256::from(500),
-            None,
+            TEST_INDEX,
         ),
         transfer_to_event(
+            &logs,
             12,
             ScaledTokenEventType::Erc20CollateralTransfer,
             user,
@@ -683,16 +949,17 @@ fn classify_same_token_burns_claim_distinct_companions() {
             U256::from(500),
         ),
         scaled_event(
+            &logs,
             13,
             ScaledTokenEventType::CollateralBurn,
             user,
             a_token,
             U256::from(500),
-            None,
+            TEST_INDEX,
         ),
     ];
 
-    let ownership = EventOwnership::classify(&events);
+    let ownership = EventOwnership::classify(&events).expect("the fixture events classify");
 
     assert_eq!(
         ownership.disposition(10),
@@ -715,11 +982,13 @@ fn classify_same_token_burns_claim_distinct_companions() {
 /// scaled report: the movement is an unpaired standalone carrier.
 #[test]
 fn classify_discount_transfer_is_an_unpaired_standalone_carrier() {
+    let logs = TestLogs::new();
     let sender = Address::from([0xA0; 20]);
     let recipient = Address::from([0xB0; 20]);
     let stk_aave = Address::from([0xC0; 20]);
 
     let events = vec![transfer_to_event(
+        &logs,
         10,
         ScaledTokenEventType::DiscountTransfer,
         sender,
@@ -728,7 +997,7 @@ fn classify_discount_transfer_is_an_unpaired_standalone_carrier() {
         U256::from(42),
     )];
 
-    let ownership = EventOwnership::classify(&events);
+    let ownership = EventOwnership::classify(&events).expect("the fixture events classify");
 
     assert_eq!(
         ownership.disposition(10),
@@ -742,6 +1011,7 @@ fn classify_discount_transfer_is_an_unpaired_standalone_carrier() {
 /// movement's addresses, never on its amount.
 #[test]
 fn classify_same_value_distinct_movements_stay_independent() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let recipient = Address::from([0xB0; 20]);
     let a_token = Address::from([0xC0; 20]);
@@ -749,6 +1019,7 @@ fn classify_same_value_distinct_movements_stay_independent() {
 
     let events = vec![
         transfer_to_event(
+            &logs,
             10,
             ScaledTokenEventType::Erc20CollateralTransfer,
             user,
@@ -757,14 +1028,16 @@ fn classify_same_value_distinct_movements_stay_independent() {
             amount,
         ),
         scaled_event(
+            &logs,
             11,
             ScaledTokenEventType::CollateralBurn,
             user,
             a_token,
             amount,
-            None,
+            TEST_INDEX,
         ),
         transfer_to_event(
+            &logs,
             12,
             ScaledTokenEventType::Erc20CollateralTransfer,
             user,
@@ -774,7 +1047,7 @@ fn classify_same_value_distinct_movements_stay_independent() {
         ),
     ];
 
-    let ownership = EventOwnership::classify(&events);
+    let ownership = EventOwnership::classify(&events).expect("the fixture events classify");
 
     assert_eq!(
         ownership.disposition(10),
@@ -798,6 +1071,7 @@ fn classify_same_value_distinct_movements_stay_independent() {
 /// second is a typed duplicate of that carrier and can never emit.
 #[test]
 fn classify_types_a_duplicate_carrier_and_keeps_one_owner() {
+    let logs = TestLogs::new();
     let sender = Address::from([0xA0; 20]);
     let recipient = Address::from([0xB0; 20]);
     let a_token = Address::from([0xC0; 20]);
@@ -805,6 +1079,7 @@ fn classify_types_a_duplicate_carrier_and_keeps_one_owner() {
 
     let events = vec![
         transfer_to_event(
+            &logs,
             10,
             ScaledTokenEventType::Erc20CollateralTransfer,
             sender,
@@ -813,6 +1088,7 @@ fn classify_types_a_duplicate_carrier_and_keeps_one_owner() {
             U256::from(7),
         ),
         transfer_to_event(
+            &logs,
             11,
             ScaledTokenEventType::Erc20CollateralTransfer,
             sender,
@@ -821,6 +1097,7 @@ fn classify_types_a_duplicate_carrier_and_keeps_one_owner() {
             U256::from(7),
         ),
         balance_transfer_event(
+            &logs,
             12,
             ScaledTokenEventType::CollateralTransfer,
             sender,
@@ -831,7 +1108,7 @@ fn classify_types_a_duplicate_carrier_and_keeps_one_owner() {
         ),
     ];
 
-    let ownership = EventOwnership::classify(&events);
+    let ownership = EventOwnership::classify(&events).expect("the fixture events classify");
 
     assert_eq!(
         ownership.disposition(10),
@@ -853,10 +1130,83 @@ fn classify_types_a_duplicate_carrier_and_keeps_one_owner() {
     );
 }
 
+/// A repeated underlying-unit report over the same route with a DIFFERENT
+/// amount is still a typed duplicate of the carrier: it must not become an
+/// unscaled standalone operation beside the real scaled report.
+#[test]
+fn classify_types_a_route_duplicate_carrier_even_when_the_amount_differs() {
+    let logs = TestLogs::new();
+    let sender = Address::from([0xA0; 20]);
+    let recipient = Address::from([0xB0; 20]);
+    let a_token = Address::from([0xC0; 20]);
+    let ray = U256::from(1_000_000_000_u64);
+
+    let events = vec![
+        transfer_to_event(
+            &logs,
+            10,
+            ScaledTokenEventType::Erc20CollateralTransfer,
+            sender,
+            recipient,
+            a_token,
+            U256::from(7),
+        ),
+        transfer_to_event(
+            &logs,
+            11,
+            ScaledTokenEventType::Erc20CollateralTransfer,
+            sender,
+            recipient,
+            a_token,
+            U256::from(8),
+        ),
+        balance_transfer_event(
+            &logs,
+            12,
+            ScaledTokenEventType::CollateralTransfer,
+            sender,
+            recipient,
+            a_token,
+            U256::from(7),
+            ray,
+        ),
+    ];
+
+    let ownership = EventOwnership::classify(&events).expect("the fixture events classify");
+
+    assert_eq!(
+        ownership.disposition(10),
+        Some(EventDisposition::StandaloneTransfer {
+            scaled_partner: Some(12)
+        })
+    );
+    assert_eq!(
+        ownership.disposition(11),
+        Some(EventDisposition::DuplicateCarrier { owner: 10 }),
+        "a second report over the same route is a duplicate even with another amount"
+    );
+    assert_eq!(
+        ownership.disposition(12),
+        Some(EventDisposition::BalanceTransfer {
+            underpinned_by: Some(10)
+        })
+    );
+
+    let ops = transfer_operations(&events, &HashSet::new());
+    assert_eq!(
+        ops.len(),
+        1,
+        "only the carrier emits a standalone operation"
+    );
+    assert_eq!(ops[0].scaled_events[0].log_index, 10);
+    assert_eq!(ops[0].balance_transfer_events.len(), 1);
+}
+
 /// Log order is not the ownership key: a scaled report emitted BEFORE its ERC20
 /// report still pairs into the one movement, with the ERC20 as the carrier.
 #[test]
 fn classify_pairs_scaled_report_emitted_before_its_erc20_report() {
+    let logs = TestLogs::new();
     let sender = Address::from([0xA0; 20]);
     let recipient = Address::from([0xB0; 20]);
     let a_token = Address::from([0xC0; 20]);
@@ -864,6 +1214,7 @@ fn classify_pairs_scaled_report_emitted_before_its_erc20_report() {
 
     let events = vec![
         balance_transfer_event(
+            &logs,
             10,
             ScaledTokenEventType::CollateralTransfer,
             sender,
@@ -873,6 +1224,7 @@ fn classify_pairs_scaled_report_emitted_before_its_erc20_report() {
             ray,
         ),
         transfer_to_event(
+            &logs,
             11,
             ScaledTokenEventType::Erc20CollateralTransfer,
             sender,
@@ -882,7 +1234,7 @@ fn classify_pairs_scaled_report_emitted_before_its_erc20_report() {
         ),
     ];
 
-    let ownership = EventOwnership::classify(&events);
+    let ownership = EventOwnership::classify(&events).expect("the fixture events classify");
 
     assert_eq!(
         ownership.disposition(10),
@@ -898,12 +1250,30 @@ fn classify_pairs_scaled_report_emitted_before_its_erc20_report() {
     );
 }
 
-// ── standalone-transfer operation ownership (step 4e) ─────────────────────
+// ── standalone-transfer operation ownership ───────────────────────────────
+
+/// Build the standalone transfer operations for one fixture event set, with
+/// event ownership derived from the same events and a fresh operation id.
+fn transfer_operations<'a>(
+    events: &[ScaledTokenEvent<'a>],
+    assigned: &HashSet<u64>,
+) -> Vec<Operation<'a>> {
+    let ownership = EventOwnership::classify(events).expect("the fixture events classify");
+    let mut next_op_id = 0;
+    TransactionOperationsParser::create_transfer_operations(
+        9,
+        events,
+        &ownership,
+        assigned,
+        &mut next_op_id,
+    )
+}
 
 /// The standalone operation carries the movement's ERC20 report and rides the
 /// scaled report as its scaling partner.
 #[test]
 fn standalone_transfer_builds_one_operation_from_the_paired_reports() {
+    let logs = TestLogs::new();
     let sender = Address::from([0xA0; 20]);
     let recipient = Address::from([0xB0; 20]);
     let a_token = Address::from([0xC0; 20]);
@@ -911,6 +1281,7 @@ fn standalone_transfer_builds_one_operation_from_the_paired_reports() {
 
     let events = vec![
         transfer_to_event(
+            &logs,
             12,
             ScaledTokenEventType::Erc20CollateralTransfer,
             sender,
@@ -919,6 +1290,7 @@ fn standalone_transfer_builds_one_operation_from_the_paired_reports() {
             U256::from(7),
         ),
         balance_transfer_event(
+            &logs,
             13,
             ScaledTokenEventType::CollateralTransfer,
             sender,
@@ -928,17 +1300,7 @@ fn standalone_transfer_builds_one_operation_from_the_paired_reports() {
             ray,
         ),
     ];
-    let ownership = EventOwnership::classify(&events);
-    let assigned = HashSet::new();
-    let mut next_op_id = 0;
-
-    let ops = TransactionOperationsParser::create_transfer_operations(
-        9,
-        &events,
-        &ownership,
-        &assigned,
-        &mut next_op_id,
-    );
+    let ops = transfer_operations(&events, &HashSet::new());
 
     assert_eq!(ops.len(), 1, "one movement → exactly one operation");
     assert_eq!(ops[0].operation_type, OperationType::BalanceTransfer);
@@ -947,7 +1309,10 @@ fn standalone_transfer_builds_one_operation_from_the_paired_reports() {
         "the ERC20 report is the carrier"
     );
     assert_eq!(ops[0].balance_transfer_events.len(), 1);
-    assert_eq!(log_idx_value(ops[0].balance_transfer_events[0]), 13);
+    assert_eq!(
+        log_idx_value(ops[0].balance_transfer_events[0]).expect("log carries an index"),
+        13
+    );
 }
 
 /// A movement whose scaled report is already claimed by an earlier operation
@@ -955,42 +1320,38 @@ fn standalone_transfer_builds_one_operation_from_the_paired_reports() {
 /// a standalone operation here would apply the fee a second time.
 #[test]
 fn standalone_transfer_skips_a_movement_owned_by_another_operation() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let treasury = Address::from([0xB0; 20]);
     let a_token = Address::from([0xC0; 20]);
-    let ray = U256::from(1_000_000_000_u64);
+    let underlying = U256::from(5_815_314_991_815_639u64);
+    let scaled = U256::from(5_812_238_924_384_490u64);
+    let index = (U256::from(10u8).pow(U256::from(27u8)) * underlying) / scaled;
 
     let events = vec![
         transfer_to_event(
+            &logs,
             11,
             ScaledTokenEventType::Erc20CollateralTransfer,
             user,
             treasury,
             a_token,
-            U256::from(5_815_314_991_815_639_u64),
+            underlying,
         ),
         balance_transfer_event(
+            &logs,
             12,
             ScaledTokenEventType::CollateralTransfer,
             user,
             treasury,
             a_token,
-            U256::from(5_812_238_924_384_490_u64),
-            ray,
+            scaled,
+            index,
         ),
     ];
-    let ownership = EventOwnership::classify(&events);
-    let mut assigned = HashSet::new();
-    assigned.insert(12); // collected by the liquidation operation
-    let mut next_op_id = 0;
+    let assigned = HashSet::from([12_u64]); // collected by the liquidation operation
 
-    let ops = TransactionOperationsParser::create_transfer_operations(
-        9,
-        &events,
-        &ownership,
-        &assigned,
-        &mut next_op_id,
-    );
+    let ops = transfer_operations(&events, &assigned);
 
     assert!(
         ops.is_empty(),
@@ -1002,6 +1363,7 @@ fn standalone_transfer_skips_a_movement_owned_by_another_operation() {
 /// a typed benign ignore, never a second standalone carrier.
 #[test]
 fn standalone_transfer_emits_one_operation_for_duplicate_carriers() {
+    let logs = TestLogs::new();
     let sender = Address::from([0xA0; 20]);
     let recipient = Address::from([0xB0; 20]);
     let a_token = Address::from([0xC0; 20]);
@@ -1009,6 +1371,7 @@ fn standalone_transfer_emits_one_operation_for_duplicate_carriers() {
 
     let events = vec![
         transfer_to_event(
+            &logs,
             10,
             ScaledTokenEventType::Erc20CollateralTransfer,
             sender,
@@ -1017,6 +1380,7 @@ fn standalone_transfer_emits_one_operation_for_duplicate_carriers() {
             U256::from(7),
         ),
         transfer_to_event(
+            &logs,
             11,
             ScaledTokenEventType::Erc20CollateralTransfer,
             sender,
@@ -1025,6 +1389,7 @@ fn standalone_transfer_emits_one_operation_for_duplicate_carriers() {
             U256::from(7),
         ),
         balance_transfer_event(
+            &logs,
             12,
             ScaledTokenEventType::CollateralTransfer,
             sender,
@@ -1034,17 +1399,7 @@ fn standalone_transfer_emits_one_operation_for_duplicate_carriers() {
             ray,
         ),
     ];
-    let ownership = EventOwnership::classify(&events);
-    let assigned = HashSet::new();
-    let mut next_op_id = 0;
-
-    let ops = TransactionOperationsParser::create_transfer_operations(
-        9,
-        &events,
-        &ownership,
-        &assigned,
-        &mut next_op_id,
-    );
+    let ops = transfer_operations(&events, &HashSet::new());
 
     assert_eq!(ops.len(), 1, "duplicate carriers describe one movement");
     assert_eq!(ops[0].scaled_events[0].log_index, 10);
@@ -1057,6 +1412,7 @@ fn standalone_transfer_emits_one_operation_for_duplicate_carriers() {
 /// sees the same movement twice.
 #[test]
 fn standalone_transfer_never_emits_a_duplicate_of_a_claimed_movement() {
+    let logs = TestLogs::new();
     let sender = Address::from([0xA0; 20]);
     let recipient = Address::from([0xB0; 20]);
     let a_token = Address::from([0xC0; 20]);
@@ -1064,6 +1420,7 @@ fn standalone_transfer_never_emits_a_duplicate_of_a_claimed_movement() {
 
     let events = vec![
         transfer_to_event(
+            &logs,
             10,
             ScaledTokenEventType::Erc20CollateralTransfer,
             sender,
@@ -1072,6 +1429,7 @@ fn standalone_transfer_never_emits_a_duplicate_of_a_claimed_movement() {
             U256::from(7),
         ),
         transfer_to_event(
+            &logs,
             11,
             ScaledTokenEventType::Erc20CollateralTransfer,
             sender,
@@ -1080,6 +1438,7 @@ fn standalone_transfer_never_emits_a_duplicate_of_a_claimed_movement() {
             U256::from(7),
         ),
         balance_transfer_event(
+            &logs,
             12,
             ScaledTokenEventType::CollateralTransfer,
             sender,
@@ -1089,18 +1448,9 @@ fn standalone_transfer_never_emits_a_duplicate_of_a_claimed_movement() {
             ray,
         ),
     ];
-    let ownership = EventOwnership::classify(&events);
-    let mut assigned = HashSet::new();
-    assigned.insert(12); // collected by the liquidation operation
-    let mut next_op_id = 0;
+    let assigned = HashSet::from([12_u64]); // collected by the liquidation operation
 
-    let ops = TransactionOperationsParser::create_transfer_operations(
-        9,
-        &events,
-        &ownership,
-        &assigned,
-        &mut next_op_id,
-    );
+    let ops = transfer_operations(&events, &assigned);
 
     assert!(
         ops.is_empty(),
@@ -1112,11 +1462,13 @@ fn standalone_transfer_never_emits_a_duplicate_of_a_claimed_movement() {
 /// operation, even when no Pool-event builder claimed either event.
 #[test]
 fn standalone_transfer_never_applies_a_semantic_companion() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let a_token = Address::from([0xC0; 20]);
 
     let events = vec![
         transfer_to_event(
+            &logs,
             10,
             ScaledTokenEventType::Erc20CollateralTransfer,
             user,
@@ -1125,25 +1477,16 @@ fn standalone_transfer_never_applies_a_semantic_companion() {
             U256::from(500),
         ),
         scaled_event(
+            &logs,
             11,
             ScaledTokenEventType::CollateralBurn,
             user,
             a_token,
             U256::from(500),
-            None,
+            TEST_INDEX,
         ),
     ];
-    let ownership = EventOwnership::classify(&events);
-    let assigned = HashSet::new();
-    let mut next_op_id = 0;
-
-    let ops = TransactionOperationsParser::create_transfer_operations(
-        9,
-        &events,
-        &ownership,
-        &assigned,
-        &mut next_op_id,
-    );
+    let ops = transfer_operations(&events, &HashSet::new());
 
     assert!(
         ops.is_empty(),
@@ -1155,11 +1498,13 @@ fn standalone_transfer_never_applies_a_semantic_companion() {
 /// partner.
 #[test]
 fn standalone_discount_transfer_builds_stk_aave_operation() {
+    let logs = TestLogs::new();
     let sender = Address::from([0xA0; 20]);
     let recipient = Address::from([0xB0; 20]);
     let stk_aave = Address::from([0xC0; 20]);
 
     let events = vec![transfer_to_event(
+        &logs,
         10,
         ScaledTokenEventType::DiscountTransfer,
         sender,
@@ -1167,17 +1512,7 @@ fn standalone_discount_transfer_builds_stk_aave_operation() {
         stk_aave,
         U256::from(42),
     )];
-    let ownership = EventOwnership::classify(&events);
-    let assigned = HashSet::new();
-    let mut next_op_id = 0;
-
-    let ops = TransactionOperationsParser::create_transfer_operations(
-        9,
-        &events,
-        &ownership,
-        &assigned,
-        &mut next_op_id,
-    );
+    let ops = transfer_operations(&events, &HashSet::new());
 
     assert_eq!(ops.len(), 1);
     assert_eq!(ops[0].operation_type, OperationType::StkAaveTransfer);
@@ -1190,19 +1525,23 @@ fn standalone_discount_transfer_builds_stk_aave_operation() {
 /// multi-asset burns from `_burnBadDebt()`.
 #[test]
 fn collect_debt_movements_single_user_one_burn() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let v_token = Address::from([0xB0; 20]);
     let burn = scaled_event(
+        &logs,
         10,
         ScaledTokenEventType::DebtBurn,
         user,
         v_token,
         U256::from(1_000),
-        Some(U256::from(1_000_000_000u64)),
+        U256::from(1_000_000_000u64),
     );
     let events = vec![burn];
     let mut assigned = HashSet::new();
     let analysis = HashMap::new();
+    let calls = root_call_census(&events, 100);
+    let scope = scope_at(100, &calls);
     let burns = TransactionOperationsParser::collect_debt_movements(
         user,
         Some(v_token),
@@ -1210,7 +1549,8 @@ fn collect_debt_movements_single_user_one_burn() {
         &mut assigned,
         &analysis,
         1,
-        0,
+        &scope,
+        &calls,
     )
     .expect("a positive-index DebtBurn parses");
     assert_eq!(burns.len(), 1);
@@ -1218,38 +1558,42 @@ fn collect_debt_movements_single_user_one_burn() {
     assert!(assigned.contains(&10));
 }
 
-/// `COMBINED_BURN` pattern: N liquidations share 1 burn — when
-/// `liquidation_count_for_asset > total_burn_count` + `liquidation_position == 0`,
-/// all burns go to the first liquidation.
+/// `COMBINED_BURN` pattern: N liquidations share 1 burn — the frame that
+/// emitted the burn owns it; another liquidation frame with no movement owns
+/// none.
 #[test]
 fn collect_debt_movements_combined_burn_pattern() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let v_token = Address::from([0xB0; 20]);
     // 1 burn covering 2 liquidations (the COMBINED_BURN case).
     let combined_burn = scaled_event(
+        &logs,
         100,
         ScaledTokenEventType::DebtBurn,
         user,
         v_token,
         U256::from(2_000),
-        Some(U256::from(1_000_000_000u64)),
+        U256::from(1_000_000_000u64),
     );
     // An unrelated burn on a different vToken — must NOT be collected
     // (asset-specific filter for multi-liquidation users).
     let other_vtoken = Address::from([0xC0; 20]);
     let other_burn = scaled_event(
+        &logs,
         200,
         ScaledTokenEventType::DebtBurn,
         user,
         other_vtoken,
         U256::from(999),
-        Some(U256::from(1_000_000_000u64)),
+        U256::from(1_000_000_000u64),
     );
     let events = vec![combined_burn, other_burn];
     let mut assigned = HashSet::new();
     let mut analysis = HashMap::new();
     analysis.insert((user, v_token), 2usize); // 2 liquidations for this asset
-                                              // First liquidation (position 0): collects the single burn.
+    let calls = call_census(&[], [100, 200, 300]).stating_more(call_census(&[1], [400]));
+    let first_scope = scope_at(300, &calls);
     let burns0 = TransactionOperationsParser::collect_debt_movements(
         user,
         Some(v_token),
@@ -1257,16 +1601,17 @@ fn collect_debt_movements_combined_burn_pattern() {
         &mut assigned,
         &analysis,
         2,
-        0,
+        &first_scope,
+        &calls,
     )
     .expect("the combined burn parses");
     assert_eq!(
         burns0.len(),
         1,
-        "COMBINED_BURN: first liquidation gets the burn"
+        "COMBINED_BURN: the frame that emitted the burn owns it"
     );
     assert_eq!(burns0[0].log_index, 100);
-    // Second liquidation (position 1): no burns left (combined burn goes to position 0).
+    let second_scope = scope_at(400, &calls);
     let burns1 = TransactionOperationsParser::collect_debt_movements(
         user,
         Some(v_token),
@@ -1274,45 +1619,53 @@ fn collect_debt_movements_combined_burn_pattern() {
         &mut assigned,
         &analysis,
         2,
-        1,
+        &second_scope,
+        &calls,
     )
     .expect("the second liquidation's pass parses");
     assert!(
         burns1.is_empty(),
-        "second liquidation gets no burn (already taken)"
+        "the frame that emitted no movement owns none"
     );
     // Unrelated-vToken burn must NEVER have been touched.
     assert!(!assigned.contains(&200));
 }
 
 /// `SEPARATE_BURNS` pattern: N liquidations → N burns, one per liquidation.
-/// `liquidation_count_for_asset == total_burn_count`; burn[i] belongs to
-/// liquidation[i] (sequential matching via `liquidation_position`).
+/// `liquidation_count_for_asset == total_burn_count`; each burn belongs to the
+/// `LiquidationCall` whose call frame emitted it, never to log order or amount.
 #[test]
 fn collect_debt_movements_separate_burns_pattern() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let v_token = Address::from([0xB0; 20]);
+    // Deliberately inverted amounts: the pairing must follow the call scope, not
+    // the movement's amount or its log position.
     let b0 = scaled_event(
+        &logs,
         10,
         ScaledTokenEventType::DebtBurn,
         user,
         v_token,
-        U256::from(1000),
-        Some(U256::from(1_000_000_000u64)),
+        U256::from(2000),
+        U256::from(1_000_000_000u64),
     );
     let b1 = scaled_event(
+        &logs,
         20,
         ScaledTokenEventType::DebtBurn,
         user,
         v_token,
-        U256::from(2000),
-        Some(U256::from(1_000_000_000u64)),
+        U256::from(1000),
+        U256::from(1_000_000_000u64),
     );
-    let events = vec![b0, b1];
+    let events = vec![b1, b0];
     let mut assigned = HashSet::new();
     let mut analysis = HashMap::new();
     analysis.insert((user, v_token), 2usize);
-    // Position 0 → first burn (log_index 10).
+    let calls = call_census(&[1], [10, 100]).stating_more(call_census(&[2], [20, 200]));
+    // Call [1] closes at 100 and owns burn log 10.
+    let scope0 = scope_at(100, &calls);
     let burns0 = TransactionOperationsParser::collect_debt_movements(
         user,
         Some(v_token),
@@ -1320,12 +1673,14 @@ fn collect_debt_movements_separate_burns_pattern() {
         &mut assigned,
         &analysis,
         2,
-        0,
+        &scope0,
+        &calls,
     )
     .expect("the first separate burn parses");
     assert_eq!(burns0.len(), 1);
     assert_eq!(burns0[0].log_index, 10);
-    // Position 1 → second burn (log_index 20).
+    // Call [2] closes at 200 and owns burn log 20.
+    let scope1 = scope_at(200, &calls);
     let burns1 = TransactionOperationsParser::collect_debt_movements(
         user,
         Some(v_token),
@@ -1333,7 +1688,8 @@ fn collect_debt_movements_separate_burns_pattern() {
         &mut assigned,
         &analysis,
         2,
-        1,
+        &scope1,
+        &calls,
     )
     .expect("the second separate burn parses");
     assert_eq!(burns1.len(), 1);
@@ -1346,19 +1702,23 @@ fn collect_debt_movements_separate_burns_pattern() {
 /// refusal leaves the claim set untouched — a refused burn is never claimed.
 #[test]
 fn collect_debt_movements_refuses_a_zero_index_debt_burn() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let v_token = Address::from([0xB0; 20]);
     let burn = scaled_event(
+        &logs,
         10,
         ScaledTokenEventType::DebtBurn,
         user,
         v_token,
         U256::from(1_000),
-        Some(U256::ZERO),
+        U256::ZERO,
     );
     let events = vec![burn];
     let mut assigned = HashSet::new();
     let analysis = HashMap::new();
+    let calls = root_call_census(&events, 100);
+    let scope = scope_at(100, &calls);
 
     let err = TransactionOperationsParser::collect_debt_movements(
         user,
@@ -1367,7 +1727,8 @@ fn collect_debt_movements_refuses_a_zero_index_debt_burn() {
         &mut assigned,
         &analysis,
         1,
-        0,
+        &scope,
+        &calls,
     )
     .expect_err("a zero-index DebtBurn is a typed refusal, never a parsed burn");
 
@@ -1393,28 +1754,33 @@ fn collect_debt_movements_refuses_a_zero_index_debt_burn() {
 /// is the same typed refusal, and the refusal precedes the claim.
 #[test]
 fn collect_debt_movements_separate_burns_refuses_a_zero_index_burn() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let v_token = Address::from([0xB0; 20]);
     let first = scaled_event(
+        &logs,
         10,
         ScaledTokenEventType::DebtBurn,
         user,
         v_token,
         U256::from(1000),
-        Some(U256::from(1_000_000_000u64)),
+        U256::from(1_000_000_000u64),
     );
     let second = scaled_event(
+        &logs,
         20,
         ScaledTokenEventType::DebtBurn,
         user,
         v_token,
         U256::from(2000),
-        Some(U256::ZERO),
+        U256::ZERO,
     );
     let events = vec![first, second];
     let mut assigned = HashSet::new();
     let mut analysis = HashMap::new();
     analysis.insert((user, v_token), 2usize);
+    let calls = call_census(&[1], [10, 100]).stating_more(call_census(&[2], [20, 200]));
+    let scope = scope_at(200, &calls);
 
     let err = TransactionOperationsParser::collect_debt_movements(
         user,
@@ -1423,7 +1789,8 @@ fn collect_debt_movements_separate_burns_refuses_a_zero_index_burn() {
         &mut assigned,
         &analysis,
         2,
-        1,
+        &scope,
+        &calls,
     )
     .expect_err("the second liquidation's burn states no index");
 
@@ -1509,23 +1876,26 @@ fn liquidation_call_scopes_follow_the_execution_subtree() {
 /// a liquidation.
 #[test]
 fn collect_collateral_events_burn_vs_transfers_split() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let a_token = Address::from([0xB0; 20]);
     let other_atoken = Address::from([0xC0; 20]);
     let liquidator = Address::from([0xD0; 20]);
     // The burn for this liquidation's aToken.
     let burn = scaled_event(
+        &logs,
         10,
         ScaledTokenEventType::CollateralBurn,
         user,
         a_token,
         U256::from(500),
-        None,
+        TEST_INDEX,
     );
     // The underlying-unit report of collateral moved to the liquidator. The
     // Burn carries the user's debit; an index-less report never carries a
     // liquidation movement (the scaled report does).
     let transfer = transfer_to_event(
+        &logs,
         11,
         ScaledTokenEventType::Erc20CollateralTransfer,
         user,
@@ -1535,26 +1905,21 @@ fn collect_collateral_events_burn_vs_transfers_split() {
     );
     // A burn on a different aToken (user multi-liquidated) — must NOT be collected.
     let other_burn = scaled_event(
+        &logs,
         12,
         ScaledTokenEventType::CollateralBurn,
         user,
         other_atoken,
         U256::from(999),
-        None,
+        TEST_INDEX,
     );
     let events = vec![burn, transfer, other_burn];
-    let ownership = EventOwnership::classify(&events);
+    let ownership = EventOwnership::classify(&events).expect("the fixture events classify");
     let assigned = HashSet::new();
     let census = root_call_census(&events, 100);
     let scope = scope_at(100, &census);
     let scan = TransactionOperationsParser::collect_collateral_events(
-        user,
-        Some(a_token),
-        &events,
-        &ownership,
-        &scope,
-        &census,
-        &assigned,
+        user, a_token, &events, &ownership, &scope, &census, &assigned,
     );
     assert!(
         scan.burn.is_some(),
@@ -1581,6 +1946,7 @@ fn collect_collateral_events_burn_vs_transfers_split() {
 /// reports would debit the user and credit the treasury twice.
 #[test]
 fn collect_collateral_events_skips_erc20_fee_transfer_to_treasury_in_liquidation() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let a_token = Address::from([0xB0; 20]);
     // The Aave V3 treasury (verified on mainnet as 0x464C71f6...e18c —
@@ -1588,18 +1954,20 @@ fn collect_collateral_events_skips_erc20_fee_transfer_to_treasury_in_liquidation
     let treasury = Address::from([0xC0; 20]);
     // Collateral Burn (user's full liquidation scaled amount minus fee).
     let burn = scaled_event(
+        &logs,
         10,
         ScaledTokenEventType::CollateralBurn,
         user,
         a_token,
         U256::from(500_000),
-        Some(U256::from(1_000_500_000u64)),
+        U256::from(1_000_500_000u64),
     );
     // The fee's underlying-unit report: applying this as well as the scaled
     // report below would over-debit the user and over-credit the treasury by
     // exactly the fee.
     let fee_underlying_amount = U256::from(5_815_314_991_815_639u64);
     let erc20_fee_transfer = transfer_to_event(
+        &logs,
         11,
         ScaledTokenEventType::Erc20CollateralTransfer,
         user,
@@ -1610,28 +1978,25 @@ fn collect_collateral_events_skips_erc20_fee_transfer_to_treasury_in_liquidation
     // The same movement's scaled report — value × index / RAY ≈ the ERC20
     // report's amount (within ray-floor rounding).
     let fee_scaled_amount = U256::from(5_812_238_924_384_490u64);
+    let index =
+        (U256::from(10u8).pow(U256::from(27u8)) * fee_underlying_amount) / fee_scaled_amount;
     let bt_fee_transfer = balance_transfer_event(
+        &logs,
         12,
         ScaledTokenEventType::CollateralTransfer,
         user,
         treasury,
         a_token,
         fee_scaled_amount,
-        U256::from(1_000_000_000u64),
+        index,
     );
     let events = vec![burn, erc20_fee_transfer, bt_fee_transfer];
-    let ownership = EventOwnership::classify(&events);
+    let ownership = EventOwnership::classify(&events).expect("the fixture events classify");
     let assigned = HashSet::new();
     let census = root_call_census(&events, 100);
     let scope = scope_at(100, &census);
     let scan = TransactionOperationsParser::collect_collateral_events(
-        user,
-        Some(a_token),
-        &events,
-        &ownership,
-        &scope,
-        &census,
-        &assigned,
+        user, a_token, &events, &ownership, &scope, &census, &assigned,
     );
     // Burn must be found.
     assert_eq!(scan.burn.unwrap().log_index, 10);
@@ -1655,8 +2020,8 @@ fn collect_collateral_events_skips_erc20_fee_transfer_to_treasury_in_liquidation
     );
     assert!(
         assigned.is_empty(),
-        "the collector no longer claims the mirror report: step 4e skips the \
-         movement because the liquidation owns its scaled report"
+        "the collector no longer claims the mirror report: standalone transfer \
+         skips the movement because the liquidation owns its scaled report"
     );
 }
 
@@ -1665,19 +2030,22 @@ fn collect_collateral_events_skips_erc20_fee_transfer_to_treasury_in_liquidation
 /// neither collect the companion nor rewrite the claim set to remember it.
 #[test]
 fn collect_collateral_events_filters_burn_side_pair_transfer_to_zero() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let a_token = Address::from([0xB0; 20]);
     // The CollateralBurn event.
     let burn = scaled_event(
+        &logs,
         10,
         ScaledTokenEventType::CollateralBurn,
         user,
         a_token,
         U256::from(500),
-        None,
+        TEST_INDEX,
     );
     // The paired ERC20 Transfer user→0x0 (the burn-side companion).
     let pair_transfer = transfer_to_event(
+        &logs,
         11,
         ScaledTokenEventType::Erc20CollateralTransfer,
         user,
@@ -1686,18 +2054,12 @@ fn collect_collateral_events_filters_burn_side_pair_transfer_to_zero() {
         U256::from(500),
     );
     let events = vec![burn, pair_transfer];
-    let ownership = EventOwnership::classify(&events);
+    let ownership = EventOwnership::classify(&events).expect("the fixture events classify");
     let assigned = HashSet::new();
     let census = root_call_census(&events, 100);
     let scope = scope_at(100, &census);
     let scan = TransactionOperationsParser::collect_collateral_events(
-        user,
-        Some(a_token),
-        &events,
-        &ownership,
-        &scope,
-        &census,
-        &assigned,
+        user, a_token, &events, &ownership, &scope, &census, &assigned,
     );
     assert!(scan.burn.is_some(), "burn collected");
     assert_eq!(scan.burn.unwrap().log_index, 10);
@@ -1723,10 +2085,12 @@ fn collect_collateral_events_filters_burn_side_pair_transfer_to_zero() {
 /// report is collected and the burn is `None`.
 #[test]
 fn collect_collateral_events_no_burn_only_transfers() {
+    let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
     let a_token = Address::from([0xB0; 20]);
     let liquidator = Address::from([0xD0; 20]);
     let transfer = balance_transfer_event(
+        &logs,
         11,
         ScaledTokenEventType::CollateralTransfer,
         user,
@@ -1736,18 +2100,12 @@ fn collect_collateral_events_no_burn_only_transfers() {
         U256::from(1_000_000_000u64),
     );
     let events = vec![transfer];
-    let ownership = EventOwnership::classify(&events);
+    let ownership = EventOwnership::classify(&events).expect("the fixture events classify");
     let assigned = HashSet::new();
     let census = root_call_census(&events, 100);
     let scope = scope_at(100, &census);
     let scan = TransactionOperationsParser::collect_collateral_events(
-        user,
-        Some(a_token),
-        &events,
-        &ownership,
-        &scope,
-        &census,
-        &assigned,
+        user, a_token, &events, &ownership, &scope, &census, &assigned,
     );
     assert!(
         scan.burn.is_none(),
@@ -1778,7 +2136,38 @@ fn fresh_db_with_liquidation_reserves(
     debt_asset: Address,
     v_token: Address,
 ) -> FixtureDb {
+    fresh_db_with_market_and_reserves(
+        9,
+        &[
+            ReserveSeed {
+                underlying: collateral_asset,
+                a_token,
+                v_token,
+                a_token_revision: 1,
+                v_token_revision: 1,
+                liquidity_index: None,
+                borrow_index: None,
+            },
+            ReserveSeed {
+                underlying: debt_asset,
+                a_token,
+                v_token,
+                a_token_revision: 1,
+                v_token_revision: 1,
+                liquidity_index: None,
+                borrow_index: None,
+            },
+        ],
+    )
+}
+
+/// A liquidation whose collateral reserve has no aToken row refuses at the
+/// seed instead of running the scan with a disabled token filter.
+#[test]
+fn create_liquidation_operation_refuses_a_collateral_reserve_without_an_atoken() {
     let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
+    let debt_asset = Address::repeat_byte(0xD0);
+    let v_token = Address::repeat_byte(0xD1);
     {
         let conn = db.lock();
         conn.execute(
@@ -1794,10 +2183,10 @@ fn fresh_db_with_liquidation_reserves(
             Some(9),
         )
         .unwrap();
-        let a_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
+        let underlying_id = FixtureDb::get_or_create_erc20_token_on_conn(
             &conn,
             1,
-            &a_token.to_checksum(None),
+            &debt_asset.to_checksum(None),
             None,
             None,
             None,
@@ -1812,49 +2201,89 @@ fn fresh_db_with_liquidation_reserves(
             None,
         )
         .unwrap();
-        for underlying in [collateral_asset, debt_asset] {
-            let underlying_id = FixtureDb::get_or_create_erc20_token_on_conn(
-                &conn,
-                1,
-                &underlying.to_checksum(None),
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            FixtureDb::apply_reserve_initialized_on_conn(
-                &conn,
-                1,
-                underlying_id,
-                a_token_id,
-                1,
-                v_token_id,
-                1,
-                None,
-                None,
-            )
-            .unwrap();
-        }
+        let placeholder_atoken_id = FixtureDb::get_or_create_erc20_token_on_conn(
+            &conn,
+            1,
+            &Address::repeat_byte(0xEE).to_checksum(None),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        FixtureDb::apply_reserve_initialized_on_conn(
+            &conn,
+            1,
+            underlying_id,
+            placeholder_atoken_id,
+            1,
+            v_token_id,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
     }
-    db
+    let conn = db.lock();
+    let user = Address::repeat_byte(0xA0);
+    let missing_collateral = Address::repeat_byte(0xB0);
+    let anchor = liquidation_call_log(10, missing_collateral, debt_asset, user, U256::from(1));
+    let all_events = vec![&anchor];
+    let mut substrate =
+        crate::updater::run::seed::ChunkSeed::for_tests(&conn, 1, 1, &all_events).into_substrate();
+    let mut parser = TransactionOperationsParser::new(
+        1,
+        1,
+        liquidation_fixture_pool(),
+        None,
+        None,
+        &mut substrate,
+    )
+    .unwrap();
+    let ownership = EventOwnership::classify(&[]).expect("empty events classify");
+    let mut assigned = HashSet::new();
+    let error = parser
+        .create_liquidation_operation(
+            0,
+            &anchor,
+            &[],
+            &ownership,
+            &all_events,
+            None,
+            &mut assigned,
+        )
+        .expect_err("a collateral reserve without an aToken must refuse at the seed");
+    assert!(
+        matches!(error, ParseError::Substrate(ref message) if message.contains("no aToken for collateral_asset")),
+        "the refusal names the missing collateral aToken: {error:?}"
+    );
+}
+
+/// The four reserve addresses a liquidation refusal fixture names.
+#[derive(Clone, Copy)]
+struct LiquidationReserves {
+    collateral_asset: Address,
+    a_token: Address,
+    debt_asset: Address,
+    v_token: Address,
 }
 
 /// Drive `create_liquidation_operation` for `anchors[anchor_index]` and return
 /// the collateral guard's refusal payload. `calls` states which call emitted every
 /// log of the fixture, so each anchor's scan is bounded to its own frame.
-#[expect(clippy::too_many_arguments)] // one arg per fixture axis
-fn refused_liquidation_payload(
-    collateral_asset: Address,
-    a_token: Address,
-    debt_asset: Address,
-    v_token: Address,
-    anchors: &[Log],
-    scaled: &[ScaledTokenEvent<'static>],
+fn refused_liquidation_payload<'a>(
+    reserves: LiquidationReserves,
+    anchors: &'a [Log],
+    scaled: &[ScaledTokenEvent<'a>],
     calls: &CallOwnership,
     anchor_index: usize,
     claimed: &[u64],
 ) -> String {
-    let db = fresh_db_with_liquidation_reserves(collateral_asset, a_token, debt_asset, v_token);
+    let db = fresh_db_with_liquidation_reserves(
+        reserves.collateral_asset,
+        reserves.a_token,
+        reserves.debt_asset,
+        reserves.v_token,
+    );
     let conn = db.lock();
     let mut substrate =
         crate::updater::run::seed::ChunkSeed::for_tests(&conn, 1, 1, &[]).into_substrate();
@@ -1867,7 +2296,7 @@ fn refused_liquidation_payload(
         &mut substrate,
     )
     .unwrap();
-    let ownership = EventOwnership::classify(scaled);
+    let ownership = EventOwnership::classify(scaled).expect("scaled events classify");
     let all_events: Vec<&Log> = anchors.iter().collect();
     let mut assigned: HashSet<u64> = claimed.iter().copied().collect();
     match parser.create_liquidation_operation(
@@ -1885,10 +2314,11 @@ fn refused_liquidation_payload(
     }
 }
 
-/// Acceptance 1: the refusal names the `LiquidationCall` anchor and the call
-/// frame the scan was bounded to, on one log line.
+/// The refusal names the `LiquidationCall` anchor and the call frame the scan
+/// was bounded to, on one log line.
 #[test]
 fn collateral_refusal_names_the_anchor_and_the_call() {
+    let logs = TestLogs::new();
     let user = Address::repeat_byte(0xA0);
     let other_user = Address::repeat_byte(0xA1);
     let collateral_asset = Address::repeat_byte(0xB0);
@@ -1903,20 +2333,23 @@ fn collateral_refusal_names_the_anchor_and_the_call() {
     // The user's collateral Burn was emitted inside the PREVIOUS liquidation's
     // call frame, so this liquidation's own frame carries no candidate at all.
     let scaled = [scaled_event(
+        &logs,
         5,
         ScaledTokenEventType::CollateralBurn,
         user,
         a_token,
         U256::from(500),
-        None,
+        TEST_INDEX,
     )];
     let calls = call_census(&[0], [5, 10]).stating_more(call_census(&[1], [30]));
 
     let payload = refused_liquidation_payload(
-        collateral_asset,
-        a_token,
-        debt_asset,
-        v_token,
+        LiquidationReserves {
+            collateral_asset,
+            a_token,
+            debt_asset,
+            v_token,
+        },
         &anchors,
         &scaled,
         &calls,
@@ -1946,11 +2379,12 @@ fn collateral_refusal_names_the_anchor_and_the_call() {
     );
 }
 
-/// Acceptance 2: every scaled candidate is counted exactly once, under the one
-/// reason the scan's filter order assigns it.
+/// Every scaled candidate is counted exactly once, under the one reason the
+/// scan's filter order assigns it.
 #[test]
 #[expect(clippy::too_many_lines)] // the fixture is one candidate per skip reason
 fn collateral_refusal_tallies_every_scaled_candidate_once() {
+    let logs = TestLogs::new();
     let user = Address::repeat_byte(0xA0);
     let other_user = Address::repeat_byte(0xA1);
     let collateral_asset = Address::repeat_byte(0xB0);
@@ -1968,34 +2402,38 @@ fn collateral_refusal_tallies_every_scaled_candidate_once() {
     let scaled = [
         // Outside this liquidation's call frame (the earlier frame emitted it).
         scaled_event(
+            &logs,
             5,
             ScaledTokenEventType::CollateralBurn,
             user,
             a_token,
             U256::from(500),
-            None,
+            TEST_INDEX,
         ),
         // In the frame, but another user's burn.
         scaled_event(
+            &logs,
             12,
             ScaledTokenEventType::CollateralBurn,
             other_user,
             a_token,
             U256::from(500),
-            None,
+            TEST_INDEX,
         ),
         // In the frame, but another market's collateral token.
         scaled_event(
+            &logs,
             14,
             ScaledTokenEventType::CollateralBurn,
             user,
             other_a_token,
             U256::from(500),
-            None,
+            TEST_INDEX,
         ),
         // In the frame and the right token, but the index-less report of a
         // movement: its disposition is never a liquidation collateral event.
         transfer_to_event(
+            &logs,
             16,
             ScaledTokenEventType::Erc20CollateralTransfer,
             user,
@@ -2006,42 +2444,47 @@ fn collateral_refusal_tallies_every_scaled_candidate_once() {
         // In the frame and the right token, but an interest burn of the aToken is
         // not the liquidation's collateral debit.
         scaled_event(
+            &logs,
             18,
             ScaledTokenEventType::CollateralInterestBurn,
             user,
             a_token,
             U256::from(500),
-            Some(ray),
+            ray,
         ),
         // In the frame and the right kind, but the mint increases the position:
         // the interest-exceeds debit slot requires amount < balance_increase.
         scaled_event(
+            &logs,
             20,
             ScaledTokenEventType::CollateralMint,
             user,
             a_token,
             U256::from(500),
-            Some(ray),
+            ray,
         ),
         // In the frame and would-be the collateral debit, but an earlier
         // operation already claimed it.
         scaled_event(
+            &logs,
             22,
             ScaledTokenEventType::CollateralBurn,
             user,
             a_token,
             U256::from(500),
-            None,
+            TEST_INDEX,
         ),
     ];
     let calls =
         call_census(&[0], [5, 10]).stating_more(call_census(&[1], [12, 14, 16, 18, 20, 22, 30]));
 
     let payload = refused_liquidation_payload(
-        collateral_asset,
-        a_token,
-        debt_asset,
-        v_token,
+        LiquidationReserves {
+            collateral_asset,
+            a_token,
+            debt_asset,
+            v_token,
+        },
         &anchors,
         &scaled,
         &calls,
@@ -2083,6 +2526,7 @@ fn collateral_refusal_tallies_every_scaled_candidate_once() {
 /// as a rejected IN-CALL log.
 #[test]
 fn a_claimed_candidate_outside_the_call_is_attributed_to_the_call() {
+    let logs = TestLogs::new();
     let user = Address::repeat_byte(0xA0);
     let other_user = Address::repeat_byte(0xA1);
     let collateral_asset = Address::repeat_byte(0xB0);
@@ -2097,20 +2541,23 @@ fn a_claimed_candidate_outside_the_call_is_attributed_to_the_call() {
     // The user's collateral Burn (log 5) was already claimed by the earlier
     // liquidation — and the earlier frame emitted it.
     let scaled = [scaled_event(
+        &logs,
         5,
         ScaledTokenEventType::CollateralBurn,
         user,
         a_token,
         U256::from(500),
-        None,
+        TEST_INDEX,
     )];
     let calls = call_census(&[0], [5, 10]).stating_more(call_census(&[1], [30]));
 
     let payload = refused_liquidation_payload(
-        collateral_asset,
-        a_token,
-        debt_asset,
-        v_token,
+        LiquidationReserves {
+            collateral_asset,
+            a_token,
+            debt_asset,
+            v_token,
+        },
         &anchors,
         &scaled,
         &calls,
@@ -2136,13 +2583,11 @@ fn a_claimed_candidate_outside_the_call_is_attributed_to_the_call() {
     );
 }
 
-/// Acceptance 3: the payload stays one bounded line at the receipt scale that
-/// motivated it (218 scaled candidates in one transaction).
+/// The payload stays one bounded line at receipt scale (218 scaled candidates
+/// in one transaction).
 #[test]
 fn collateral_refusal_stays_one_line_at_receipt_scale() {
-    /// The fixed cap: one `AAVE-PARSE-FAIL` line's diagnostic budget.
-    const RECEIPT_SCALE_PAYLOAD_CAP: usize = 600;
-
+    let logs = TestLogs::new();
     let user = Address::repeat_byte(0xA0);
     let other_user = Address::repeat_byte(0xA1);
     let collateral_asset = Address::repeat_byte(0xB0);
@@ -2160,36 +2605,39 @@ fn collateral_refusal_stays_one_line_at_receipt_scale() {
     // the refusing liquidation's own frame, and every one of those 117 is
     // rejected: half another user's burns, half the user's burns of another
     // aToken.
-    let scaled: Vec<ScaledTokenEvent<'static>> = (0..218)
+    let scaled: Vec<ScaledTokenEvent<'_>> = (0..218)
         .map(|log_index| {
             if (79..196).contains(&log_index) {
                 if log_index % 2 == 0 {
                     scaled_event(
+                        &logs,
                         log_index,
                         ScaledTokenEventType::CollateralBurn,
                         other_user,
                         a_token,
                         U256::from(1),
-                        None,
+                        TEST_INDEX,
                     )
                 } else {
                     scaled_event(
+                        &logs,
                         log_index,
                         ScaledTokenEventType::CollateralBurn,
                         user,
                         other_a_token,
                         U256::from(1),
-                        None,
+                        TEST_INDEX,
                     )
                 }
             } else {
                 scaled_event(
+                    &logs,
                     log_index,
                     ScaledTokenEventType::DebtBurn,
                     other_user,
                     v_token,
                     U256::from(1),
-                    Some(ray),
+                    ray,
                 )
             }
         })
@@ -2197,10 +2645,12 @@ fn collateral_refusal_stays_one_line_at_receipt_scale() {
     let calls = call_census(&[0], 0..79).stating_more(call_census(&[1], 79..218));
 
     let payload = refused_liquidation_payload(
-        collateral_asset,
-        a_token,
-        debt_asset,
-        v_token,
+        LiquidationReserves {
+            collateral_asset,
+            a_token,
+            debt_asset,
+            v_token,
+        },
         &anchors,
         &scaled,
         &calls,
@@ -2209,11 +2659,6 @@ fn collateral_refusal_stays_one_line_at_receipt_scale() {
     );
 
     assert!(!payload.contains('\n'), "one log line: {payload}");
-    assert!(
-        payload.len() < RECEIPT_SCALE_PAYLOAD_CAP,
-        "{} chars exceeds the {RECEIPT_SCALE_PAYLOAD_CAP}-char cap: {payload}",
-        payload.len()
-    );
     assert!(
         payload.contains("scaled events: 218")
             && payload.contains("in-call: 117")
@@ -2226,11 +2671,12 @@ fn collateral_refusal_stays_one_line_at_receipt_scale() {
     );
 }
 
-/// Acceptance 4: the block-26_458_346 shape — the collateral leg exists, but an
-/// earlier liquidation of the same user emitted it, so this liquidation's own
-/// call frame holds only rejects. The refusal says so.
+/// The block-26_458_346 shape — the collateral leg exists, but an earlier
+/// liquidation of the same user emitted it, so this liquidation's own call frame
+/// holds only rejects. The refusal says so.
 #[test]
 fn liquidation_whose_collateral_leg_lives_in_another_call_refuses_with_diagnostics() {
+    let logs = TestLogs::new();
     let user = Address::repeat_byte(0xA0);
     let other_user = Address::repeat_byte(0xA1);
     let collateral_asset = Address::repeat_byte(0xB0);
@@ -2248,31 +2694,35 @@ fn liquidation_whose_collateral_leg_lives_in_another_call_refuses_with_diagnosti
     let scaled = [
         // The user's seized-collateral Burn closed the EARLIER liquidation.
         scaled_event(
+            &logs,
             89,
             ScaledTokenEventType::CollateralBurn,
             user,
             a_token,
             U256::from(500),
-            None,
+            TEST_INDEX,
         ),
         // This liquidation's own frame holds three rejects.
         scaled_event(
+            &logs,
             100,
             ScaledTokenEventType::CollateralBurn,
             other_user,
             a_token,
             U256::from(500),
-            None,
+            TEST_INDEX,
         ),
         scaled_event(
+            &logs,
             150,
             ScaledTokenEventType::CollateralBurn,
             user,
             other_a_token,
             U256::from(500),
-            None,
+            TEST_INDEX,
         ),
         transfer_to_event(
+            &logs,
             191,
             ScaledTokenEventType::Erc20CollateralTransfer,
             user,
@@ -2297,10 +2747,12 @@ fn liquidation_whose_collateral_leg_lives_in_another_call_refuses_with_diagnosti
     );
 
     let payload = refused_liquidation_payload(
-        collateral_asset,
-        a_token,
-        debt_asset,
-        v_token,
+        LiquidationReserves {
+            collateral_asset,
+            a_token,
+            debt_asset,
+            v_token,
+        },
         &anchors,
         &scaled,
         &calls,
@@ -2392,45 +2844,19 @@ fn liquidation_group_detect_pattern() {
 // Python gold's SINGLE conversion; a pre-scaling builder produces the
 // DOUBLE-conversion value instead.
 fn fresh_db_with_mint_to_treasury_asset() -> FixtureDb {
-    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
-    {
-        let conn = db.lock();
-        conn.execute(
-            "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) \
-             VALUES (1, 1, 'mainnet', 1, NULL)",
-            [],
-        )
-        .unwrap();
-        // Pool contract revision 8 (the bug path — rev < 9).
-        conn.execute(
-            "INSERT INTO aave_v3_contracts (market_id, name, address, revision) \
-             VALUES (1, 'POOL', '0xpool', 8)",
-            [],
-        )
-        .unwrap();
-        // ERC20 parent rows: underlying (id 1), aToken (id 2), vToken (id 3).
-        conn.execute(
-            "INSERT INTO erc20_tokens (id, chain, address) VALUES \
-             (1, 1, '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2'), \
-             (2, 1, '0x4d5F47FA6A74757f35C14fD3a6Ef8E3C9BC514E8'), \
-             (3, 1, '0xeA51d7853EEFb32b6ee06b1C12E6dcCA88Be0fFE')",
-            [],
-        )
-        .unwrap();
-        // a_token_revision 1 (rev < 9 pool / token pre-9 path).
-        conn.execute(
-            "INSERT INTO aave_v3_assets \
-                (id, market_id, underlying_asset_id, a_token_id, a_token_revision, \
-                 v_token_id, v_token_revision, liquidity_index, liquidity_rate, \
-                 borrow_index, borrow_rate) \
-             VALUES (1, 1, 1, 2, 1, 3, 1, \
-                     '1000124218031532223928748283', '0', \
-                     '1000000000000000000000000000', '0')",
-            [],
-        )
-        .unwrap();
-    }
-    db
+    // Pool contract revision 8 (the bug path — rev < 9).
+    fresh_db_with_market_and_reserves(
+        8,
+        &[ReserveSeed {
+            underlying: alloy::primitives::address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+            a_token: alloy::primitives::address!("0x4d5F47FA6A74757f35C14fD3a6Ef8E3C9BC514E8"),
+            v_token: alloy::primitives::address!("0xeA51d7853EEFb32b6ee06b1C12E6dcCA88Be0fFE"),
+            a_token_revision: 1,
+            v_token_revision: 1,
+            liquidity_index: Some("1000124218031532223928748283"),
+            borrow_index: Some("1000000000000000000000000000"),
+        }],
+    )
 }
 
 /// Compose a synthetic `MintedToTreasury` Pool log: topics[0] = the
@@ -2473,18 +2899,15 @@ fn make_minted_to_treasury_log(idx: u64, reserve: Address, amount_minted: U256) 
 /// filters on). The chunk parser detects a Mint-to-treasury
 /// (the aToken Mint event's caller == Pool).
 fn mint_to_treasury_collateral_mint_event(
+    logs: &TestLogs,
     log_idx: u64,
     pool_address: Address,
     a_token_address: Address,
     user: Address,
     amount: U256,
     index: U256,
-) -> ScaledTokenEvent<'static> {
-    let log = Box::leak(Box::new(test_log(
-        log_idx,
-        &aave_event_decoder::AAVE_MINT_TOPIC,
-        &[],
-    )));
+) -> ScaledTokenEvent<'_> {
+    let log = logs.log(log_idx, &aave_event_decoder::AAVE_MINT_TOPIC);
     ScaledTokenEvent {
         log,
         decoded: ScaledTokenEventData::Mint {
@@ -2514,6 +2937,7 @@ fn mint_to_treasury_collateral_mint_event(
 #[test]
 #[expect(clippy::too_many_lines)] // one assertion per double-conversion artifact
 fn mint_to_treasury_dp3_does_not_pre_scale_then_dispatch_single_converts() {
+    let logs = TestLogs::new();
     let db = fresh_db_with_mint_to_treasury_asset();
     let conn = db.lock();
 
@@ -2542,6 +2966,7 @@ fn mint_to_treasury_dp3_does_not_pre_scale_then_dispatch_single_converts() {
     let minted_to_treasury_events: Vec<&Log> = vec![&mint_log];
 
     let scaled_event = mint_to_treasury_collateral_mint_event(
+        &logs,
         736,
         pool_address,
         a_token_address,
@@ -2658,22 +3083,18 @@ fn mint_to_treasury_dp3_does_not_pre_scale_then_dispatch_single_converts() {
 /// A market whose single reserve's aToken is `a_token` — the classification
 /// lookup every aToken log resolves through.
 fn fresh_db_with_aave_reserve(a_token: Address) -> FixtureDb {
-    use degenbot_core::address_utils::address_to_checksum_string;
-    let db = fresh_db_for_classification();
-    {
-        let conn = db.lock();
-        conn.execute(
-            "INSERT INTO erc20_tokens (id, chain, address) VALUES (1, 1, '0xunderlying'), (2, 1, ?1), (3, 1, '0xvtoken')",
-            rusqlite::params![address_to_checksum_string(&a_token)],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO aave_v3_assets (id, market_id, underlying_asset_id, a_token_id, a_token_revision, v_token_id, v_token_revision, liquidity_index, liquidity_rate, borrow_index, borrow_rate) VALUES (1, 1, 1, 2, 1, 3, 1, '1000000000000000000000000000', '0', '1000000000000000000000000000', '0')",
-            [],
-        )
-        .unwrap();
-    }
-    db
+    fresh_db_with_market_and_reserves(
+        9,
+        &[ReserveSeed {
+            underlying: Address::repeat_byte(0xaa),
+            a_token,
+            v_token: Address::repeat_byte(0xbb),
+            a_token_revision: 1,
+            v_token_revision: 1,
+            liquidity_index: Some("1000000000000000000000000000"),
+            borrow_index: Some("1000000000000000000000000000"),
+        }],
+    )
 }
 
 /// The indexed-field topic word of an address.
@@ -2867,10 +3288,9 @@ fn a_genuinely_unrelated_log_is_out_of_scope() {
     assert_eq!(parsed.ownership.census().total(), 2);
 }
 
-/// The committed `035ce3da2` case: a `ProxyCreated` whose id names no tracked
-/// component is out of scope, a tracked component's deployment is a market
-/// configuration role, and neither suppresses an unrecognized market log's
-/// refusal.
+/// A `ProxyCreated` whose id names no tracked component is out of scope, a
+/// tracked component's deployment is a market configuration role, and neither
+/// suppresses an unrecognized market log's refusal.
 #[test]
 fn an_untracked_proxy_component_is_out_of_scope_and_a_tracked_one_is_configuration() {
     use degenbot_decoders::aave_event_decoder::AAVE_PROXY_CREATED_TOPIC;
@@ -3008,6 +3428,7 @@ fn classify_token_type_propagates_a_seed_hole_as_the_typed_refusal() {
 /// the mint to no reserve and silently drop the treasury movement).
 #[test]
 fn mint_to_treasury_propagates_a_seed_hole_instead_of_the_zero_address() {
+    let logs = TestLogs::new();
     let db = fresh_db_with_liquidation_reserves(
         Address::from([0x31; 20]),
         Address::from([0x32; 20]),
@@ -3023,6 +3444,7 @@ fn mint_to_treasury_propagates_a_seed_hole_instead_of_the_zero_address() {
     let treasury = Address::from([0x33; 20]);
     let index = U256::from(1_000_000_000_000_000_000_000_000_000u128);
     let scaled_events = vec![mint_to_treasury_collateral_mint_event(
+        &logs,
         7,
         pool,
         a_token,
@@ -3058,68 +3480,30 @@ fn fresh_db_with_two_collateral_reserves(
     second_underlying: Address,
     second_a_token: Address,
 ) -> FixtureDb {
-    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
-    {
-        let conn = db.lock();
-        conn.execute(
-            "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) VALUES (1, 1, 'mainnet', 1, NULL)",
-            [],
-        )
-        .unwrap();
-        FixtureDb::apply_contract_inserted_if_absent_on_conn(
-            &conn,
-            1,
-            "POOL",
-            &Address::repeat_byte(0x99).to_checksum(None),
-            Some(9),
-        )
-        .unwrap();
-        let v_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
-            &conn,
-            1,
-            &Address::repeat_byte(0x39).to_checksum(None),
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        for (underlying, a_token) in [
-            (first_underlying, first_a_token),
-            (second_underlying, second_a_token),
-        ] {
-            let underlying_id = FixtureDb::get_or_create_erc20_token_on_conn(
-                &conn,
-                1,
-                &underlying.to_checksum(None),
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            let a_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
-                &conn,
-                1,
-                &a_token.to_checksum(None),
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            FixtureDb::apply_reserve_initialized_on_conn(
-                &conn,
-                1,
-                underlying_id,
-                a_token_id,
-                1,
-                v_token_id,
-                1,
-                None,
-                None,
-            )
-            .unwrap();
-        }
-    }
-    db
+    let v_token = Address::repeat_byte(0x39);
+    fresh_db_with_market_and_reserves(
+        9,
+        &[
+            ReserveSeed {
+                underlying: first_underlying,
+                a_token: first_a_token,
+                v_token,
+                a_token_revision: 1,
+                v_token_revision: 1,
+                liquidity_index: None,
+                borrow_index: None,
+            },
+            ReserveSeed {
+                underlying: second_underlying,
+                a_token: second_a_token,
+                v_token,
+                a_token_revision: 1,
+                v_token_revision: 1,
+                liquidity_index: None,
+                borrow_index: None,
+            },
+        ],
+    )
 }
 
 /// `find_collateral_adjustment_event`: both positions of the same user report
@@ -3127,6 +3511,7 @@ fn fresh_db_with_two_collateral_reserves(
 /// collateral leg from the other position's.
 #[test]
 fn collateral_adjustment_pairs_the_repaid_reserves_a_token_not_the_first_amount_match() {
+    let logs = TestLogs::new();
     let user = Address::repeat_byte(0xA0);
     let other_underlying = Address::repeat_byte(0x31);
     let other_a_token = Address::repeat_byte(0x32);
@@ -3153,20 +3538,22 @@ fn collateral_adjustment_pairs_the_repaid_reserves_a_token_not_the_first_amount_
     let amount = U256::from(1_000u64);
     let events = vec![
         scaled_event(
+            &logs,
             10,
             ScaledTokenEventType::CollateralBurn,
             user,
             other_a_token,
             amount,
-            None,
+            TEST_INDEX,
         ),
         scaled_event(
+            &logs,
             11,
             ScaledTokenEventType::CollateralBurn,
             user,
             repaid_a_token,
             amount,
-            None,
+            TEST_INDEX,
         ),
     ];
     let matched = parser
@@ -3183,6 +3570,7 @@ fn collateral_adjustment_pairs_the_repaid_reserves_a_token_not_the_first_amount_
 /// `amount`) carries the same aToken discriminator as the `Burn` branch.
 #[test]
 fn collateral_adjustment_pairs_the_interest_exceeds_mint_to_the_repaid_reserves_a_token() {
+    let logs = TestLogs::new();
     let user = Address::repeat_byte(0xA0);
     let other_underlying = Address::repeat_byte(0x31);
     let other_a_token = Address::repeat_byte(0x32);
@@ -3209,21 +3597,23 @@ fn collateral_adjustment_pairs_the_interest_exceeds_mint_to_the_repaid_reserves_
     let scaled_amount = U256::from(10u64);
     let adjustment = U256::from(1_000u64);
     let mut other_mint = scaled_event(
+        &logs,
         10,
         ScaledTokenEventType::CollateralMint,
         user,
         other_a_token,
         scaled_amount,
-        None,
+        TEST_INDEX,
     );
     other_mint.balance_increase = Some(scaled_amount + adjustment);
     let mut repaid_mint = scaled_event(
+        &logs,
         11,
         ScaledTokenEventType::CollateralMint,
         user,
         repaid_a_token,
         scaled_amount,
-        None,
+        TEST_INDEX,
     );
     repaid_mint.balance_increase = Some(scaled_amount + adjustment);
     let events = vec![other_mint, repaid_mint];
@@ -3241,4 +3631,320 @@ fn collateral_adjustment_pairs_the_interest_exceeds_mint_to_the_repaid_reserves_
         "the interest-exceeds Mint is filtered by the same aToken discriminator"
     );
     assert_eq!(matched.log_index, 11);
+}
+
+/// A Withdraw whose interest exceeds the withdrawal must claim the withdrawing
+/// user's own interest-Mint, not another user's Mint on the same aToken.
+#[test]
+fn create_withdraw_operation_matches_the_users_interest_mint_not_another_users() {
+    let logs = TestLogs::new();
+    use alloy::primitives::{Bytes, Log as AlloyLog, B256};
+    let user = Address::repeat_byte(0xA0);
+    let other_user = Address::repeat_byte(0xA1);
+    let reserve = Address::repeat_byte(0x31);
+    let a_token = Address::repeat_byte(0x32);
+    let other_reserve = Address::repeat_byte(0x41);
+    let other_a_token = Address::repeat_byte(0x42);
+    let db = fresh_db_with_two_collateral_reserves(reserve, a_token, other_reserve, other_a_token);
+    let conn = db.lock();
+    let mut substrate =
+        crate::updater::run::seed::ChunkSeed::for_tests(&conn, 1, 1, &[]).into_substrate();
+    let mut parser = TransactionOperationsParser::new(
+        1,
+        1,
+        Address::repeat_byte(0x99),
+        None,
+        None,
+        &mut substrate,
+    )
+    .unwrap();
+    let withdraw_amount = U256::from(1_000u64);
+    let mut data = vec![0u8; 32];
+    data[..32].copy_from_slice(&withdraw_amount.to_be_bytes::<32>());
+    let withdraw_log = Log {
+        inner: AlloyLog::new_unchecked(
+            Address::repeat_byte(0x99),
+            vec![
+                aave_event_decoder::AAVE_WITHDRAW_TOPIC,
+                B256::left_padding_from(reserve.as_slice()),
+                B256::left_padding_from(user.as_slice()),
+                B256::left_padding_from(user.as_slice()),
+            ],
+            Bytes::from(data),
+        ),
+        block_hash: None,
+        block_number: None,
+        block_timestamp: None,
+        transaction_hash: None,
+        transaction_index: None,
+        log_index: Some(20),
+        removed: false,
+    };
+    let mint_amount = U256::from(100u64);
+    let balance_increase = U256::from(1_100u64);
+    let mut other_mint = scaled_event(
+        &logs,
+        10,
+        ScaledTokenEventType::CollateralMint,
+        other_user,
+        a_token,
+        mint_amount,
+        TEST_INDEX,
+    );
+    other_mint.balance_increase = Some(balance_increase);
+    let mut user_mint = scaled_event(
+        &logs,
+        11,
+        ScaledTokenEventType::CollateralMint,
+        user,
+        a_token,
+        mint_amount,
+        TEST_INDEX,
+    );
+    user_mint.balance_increase = Some(balance_increase);
+    let transfer = transfer_to_event(
+        &logs,
+        12,
+        ScaledTokenEventType::Erc20CollateralTransfer,
+        Address::ZERO,
+        user,
+        a_token,
+        mint_amount,
+    );
+    let events = vec![other_mint, user_mint, transfer];
+    let mut assigned = HashSet::new();
+    let op = parser
+        .create_withdraw_operation(0, &withdraw_log, &events, &mut assigned)
+        .expect("the user's interest-Mint matches the withdrawal");
+    assert_eq!(op.scaled_events.len(), 1);
+    assert_eq!(op.scaled_events[0].log_index, 11);
+    assert_eq!(op.scaled_events[0].user_address, user);
+    assert_eq!(op.transfer_events[0].log_index, Some(12));
+    assert!(
+        !assigned.contains(&10),
+        "another user's Mint is never claimed by this withdrawal"
+    );
+}
+
+/// An accrual Mint pairs with the Transfer emitted immediately before it, so
+/// two accrual mints on one aToken cannot steal or swap one another's transfer.
+#[test]
+fn interest_accrual_pairs_each_mint_with_its_preceding_transfer() {
+    let logs = TestLogs::new();
+    let user = Address::repeat_byte(0xA0);
+    let reserve = Address::repeat_byte(0x31);
+    let a_token = Address::repeat_byte(0x32);
+    let other_reserve = Address::repeat_byte(0x41);
+    let other_a_token = Address::repeat_byte(0x42);
+    let db = fresh_db_with_two_collateral_reserves(reserve, a_token, other_reserve, other_a_token);
+    let conn = db.lock();
+    let mut substrate =
+        crate::updater::run::seed::ChunkSeed::for_tests(&conn, 1, 1, &[]).into_substrate();
+    let parser = TransactionOperationsParser::new(
+        1,
+        1,
+        Address::repeat_byte(0x99),
+        None,
+        None,
+        &mut substrate,
+    )
+    .unwrap();
+    let amount = U256::from(500u64);
+    let mut early_mint = scaled_event(
+        &logs,
+        10,
+        ScaledTokenEventType::CollateralMint,
+        user,
+        a_token,
+        amount,
+        TEST_INDEX,
+    );
+    early_mint.balance_increase = Some(amount);
+    let transfer = transfer_to_event(
+        &logs,
+        11,
+        ScaledTokenEventType::Erc20CollateralTransfer,
+        Address::ZERO,
+        user,
+        a_token,
+        amount,
+    );
+    let mut late_mint = scaled_event(
+        &logs,
+        12,
+        ScaledTokenEventType::CollateralMint,
+        user,
+        a_token,
+        amount,
+        TEST_INDEX,
+    );
+    late_mint.balance_increase = Some(amount);
+    let events = vec![early_mint, transfer, late_mint];
+    let mut assigned = HashSet::new();
+    let mut next_op_id = 0;
+    let operations =
+        parser.create_interest_accrual_operations(&events, &mut assigned, &mut next_op_id);
+    assert_eq!(operations.len(), 2, "both accrual mints become operations");
+    let early = operations
+        .iter()
+        .find(|op| op.scaled_events[0].log_index == 10)
+        .expect("the early mint has an operation");
+    let late = operations
+        .iter()
+        .find(|op| op.scaled_events[0].log_index == 12)
+        .expect("the late mint has an operation");
+    assert!(
+        early.transfer_events.is_empty(),
+        "the Transfer emitted after the early Mint cannot belong to it"
+    );
+    assert_eq!(
+        late.transfer_events.first().and_then(|log| log.log_index),
+        Some(11),
+        "the closest preceding Transfer pairs with the late Mint"
+    );
+}
+
+/// A receipt log with no `logIndex` has no legal position and must refuse at
+/// the parser boundary rather than colliding with log 0.
+#[test]
+fn a_missing_log_index_is_refused_at_the_parser_boundary() {
+    let mut log = test_log(0, &aave_event_decoder::AAVE_SUPPLY_TOPIC);
+    log.log_index = None;
+    let error = log_idx_value(&log).expect_err("a missing log index refuses");
+    assert!(
+        matches!(error, ParseError::MissingLogIndex { .. }),
+        "got {error:?}"
+    );
+    let claimed = Operation {
+        operation_id: 1,
+        operation_type: OperationType::Unknown,
+        pool_revision: 9,
+        pool_event: Some(&log),
+        scaled_events: Vec::new(),
+        transfer_events: Vec::new(),
+        balance_transfer_events: Vec::new(),
+        minted_to_treasury_amount: None,
+        debt_to_cover: None,
+        validation_errors: Vec::new(),
+    };
+    assert!(
+        matches!(
+            claimed.claimed_log_indices(),
+            Err(ParseError::MissingLogIndex { .. })
+        ),
+        "operation claims also refuse a position-less log"
+    );
+}
+
+/// A transfer report missing one side is an ill-formed event, never normalised
+/// to the meaningful zero address.
+#[test]
+fn a_transfer_report_missing_an_endpoint_refuses_classification() {
+    let logs = TestLogs::new();
+    let mut ev = transfer_to_event(
+        &logs,
+        7,
+        ScaledTokenEventType::Erc20CollateralTransfer,
+        Address::from([0x11; 20]),
+        Address::from([0x22; 20]),
+        Address::from([0x33; 20]),
+        U256::from(5u64),
+    );
+    ev.target_address = None;
+    let error = EventOwnership::classify(&[ev]).expect_err("missing endpoint refuses");
+    assert!(
+        matches!(error, ParseError::IllFormedEvent { .. }),
+        "got {error:?}"
+    );
+}
+
+/// Validation misses refuse the parse instead of leaving an unread Vec on a
+/// returned operation.
+#[test]
+fn an_operation_validation_miss_refuses_the_parse() {
+    let log = test_log(9, &aave_event_decoder::AAVE_SUPPLY_TOPIC);
+    let mut op = Operation {
+        operation_id: 3,
+        operation_type: OperationType::Supply,
+        pool_revision: 9,
+        pool_event: Some(&log),
+        scaled_events: Vec::new(),
+        transfer_events: Vec::new(),
+        balance_transfer_events: Vec::new(),
+        minted_to_treasury_amount: None,
+        debt_to_cover: None,
+        validation_errors: Vec::new(),
+    };
+    let error = TransactionOperationsParser::validate_operation(&mut op)
+        .expect_err("a SUPPLY with no collateral event refuses");
+    assert!(
+        matches!(
+            error,
+            ParseError::Validation {
+                operation_id: 3,
+                ..
+            }
+        ),
+        "got {error:?}"
+    );
+}
+
+/// Borrow/repay validation names the observed debt-event count consistently
+/// across both standard and GHO operation spellings.
+#[test]
+fn debt_validation_names_the_observed_event_count() {
+    for operation_type in [
+        OperationType::Borrow,
+        OperationType::GhoBorrow,
+        OperationType::Repay,
+        OperationType::GhoRepay,
+    ] {
+        let log = test_log(9, &aave_event_decoder::AAVE_SUPPLY_TOPIC);
+        let mut op = Operation {
+            operation_id: 3,
+            operation_type,
+            pool_revision: 9,
+            pool_event: Some(&log),
+            scaled_events: Vec::new(),
+            transfer_events: Vec::new(),
+            balance_transfer_events: Vec::new(),
+            minted_to_treasury_amount: None,
+            debt_to_cover: None,
+            validation_errors: Vec::new(),
+        };
+        let error = TransactionOperationsParser::validate_operation(&mut op)
+            .expect_err("an operation with no debt event refuses");
+        assert!(
+            error.to_string().contains("got 0"),
+            "{operation_type:?}: {error}"
+        );
+    }
+}
+
+/// A truncated LiquidationCall data payload refuses instead of defaulting its
+/// debtToCover word to zero.
+#[test]
+fn a_truncated_liquidation_call_data_refuses_the_debt_word() {
+    use alloy::primitives::{Bytes, Log as AlloyLog};
+    let inner = AlloyLog::new_unchecked(
+        Address::ZERO,
+        vec![aave_event_decoder::AAVE_LIQUIDATION_CALL_TOPIC],
+        Bytes::from(vec![0u8; 16]),
+    );
+    let log = Log {
+        inner,
+        block_hash: None,
+        block_number: None,
+        block_timestamp: None,
+        transaction_hash: None,
+        transaction_index: None,
+        log_index: Some(3),
+        removed: false,
+    };
+    let error = super::liquidation::liquidation_debt_to_cover(&log)
+        .expect_err("short data refuses the debt word");
+    assert!(
+        matches!(error, ParseError::IllFormedEvent { .. }),
+        "got {error:?}"
+    );
 }

@@ -90,10 +90,8 @@ impl PathResolver for ResolvedPaths<'_> {
 /// row (`AssemblyError::DuplicateCandidateId`), so Python reads the identity and
 /// the row count instead of receiving two submit rows for one candidate.
 ///
-/// The corruption arm's message is the bare `detail` (`payload row carries
-/// deployment 2, but this batch executes deployment 1`), exactly as before the
-/// error grew a second variant; only the identity refusal renders the crate's
-/// `Display`.
+/// The corruption arm's message is the bare `detail`; only the identity
+/// refusal renders the crate's `Display`.
 #[pyfunction]
 #[pyo3(signature = (payloads, engine, executor_address))]
 pub fn merge_payload_results_py(
@@ -171,7 +169,7 @@ pub fn merge_payload_results_py(
     let path_info_dicts: Vec<(u64, Py<PyDict>)> = merged
         .path_infos
         .iter()
-        .map(|(path_id, info)| Ok((*path_id, path_info_to_py_dict(py, info)?.unbind())))
+        .map(|(path_id, info)| Ok((path_id, path_info_to_py_dict(py, info)?.unbind())))
         .collect::<PyResult<Vec<_>>>()?;
     // Python switches its render branch on `kind` and reads nothing else —
     // the threshold comparison ran crate-side.
@@ -239,7 +237,8 @@ fn required_u64(entry: &Bound<'_, PyDict>, key: &str) -> PyResult<u64> {
 /// (`{}`, `''`, `b''` all iterate to nothing), is refused rather than read as
 /// "no rows" — an empty sequence the sim never measured reads downstream as
 /// measured-empty evidence. An explicit `None` and an empty `[]` stay distinct
-/// answers: the record states there are no rows, or states there are none.
+/// answers: `None` means the sim warmed no slots, `[]` means it warmed an
+/// empty set, and absence is refused.
 pub(crate) fn payload_row_from_dict(entry: &Bound<'_, PyDict>) -> PyResult<PayloadRow> {
     let candidate_id = required_candidate_id(entry, "candidate")?;
     let gross_obj = entry
@@ -595,12 +594,9 @@ fn payload_failure_from_dict(failure: &Bound<'_, PyDict>) -> PyResult<PayloadFai
     })
 }
 
-/// The failure record's bucket label — REQUIRED, never defaulted.
-///
-/// The label is the sim's own classification (the core `classify_revert` output,
-/// or the orchestration bucket it recorded), so absence means the dict was built
-/// by something else. The retired default (`inline-fail`) named no engine
-/// producer at all: it reported a classification nothing ever made.
+/// The failure record's bucket label — REQUIRED, never defaulted: the sim's
+/// own classification (`classify_revert` or the recorded orchestration bucket).
+/// Absence means the dict was built by something else.
 fn required_bucket(failure: &Bound<'_, PyDict>) -> PyResult<String> {
     let Some(v) = failure.get_item("bucket")? else {
         return Err(PyValueError::new_err(
@@ -1192,16 +1188,7 @@ mod tests {
     /// decodes to, and the key a second prefix must not be trimmed into.
     const KEY_BODY: &str = "00000000000000000000000000000000000000000000000000000000000000ab";
 
-    /// The three non-list spellings every list slot refuses: a dict, a string
-    /// and empty bytes all iterate to nothing, so a door that accepts any
-    /// iterable reads malformed input as a measured-empty sequence.
-    fn not_lists(py: Python<'_>) -> [Bound<'_, PyAny>; 3] {
-        [
-            PyDict::new(py).into_any(),
-            pyo3::types::PyString::new(py, "").into_any(),
-            pyo3::types::PyBytes::new(py, &[]).into_any(),
-        ]
-    }
+    use crate::prelude::not_lists;
 
     /// The word `KEY_BODY` decodes to.
     fn key_word() -> alloy::primitives::B256 {
@@ -1344,10 +1331,7 @@ mod tests {
 
     /// ONE hex rule, both access-list doors: the payload's parser and the
     /// submission seam's `parse_access_list` accept and refuse the SAME
-    /// spellings, because the rule is one shared function. Before this pin the
-    /// payload door decoded with the tolerant alloy decoder while the
-    /// submission door pre-validated `0x`, so the two disagreed about the
-    /// `0X` case spelling the doc claimed they shared a rule for.
+    /// spellings, because the rule is one shared function.
     #[test]
     fn both_access_list_doors_apply_one_hex_rule() {
         Python::attach(|py| {

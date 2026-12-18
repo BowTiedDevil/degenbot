@@ -1,8 +1,8 @@
-//! Red-first acceptance for the atomic cursor cutover (plan §8.1 steps 3-5,
-//! ADR-111 D3/D7) against real temporary v9 SQLite databases with foreign keys
-//! enabled: the per-market cursor triples, the pool origins, the speculative
-//! columns and their constraints, live-row preservation, and the caller-owned
-//! rollback a late drop forces.
+//! Acceptance for the atomic cursor cutover (ADR-111 D3/D7) against real
+//! temporary v9 SQLite databases with foreign keys enabled: the per-market
+//! cursor triples, the pool origins, the speculative columns and their
+//! constraints, live-row preservation, and the caller-owned rollback a late
+//! drop forces.
 //!
 //! The fixture vocabulary (`market`, `anchor`, `linked_chain`, `cursor_row`,
 //! `exact_cursor`, `exchange`) is the evaluator's own, shared through `super`.
@@ -200,8 +200,9 @@ fn checkpoint_family(conn: &Connection) {
 }
 
 fn late_child(conn: &Connection, number: u64) {
-    // A live file never references a retired table; this child exists only to make
-    // the last anchor drop fail after every cursor write and thirteen drops landed.
+    // A live file never references a retired table; this child exists only to
+    // make the anchor drop fail after every cursor write and the preceding drops
+    // have landed.
     conn.execute_batch(
         "CREATE TABLE late_child (chain_id INTEGER NOT NULL, block_hash VARCHAR(66) NOT NULL, \
          FOREIGN KEY (chain_id, block_hash) REFERENCES aave_v3_block_anchors (chain_id, block_hash));",
@@ -634,7 +635,18 @@ fn every_preserved_asset_stamp_sits_at_or_below_its_markets_new_cursor() {
     token(&conn, 1);
     asset(&conn, 1, 1, Some(130));
     token(&conn, 2);
-    asset(&conn, 2, 1, None);
+    asset(&conn, 2, 1, Some(120));
+    token(&conn, 3);
+    asset(&conn, 3, 1, None);
+    // A second market whose asset stamp sits above its new cursor: the
+    // evaluator must leave that market Unknown, not Forward. Its branch anchors
+    // occupy disjoint heights from the first market so neither range end is
+    // ambiguous.
+    market(&conn, 2, CHAIN, Some(230));
+    linked_chain(&conn, 2, 195, 230);
+    exact_cursor(&conn, 2, 2, 200, 230);
+    token(&conn, 4);
+    asset(&conn, 4, 2, Some(231));
 
     let transaction = conn.unchecked_transaction().unwrap();
     apply_cursor_cutover(&transaction).unwrap();
@@ -643,10 +655,11 @@ fn every_preserved_asset_stamp_sits_at_or_below_its_markets_new_cursor() {
     let cursor = market_cursor(&conn, 1);
     assert_eq!(cursor.origin, CursorOrigin::Forward);
     let cursor_height = cursor.height.unwrap();
+    assert_eq!(cursor_height, 130, "the forward market keeps its cursor");
     let mut statement = conn
         .prepare(
             "SELECT last_update_block FROM aave_v3_assets \
-             WHERE market_id = 1 AND last_update_block IS NOT NULL",
+             WHERE market_id = 1 AND last_update_block IS NOT NULL ORDER BY id",
         )
         .unwrap();
     let stamps: Vec<i64> = statement
@@ -654,8 +667,27 @@ fn every_preserved_asset_stamp_sits_at_or_below_its_markets_new_cursor() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(stamps, [130]);
+    assert_eq!(stamps, [130, 120]);
     assert!(stamps.iter().all(|stamp| *stamp <= cursor_height));
+    let above = market_cursor(&conn, 2);
+    assert_eq!(
+        above.origin,
+        CursorOrigin::Unknown,
+        "an asset stamp above the cursor leaves the market Unknown"
+    );
+    assert_eq!(above.height, Some(230));
+    let above_stamp: Option<i64> = conn
+        .query_row(
+            "SELECT last_update_block FROM aave_v3_assets WHERE id = 4",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        above_stamp,
+        Some(231),
+        "the above-cursor asset stamp is preserved with the Unknown market"
+    );
     assert_integrity(&conn);
 }
 

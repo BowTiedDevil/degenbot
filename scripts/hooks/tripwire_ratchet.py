@@ -168,14 +168,22 @@ _SIG: list[tuple[str, re.Pattern[str], frozenset[str]]] = [
         frozenset({".rs"}),
     ),
     # A collection NAMED for the revival (regrew / reappeared / reintroduced /
-    # resurrected), asserted empty -- the census's regrowth archetype. The name may
-    # BE the revival word or merely carry it as a suffix (`not regrown`,
-    # `regrown_mirrors == []`), so the leading stem is optional.
+    # resurrected), asserted empty -- the census's regrowth archetype. The
+    # revival word may be the whole name, a prefix (`regrown_mirrors`) or a
+    # suffix (`not regrown`), and the assertion may be Python's `assert` or
+    # Rust's `assert!(` / `assert_eq!(` / `debug_assert!(` spelling.
     (
         "regrowth assertion",
         re.compile(
-            r"\bassert\w*\s+(?:not\s+)?[a-z0-9_]*"
-            r"(?:regrew|regrown|reintroduc\w*|reappear\w*|resurrect\w*|revived)\b"
+            r"\b(?:"
+            r"assert\s+not\s+[A-Za-z0-9_]*"
+            r"(?:regrew|regrown|reintroduc\w*|reappear\w*|resurrect\w*|revived)"
+            r"[A-Za-z0-9_]*"
+            r"|(?:debug_)?assert(?:_eq|_ne)?!?\s*\(?\s*!?\s*[A-Za-z0-9_]*"
+            r"(?:regrew|regrown|reintroduc\w*|reappear\w*|resurrect\w*|revived)"
+            r"[A-Za-z0-9_]*\s*"
+            r"(?:==\s*(?:\[\]|\(\)|0\b)|\.is_empty\s*\(\)|\.len\s*\(\s*\)\s*,\s*0\b)"
+            r")"
         ),
         frozenset({".py", ".rs"}),
     ),

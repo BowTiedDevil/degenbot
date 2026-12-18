@@ -19,8 +19,10 @@ from fractions import Fraction
 import pytest
 
 from degenbot.aerodrome.v2_pool_quoter import AerodromeV2SwapQuoter
+from degenbot.exceptions import DegenbotValueError
 from degenbot.exceptions.pool import (
     IncompleteSwap,
+    InvalidSwapInputAmount,
     LiquidityPoolError,
     MissingLiquidityData,
 )
@@ -127,6 +129,22 @@ def _aerodrome_quoter(host: FakeHost, handle: FakeDoor) -> AerodromeV2SwapQuoter
         stable=False,
         fee=Fraction(3, 1000),
     )
+
+
+def test_aerodrome_quoter_refuses_unknown_tokens_and_nonpositive_quantities() -> None:
+    """The quoter's input guards run before any door read."""
+    host = FakeHost()
+    quoter = _aerodrome_quoter(host, FakeDoor(_refusal(SwapRefusalKind.NotComputable)))
+    unknown = FakeToken("0x" + "99" * 20)
+
+    with pytest.raises(DegenbotValueError):
+        quoter.exact_in(unknown, 1_000)
+    with pytest.raises(InvalidSwapInputAmount):
+        quoter.exact_in(host.tokens[0], 0)
+    with pytest.raises(InvalidSwapInputAmount):
+        quoter.exact_out(host.tokens[1], 0)
+    with pytest.raises(DegenbotValueError):
+        quoter.exact_out(unknown, 1_000)
 
 
 # (id, quoter factory, the arm, the verdict a not-computable refusal means)

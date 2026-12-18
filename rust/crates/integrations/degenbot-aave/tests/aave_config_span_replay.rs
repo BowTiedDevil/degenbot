@@ -187,7 +187,7 @@ const SPANS: &[SpanExpectations] = &[
     SpanExpectations {
         name: "w5_aave_address_set_registration",
         chunks: 1,
-        served: 26,
+        served: 25,
         get_logs: 6,
         eth_calls: 2,
     },

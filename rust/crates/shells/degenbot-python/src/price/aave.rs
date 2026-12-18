@@ -10,15 +10,15 @@
 use crate::prelude::*;
 use crate::rpc::provider::PyAlloyProvider;
 use degenbot_price::AavePriceOracle;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::types::PyDict;
 use runtime::get_runtime;
 
 /// A typed Aave price-oracle reader.
 ///
 /// Constructed with the oracle contract address + a shared `AlloyProvider`;
-/// `fetch` issues one `getAssetPrice(address)` `eth_call` per asset through
-/// the Rust path, tolerantly skipping assets that revert or fail to decode.
+/// `fetch` batches one `getAssetPrice(address)` `eth_call` per asset and
+/// refuses the whole batch naming any unpriced asset.
 #[pyclass(name = "AavePriceOracle", module = "degenbot._ffi.price")]
 pub struct PyAavePriceOracle {
     oracle: AavePriceOracle,
@@ -115,9 +115,12 @@ impl PyAavePriceOracle {
 
         let result = PyDict::new(py);
         for (checksum, addr) in parsed {
-            if let Some(price) = prices.get(&addr) {
-                result.set_item(checksum, crate::conversion::alloy::u256_to_py(py, price)?)?;
-            }
+            let price = prices.get(&addr).ok_or_else(|| {
+                PyRuntimeError::new_err(format!(
+                    "Aave price oracle: complete() omitted requested asset {checksum}"
+                ))
+            })?;
+            result.set_item(checksum, crate::conversion::alloy::u256_to_py(py, price)?)?;
         }
         Ok(result)
     }

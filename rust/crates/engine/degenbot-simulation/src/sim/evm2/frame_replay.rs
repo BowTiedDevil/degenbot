@@ -1,28 +1,24 @@
-//! The evm2 frame-replay scratch stack — the port of
-//! `sim::evm::frame_replay` (`ScratchEvm` + `CountingFrameDb`).
+//! The evm2 frame-replay scratch stack, sharing the engine-neutral replay
+//! vocabulary with `sim::frame_replay`.
 //!
 //! Same verbs, same error taxonomy, same outcome vocabulary: every shared
 //! type (`ReplayableTx`, `ScratchBlock`, `FrameRpcCounter`,
 //! `ReplayFrameError`, `SequenceReplayError`, `PredStatus`,
-//! `BaseFeeSource`, `RunVerdict`) is the engine-neutral shape from the revm
-//! module — a divergence between engines is an engine bug, not a port skew.
+//! `BaseFeeSource`, `RunVerdict`) is the engine-neutral replay shape.
 //!
-//! Two engine-native simplifications fall out of evm2's surface:
+//! Two evm2-native simplifications:
 //!
 //! - The balance/base-fee relaxations are RUNTIME flags
-//!   (`Version::features` — `BALANCE_CHECK` / `BASE_FEE_CHECK`), where revm
-//!   needed the compile-time `optional_balance_check`/`optional_no_base_fee`
-//!   cargo features. The scratch builds its `Version` per attempt.
+//!   (`Version::features` — `BALANCE_CHECK` / `BASE_FEE_CHECK`), so the
+//!   scratch builds its `Version` per attempt.
 //! - The sequence overlay is evm2's own internal accepted state:
 //!   predecessors `commit()` into ONE persistent EVM's accepted overlay
-//!   (evm2's native pending-state merge) instead of revm's `SequenceDb` +
-//!   `EvmState` re-application. The overlay drops with the EVM when the
-//!   call returns, so the ext receives reads only — the same isolation as
-//!   revm's throwaway `CacheDB`. Because the overlay is EVM-internal, the
-//!   base-fee fallback swaps the SAME EVM onto the validation-only config
-//!   ([`disable_base_fee_check`]) and retries only the rejected attempt:
-//!   committed predecessors execute once, the overlay is never rebuilt, and
-//!   the cold-read accounting stays the priced run's.
+//!   (evm2's native pending-state merge). The overlay drops with the EVM when
+//!   the call returns, so the ext receives reads only. Because the overlay is
+//!   EVM-internal, the base-fee fallback swaps the SAME EVM onto the
+//!   validation-only config ([`disable_base_fee_check`]) and retries only the
+//!   rejected attempt: committed predecessors execute once, the overlay is
+//!   never rebuilt, and the cold-read accounting stays the priced run's.
 //!
 //! # Program residency
 //!
@@ -56,9 +52,9 @@ use crate::sim::frame_replay::{
 };
 use crate::sim::RunVerdict;
 
-/// The cold-path bridge of a scratch stack: counts forwarded reads and
-/// otherwise forwards untouched (the revm-side `CountingFrameDb` analog —
-/// code-by-hash and block-hash reads are NOT counted, same rule).
+/// The cold-path bridge of a scratch stack: counts every forwarded cold read
+/// (account, storage, code-by-hash, block-hash) and otherwise forwards
+/// untouched.
 #[derive(Debug)]
 pub struct Evm2CountingFrameDb<ExtDb> {
     inner: ExtDb,
@@ -88,6 +84,7 @@ impl<ExtDb: Database> Database for Evm2CountingFrameDb<ExtDb> {
         &mut self,
         code_hash: &B256,
     ) -> Result<::evm2::bytecode::Bytecode, Self::Error> {
+        self.counter.count_code();
         self.inner.get_code_by_hash(code_hash)
     }
 
@@ -101,14 +98,36 @@ impl<ExtDb: Database> Database for Evm2CountingFrameDb<ExtDb> {
     }
 
     fn get_block_hash(&mut self, number: &::evm2::interpreter::Word) -> Result<B256, Self::Error> {
+        self.counter.count_block();
         self.inner.get_block_hash(number)
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression (SP-4): code-by-hash and block-hash cold reads are counted
+    /// in rpc_reads, so a replay omits no forwarded read.
+    #[test]
+    fn counting_frame_db_counts_code_and_block_hash_reads() {
+        let counter = Arc::new(FrameRpcCounter::default());
+        let mut db =
+            Evm2CountingFrameDb::new(::evm2::evm::InMemoryDB::default(), Arc::clone(&counter));
+        let before = counter.reads();
+        let _ = db.get_code_by_hash(&B256::ZERO);
+        let _ = db.get_block_hash(&::evm2::interpreter::Word::from(1u64));
+        assert_eq!(
+            counter.reads() - before,
+            2,
+            "both code-by-hash and block-hash cold reads are counted"
+        );
+    }
+}
+
 /// One settled frame replay: verdict, gas, touched set, writes, and the
-/// cold-read accounting (the revm-side `ReplayOutcome` analog, minus the
-/// revm-typed state map — the writes + touched set carry the comparable
-/// state).
+/// cold-read accounting, with no separate typed state map — the writes +
+/// touched set carry the comparable state.
 #[derive(Debug)]
 pub struct Evm2ReplayOutcome {
     /// How the frame settled.
@@ -123,7 +142,7 @@ pub struct Evm2ReplayOutcome {
     /// words `journal_pools` extracts pool post-states from), sorted.
     pub slot_values: Vec<(Address, U256, U256)>,
     /// The settled account infos of the accounts the frame touched
-    /// (nonce/balance after the run — the revm `state.info` analog), sorted.
+    /// (nonce/balance after the run), sorted.
     pub accounts: Vec<(Address, ::evm2::evm::AccountInfo)>,
     /// The deterministic touched-slot set (mirrors `SimRun::touched`).
     pub touched: Vec<(Address, Vec<U256>)>,
@@ -138,9 +157,8 @@ pub struct Evm2ReplayOutcome {
 
 /// Read ONE word through a layered DB view — the admission layer's read
 /// for connector state from the SAME chain view the frames replay over
-/// (the revm-side `read_view_word` analog). `None` on a read failure; a
-/// zero word reads through as `Some(U256::ZERO)` — the caller decides
-/// whether zero is usable pool state.
+/// `None` on a read failure; a zero word reads through as `Some(U256::ZERO)`
+/// — the caller decides whether zero is usable pool state.
 #[must_use]
 pub fn read_view_word<Ext: Database>(ext: &mut Ext, address: Address, slot: U256) -> Option<U256> {
     ext.get_storage(&address, &slot).ok()
@@ -162,8 +180,7 @@ pub struct Evm2SequenceOutcome {
 /// interpreter.
 pub type FrameInterpreterRunner = Arc<dyn ::evm2::evm::InterpreterRunner<BaseEvmTypes>>;
 
-/// A scratch engine over a layered DB: replays ONE frame at a time (see the
-/// revm-side module doc for the contract this mirrors).
+/// A scratch engine over a layered DB: replays ONE frame at a time.
 #[derive(Debug)]
 pub struct Evm2ScratchEvm<Ext> {
     ext: Ext,
@@ -428,8 +445,8 @@ fn disable_base_fee_check(evm: &mut Evm<'_, BaseEvmTypes>, block: &ScratchBlock)
     evm.set_block_and_execution_config_within_spec(frame_block(block), frame_config(true));
 }
 
-/// The EIP-1559 envelope for a [`ReplayableTx`] (the revm side's `tx_env`
-/// analog: `max_fee_per_gas` in the unified fee field).
+/// The EIP-1559 envelope for a [`ReplayableTx`]: `max_fee_per_gas` in the
+/// unified fee field.
 fn envelope(tx: &ReplayableTx) -> RecoveredTxEnvelope {
     Recovered::new_unchecked(
         TxEnvelope::Eip1559(TxEip1559 {
@@ -511,7 +528,7 @@ fn settle(
         RunVerdict::Halted
     };
     if status != RunVerdict::Success {
-        // The journal-flattening parity rule (revm's settled reverted/
+        // The journal-flattening parity rule (a settled reverted or
         // halted frame): no pool state survives — storage writes, slot
         // values, and the per-account slot sets all drop; the account
         // infos (nonce/gas effects) stay.
@@ -532,8 +549,8 @@ fn settle(
     })
 }
 
-/// The projection ritual (the revm side's `run_frame_with_fallback`):
-/// projected base fee first, the disabled-check retry once on a fee-cap
+/// The projection ritual: projected base fee first, the disabled-check retry
+/// once on a fee-cap
 /// rejection — the retry runs on the SAME EVM, so the rejected attempt's reads
 /// are not forwarded twice.
 fn run_frame_with_fallback<Ext: Database>(

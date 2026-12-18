@@ -115,7 +115,7 @@ displace each other's standing, a capability-refused `Verified` pool and a
 verified `Unregistrable` pool are both writable, which reads as oscillation.
 That flap is unreachable today: a family-level capability refusal settles only
 for the families whose settlement declaration denies `compose` (Solidly stable,
-Balancer, Curve stableswap, `LfjBinned`), while the verify lifecycle runs only
+Balancer, Curve stableswap), while the verify lifecycle runs only
 over a concentrated-liquidity key (V3/V4), so no key can hold both facts.
 Splitting verification and compose capability into independent latches is
 therefore not taken now; reopen the decision if V3/V4 gains a permanent compose

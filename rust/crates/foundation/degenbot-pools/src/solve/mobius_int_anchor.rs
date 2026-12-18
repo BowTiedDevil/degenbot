@@ -1,12 +1,13 @@
 //! Integer-exact Möbius transformation solver.
 //!
-//! Replaces the f64 Möbius solver with a U512-native implementation that
-//! produces EVM-exact results without any float conversion.
+//! Replaces the f64 Möbius solver with an integer implementation that produces
+//! EVM-exact results without any float conversion, widening the discriminant
+//! product to U2048.
 //!
 //! The key mathematical insight: the Möbius recurrence produces rational
 //! coefficients K, M, N that are products of integer reserve × gamma values.
 //! The closed-form model-optimal input `x* = (√(K·M) - M) / N` uses only
-//! integer square root (available via U512) and integer division.
+//! integer square root (available via U2048) and integer division.
 //!
 //! This avoids the precision loss from f64↔integer conversions that caused
 //! false positives in mixed V3-V2 paths.
@@ -18,8 +19,8 @@
 //!
 //! - [`compute_mobius_model_optimal_input`] is exact at the **Möbius-model
 //!   layer** — it returns the analytic argmax of the smooth rational envelope
-//!   `l(x) = K·x / (M + N·x)` as `x* = (√(K·M) - M) / N`, computed in `U512`
-//!   with floor-`isqrt` and floor-division. The model envelope treats each
+//!   `l(x) = K·x / (M + N·x)` as `x* = (√(K·M) - M) / N`, computed with the
+//!   discriminant widened to `U2048`, floor-`isqrt`, and floor-division. The model envelope treats each
 //!   per-hop swap `y = γ·s·x / (D·r + γ·x)` as if its floor division were
 //!   mathematical division.
 //! - [`anchored_mobius_solve`] evaluates the **discrete EVM-simulation
@@ -38,17 +39,14 @@
 //!   of flooring the anchor. That is the familiar one-wei-per-hop count on
 //!   any path whose hop rates stay at or under 1, and the sound
 //!   generalization of it where a skewed pool amplifies earlier jitter —
-//!   never a measured constant. Measured against a ±4096-wei brute-scan
-//!   reference (see the `displacement` test module): max residual 1 wei on
-//!   2-hop and 2 wei on 3-hop ladders, both under their bounds. The envelope
-//!   dominates the floored chain pointwise while the anchor evaluation
-//!   reaches it to within the jog, so tightening sweeps capture at most that
-//!   jog — a jog-scale lottery on a minority of paths — and the solve
-//!   evaluates the anchor once and stops.
+//!   never a measured constant. The `displacement` test module checks the
+//!   residual against a ±4096-wei brute-scan reference and prints the measured
+//!   maxima. The envelope dominates the floored chain pointwise while the
+//!   anchor evaluation reaches it to within the jog, so tightening sweeps
+//!   capture at most that jog — a jog-scale lottery on a minority of paths —
+//!   and the solve evaluates the anchor once and stops.
 
-// The module is `pub(crate)` since the door cut demoted it, so
-// `clippy::must_use_candidate` (a public-API pedantic lint) no longer applies
-// here; the door cut retired the former module-level expectation.
+// The module is `pub(crate)`; `clippy::must_use_candidate` does not apply.
 
 use alloy::primitives::U256;
 
@@ -58,22 +56,46 @@ use crate::solve::mobius_int::{
 use degenbot_math::bigint::{isqrt_u2048, narrow_u512_to_u256, u2048_to_u512, u512_to_u2048};
 use degenbot_math::v2::{int_simulate_path, IntHopState};
 
+/// Whether the model anchor was representable in integer wei.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorState {
+    /// The solver evaluated a representable model anchor (profitable or not).
+    Evaluated,
+    /// The path is not profitable in the Möbius model (K <= M).
+    NotProfitable,
+    /// K > M but the floored model anchor is zero wei: no representable anchor
+    /// exists, and the solver refuses to guess one.
+    NoRepresentableAnchor,
+}
+
 /// Result of [`anchored_mobius_solve`]: the floor-exact EVM-sim evaluation at
 /// the Möbius-model anchor, not the discrete argmax. The module doc owns the
 /// two-layer contract and the residual bound.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct AnchoredMobiusResult {
-    /// Optimal input amount (uint256). Zero if not profitable.
+    /// Optimal input amount (uint256). Zero if not profitable or unrepresentable.
     pub optimal_input: U256,
     /// Profit = int_simulate_path(optimal_input, hops) - optimal_input.
     /// Zero if not profitable.
     pub profit: U256,
-    /// Whether the path is profitable (K > M).
+    /// Whether the anchor evaluation was profitable (`profit > 0` after the
+    /// EVM simulation at the floor-exact anchor); false for a not-profitable or
+    /// unrepresentable model.
     pub is_profitable: bool,
     /// Per-hop output amounts. `hop_outputs[i]` = output after hop `i`.
     /// Empty if not profitable.
     pub hop_outputs: Vec<U256>,
+    /// Why the result has this shape; `NoRepresentableAnchor` states that a
+    /// positive model optimum floored to zero wei.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the typed anchor status is read by tests and downstream callers"
+        )
+    )]
+    pub anchor_state: AnchorState,
 }
 
 /// Solve at the Möbius-model anchor using integer-exact Möbius coefficients.
@@ -107,50 +129,33 @@ pub fn anchored_mobius_solve(hops: &[IntHopState]) -> Result<AnchoredMobiusResul
             profit: U256::ZERO,
             is_profitable: false,
             hop_outputs: Vec::new(),
+            anchor_state: AnchorState::NotProfitable,
         });
     }
 
     let x_approx = compute_mobius_model_optimal_input(&coeffs);
 
     if x_approx.is_zero() {
-        // K > M yet the floored anchor is zero: the envelope optimum lies
-        // in (0, 1) wei, so every integer input sits past the peak, where
-        // envelope profit strictly decreases. The discrete staircase tracks
-        // that decrease within the floor jog, leaving the smallest inputs as
-        // the only candidates — 1 is the minimal probe, and anything larger
-        // differs from it by at most the jog the anchor evaluation accepts.
-        let sim = int_simulate_path(U256::from(1u64), hops);
-        if let Ok(sim) = sim {
-            if sim.final_output > U256::from(1u64) {
-                return Ok(AnchoredMobiusResult {
-                    optimal_input: U256::from(1u64),
-                    profit: sim.final_output - U256::from(1u64),
-                    is_profitable: true,
-                    hop_outputs: sim.steps.iter().map(|s| s.output).collect::<Vec<_>>(),
-                });
-            }
-        }
+        // K > M yet the floored anchor is zero: the envelope optimum lies in
+        // (0, 1) wei. The result type says so explicitly instead of minting a
+        // 1-wei probe as a plausible optimum.
         return Ok(AnchoredMobiusResult {
             optimal_input: U256::ZERO,
             profit: U256::ZERO,
             is_profitable: false,
             hop_outputs: Vec::new(),
+            anchor_state: AnchorState::NoRepresentableAnchor,
         });
     }
 
     // No neighborhood tightening around the anchor: the envelope dominates
-    // the floored chain pointwise, so the residual against the discrete max
-    // is bounded by the propagated floor jog (see
-    // `mobius_int::floor_jog_bound` — the one-wei-per-hop count wherever no
-    // hop rate exceeds 1), and at the
-    // envelope optimum the composed marginal rate is 1 — every nearby
-    // candidate is a near-independent draw at that jog (measured: a ±2
-    // sweep's capture is exactly 1 wei on ~16% of thin-margin paths, never
-    // more; wider windows show no asymmetry and smooth diminishing
-    // returns). One wei is below any executable profit signal, so the solve
-    // evaluates the anchor once. The anchor is also the SMALLEST input on
-    // the plateau among equal-profit points: it floors the model optimum,
-    // and profit past it is flat within the jog.
+    // the floored chain pointwise, so the residual against the discrete max is
+    // bounded by the propagated floor jog (see `mobius_int::floor_jog_bound`).
+    // At the envelope optimum the composed marginal rate is 1, so every nearby
+    // candidate is a near-independent draw at that jog, below any executable
+    // profit signal; the solve evaluates the anchor once. The anchor is also the
+    // SMALLEST input on the plateau among equal-profit points: it floors the
+    // model optimum, and profit past it is flat within the jog.
     let Ok(sim) = int_simulate_path(x_approx, hops) else {
         // Anchor's swap reverts on-chain (uint256 overflow) → no viable
         // arb input.
@@ -159,6 +164,7 @@ pub fn anchored_mobius_solve(hops: &[IntHopState]) -> Result<AnchoredMobiusResul
             profit: U256::ZERO,
             is_profitable: false,
             hop_outputs: Vec::new(),
+            anchor_state: AnchorState::Evaluated,
         });
     };
     let profit = sim.final_output.saturating_sub(x_approx);
@@ -176,6 +182,7 @@ pub fn anchored_mobius_solve(hops: &[IntHopState]) -> Result<AnchoredMobiusResul
         } else {
             sim.steps.iter().map(|s| s.output).collect::<Vec<_>>()
         },
+        anchor_state: AnchorState::Evaluated,
     })
 }
 
@@ -193,8 +200,10 @@ pub fn anchored_mobius_solve(hops: &[IntHopState]) -> Result<AnchoredMobiusResul
 ///
 /// # Arithmetic discipline
 ///
-/// All arithmetic is `U512`. The integer square root is exact floor
-/// `isqrt_u512`. Floor division matches `EVM DIV` semantics.
+/// `K * M` is widened to `U2048` so the product of the two `U512`-bounded
+/// coefficients is exact; the integer square root is exact floor `isqrt_u2048`
+/// over the widened product, and the result narrows through `U512` to `U256`.
+/// Floor division matches `EVM DIV` semantics.
 ///
 /// This function is also used by the mixed V2-V3 integer solver
 /// (`concentrated_liquidity::solve_piecewise`) and the
@@ -248,6 +257,25 @@ mod tests {
     }
 
     // ── anchored_mobius_solve tests ──────────────────────────────────
+
+    /// Regression (SP-4): K > M with a zero floored anchor is reported as
+    /// unrepresentable, never as a 1-wei profitable optimum.
+    #[test]
+    fn zero_anchor_is_unrepresentable_not_a_one_wei_guess() {
+        let hops = [IntHopState::new(u256(1_000_000), u256(1_000_001), 1, 1)];
+        let coeffs = compute_int_mobius_coefficients(&hops).unwrap();
+        assert!(coeffs.is_profitable, "K > M");
+        assert!(
+            compute_mobius_model_optimal_input(&coeffs).is_zero(),
+            "the floored model anchor is zero wei"
+        );
+        let result = anchored_mobius_solve(&hops).unwrap();
+        assert_eq!(result.anchor_state, AnchorState::NoRepresentableAnchor);
+        assert!(!result.is_profitable);
+        assert!(result.optimal_input.is_zero());
+        assert!(result.profit.is_zero());
+        assert!(result.hop_outputs.is_empty());
+    }
 
     #[test]
     fn test_exact_solve_not_profitable() {
@@ -379,25 +407,25 @@ mod tests {
 
     #[test]
     fn test_exact_solve_vanishing_profit() {
-        // K is just barely > M, so the profit is tiny
-        // Pool 1: 997 * 1_001 = 997997 vs M = 1000 * 1000 = 1000000
-        // K for 2 hops: 997^2 * 1001 * 1001, M: 1000^2 * 1000 * 1000
-        // K/M = (997/1000)^2 * (1001/1000)^2 ≈ 0.994009 * 1.002001 ≈ 0.99601
-        // Actually K/M < 1, so not profitable. Let me make pools that disagree more.
+        // The two hops disagree just enough to clear the 0.3% fee on each leg:
+        // the product of output/input ratios (1.01 * 1.005) beats the fee drag
+        // so the exact solver reports a tiny positive profit, and that profit
+        // must be the exact simulated shortfall from optimal_input.
         let hops = vec![
             IntHopState::new(u256(1_000_000), u256(1_010_000), 997, 1000),
             IntHopState::new(u256(1_000_000), u256(1_005_000), 997, 1000),
         ];
         let result = anchored_mobius_solve(&hops).unwrap();
-        // These pools barely disagree — fees may eat all profit
-        // Just verify no panic and result is consistent
-        if result.is_profitable {
-            let output = int_simulate_path(result.optimal_input, &hops)
-                .unwrap()
-                .final_output;
-            assert!(output > result.optimal_input);
-            assert_eq!(output - result.optimal_input, result.profit);
-        }
+        assert!(
+            result.is_profitable,
+            "the fixture clears fees (1.01 * 1.005 * (997/1000)^2 > 1)"
+        );
+        let output = int_simulate_path(result.optimal_input, &hops)
+            .unwrap()
+            .final_output;
+        assert!(output > result.optimal_input);
+        assert_eq!(output - result.optimal_input, result.profit);
+        assert!(!result.profit.is_zero(), "the profit is positive but tiny");
     }
 
     #[test]
@@ -518,6 +546,10 @@ mod displacement {
         }
         let anchor = compute_mobius_model_optimal_input(&coeffs);
         if anchor.is_zero() {
+            let solved = anchored_mobius_solve(hops).unwrap();
+            assert_eq!(solved.anchor_state, AnchorState::NoRepresentableAnchor);
+            assert!(!solved.is_profitable);
+            assert!(solved.optimal_input.is_zero());
             return None;
         }
         let (_, window_profit) = window_argmax(anchor, WINDOW_RADIUS, hops)?;
@@ -544,12 +576,9 @@ mod displacement {
     /// rate sits at or under 1 except the diverging hop's, whose excess is a
     /// few thousandths of a wei per wei).
     ///
-    /// Measured maxima on this grid (re-print by running this test):
-    ///
-    /// | hops | `floor_jog_bound` | max residual |
-    /// |------|-------------------|--------------|
-    /// | 2    | 3 wei             | 1 wei        |
-    /// | 3    | 4 wei             | 2 wei        |
+    /// The grid prints its measured maxima; the asserted contract is the
+    /// computed `floor_jog_bound` over every measured case, never a pinned
+    /// measurement.
     #[test]
     fn displacement_residual_stays_within_floor_jog() {
         let fees = [(997u64, 1000u64), (9975, 10000), (9995, 10000)];

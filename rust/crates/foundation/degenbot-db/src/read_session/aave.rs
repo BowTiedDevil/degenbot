@@ -385,8 +385,8 @@ impl AavePositionReader {
             .as_deref()
             .map(ParticipantGuard::acquire)
             .transpose()?;
-        let guard = self.db.lock();
-        let transaction = guard.unchecked_transaction()?;
+        let mut guard = self.db.lock();
+        let transaction = guard.transaction()?;
         let market = DegenbotDb::fetch_aave_market_by_pool_address_on_conn(
             &transaction,
             chain_id,
@@ -511,6 +511,8 @@ impl PositionAdmission for RequireCurrent {
 ///     AavePositionRead {
 ///         transaction: read.transaction,
 ///         market: None,
+///         admitted: None,
+///         _policy: std::marker::PhantomData,
 ///     }
 /// }
 /// ```
@@ -550,19 +552,19 @@ impl<P: Policy> AavePositionRead<'_, P> {
     /// invisible to it, so a new oracle can never be paired with a position
     /// read before it.
     ///
-    /// `Ok(None)` when this session resolved no market, and when the market
-    /// registers no `PRICE_ORACLE` row. An unreadable oracle row is a
-    /// [`ReadError::Db`] instead: "the row cannot be read" and "the market
-    /// names none" are different facts about a position, and only the second is
-    /// a property of the market.
+    /// `Ok(None)` when the market registers no `PRICE_ORACLE` row.
+    /// [`ReadError::NoMarket`] when this session resolved no market at all:
+    /// "this pool has no market" is not the same fact as "the market names no
+    /// oracle", and an unreadable oracle row is [`ReadError::Db`].
     ///
     /// # Errors
     ///
+    /// [`ReadError::NoMarket`] when this session resolved no market, and
     /// [`ReadError::Db`] when the query fails or the stored column does not
     /// decode.
     pub fn oracle_address(&self) -> Result<Option<String>, ReadError> {
         let Some(market) = self.market.as_ref() else {
-            return Ok(None);
+            return Err(ReadError::NoMarket);
         };
         Ok(DegenbotDb::fetch_aave_oracle_address_on_conn(
             &self.transaction,

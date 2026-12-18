@@ -17,10 +17,11 @@
 //! consumed its factory, and a halted record without a cause is
 //! unrepresentable.
 //!
-//! The host owns the shared handles and lends them out; it deliberately starts
-//! no driver loop in this module, so the host's only job is admission and
-//! lifecycle. Enabling a name the host never registered, or a name registered
-//! without a configured facet, fails loudly.
+//! The host owns the shared handles and lends them out; it owns admission,
+//! lifecycle, and the one driving edge ([`StrategyHost::start_driving`]) that
+//! boots every enabled driver's loop under the ambient multi-thread runtime.
+//! Enabling a name the host never registered, or a name registered without a
+//! configured facet, fails loudly.
 //!
 //! A driver that owns process-lifetime artifacts is lent a [`LaneNamespace`]
 //! under the host state root, and a driver that runs a loop is provisioned with
@@ -702,9 +703,10 @@ impl DriverTask {
     /// lane boundary turns the unwinding panic into a tombstone instead of
     /// letting it reach the host process.
     ///
-    /// The lane's stop latch closes here once the exit is observed, so a lane
-    /// whose boot never drained it (the settlement arm) still answers every later
-    /// request with [`DriverStopRefusal::AlreadyEnded`].
+    /// The lane's stop latch closes here once the exit is observed. `wait`
+    /// consumes the task, so this is the lane boundary's final close door; a
+    /// lane whose boot never drained its latch (the settlement arm) still closes
+    /// cleanly at its exit.
     pub async fn wait(self) -> DriverExit {
         let exit = self
             .handle
@@ -737,6 +739,8 @@ pub struct StrategyHost {
     /// closed, since a closed channel is a latched fact, not a subscriber to
     /// retry.
     head_sinks: parking_lot::Mutex<IndexMap<StrategyId, UnboundedSender<HeadNotice>>>,
+    /// Per-host count of notices refused by a closed sink.
+    head_notice_refusals: HeadNoticeRefusals,
 }
 
 /// The host's fresh hub paired with the caller's attachment.
@@ -762,19 +766,22 @@ impl<T> HostHub<T> {
     }
 }
 
-/// Head notices the host could not deliver to a strategy's sink.
+/// Head notices this host could not deliver to a strategy's sink.
 ///
-/// Delivery is best-effort and the returned notices are the authority, so this
-/// counter is the only observation of a notice no receiver drained; the closed
-/// sender is dropped with the refusal, since a closed channel is a latched
-/// fact rather than a subscriber to retry.
-static HEAD_NOTICE_DELIVERY_REFUSALS: AtomicU64 = AtomicU64::new(0);
+/// Delivery is best-effort and the returned notices are the authority; the
+/// per-host counter keeps the observation local to the host whose sinks refused
+/// (no process-global accumulator another test can perturb).
+#[derive(Default)]
+struct HeadNoticeRefusals(AtomicU64);
 
-/// How many head notices this process could not deliver to a strategy's sink —
-/// the name [`StrategyHost::on_head`]'s per-sink refusals land under.
-#[must_use]
-pub fn head_notice_delivery_refusals() -> u64 {
-    HEAD_NOTICE_DELIVERY_REFUSALS.load(Ordering::Relaxed)
+impl HeadNoticeRefusals {
+    fn record(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 impl StrategyHost {
@@ -789,7 +796,15 @@ impl StrategyHost {
             state_root: None,
             reconciler: None,
             head_sinks: parking_lot::Mutex::new(IndexMap::new()),
+            head_notice_refusals: HeadNoticeRefusals::default(),
         }
+    }
+
+    /// How many head notices this host could not deliver to a strategy's sink —
+    /// the name [`Self::on_head`]'s per-sink refusals land under.
+    #[must_use]
+    pub fn head_notice_delivery_refusals(&self) -> u64 {
+        self.head_notice_refusals.count()
     }
 
     /// Mint the process hub and pair it with the caller's attachment.
@@ -924,7 +939,7 @@ impl StrategyHost {
                     continue;
                 };
                 if sink.send(notice.clone()).is_err() {
-                    HEAD_NOTICE_DELIVERY_REFUSALS.fetch_add(1, Ordering::Relaxed);
+                    self.head_notice_refusals.record();
                     if !closed.contains(&notice.strategy) {
                         closed.push(notice.strategy.clone());
                     }
@@ -938,7 +953,7 @@ impl StrategyHost {
             op_warn!(
                 domain = exec,
                 strategy = %id,
-                refusals = head_notice_delivery_refusals(),
+                refusals = self.head_notice_refusals.count(),
                 "head notice not delivered: the strategy's sink is closed"
             );
         }
@@ -1143,7 +1158,10 @@ impl StrategyHost {
     /// # Errors
     ///
     /// [`HostError::MissingSpawn`] for an enabled driver the boot never wired a
-    /// loop for.
+    /// loop for, or [`HostError::StateRootUnset`] when the host has no state
+    /// root to name the driver's lane namespace under. Both are pre-flighted
+    /// before any record moves to `Running`, so a refusal leaves no half-started
+    /// fleet behind.
     pub fn start_driving(&mut self) -> Result<Vec<DriverTask>, HostError> {
         let runtime = degenbot_core::runtime::get_runtime();
         let ids: Vec<StrategyId> = self
@@ -1155,19 +1173,25 @@ impl StrategyHost {
         if let Some(unwired) = ids.iter().find(|id| !self.has_spawn(id)) {
             return Err(HostError::MissingSpawn(unwired.clone()));
         }
+        // Resolve every lane namespace before any factory is taken: a missing
+        // state root is a start refusal, never a silent `lane: None` handed to
+        // a lane that owns process-lifetime artifacts.
+        let lanes: Vec<(StrategyId, LaneNamespace)> = ids
+            .iter()
+            .map(|id| self.lane_namespace(id).map(|lane| (id.clone(), lane)))
+            .collect::<Result<_, _>>()?;
         // Every factory is taken before any loop boots: each take is that
         // record's own move to `Running`, so no task starts over a fleet that
         // was only half claimed.
-        let mut booted = Vec::with_capacity(ids.len());
-        for id in ids {
-            let lane = self.lane_namespace(&id).ok();
+        let mut booted = Vec::with_capacity(lanes.len());
+        for (id, lane) in lanes {
             let Some(spawn) = self.entry_mut(&id)?.lifecycle.begin_running() else {
                 // Unreachable: the pre-flight proved every enabled record holds
                 // a factory, and nothing took one since.
                 debug_assert!(false, "an enabled driver lost its spawn factory");
                 return Err(HostError::MissingSpawn(id));
             };
-            booted.push((id, spawn, lane));
+            booted.push((id, spawn, Some(lane)));
         }
         let mut tasks = Vec::with_capacity(booted.len());
         for (id, spawn, lane) in booted {
@@ -1297,6 +1321,10 @@ impl StrategyHost {
 pub struct HostSupervisor {
     host: Arc<parking_lot::Mutex<StrategyHost>>,
     tasks: parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Number of supervision tasks still folding exits; a watch channel so a
+    /// caller can await the settled fact causally instead of polling.
+    pending: parking_lot::Mutex<tokio::sync::watch::Sender<usize>>,
+    pending_rx: tokio::sync::watch::Receiver<usize>,
 }
 
 impl HostSupervisor {
@@ -1304,9 +1332,12 @@ impl HostSupervisor {
     /// `Arc` clone; the host stays the single owner of the FSM records.
     #[must_use]
     pub fn new(host: Arc<parking_lot::Mutex<StrategyHost>>) -> Self {
+        let (pending, pending_rx) = tokio::sync::watch::channel(0);
         Self {
             host,
             tasks: parking_lot::Mutex::new(Vec::new()),
+            pending: parking_lot::Mutex::new(pending),
+            pending_rx,
         }
     }
 
@@ -1314,9 +1345,14 @@ impl HostSupervisor {
     /// lane boundary and folds the terminal exit through the host FSM.
     pub fn supervise(&self, tasks: Vec<DriverTask>) {
         let runtime = degenbot_core::runtime::get_runtime();
+        let count = tasks.len();
+        self.pending.lock().send_modify(|pending| {
+            *pending += count;
+        });
         for task in tasks {
             let id = task.id().clone();
             let host = Arc::clone(&self.host);
+            let pending = self.pending.lock().clone();
             let supervision = runtime.spawn(async move {
                 let exit = task.wait().await;
                 if let Err(error) = host.lock().record_driver_exit(&id, exit) {
@@ -1326,8 +1362,24 @@ impl HostSupervisor {
                         "driver exit not folded into the strategy FSM"
                     );
                 }
+                pending.send_modify(|remaining| {
+                    *remaining = remaining.saturating_sub(1);
+                });
             });
             self.tasks.lock().push(supervision);
+        }
+    }
+
+    /// Wait until every supervision task has folded its driver exit.
+    pub async fn wait_settled(&self) {
+        let mut rx = self.pending_rx.clone();
+        if *rx.borrow_and_update() == 0 {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow_and_update() == 0 {
+                return;
+            }
         }
     }
 
@@ -1364,11 +1416,13 @@ mod tests {
     }
 
     fn host() -> StrategyHost {
-        StrategyHost::new(
+        let mut host = StrategyHost::new(
             Arc::new(Hub::new()),
             Arc::new(RouteRegistry::new(V2ConnectorIndex::default())),
             Arc::new(NonceAuthority::new(7)),
-        )
+        );
+        host.set_state_root("/test-fixture/state");
+        host
     }
 
     fn register(host: &mut StrategyHost, name: &str) -> StrategyId {
@@ -1729,7 +1783,7 @@ mod tests {
     #[test]
     fn lane_namespace_is_refused_until_the_driver_is_enabled() {
         let mut host = host();
-        host.set_state_root("/var/state");
+        host.set_state_root("/test-fixture/state");
         let id = register(&mut host, "backrun");
         assert_eq!(
             host.lane_namespace(&id),
@@ -1738,29 +1792,56 @@ mod tests {
         );
         host.enable(&id).expect("enable");
         let lane = host.lane_namespace(&id).expect("lane");
-        assert_eq!(lane.root(), Path::new("/var/state/backrun"));
+        assert_eq!(lane.root(), Path::new("/test-fixture/state/backrun"));
         assert_eq!(
             lane.session_dir(),
-            PathBuf::from("/var/state/backrun/session")
+            PathBuf::from("/test-fixture/state/backrun/session")
         );
         assert_eq!(
             lane.quarantine_dir(),
-            PathBuf::from("/var/state/backrun/quarantine")
+            PathBuf::from("/test-fixture/state/backrun/quarantine")
         );
     }
 
     #[test]
     fn lane_namespace_needs_an_installed_state_root() {
         let mut host = host();
+        host.state_root = None;
         let id = register(&mut host, "backrun");
         host.enable(&id).expect("enable");
         assert_eq!(host.lane_namespace(&id), Err(HostError::StateRootUnset));
     }
 
+    /// A start with no state root is a typed refusal before any factory is
+    /// consumed, never a silent `lane: None` handed to the driver.
+    #[tokio::test]
+    async fn start_driving_refuses_when_no_state_root_is_installed() {
+        let mut host = host();
+        host.state_root = None;
+        let id = register(&mut host, "backrun");
+        let spawn: DriverSpawnFactory = Box::new(|_lane| Box::pin(async { DriverExit::Stopped }));
+        host.attach_spawn(&id, spawn).expect("attach spawn");
+        host.enable(&id).expect("enable");
+
+        assert_eq!(
+            host.start_driving().map(|tasks| tasks.len()),
+            Err(HostError::StateRootUnset)
+        );
+        assert_eq!(
+            host.state_of(&id),
+            Some(DriverPose::Enabled),
+            "no half-started fleet on a refused boot"
+        );
+        assert!(
+            host.has_spawn(&id),
+            "the factory is not consumed by a refused start"
+        );
+    }
+
     #[test]
     fn a_disabled_driver_owns_no_lane() {
         let mut host = host();
-        host.set_state_root("/var/state");
+        host.set_state_root("/test-fixture/state");
         let id = register(&mut host, "backrun");
         host.enable(&id).expect("enable");
         host.disable(&id).expect("disable");
@@ -1801,7 +1882,7 @@ mod tests {
     #[tokio::test]
     async fn start_driving_hands_the_lane_namespace_to_the_factory() {
         let mut host = host();
-        host.set_state_root("/var/state");
+        host.set_state_root("/test-fixture/state");
         let id = register(&mut host, "backrun");
         let seen: Arc<std::sync::Mutex<Option<PathBuf>>> = Arc::new(std::sync::Mutex::new(None));
         let writer = Arc::clone(&seen);
@@ -1819,7 +1900,7 @@ mod tests {
         assert_eq!(task.wait().await, DriverExit::Stopped);
         assert_eq!(
             seen.lock().expect("lane slot").as_deref(),
-            Some(Path::new("/var/state/backrun")),
+            Some(Path::new("/test-fixture/state/backrun")),
             "the factory is handed the driver's lane namespace"
         );
     }
@@ -2029,17 +2110,9 @@ mod tests {
         let supervisor = HostSupervisor::new(Arc::clone(&shared));
         supervisor.supervise(tasks);
         assert_eq!(supervisor.live_count(), 1);
-
-        let mut state = shared.lock().state_of(&id);
-        for _ in 0..1_000 {
-            if state == Some(DriverPose::Stopped) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            state = shared.lock().state_of(&id);
-        }
+        supervisor.wait_settled().await;
         assert_eq!(
-            state,
+            shared.lock().state_of(&id),
             Some(DriverPose::Stopped),
             "the supervisor folds the clean exit; the record is never left Running"
         );
@@ -2202,7 +2275,6 @@ mod tests {
             host.start_driving().map(|tasks| tasks.len()),
             Err(HostError::MissingSpawn(unwired.clone()))
         );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
             !booted.load(std::sync::atomic::Ordering::SeqCst),
             "the refusal lands before any loop boots"
@@ -2248,19 +2320,11 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         let supervisor = HostSupervisor::new(Arc::clone(&shared));
         supervisor.supervise(tasks);
-
-        let mut record = shared.lock().record(&id);
-        for _ in 0..1_000 {
-            if record
-                .as_ref()
-                .is_some_and(|record| record.state() == DriverPose::Halted)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            record = shared.lock().record(&id);
-        }
-        let record = record.expect("the panicked lane folded into a record");
+        supervisor.wait_settled().await;
+        let record = shared
+            .lock()
+            .record(&id)
+            .expect("the panicked lane folded into a record");
         assert_eq!(
             record.state(),
             DriverPose::Halted,
@@ -2399,7 +2463,7 @@ mod tests {
             outstanding: false,
         }));
 
-        let refusals = head_notice_delivery_refusals();
+        let refusals = host.head_notice_delivery_refusals();
         let notices = host.on_head(7);
 
         assert_eq!(
@@ -2412,7 +2476,7 @@ mod tests {
             "the returned record still carries the notice the closed sink lost"
         );
         assert_eq!(
-            head_notice_delivery_refusals(),
+            host.head_notice_delivery_refusals(),
             refusals + 1,
             "the refused delivery is recorded by name"
         );

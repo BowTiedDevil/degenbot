@@ -122,13 +122,12 @@ mod tests {
     #[test]
     fn a_booted_host_resolves_the_lane_it_filed() {
         let filed = lane();
+        let lanes = Arc::new(SettlementLanes::new());
         let home = SettlementLaneHome::boot(
-            process_lanes(),
+            Arc::clone(&lanes),
             Some(namespace("/state")),
             Arc::clone(&filed),
         );
-        // An operator account no other test over the process's registry
-        // claims: the account rule spans every filing in the registry.
         let resolved = home
             .lane(Address::repeat_byte(0x03), 11, true)
             .expect("the host resolves its own lane");
@@ -206,16 +205,20 @@ mod tests {
     #[test]
     fn teardown_removes_only_the_hosts_own_filing() {
         let lanes = Arc::new(SettlementLanes::new());
-        let home = SettlementLaneHome::boot(Arc::clone(&lanes), Some(namespace("/state")), lane());
-        let peer = SettlementLaneHome::boot(Arc::clone(&lanes), Some(namespace("/state")), lane());
-        let scope = home.scope().clone();
-        assert_eq!(lanes.scopes(), vec![scope.clone(), scope.clone()]);
+        let home =
+            SettlementLaneHome::boot(Arc::clone(&lanes), Some(namespace("/state-home")), lane());
+        let peer =
+            SettlementLaneHome::boot(Arc::clone(&lanes), Some(namespace("/state-peer")), lane());
+        let home_scope = home.scope().clone();
+        let peer_scope = peer.scope().clone();
+        assert_ne!(home_scope, peer_scope, "the two hosts own distinct filings");
+        assert_eq!(lanes.scopes(), vec![home_scope.clone(), peer_scope.clone()]);
 
         drop(home);
 
         assert_eq!(
             lanes.scopes(),
-            vec![scope],
+            vec![peer_scope],
             "the teardown removed only the filing its stake owned"
         );
         peer.lane(Address::repeat_byte(0x02), 0, true)

@@ -394,9 +394,12 @@ pub(crate) fn refuse_lines(
     None
 }
 
-/// Classify WHY a concentrated liquidity hop was rejected by `hop_lines_and_cap` (diagnostic). Runs only when production returned `None`, so it reports
-/// the *first* range that survived the zero-liq skip but failed (zero
-/// price, `compute_crossing` failure, all-zero, or `cap_tail` overflow).
+/// Classify why a concentrated liquidity hop was rejected by
+/// `hop_lines_and_cap` (diagnostic). Runs only when production returned `None`:
+/// `empty_ranges` when the sequence has no ranges, `zero_price@k` for the first
+/// liquid ending range whose `sqrt_price_x96` is zero, `all_zero_liq` when
+/// every range is zero-liquidity, and the residual `cap_tail` label for any
+/// other builder refusal.
 #[must_use]
 pub(crate) fn classify_concentrated_liquidity_rejection(seq: &IntV3TickRangeSequence) -> String {
     if seq.ranges.is_empty() {

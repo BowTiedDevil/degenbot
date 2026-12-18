@@ -46,10 +46,6 @@ import sys
 from collections.abc import Callable
 from typing import Any, TextIO, cast
 
-"""
-Create a global logger instance.
-"""
-
 logger = logging.getLogger(__name__)
 logger.propagate = False
 
@@ -269,9 +265,7 @@ RUST_BRIDGE_LOGGER_NAMES = (
     # Cargo ``name`` is ``degenbot_rs`` (set in its ``Cargo.toml``), so every
     # bare ``log::info!`` in that crate (``verify.rs``, ``register.rs``,
     # ``json.rs``) emits under ``degenbot_rs::...`` → Python logger
-    # ``degenbot._ffi.<...>``. A previous entry of ``degenbot_python`` matched
-    # the directory name, which no Rust target ever uses — the ``[verify]``
-    # success/failure lines and the register/snapshot logs were dropped.
+    # ``degenbot._ffi.<...>``.
     "degenbot_rs",
     "degenbot_rpc",
     "degenbot_decoders",

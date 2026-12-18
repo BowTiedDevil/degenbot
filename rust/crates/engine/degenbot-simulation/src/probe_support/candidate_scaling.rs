@@ -1079,8 +1079,12 @@ pub struct ScenarioRates {
 
 /// Derive the extrapolation rates from the calibration corpora: the shared
 /// coefficients plus the pooled per-candidate wall rates and carry-hit rates.
-#[must_use]
-pub fn scenario_rates(facts: &[CorpusFacts]) -> ScenarioRates {
+/// # Errors
+///
+/// A corpus recording only one of `snapshot_entries`/`write_only_entries`, or
+/// a `write_only_entries` count above `snapshot_entries`, is refused rather
+/// than folded into a nonzero-rate measurement.
+pub fn scenario_rates(facts: &[CorpusFacts]) -> Result<ScenarioRates, String> {
     let coefficients = coefficients(facts);
     let mut candidates = 0u64;
     let mut final_write = 0u64;
@@ -1091,7 +1095,8 @@ pub fn scenario_rates(facts: &[CorpusFacts]) -> ScenarioRates {
     let mut exec_us = 0u64;
     let mut account_us = [0u64; 2];
     let mut other_us = [0u64; 2];
-    let mut write_only = (0u64, 0u64);
+    let mut write_only_numerator = 0u64;
+    let mut write_only_denominator = 0u64;
     for corpus in facts {
         candidates += corpus.candidates;
         final_write += corpus.final_write;
@@ -1105,12 +1110,32 @@ pub fn scenario_rates(facts: &[CorpusFacts]) -> ScenarioRates {
             account_us[point.index()] += measured.account_us;
             other_us[point.index()] += measured.other_us;
         }
-        if let (Some(entries), Some(only)) = (corpus.snapshot_entries, corpus.write_only_entries) {
-            write_only = (only, entries - only);
+        match (corpus.snapshot_entries, corpus.write_only_entries) {
+            (Some(entries), Some(only)) => {
+                let working = entries.checked_sub(only).ok_or_else(|| {
+                    format!(
+                        "corpus {}: write_only_entries {only} exceeds snapshot_entries {entries}",
+                        corpus.label
+                    )
+                })?;
+                write_only_numerator = write_only_numerator
+                    .checked_add(only)
+                    .ok_or_else(|| "pooled write_only_entries overflow u64".to_owned())?;
+                write_only_denominator = write_only_denominator
+                    .checked_add(working)
+                    .ok_or_else(|| "pooled working-set entries overflow u64".to_owned())?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(format!(
+                    "corpus {} records only one of snapshot_entries/write_only_entries",
+                    corpus.label
+                ));
+            }
         }
     }
     let points = to_f64(u64::try_from(PricePoint::ALL.len()).unwrap_or(1));
-    ScenarioRates {
+    Ok(ScenarioRates {
         eliminated_width: coefficients.eliminated_width_pooled,
         residual_width: coefficients.residual_width,
         eliminated_survival: coefficients.eliminated_survival,
@@ -1124,9 +1149,9 @@ pub fn scenario_rates(facts: &[CorpusFacts]) -> ScenarioRates {
         ],
         other_us_per_candidate: [rate(other_us[0], candidates), rate(other_us[1], candidates)],
         account_members_per_candidate: rate(account_members, candidates),
-        write_only_rate: rate(write_only.0, write_only.1),
+        write_only_rate: rate(write_only_numerator, write_only_denominator),
         clone_us_per_entry: rate(CLONE_LEG_US, CLONE_LEG_ENTRIES),
-    }
+    })
 }
 
 /// The rounded-up aggregate count: a partial fan-out still lands on its own
@@ -1166,7 +1191,7 @@ pub fn scenario_report(scenario: &Scenario) -> Result<ScenarioReport, String> {
     if scenario.lanes == 0 || scenario.slots == 0 {
         return Err("a scenario needs at least one lane and one slot".to_string());
     }
-    let rates = scenario_rates(&CORPORA);
+    let rates = scenario_rates(&CORPORA)?;
     let anchors = ceiling_u64(to_f64(scenario.candidates) / scenario.family.fan_out());
     let keys_per_anchor = scenario.family.keys_per_anchor();
     let cold_fetches = nearest(to_f64(anchors) * keys_per_anchor);
@@ -1219,4 +1244,37 @@ pub fn scenario_report(scenario: &Scenario) -> Result<ScenarioReport, String> {
         snapshot_entries,
         clone_estimate_us: nearest(to_f64(snapshot_entries) * rates.clone_us_per_entry),
     })
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
+mod tests {
+    use super::{scenario_rates, BROADER, ORIGINAL};
+
+    /// A write-only count above its snapshot entry count is refused rather than
+    /// panicking/wrapping in the denominator, and a pooled pair of corpora sums
+    /// their counts instead of keeping only the last.
+    #[test]
+    fn scenario_rates_refuses_an_over_counted_write_only_size() {
+        let broken = super::CorpusFacts {
+            write_only_entries: Some(
+                BROADER.snapshot_entries.expect("broader records entries") + 1,
+            ),
+            ..BROADER
+        };
+        let error = scenario_rates(&[broken]).expect_err("over-counted write-only entries refuse");
+        assert!(error.contains("exceeds snapshot_entries"), "{error}");
+
+        let pooled = scenario_rates(&[ORIGINAL, BROADER]).expect("both corpora pool cleanly");
+        let only = BROADER
+            .write_only_entries
+            .expect("broader records write-only");
+        let entries = BROADER.snapshot_entries.expect("broader records entries");
+        let expected = only as f64 / (entries - only) as f64;
+        assert!(
+            (pooled.write_only_rate - expected).abs() < f64::EPSILON,
+            "only the corpus with both counts contributes: {} vs {expected}",
+            pooled.write_only_rate
+        );
+    }
 }

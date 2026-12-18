@@ -28,7 +28,8 @@ use degenbot_simulation::sim::journal_pools::{
 };
 use degenbot_substrate::connector_index::{V2ConnectorIndex, V2Edge, V3Edge};
 use degenbot_substrate::pool_ingress::{
-    AdmissionOrigin, PoolAdmission, V2Identity, V2State, V3Identity, V3State, V4Identity, V4State,
+    AdmissionOrigin, IngressDecline, PoolAdmission, PoolIngress, V2Identity, V2State, V3Identity,
+    V3State, V4Identity, V4State, VerifyLevel,
 };
 use hashbrown::HashMap as HbMap;
 
@@ -197,8 +198,74 @@ fn quote_orientations(rt: &MarketContext, token0: Address, token1: Address) -> V
     out
 }
 
+/// The frame workspace's typed admit-once owner: every pool entering the
+/// frame-scoped [`BackrunSolver`] passes through this guard, which answers an
+/// already-admitted pool's workspace id before re-admitting it. A second
+/// `admit` of the same address declines as `AlreadyRegistered` and would drop
+/// the cycle; the guard turns that duplicate into a typed reuse instead.
+pub struct WorkspaceAdmission<'a> {
+    solver: &'a mut BackrunSolver,
+}
+
+/// How one pool entered the frame workspace through [`WorkspaceAdmission`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmittedPool {
+    /// The pool was already in the frame workspace; the id is the existing one.
+    Reused(u64),
+    /// The pool was freshly admitted; the id is the new workspace id.
+    Admitted(u64),
+}
+
+impl AdmittedPool {
+    /// The workspace pool id this outcome answered.
+    #[must_use]
+    pub const fn workspace_pool_id(self) -> u64 {
+        match self {
+            Self::Reused(id) | Self::Admitted(id) => id,
+        }
+    }
+}
+
+impl<'a> WorkspaceAdmission<'a> {
+    /// Wrap one frame workspace as its admission owner.
+    #[must_use]
+    pub fn new(solver: &'a mut BackrunSolver) -> Self {
+        Self { solver }
+    }
+
+    /// The already-admitted workspace id for `address`, if any.
+    #[must_use]
+    pub fn registered_pool_id(&self, address: &Address) -> Option<u64> {
+        self.solver.registered_pool_id(address)
+    }
+
+    /// Admit `address` once: answer the existing workspace id when the frame
+    /// already holds the pool, otherwise admit through the ingress.
+    ///
+    /// # Errors
+    ///
+    /// Returns the ingress's typed [`IngressDecline`] for a fresh admission
+    /// that refused; a pool already in the workspace never reaches the
+    /// ingress's duplicate-registration door.
+    pub async fn admit_once(
+        &mut self,
+        ingress: &PoolIngress,
+        address: Address,
+        admission: PoolAdmission,
+        verify: VerifyLevel,
+        head: u64,
+    ) -> Result<AdmittedPool, IngressDecline> {
+        if let Some(id) = self.solver.registered_pool_id(&address) {
+            return Ok(AdmittedPool::Reused(id));
+        }
+        let id = self.solver.admit(ingress, admission, verify, head).await?;
+        Ok(AdmittedPool::Admitted(id))
+    }
+}
+
 /// Admit every typed extracted post-state into the frame's fresh workspace
-/// scope. Returns the affected pools that BOTH admitted AND trade WETH.
+/// scope. Returns the affected pools that BOTH admitted AND trade a supported
+/// quote (`SUPPORTED_QUOTES`: WETH, USDC, or USDT).
 #[must_use]
 pub fn admit_extracted(
     rt: &MarketContext,
@@ -236,6 +303,7 @@ pub async fn admit_extracted_verified(
     let Some(idx) = rt.index() else {
         return out;
     };
+    let mut admission = WorkspaceAdmission::new(solver);
     for st in states {
         let PoolPostKind::Typed(tp) = &st.kind else {
             // An untyped post-state is observed but never admitted: a V4 half in
@@ -272,14 +340,18 @@ pub async fn admit_extracted_verified(
                     skip(trace, st.address, "v2-fee");
                     continue;
                 };
-                let Ok(p_id) = solver
-                    .admit(
+                let Ok(pool) = admission
+                    .admit_once(
                         rt.ingress(),
+                        st.address,
                         PoolAdmission::V2 {
                             identity: V2Identity {
                                 address: st.address,
                                 token0,
                                 token1,
+                                variant: edge.variant,
+                                factory: edge.factory,
+                                stable_swap: edge.stable_swap,
                             },
                             state: V2State {
                                 reserve0: r0,
@@ -295,6 +367,7 @@ pub async fn admit_extracted_verified(
                     skip(trace, st.address, "v2-admit");
                     continue;
                 };
+                let p_id = pool.workspace_pool_id();
                 let quotes = quote_orientations(rt, token0, token1);
                 if quotes.is_empty() {
                     skip(trace, st.address, "no-supported-quote");
@@ -363,9 +436,10 @@ pub async fn admit_extracted_verified(
                 // Replayed touched ticks win (they are the post-frame facts).
                 let crossed = touched_ticks.len();
                 trace.push(StageEvent::AnchorStage { pool: st.address });
-                let p_id = match solver
-                    .admit(
+                let p_id = match admission
+                    .admit_once(
                         rt.ingress(),
+                        st.address,
                         PoolAdmission::V3 {
                             identity: V3Identity {
                                 address: st.address,
@@ -387,7 +461,7 @@ pub async fn admit_extracted_verified(
                     )
                     .await
                 {
-                    Ok(p_id) => p_id,
+                    Ok(pool) => pool.workspace_pool_id(),
                     Err(decline) => {
                         hop_admit_fail(trace, st.address, decline.stage(), &decline.detail());
                         skip(trace, st.address, "v3-ingress");
@@ -462,9 +536,10 @@ pub async fn admit_extracted_verified(
                         },
                     );
                 }
-                let p_id = match solver
-                    .admit(
+                let p_id = match admission
+                    .admit_once(
                         rt.ingress(),
+                        st.address,
                         PoolAdmission::V4 {
                             identity: V4Identity {
                                 manager: st.address,
@@ -488,7 +563,7 @@ pub async fn admit_extracted_verified(
                     )
                     .await
                 {
-                    Ok(pool_id) => pool_id,
+                    Ok(pool) => pool.workspace_pool_id(),
                     Err(decline) => {
                         hop_admit_fail(trace, st.address, decline.stage(), &decline.detail());
                         skip(trace, st.address, "v4-ingress");
@@ -532,9 +607,9 @@ fn u112_to_u128(v: alloy::primitives::aliases::U112) -> u128 {
 // Same-chain-view reads (connector state; raw-RPC fallback only)
 // ─────────────────────────────────────────────────────────────────────────
 
-/// V2 reserves read through the frame-replay chain view (slot 8). Zero
-/// reserves read through as `None` (a pool with zero reserves is not usable
-/// state — the caller falls back or skips).
+/// V2 reserves read through the frame-replay chain view (slot 8). A
+/// both-zero reserves word reads through as `None` (the caller falls back or
+/// skips); a half-zero pair is returned as `Some((0, n))`.
 fn view_v2_reserves(
     scratch: &mut Evm2ScratchEvm<Evm2ScratchDb<'_>>,
     pool: Address,
@@ -586,8 +661,9 @@ pub struct SolveStats {
     pub chains: Vec<ChainOutcome>,
 }
 
-/// Evaluate the anchored walker's depth-3 chains through the SAME
-/// declare/evaluate/envelope gate as the fans (wei floor vs wei profit),
+/// Evaluate the anchored walker's chains (bounded by the operator's
+/// `cycle_max_hops`) through the SAME declare/evaluate/envelope gate as the
+/// fans (wei floor vs wei profit),
 /// keeping the best. The chains arrive anchor-first in traversal order;
 /// selection across fans, quotes, and walker chains still compares wei
 /// downstream — this function only bundles the walker surface's counts.
@@ -641,28 +717,26 @@ pub fn solve_dfs_chains(
 /// (zero reserves, incomplete slot0/liquidity) is skipped, never guessed.
 async fn admit_hop_pool(
     rt: &MarketContext,
-    solver: &mut BackrunSolver,
+    admission: &mut WorkspaceAdmission<'_>,
     scratch: &mut Evm2ScratchEvm<Evm2ScratchDb<'_>>,
     provider: &AlloyProvider,
     hop: &ResolvedHop,
     head: u64,
     trace: &mut StageTrace,
 ) -> Option<u64> {
-    let address = *hop.address();
-    // Overlap reuse first: a pool this frame already admitted is usable NOW.
-    // Re-admitting it refuses (`AlreadyRegistered`) and dropping the cycle
-    // was the funnel's silent killer — every overlapping cycle died.
-    if let Some(id) = solver.registered_pool_id(&address) {
+    let outcome = match hop {
+        ResolvedHop::V2(e) => {
+            admit_hop_v2(rt, admission, scratch, provider, e, head, trace).await?
+        }
+        ResolvedHop::V3(e) => admit_hop_v3(rt, admission, e, head, trace).await?,
+    };
+    if let AdmittedPool::Reused(id) = outcome {
         trace.push(StageEvent::HopReuse {
-            pool: address,
+            pool: *hop.address(),
             workspace_pool_id: id,
         });
-        return Some(id);
     }
-    match hop {
-        ResolvedHop::V2(e) => admit_hop_v2(rt, solver, scratch, provider, e, head, trace).await,
-        ResolvedHop::V3(e) => admit_hop_v3(rt, solver, e, head, trace).await,
-    }
+    Some(outcome.workspace_pool_id())
 }
 
 /// Admit one walker V2 hop: the frame-replay scratch serves a connector the
@@ -671,13 +745,13 @@ async fn admit_hop_pool(
 /// sub-step that refused is traced so a declined hop is legible.
 async fn admit_hop_v2(
     rt: &MarketContext,
-    solver: &mut BackrunSolver,
+    admission: &mut WorkspaceAdmission<'_>,
     scratch: &mut Evm2ScratchEvm<Evm2ScratchDb<'_>>,
     provider: &AlloyProvider,
     edge: &V2Edge,
     head: u64,
     trace: &mut StageTrace,
-) -> Option<u64> {
+) -> Option<AdmittedPool> {
     let address = edge.address;
     let reserves = match view_v2_reserves(scratch, address) {
         Some(r) => r,
@@ -701,14 +775,18 @@ async fn admit_hop_v2(
         hop_admit_fail(trace, address, "token-join", "V2 token id unresolved");
         return None;
     };
-    match solver
-        .admit(
+    match admission
+        .admit_once(
             rt.ingress(),
+            address,
             PoolAdmission::V2 {
                 identity: V2Identity {
                     address,
                     token0,
                     token1,
+                    variant: edge.variant,
+                    factory: edge.factory,
+                    stable_swap: edge.stable_swap,
                 },
                 state: V2State {
                     reserve0: reserves.0,
@@ -721,7 +799,7 @@ async fn admit_hop_v2(
         )
         .await
     {
-        Ok(id) => Some(id),
+        Ok(outcome) => Some(outcome),
         Err(reason) => {
             hop_admit_fail(trace, address, reason.stage(), &reason.detail());
             None
@@ -734,11 +812,11 @@ async fn admit_hop_v2(
 /// word.
 async fn admit_hop_v3(
     rt: &MarketContext,
-    solver: &mut BackrunSolver,
+    admission: &mut WorkspaceAdmission<'_>,
     edge: &V3Edge,
     head: u64,
     trace: &mut StageTrace,
-) -> Option<u64> {
+) -> Option<AdmittedPool> {
     let address = edge.address;
     let (Some(token0), Some(token1)) =
         (rt.token_addr(edge.token0_id), rt.token_addr(edge.token1_id))
@@ -746,9 +824,10 @@ async fn admit_hop_v3(
         hop_admit_fail(trace, address, "token-join", "V3 token id unresolved");
         return None;
     };
-    match solver
-        .admit(
+    match admission
+        .admit_once(
             rt.ingress(),
+            address,
             PoolAdmission::V3 {
                 identity: V3Identity {
                     address,
@@ -766,7 +845,7 @@ async fn admit_hop_v3(
         )
         .await
     {
-        Ok(id) => Some(id),
+        Ok(outcome) => Some(outcome),
         Err(reject) => {
             // The refused step, not one lumped label: a Db read failure, an
             // archive RPC failure, a width refusal, and an AlreadyRegistered
@@ -862,6 +941,7 @@ struct CycleWalk {
     chain: Option<Vec<BackrunHopRef>>,
     admitted: usize,
     unsupported_hop: usize,
+    missing_hop: usize,
 }
 
 /// Resolve every hop of one WETH-entry cycle against the frame's workspace. A
@@ -890,6 +970,7 @@ async fn cycle_chain(
     let Some(weth_addr) = rt.token_addr(weth_id) else {
         return walk;
     };
+    let mut admission = WorkspaceAdmission::new(solver);
     let mut hops = Vec::with_capacity(cycle.pools.len());
     for key in &cycle.pools {
         if let Some(a) = affected.get(&key.0) {
@@ -904,7 +985,14 @@ async fn cycle_chain(
         }
         let h = match resolve_hop(idx, *key) {
             Ok(Some(h)) => h,
-            Ok(None) => return walk,
+            Ok(None) => {
+                walk.missing_hop += 1;
+                trace.push(StageEvent::MissingHop {
+                    pool_id: key.0,
+                    kind: format!("{:?}", key.1),
+                });
+                return walk;
+            }
             Err(hop) => {
                 walk.unsupported_hop += 1;
                 trace.push(StageEvent::UnsupportedHop {
@@ -919,18 +1007,24 @@ async fn cycle_chain(
         else {
             return walk;
         };
-        let Some(ws) = admit_hop_pool(rt, solver, scratch, provider, &h, head, trace).await else {
+        let Some(ws) = admit_hop_pool(rt, &mut admission, scratch, provider, &h, head, trace).await
+        else {
             return walk;
         };
         walk.admitted += 1;
+        let pool_address = *h.address();
         hops.push(CycleHop {
             workspace_pool_id: ws,
-            pool: *h.address(),
+            pool: pool_address,
             token0,
             token1,
             family: match h {
                 ResolvedHop::V2(e) => {
                     let Ok(fees) = e.fees.resolve() else {
+                        trace.push(StageEvent::ExtractSkip {
+                            pool: pool_address,
+                            stage: "v2-fee",
+                        });
                         return walk;
                     };
                     LaneFamily::V2 { fees }
@@ -1137,6 +1231,9 @@ impl PendingTxReaction for BackrunStrategy {
         let mut non_weth_cycles = 0usize;
         let mut connectors_seen = 0usize;
         let mut unsupported_hop = 0usize;
+        let mut missing_hop = 0usize;
+        let mut duplicate_cycles = 0usize;
+        let mut non_chaining_cycles = 0usize;
         let mut touched: Vec<AnchorPool> = Vec::with_capacity(affected.len());
         let mut admitted_cycles: Vec<DfsCycle> = Vec::new();
         if let Some(graph) = ctx.dfs() {
@@ -1160,14 +1257,16 @@ impl PendingTxReaction for BackrunStrategy {
             // connectors (operator-set, minimum 2). Admission rotates each
             // cycle to its WETH stake entry; a no-WETH cycle is refused before
             // it can consume a cap slot.
-            let (cycles, non_weth) = graph.weth_entry_cycles(
+            let (cycles, refusals) = graph.weth_entry_cycles_with_refusals(
                 &touched,
                 weth_id,
                 ctx.connector_cap.max(1),
                 ctx.cycle_max_hops,
             );
-            non_weth_cycles = non_weth;
-            dfs_cycles = cycles.len() + non_weth;
+            non_weth_cycles = refusals.transform;
+            duplicate_cycles = refusals.duplicate_pool;
+            non_chaining_cycles = refusals.non_chaining;
+            dfs_cycles = cycles.len() + refusals.transform;
             admitted_cycles = cycles;
             let mut affected_by_index: HbMap<u64, &AffectedPool> =
                 HbMap::with_capacity(affected.len());
@@ -1194,6 +1293,7 @@ impl PendingTxReaction for BackrunStrategy {
                 .await;
                 connectors_seen += walk.admitted;
                 unsupported_hop += walk.unsupported_hop;
+                missing_hop += walk.missing_hop;
                 let Some(chain) = walk.chain else {
                     continue;
                 };
@@ -1216,6 +1316,9 @@ impl PendingTxReaction for BackrunStrategy {
             dfs_cycles,
             dfs_chains: dfs_chains.len(),
             unsupported_hop,
+            missing_hop,
+            duplicate_cycles,
+            non_chaining_cycles,
             affected: affected.len(),
             non_weth_cycles,
             non_base_quote_dropped,
@@ -1312,8 +1415,9 @@ impl PendingTxReaction for BackrunStrategy {
             ),
             _ => NetArtifact::default(),
         };
-        // The kill switch outranks every economics arm: a present stop file
-        // drops the frame before any bid is sized.
+        // A present stop file drops the frame before any gate answer or bid;
+        // the net artifact above is already sized, so the stop file preempts
+        // bidding, not that probe.
         if knobs.stop_file.exists() {
             return FrameProduct::Dropped {
                 reason: ObserveReason::KillSwitch,
@@ -1360,5 +1464,88 @@ impl PendingTxReaction for BackrunStrategy {
             requested_bid: bid.requested_bid,
             bid_wei,
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "unit tests: a refused fixture admission is a loud failure"
+)]
+mod tests {
+    use super::*;
+    use alloy::primitives::address;
+    use degenbot_core::fee::V2FeePair;
+    use degenbot_pools::DexVariant;
+    use degenbot_substrate::pool_ingress::{PoolIngress, VerifyLevel};
+
+    const TEST_WETH: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+    const TEST_TOK: Address = address!("0000000000000000000000000000000000000aa1");
+    const TEST_POOL: Address = address!("000000000000000000000000000000000000b001");
+
+    fn v2_admission() -> PoolAdmission {
+        PoolAdmission::V2 {
+            identity: V2Identity {
+                address: TEST_POOL,
+                token0: TEST_TOK,
+                token1: TEST_WETH,
+                variant: DexVariant::UniswapV2,
+                factory: Address::ZERO,
+                stable_swap: false,
+            },
+            state: V2State {
+                reserve0: 500_000,
+                reserve1: 1_000,
+                fees: V2FeePair::from_discovered(Some(3), Some(3), Some(1_000)),
+            },
+        }
+    }
+
+    #[test]
+    fn workspace_admission_admits_a_fresh_pool_once() {
+        let ingress = PoolIngress::new(None, None);
+        let mut solver = BackrunSolver::new();
+        let outcome = degenbot_core::runtime::get_runtime()
+            .block_on(WorkspaceAdmission::new(&mut solver).admit_once(
+                &ingress,
+                TEST_POOL,
+                v2_admission(),
+                VerifyLevel::default(),
+                1,
+            ))
+            .expect("a fresh pool admits");
+        let AdmittedPool::Admitted(id) = outcome else {
+            panic!("a fresh pool must report Admitted, got {outcome:?}");
+        };
+        assert_eq!(
+            solver.registered_pool_id(&TEST_POOL),
+            Some(id),
+            "the fresh workspace id belongs to the admitted pool"
+        );
+    }
+
+    #[test]
+    fn workspace_admission_reuses_an_out_of_order_admitted_pool() {
+        let ingress = PoolIngress::new(None, None);
+        let mut solver = BackrunSolver::new();
+        let direct = degenbot_core::runtime::get_runtime()
+            .block_on(solver.admit(&ingress, v2_admission(), VerifyLevel::default(), 1))
+            .expect("the out-of-order direct admission lands first");
+        let outcome = degenbot_core::runtime::get_runtime()
+            .block_on(WorkspaceAdmission::new(&mut solver).admit_once(
+                &ingress,
+                TEST_POOL,
+                v2_admission(),
+                VerifyLevel::default(),
+                1,
+            ))
+            .expect("a duplicate answers the existing id, never AlreadyRegistered");
+        assert_eq!(
+            outcome,
+            AdmittedPool::Reused(direct),
+            "the guard reuses the pool already in the workspace"
+        );
+        assert_eq!(solver.registered_pool_id(&TEST_POOL), Some(direct));
     }
 }

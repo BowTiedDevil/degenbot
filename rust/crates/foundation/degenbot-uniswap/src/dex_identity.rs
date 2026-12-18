@@ -5,7 +5,7 @@
 //! params, ABI struct shape for reserve decoding, and a `DexVariant` tag.
 //! `pub const` presets encode each supported DEX+variant's CANONICAL-CHAIN
 //! deployment (Uniswap/Sushi → Ethereum mainnet; Pancake → Ethereum mainnet
-//! V2-style; Swapbased → Base; Camelot/Aerodrome → Arbitrum).
+//! V2-style; Swapbased → Base; Aerodrome → Base; Camelot → Arbitrum).
 //!
 //! ## Why this lives here (ADR-005 "standalone constraint")
 //!
@@ -94,8 +94,8 @@ pub enum DexVariant {
     CamelotV2Volatile,
     /// Camelot V2 stable mode (canonical: Arbitrum, chain 42161).
     /// Fee is fetched per-pool on-chain (`token0FeePercent` / `token1FeePercent`
-    /// over `FEE_DENOMINATOR`); the preset's fee params are a documented
-    /// typical default, not a contract constant.
+    /// over `FEE_DENOMINATOR`); the preset carries only a per-pool marker,
+    /// never a quotable fee ratio.
     CamelotV2Stable,
     /// Aerodrome V2 volatile mode (canonical: Base, chain 8453; Aerodrome also
     /// deploys on Arbitrum). Fees are fetched per-pool on-chain
@@ -108,8 +108,8 @@ pub enum DexVariant {
 /// A resolved DEX name (`Uniswap` vs `SushiSwap` vs `PancakeSwap` …) for a
 /// pool, independent of its protocol family sub-variant.
 ///
-/// This is the deployment-level discriminator the structural
-/// [`crate::Pool`] `Identity` surfaces alongside the family sub-variant. It is
+/// This is the deployment-level discriminator the structural `Pool` identity
+/// in `degenbot-pools` surfaces alongside the family sub-variant. It is
 /// resolved per-`(chain, factory)` from `deployments.json` by
 /// [`crate::deployments::resolve_dex_name`] (single source, Rust-owned), or
 /// derived from the V2 `DexVariant` where no deployment row exists. It is
@@ -314,8 +314,8 @@ pub const fn preset_for_variant(variant: DexVariant) -> DexIdentity {
 // ---------------------------------------------------------------------------
 
 /// Uniswap factory (Ethereum mainnet, chain 1).
-/// Source: `src/degenbot/uniswap/__init__.py` `_register_uniswap_deployments`
-/// `v2_deployments[chain_id=1]` + `UniswapV2Pool.UNISWAP_V2_MAINNET_POOL_INIT_HASH`.
+/// Source: the shipped `deployments.json` row, pinned by
+/// `tests/manifest_deployments_parity.rs`.
 pub const UNISWAP_V2: DexIdentity = DexIdentity {
     factory: address!("5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f"),
     deployer: address!("5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f"),
@@ -628,8 +628,7 @@ mod tests {
 
     // ---- AERODROME_V2_* — Base 8453 factory + FEE_DENOMINATOR --
     // Python: `aerodrome/__init__.py` `_v2_factory_address` + `FEE_DENOMINATOR`
-    // (acceptance criterion: the denominator component must equal 10000). The
-    // volatile fee default (gamma) is the typical 0.3% (30/10000 → 9970/10000).
+    // (the denominator component must equal 10000).
     #[test]
     fn aerodrome_v2_volatile_preset_matches_python_source() {
         let ident = AERODROME_V2_VOLATILE;

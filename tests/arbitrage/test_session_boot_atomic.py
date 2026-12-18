@@ -93,14 +93,16 @@ async def test_a_failed_boot_leaves_no_boot_payload() -> None:
     assert session.settlement_active is False
 
 
-async def test_a_failed_boot_stops_through_the_injected_stop_seam() -> None:
-    calls: list[str] = []
-    runner = _runner(async_w3=_FlakyBlockProvider(), stop_engine=lambda: calls.append("stop"))
+async def test_a_failed_boot_stops_through_the_one_engine_close() -> None:
+    registry = FakeEngineRegistry()
+    runner = _runner(async_w3=_FlakyBlockProvider(), engine_registry=registry)
 
     with pytest.raises(RuntimeError, match="Failed to fetch the latest block"):
         await runner.start()
 
-    assert calls == ["stop"], "the failure-site stop is the session's one stop funnel"
+    assert registry.engine.stop_calls == 1, (
+        "the failure-site stop is the session's one engine close"
+    )
 
 
 def _refused_handler_install(monkeypatch: pytest.MonkeyPatch) -> None:

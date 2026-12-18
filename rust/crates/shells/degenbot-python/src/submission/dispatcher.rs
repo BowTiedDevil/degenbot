@@ -9,7 +9,7 @@
 //! block-clock reader all see one state. The Python wrapper holds the SAME
 //! `Arc` the Rust leaves lock — no Python-side mirror.
 //!
-//! `PathSuppression` is **not** composed into [`Dispatcher`] :
+//! `PathSuppression` is **not** composed into [`Dispatcher`]:
 //! it lives behind its own `Arc<Mutex<PathSuppression>>`, held here alongside
 //! the `Dispatcher` arc, so the sim fan-out can lock suppression WITHOUT
 //! locking the `Dispatcher` (which the
@@ -76,8 +76,9 @@ impl PyDivergentPool {
         self.family
     }
 
-    /// The pool contract address (`0x`-prefixed checksummed) for V2/V3;
-    /// `None` for V4 (V4 pools live inside the `PoolManager` — use `pool_id`).
+    /// The pool contract address (`0x`-prefixed lowercase hex, not EIP-55
+    /// checksummed) for V2/V3; `None` for V4 (V4 pools live inside the
+    /// `PoolManager` — use `pool_id`).
     #[getter]
     fn address(&self) -> Option<String> {
         self.address.clone()
@@ -270,7 +271,7 @@ impl PyDispatcher {
     }
 
     /// Look up the recorded timestamp for `block` (the in-process `evm` sim
-    /// uses it as the EVM `block.timestamp` ). Returns `None` if
+    /// uses it as the EVM `block.timestamp`). Returns `None` if
     /// `block` is outside the recorded window.
     fn block_timestamp_for(&self, block: u64) -> Option<u64> {
         self.inner
@@ -397,8 +398,9 @@ impl PyDispatcher {
 
     /// The current confirmed-FoT token set — `list[str]`, one per token
     /// confirmed `FoT` (>= K distinct failing pools, 0 successes, within the
-    /// decay window). Each entry is the token's checksummed address. Drives
-    /// the operator's `[fot]` monitoring view + the denylist feed.
+    /// decay window). Each entry is the token address in alloy's `Debug`
+    /// spelling (raw bytes, not EIP-55 checksummed). Drives the operator's
+    /// `[fot]` monitoring view + the denylist feed.
     fn fot_tokens(&self, current_block: u64) -> Vec<String> {
         self.fot_registry
             .lock()

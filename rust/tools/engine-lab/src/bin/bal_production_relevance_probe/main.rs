@@ -1025,7 +1025,7 @@ fn print_retention(knobs: &Knobs, set: &LegSet) -> Result<(), String> {
             &unbounded_total,
             &windowed_total,
             knobs.idle,
-        );
+        )?;
         println!(
             "| {} | {} | {} | {} | {} | {} | {} -> {} |",
             variant.label(),
@@ -1034,8 +1034,14 @@ fn print_retention(knobs: &Knobs, set: &LegSet) -> Result<(), String> {
             delta.converted,
             delta.lost_hits,
             delta.extra_members,
-            delta.live.0,
-            delta.live.1,
+            delta
+                .live
+                .0
+                .map_or_else(|| "-".to_string(), |live| live.to_string()),
+            delta
+                .live
+                .1
+                .map_or_else(|| "-".to_string(), |live| live.to_string()),
         );
     }
     println!();

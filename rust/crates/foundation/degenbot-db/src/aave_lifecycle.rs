@@ -105,7 +105,9 @@ pub struct AaveActivationSeed<'a> {
     pub gho_name: Option<&'a str>,
     /// The GHO token's `symbol()`, absent under the same rule.
     pub gho_symbol: Option<&'a str>,
-    /// The GHO token's `decimals()`, absent only for a fixture seed.
+    /// The GHO token's `decimals()`. `None` writes a NULL decimals column
+    /// (permitted for fixture seeds; production activation callers supply
+    /// `Some`).
     pub gho_decimals: Option<i64>,
     /// The deployment block the market's cold-boot cursor is stamped at.
     pub bootstrap_block: i64,
@@ -594,7 +596,7 @@ fn read_reset_facts(conn: &Connection, market_id: i64) -> Result<AaveMarketReset
 
     Ok(AaveMarketResetFacts {
         market_activated,
-        contract_row_present: contract_rows == 1,
+        contract_row_present: contract_rows > 0,
         last_update_block,
     })
 }
@@ -939,6 +941,31 @@ mod tests {
 
         let refused = writer.market_target(999).unwrap_err();
         assert!(matches!(refused, DbError::MissingRow(_)), "got {refused:?}");
+    }
+
+    #[test]
+    fn reset_facts_treat_a_duplicated_provider_row_as_present() {
+        let dir = TempDir::new().unwrap();
+        let path = database(dir.path());
+        let market_id = AaveLifecycleWriter::open(&path)
+            .unwrap()
+            .activate(&seed(NAME))
+            .unwrap()
+            .market_id;
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO aave_v3_contracts (id, market_id, name, address, revision) \
+                 VALUES (999, ?1, 'POOL_ADDRESS_PROVIDER', \
+                         '0x00000000000000000000000000000000000000AA', 1)",
+                params![market_id],
+            )
+            .unwrap();
+        let facts = read_reset_facts(&connection, market_id).unwrap();
+        assert!(
+            facts.contract_row_present,
+            "two POOL_ADDRESS_PROVIDER rows still mean the bootstrap anchor is present"
+        );
     }
 
     #[test]

@@ -44,17 +44,8 @@ class CancelHandle:
         Request cancellation. Honored at the next chunk boundary (after the
         current chunk completes atomically). Idempotent.
         """
-    def is_cancelled(self, /) -> bool:
-        """
-        Whether cancellation was requested. Useful for tests + for a CLI
-        driver that wants to observe whether its own SIGINT handler fired.
-        """
-    def reset(self, /) -> None:
-        """
-        Reset the flag to `false` (reuse the handle for a fresh run).
-        Not normally needed (construct a fresh handle per run), but offered
-        for the test harness + the "run, observe, re-run" CLI shell.
-        """
+    def is_cancelled(self, /) -> bool: ...
+    def reset(self, /) -> None: ...
 
 __all__ = [
     "CancelHandle",

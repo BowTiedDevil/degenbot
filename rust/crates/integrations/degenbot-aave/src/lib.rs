@@ -1,7 +1,7 @@
 //! `degenbot-aave` — the Aave V3 domain crate: the updater chunk-loop + the
 //! position-analysis math.
 //!
-//! Four sibling concerns live here, each in its own submodule:
+//! Five sibling concerns live here, each in its own submodule:
 //! - [`updater`] — the chunk loop in phases over one durability point:
 //!   connection-free resolution (exact reads and pure reduction against the
 //!   chunk's `ChunkSeed` and `ProjectionView`), the writer-scoped synchronous
@@ -98,8 +98,7 @@ pub mod wad_ray_math;
 
 // Re-export the Aave V3 math libraries at the crate root so in-crate +
 // standalone consumers resolve `degenbot_aave::ray_mul` etc. without the
-// module prefix (the same symbol surface `degenbot-evm-math` re-exported
-// before the relocation).
+// module prefix.
 pub use percentage_math::{
     percent_div, percent_div_ceil, percent_mul, percent_mul_ceil, percent_mul_floor, PercentError,
     HALF_PERCENTAGE_FACTOR, PERCENTAGE_FACTOR,

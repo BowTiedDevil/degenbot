@@ -11,22 +11,6 @@
 //! engine"). Owning the sign+broadcast in Rust releases the GIL across the
 //! per-tx RPCs (the "GIL?" win).
 //!
-//! # Dispositions
-//!
-//! - **N6 `port-now`** — the submit orchestration (this leaf). Sorts by net
-//!   profit descending; for each: mutual-exclusivity guard → `dry_run`/
-//!   `inject_code` guard (typed Skip) → claim nonce → finalize fees →
-//!   re-compute access list → sign → broadcast → reserve pools → spawn
-//!   monitor.
-//! - **I1 `done`-reference** — [`AlloyProvider::eth_send_raw_transaction`] (the
-//!   typed `bytes → B256` surface — committed `d26b8248`). CONSUMED,
-//!   no `make_request` escape hatch (the interim is over).
-//! - **I2 `done`-reference** — [`AlloyProvider::eth_fee_history`] (the
-//!   typed surface) + [`AlloyProvider::eth_create_access_list`]
-//!   (consumed by the N6 access-list re-computation).
-//! - **S3 `stays-python`** — the `dry_run`/`INJECT_EXECUTOR_CODE` POLICY (the
-//!   live-submission skip as a safety policy) stays Python; this leaf takes
-//!   them as `bool` args (config, not policy).
 
 // Solidity/EVM + Rust-ecosystem identifiers (eth_sendRawTransaction,
 // eth_feeHistory, EIP-1559, maxFeePerGas, etc.) are ubiquitous here.
@@ -45,11 +29,15 @@ use degenbot_rpc::provider::AlloyProvider;
 use crate::delivery::{classify_delivery_failure, DeliveryFailureClass, DeliveryVerdict};
 use crate::dispatcher::{Dispatcher, PoolKey};
 use crate::fee::finalize_fees;
-use crate::monitor::{monitor_pending_transaction_default, ReceiptProbe, SubmittedTx};
+use crate::monitor::{
+    monitor_pending_transaction_default, MonitorOutcome, ReceiptProbe, SubmittedTx,
+};
 use crate::params::TxParams;
 use crate::signer::TxSigner;
 use crate::submission_ledger::SubmissionLedger;
-use degenbot_substrate::nonce::{DeclineKind, HeldFees, NonceLane, NonceLease};
+use degenbot_substrate::nonce::{
+    BroadcastExpiryVerdict, DeclineKind, HeldFees, NonceLane, NonceLease,
+};
 
 // ─────────────────────────────────────────────────────────────────────────
 // The submit candidate (decoupled from the Simulation `SimResult`)
@@ -155,7 +143,7 @@ pub enum SubmissionTarget {
 const BUNDLE_RELAY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
 
 // ─────────────────────────────────────────────────────────────────────────
-// The submit outcome (N6)
+// The submit outcome
 // ─────────────────────────────────────────────────────────────────────────
 
 /// The typed Skip reason for a not-submitted candidate.
@@ -169,11 +157,13 @@ pub enum SkipReason {
     /// `inject_code` is active — the injected contract doesn't exist on-chain,
     /// so live submission is unsafe.
     InjectCode,
-    /// The broadcast RPC failed — [`AlloyProvider::eth_send_raw_transaction`]
-    /// returned `Err`.
+    /// The broadcast attempt failed or its delivery fate is unknown — the
+    /// record returned for both a definitive failure and a delivery-classifier
+    /// `Hold` (the ledger record parked in `DeliveryUnknown`, the nonce still
+    /// held because the bytes may be live).
     ///
-    /// The record says the candidate was not submitted; what became of its
-    /// nonce is the delivery classifier's verdict, not the record's.
+    /// The candidate is not recorded as submitted; the delivery classifier's
+    /// verdict decides whether its nonce stays held or is released.
     BroadcastFailed(String),
     /// The batch could not obtain a nonce: the lane's stamp was declined,
     /// because another strategy holds the slot or because a reservation sits
@@ -239,18 +229,23 @@ impl SubmitOutcome {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// The submit orchestration (N6)
+// The submit orchestration
 // ─────────────────────────────────────────────────────────────────────────
 
 /// The 1.5× gas safety margin (`int(gas_used * 1.5)`) applied to the
 /// simulate's `gasUsed` when building the [`TxParams`].
 const GAS_SAFETY_MARGIN: f64 = 1.5;
 
-/// A candidate's net profit as `f64` wei (saturating at `u128::MAX`;
-/// dashboards chart magnitudes, not exact wei).
+/// A wei amount as `f64` (saturating at `u128::MAX`; dashboards chart
+/// magnitudes, not exact wei). The one wei-to-float conversion for this module.
 #[expect(clippy::cast_precision_loss)]
+fn wei_to_f64(value: alloy::primitives::U256) -> f64 {
+    u128::try_from(value).unwrap_or(u128::MAX) as f64
+}
+
+/// A candidate's net profit as `f64` wei.
 fn candidate_net_wei(candidate: &SubmitCandidate) -> f64 {
-    u128::try_from(candidate.net_profit).unwrap_or(u128::MAX) as f64
+    wei_to_f64(candidate.net_profit)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -366,10 +361,8 @@ impl SubmitBatch<'_> {
     /// `f64` wei: dashboards chart magnitudes, not exact wei (clamped at
     /// `u128::MAX`).
     fn record_candidate_economics(candidate: &SubmitCandidate) {
-        #[expect(clippy::cast_precision_loss)]
-        let gross = u128::try_from(candidate.gross_profit).unwrap_or(u128::MAX) as f64;
-        #[expect(clippy::cast_precision_loss)]
-        let net = u128::try_from(candidate.net_profit).unwrap_or(u128::MAX) as f64;
+        let gross = wei_to_f64(candidate.gross_profit);
+        let net = candidate_net_wei(candidate);
         degenbot_bot::instruments::record(
             degenbot_bot::instruments::CensusEvent::CandidateEconomics {
                 gross_wei: gross,
@@ -525,8 +518,10 @@ impl SubmitBatch<'_> {
     /// Stage 7b — re-compute the access list against the finalized nonce and
     /// fees, handing back the same carrier it was given.
     ///
-    /// A failed `eth_createAccessList` is tolerated: the carrier keeps the
-    /// candidate's pre-sim list. Lock-free — the RPC is a pure provider call.
+    /// A failed `eth_createAccessList` keeps the pre-sim list but is COUNTED
+    /// and logged: a recompute that never succeeds is operationally visible
+    /// rather than indistinguishable from one that always did. Lock-free — the
+    /// RPC is a pure provider call.
     async fn recompute_access_list(&self, mut tx_params: TxParams) -> StepVerdict<TxParams> {
         let request = build_transaction_request(&tx_params, self.signer);
         match self
@@ -537,8 +532,15 @@ impl SubmitBatch<'_> {
             Ok(access_list_result) => {
                 tx_params.access_list = access_list_result.access_list;
             }
-            Err(_e) => {
-                // Tolerated — keep the pre-sim access list.
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    nonce = tx_params.nonce,
+                    "eth_createAccessList recompute failed; keeping the pre-sim access list"
+                );
+                degenbot_bot::instruments::record(
+                    degenbot_bot::instruments::CensusEvent::SubmitAccessListFallback,
+                );
             }
         }
         StepVerdict::Continue(tx_params)
@@ -584,10 +586,10 @@ impl SubmitBatch<'_> {
     /// The three arms are deliberately NOT one code path behind a delivery
     /// strategy: they differ in which destination sees the bytes, in what an
     /// acceptance commits to, and in the evidence a failed attempt carries.
-    /// Their failure POLICY is not theirs to choose — every arm hands its
-    /// evidence to [`crate::delivery::classify_delivery_failure`] and acts on
-    /// the verdict through [`Self::conclude_failed_delivery`], so the arms
-    /// cannot drift into different nonce policies.
+    /// Each arm supplies its own evidence slice to
+    /// [`crate::delivery::classify_delivery_failure`] and acts on the verdict
+    /// through [`Self::conclude_failed_delivery`]; the verdict-to-nonce policy
+    /// is shared, the evidence is the arm's.
     ///
     /// # Errors
     ///
@@ -832,9 +834,10 @@ impl SubmitBatch<'_> {
 
     /// Stage 9, arm 3 — the raw fan-out.
     ///
-    /// The SAME signed bytes go to every relay in `extra_broadcast`; an empty
-    /// list means the read provider alone (the legacy single-endpoint
-    /// behavior). First acceptance defines the tracked hash.
+    /// The SAME signed bytes go to every relay in `extra_broadcast` PLUS the
+    /// read provider (the public fallback), deduplicated by identity: the extra
+    /// list is additive, never a replacement for the read provider. First
+    /// acceptance defines the tracked hash.
     ///
     /// Failure policy: [`crate::delivery::classify_delivery_failure`] decides
     /// from every attempt's class. A unanimously definitive refusal releases the
@@ -856,14 +859,17 @@ impl SubmitBatch<'_> {
         lease: &NonceLease,
         held_fees: HeldFees,
     ) -> Result<StepVerdict<DeliveredTx>, crate::SubmissionError> {
-        let broadcast_targets: Vec<&AlloyProvider> = if self.extra_broadcast.is_empty() {
-            vec![self.provider]
-        } else {
-            self.extra_broadcast
-                .iter()
-                .map(std::sync::Arc::as_ref)
-                .collect()
-        };
+        let mut broadcast_targets: Vec<&AlloyProvider> = self
+            .extra_broadcast
+            .iter()
+            .map(std::sync::Arc::as_ref)
+            .collect();
+        if !broadcast_targets
+            .iter()
+            .any(|relay| std::ptr::eq(*relay, self.provider))
+        {
+            broadcast_targets.push(self.provider);
+        }
         let mut accepted_hash: Option<B256> = None;
         let mut failures: Vec<DeliveryFailureClass> = Vec::new();
         for relay_provider in &broadcast_targets {
@@ -974,7 +980,12 @@ impl SubmitBatch<'_> {
                 Ok(StepVerdict::Skip(SkipReason::BroadcastFailed(detail)))
             }
             DeliveryVerdict::Release => {
-                let _ = self.nonce_lane.release(lease);
+                if self.nonce_lane.release(lease).is_ok() {
+                    self.nonce_lane
+                        .ledger()
+                        .record_reservation_released(self.nonce_lane.strategy(), lease.nonce())
+                        .map_err(|e| crate::SubmissionError::Nonce(e.to_string()))?;
+                }
                 Self::record_broadcast_failure(candidate);
                 Ok(StepVerdict::Skip(SkipReason::BroadcastFailed(detail)))
             }
@@ -1081,8 +1092,8 @@ impl SubmitBatch<'_> {
                         &dispatcher_clone,
                     )
                     .await;
-                    if matches!(outcome, Ok(ref o) if o.is_expired()) {
-                        SubmitBatch::release_expired_broadcast(&lane_clone, nonce);
+                    if let Ok(MonitorOutcome::Expired { verdict, .. }) = &outcome {
+                        SubmitBatch::release_expired_broadcast(&lane_clone, verdict);
                     }
                     match &outcome {
                         Ok(o) if o.is_confirmed() => {
@@ -1128,11 +1139,25 @@ impl SubmitBatch<'_> {
     /// [`DeclineKind`] — is recorded as a `monitor_failure` exception instead of
     /// being discarded: a refusal means the two books already disagree about
     /// which strategy owns the slot, which is what an operator needs named.
-    fn release_expired_broadcast(lane: &NonceLane<SubmissionLedger>, nonce: u64) {
-        if let Err(decline) = lane.release_broadcast(nonce) {
+    fn release_expired_broadcast(
+        lane: &NonceLane<SubmissionLedger>,
+        verdict: &impl BroadcastExpiryVerdict,
+    ) {
+        let nonce = verdict.nonce();
+        if let Err(decline) = lane.release_broadcast(verdict) {
             degenbot_bot::telemetry::record_exception(
                 degenbot_bot::telemetry::error_kind::MONITOR_FAILURE,
                 format_args!("expired broadcast {nonce} release declined: {decline}"),
+            );
+            return;
+        }
+        if let Err(decline) = lane
+            .ledger()
+            .record_reservation_released(lane.strategy(), nonce)
+        {
+            degenbot_bot::telemetry::record_exception(
+                degenbot_bot::telemetry::error_kind::MONITOR_FAILURE,
+                format_args!("expired broadcast {nonce} ledger close declined: {decline}"),
             );
         }
     }
@@ -1210,15 +1235,11 @@ pub async fn dispatch_and_submit(
 ) -> Result<SubmitOutcome, crate::SubmissionError> {
     let lineage = lineage.into();
     let current_block = lineage.block();
-    // One Jaeger node per dispatch batch
-    // (degenbot.bundle.dispatch).
-    // - NO span for an EMPTY batch: the observed failure shape was 20
-    //   consecutive single-span root traces, candidates=0, pure noise.
-    // - The span attaches the batch's OWN lineage as a REMOTE parent: the
-    //   submit task has no ambient block span, and the lineage is the one the
-    //   publish captured for this solve block. A lineage that was never
-    //   captured (unattached) leaves the span an intentional root.
-    // - Field unified to block.number (the pump/solve span vocabulary).
+    // One Jaeger node per dispatch batch (degenbot.bundle.dispatch). An empty
+    // batch exports no span. The span attaches the batch's OWN lineage as a
+    // REMOTE parent: the submit task has no ambient block span, and a lineage
+    // that was never captured leaves the span an intentional root. The block
+    // field is block.number, matching the pump/solve span vocabulary.
     let span = (!candidates.is_empty()).then(|| {
         let span = tracing::info_span!(
             "degenbot.bundle.dispatch",
@@ -1330,8 +1351,6 @@ pub async fn dispatch_and_submit(
             stage!(batch.spawn_monitor(tx_hash, nonce, path_pools, candidate_net_wei(candidate)));
     }
 
-    // with the empty-batch gate the span is optional - the outcome
-    // counts land only when a batch (span) actually exists.
     if let Some(span) = span.as_ref() {
         span.record("dispatch.submitted", outcome.submitted_count());
         span.record("dispatch.skipped", outcome.skipped_count());
@@ -1340,7 +1359,7 @@ pub async fn dispatch_and_submit(
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// The fee-history fetch (I2)
+// The fee-history fetch
 // ─────────────────────────────────────────────────────────────────────────
 
 /// Convert an `eth_feeHistory` reward percentile (`f64`, per the JSON-RPC
@@ -1409,8 +1428,7 @@ pub async fn fetch_fee_history(
     };
 
     // alloy returns `reward: Option<Vec<Vec<u128>>>` where `reward[i]` is the
-    // i-th block's per-percentile rewards. The Python takes `reward[-1]` (the
-    // last/newest block) + zips with FEE_PERCENTILES → record_priority_fees.
+    // i-th block's per-percentile rewards; the last entry is the newest block.
     let Some(rewards) = history.reward else {
         return false;
     };
@@ -1418,14 +1436,9 @@ pub async fn fetch_fee_history(
         return false;
     };
 
-    // Zip the percentile KEYS with the reward values, validating each
-    // percentile through [`percentile_key`] before it becomes the `u64` key
-    // the `block_priority_fees` consumer reads via `.get(&10)` / `.get(&50)`.
-    // A bare `*p as u64` masks two real hazards: fractional percentiles
-    // (e.g. `10.5`) truncate to a key that never matches a lookup, and
-    // negative / `NaN` / out-of-range values sign-mangle into garbage keys.
-    // Ports `dict(zip(FEE_PERCENTILES, reward_ints))` (the Python source
-    // passed integer percentiles, so the keys were always whole numbers).
+    // Zip the percentile keys with the reward values, validating each
+    // percentile through [`percentile_key`] so a fractional, negative,
+    // non-finite, or out-of-range value cannot become a garbage key.
     let fees: BTreeMap<u64, u128> = reward_percentiles
         .iter()
         .zip(last_block_rewards.iter().copied())
@@ -1532,6 +1545,15 @@ mod tests {
         (authority, ledger, lane, strategy)
     }
 
+    /// A test-only monitor verdict capability for the expiry-release seam.
+    struct TestVerdict(u64);
+
+    impl BroadcastExpiryVerdict for TestVerdict {
+        fn nonce(&self) -> u64 {
+            self.0
+        }
+    }
+
     fn mock_provider(asserter: &Asserter) -> AlloyProvider {
         let client = ClientBuilder::default().transport(MockTransport::new(asserter.clone()), true);
         let dyn_provider = ProviderBuilder::new().connect_client(client).erased();
@@ -1569,7 +1591,7 @@ mod tests {
         serde_json::json!(hash)
     }
 
-    // ── N6: the submit order (profit-desc) ────────────────────────────────
+    // ── the submit order (profit-desc) ────────────────────────────────────
 
     #[tokio::test]
     async fn submit_sorts_candidates_by_net_profit_descending() {
@@ -1578,7 +1600,7 @@ mod tests {
         // (just checks the order via the Skipped records).
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
 
@@ -1647,7 +1669,7 @@ mod tests {
         );
     }
 
-    // ── N6: mutual-exclusivity skip ────────────────────────────────────────
+    // ── mutual-exclusivity skip ───────────────────────────────────────────
 
     #[tokio::test]
     async fn submit_skips_when_path_pools_already_claimed() {
@@ -1655,7 +1677,7 @@ mod tests {
         // POOL_A → skipped with PoolsClaimed.
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
 
@@ -1695,7 +1717,7 @@ mod tests {
         // Pre-reserve POOL_A in the dispatcher → candidate A is blocked.
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         dispatcher
             .lock()
             .unwrap()
@@ -1729,13 +1751,13 @@ mod tests {
         );
     }
 
-    // ── N6: the dry_run / inject_code skip ──────────────────────────────────
+    // ── the dry_run / inject_code skip ──────────────────────────────────────
 
     #[tokio::test]
     async fn submit_skips_on_dry_run_and_commits_pools() {
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
 
@@ -1772,7 +1794,7 @@ mod tests {
         let (authority, ledger, lane, strategy) = books(7);
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
 
@@ -1849,7 +1871,7 @@ mod tests {
         let fake_hash = B256::repeat_byte(0xdd);
         asserter.push_success(&tx_hash_response(&format!("{fake_hash:?}")));
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
 
@@ -1885,14 +1907,13 @@ mod tests {
             Some(SubmissionState::Broadcast),
             "the signed submission is recorded against the stamped nonce"
         );
-        dispatcher.lock().unwrap().abort_all_tasks();
     }
 
     #[tokio::test]
     async fn submit_skips_on_inject_code() {
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
 
@@ -1961,6 +1982,53 @@ mod tests {
         );
     }
 
+    /// A failed access-list recompute keeps the pre-sim list (and records the
+    /// fallback counter + WARN) instead of replacing it with anything.
+    #[tokio::test]
+    async fn a_failed_access_list_recompute_keeps_the_pre_sim_list() {
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("injected access-list failure");
+        let provider = mock_provider(&asserter);
+        let (dispatcher, _abort) = test_dispatcher();
+        let s = signer();
+        let nonce_lane = lane(0);
+        let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
+        let target = SubmissionTarget::Public;
+        let batch = SubmitBatch {
+            dispatcher: &dispatcher,
+            provider: &provider,
+            signer: &s,
+            probe,
+            nonce_lane: &nonce_lane,
+            current_block: 100,
+            dry_run: false,
+            inject_code: false,
+            extra_broadcast: &[],
+            target: &target,
+        };
+        let pre_sim: alloy::rpc::types::AccessList = serde_json::from_value(serde_json::json!([
+            {
+                "address": format!("{EXECUTOR:#x}"),
+                "storageKeys": [format!("{:?}", B256::repeat_byte(0x11))]
+            }
+        ]))
+        .expect("the fixture access list parses");
+        let mut cand = candidate(1, 5_000_000_000u128, &[POOL_A]);
+        cand.access_list = Some(pre_sim.clone());
+        let StepVerdict::Continue(params) =
+            SubmitBatch::build_tx_params(&cand, 7).expect("fees fit the field widths")
+        else {
+            panic!("a live candidate builds its params");
+        };
+        let StepVerdict::Continue(after) = batch.recompute_access_list(params).await else {
+            panic!("the recompute stage always continues");
+        };
+        assert_eq!(
+            after.access_list, pre_sim,
+            "the failed recompute kept the pre-sim access list"
+        );
+    }
+
     /// The access-list request names the chain the bid runs on. The request
     /// describes the transaction the signer produces, and mainnet is not every
     /// chain: a Sepolia facet otherwise asks its node for a mainnet access
@@ -1986,7 +2054,7 @@ mod tests {
         );
     }
 
-    // ── N6: the nonce→fee→access-list→sign→broadcast sequence ──────────────
+    // ── the nonce→fee→access-list→sign→broadcast sequence ──────────────────
 
     #[tokio::test]
     async fn submit_claims_nonce_finalizes_fees_broadcasts_and_spawns_monitor() {
@@ -2001,7 +2069,7 @@ mod tests {
         let fake_hash = B256::repeat_byte(0xdd);
         asserter.push_success(&tx_hash_response(&format!("{fake_hash:?}")));
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
 
@@ -2043,21 +2111,20 @@ mod tests {
         assert_eq!(d.active_task_count(), 1);
         // Stop the spawned monitor so the test runtime can shut down cleanly.
         drop(d);
-        dispatcher.lock().unwrap().abort_all_tasks();
     }
 
     #[tokio::test]
     async fn submit_skips_on_broadcast_failure() {
         // The node refused the signed bytes for good, so the classifier reads a
-        // unanimously definitive set: the lease goes back and the next candidate
-        // may stamp the same nonce. Nothing is on the wire, so no monitor is
-        // spawned and the pool is never reserved; the ledger keeps the signed
-        // record for head reconciliation to close out.
+        // unanimously definitive set: the lease goes back, the ledger closes the
+        // released record stale, and the next candidate may stamp the same
+        // nonce. Nothing is on the wire, so no monitor is spawned and the pool is
+        // never reserved.
         let asserter = Asserter::new();
         asserter.push_success(&empty_access_list_response()); // access-list ok
         asserter.push_failure_msg("nonce too low: next nonce 8, tx nonce 7"); // definitive refusal
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
         let (authority, ledger, lane, strategy) = books(7);
@@ -2103,8 +2170,8 @@ mod tests {
         assert_eq!(authority.outstanding_nonces(), Vec::<u64>::new());
         assert_eq!(
             ledger.state_of(&strategy, 7),
-            Some(SubmissionState::Signed),
-            "the signed record stays outstanding for reconciliation"
+            Some(SubmissionState::Stale),
+            "the release closes the record stale before the nonce is reused"
         );
         // The freed nonce is re-issuable.
         assert_eq!(lane.stamp().expect("re-stamp the freed nonce").nonce(), 7);
@@ -2120,7 +2187,7 @@ mod tests {
         asserter.push_success(&empty_access_list_response());
         asserter.push_failure_msg("already known");
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
         let (authority, ledger, lane, strategy) = books(7);
@@ -2176,7 +2243,6 @@ mod tests {
             1,
             "a promoted submission is monitored"
         );
-        dispatcher.lock().unwrap().abort_all_tasks();
     }
 
     #[tokio::test]
@@ -2203,7 +2269,7 @@ mod tests {
                 data: None,
             });
             let provider = mock_provider(&asserter);
-            let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+            let (dispatcher, _abort) = test_dispatcher();
             let s = signer();
             let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
             let (authority, ledger, lane, strategy) = books(7);
@@ -2240,8 +2306,8 @@ mod tests {
                 assert!(authority.outstanding_nonces().is_empty(), "{message}");
                 assert_eq!(
                     ledger.state_of(&strategy, 7),
-                    Some(SubmissionState::Signed),
-                    "{message}: a refused delivery never becomes a broadcast"
+                    Some(SubmissionState::Stale),
+                    "{message}: a released refusal closes stale, never broadcast"
                 );
             } else {
                 assert_eq!(
@@ -2279,7 +2345,7 @@ mod tests {
             data: None,
         });
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
         let (authority, ledger, lane, strategy) = books(7);
@@ -2360,9 +2426,14 @@ mod tests {
     #[test]
     fn an_expired_release_refusal_records_the_authoritys_decline_kind() {
         // The lane never broadcast nonce 7, so the authority refuses the release
-        // with `UnknownBroadcast`. The record carries that kind instead of the
-        // result being dropped.
+        // with the typed `UnknownBroadcast` kind. The record carries that
+        // refusal instead of the result being dropped.
         let (_authority, _ledger, lane, _strategy) = books(7);
+        assert_eq!(
+            lane.release_broadcast(&TestVerdict(7)),
+            Err(DeclineKind::UnknownBroadcast),
+            "the authority's typed refusal kind"
+        );
         let recording = Recording::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(recording.clone())
@@ -2370,7 +2441,7 @@ mod tests {
             .finish();
 
         tracing::subscriber::with_default(subscriber, || {
-            SubmitBatch::release_expired_broadcast(&lane, 7);
+            SubmitBatch::release_expired_broadcast(&lane, &TestVerdict(7));
         });
 
         let text = recording.text();
@@ -2378,15 +2449,11 @@ mod tests {
             text.contains("expired broadcast 7 release declined"),
             "the refused release is recorded: {text}"
         );
-        assert!(
-            text.contains("broadcast is not outstanding"),
-            "the record names the authority's own DeclineKind: {text}"
-        );
     }
 
     #[test]
     fn an_expired_broadcast_release_frees_the_authoritys_slot() {
-        let (authority, _ledger, lane, _strategy) = books(7);
+        let (authority, ledger, lane, strategy) = books(7);
         let lease = lane.stamp().expect("the batch's stamp");
         lane.record_signed(
             &lease,
@@ -2404,11 +2471,60 @@ mod tests {
             .expect("promote the broadcast");
         assert_eq!(authority.outstanding_nonces(), vec![7]);
 
-        SubmitBatch::release_expired_broadcast(&lane, 7);
+        SubmitBatch::release_expired_broadcast(&lane, &TestVerdict(7));
 
         assert!(
             authority.outstanding_nonces().is_empty(),
             "the expired slot came back so a dropped tx cannot wedge the prefix"
+        );
+        assert_eq!(
+            ledger.state_of(&strategy, 7),
+            Some(SubmissionState::Stale),
+            "the expired record is closed stale with the slot release"
+        );
+    }
+
+    #[test]
+    fn an_expired_broadcast_release_lets_a_successor_sign_the_reused_nonce() {
+        let (authority, ledger, lane, strategy) = books(7);
+        let lease = lane.stamp().expect("the expired batch's stamp");
+        lane.record_signed(
+            &lease,
+            B256::repeat_byte(0x11),
+            B256::repeat_byte(0x22),
+            100,
+            None,
+        )
+        .expect("record the signed stamp");
+        authority
+            .record_broadcast(&lease)
+            .expect("promote on the authority book");
+        lane.record_broadcast(&lease)
+            .expect("promote the broadcast");
+
+        SubmitBatch::release_expired_broadcast(&lane, &TestVerdict(7));
+
+        let successor = lane.stamp().expect("the released slot is reissued");
+        assert_eq!(successor.nonce(), 7);
+        lane.record_signed(
+            &successor,
+            B256::repeat_byte(0x33),
+            B256::repeat_byte(0x44),
+            101,
+            Some(B256::repeat_byte(0x22)),
+        )
+        .expect("the successor signs the reused nonce after release");
+        assert_eq!(
+            ledger.state_of(&strategy, 7),
+            Some(SubmissionState::Signed),
+            "the reused nonce carries the successor's record"
+        );
+        assert_eq!(
+            ledger
+                .record_of(&strategy, 7)
+                .expect("record")
+                .bundle_hash(),
+            B256::repeat_byte(0x44)
         );
     }
 
@@ -2423,7 +2539,7 @@ mod tests {
         asserter.push_success(&empty_access_list_response());
         asserter.push_success(&serde_json::json!("0xnot-a-transaction-hash"));
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
         let (authority, ledger, lane, strategy) = books(7);
@@ -2484,7 +2600,7 @@ mod tests {
         // the authority.
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
         let (authority, ledger, lane, strategy) = books(7);
@@ -2559,7 +2675,7 @@ mod tests {
         // vanishing into an unprocessed tail.
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
         let (authority, ledger, lane, strategy) = books(5);
@@ -2632,7 +2748,7 @@ mod tests {
         let hash_b = B256::repeat_byte(0x22);
         asserter.push_success(&tx_hash_response(&format!("{hash_b:?}")));
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
 
@@ -2665,7 +2781,6 @@ mod tests {
             })
             .collect();
         assert_eq!(nonces, vec![42, 43]);
-        dispatcher.lock().unwrap().abort_all_tasks();
     }
 
     #[tokio::test]
@@ -2683,7 +2798,7 @@ mod tests {
         let hash_b = B256::repeat_byte(0xb2);
         asserter.push_success(&tx_hash_response(&format!("{hash_b:?}")));
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
 
@@ -2729,10 +2844,9 @@ mod tests {
             ledger.state_of(&strategy, 43),
             Some(SubmissionState::Broadcast)
         );
-        dispatcher.lock().unwrap().abort_all_tasks();
     }
 
-    // ── I2: fetch_fee_history ──────────────────────────────────────────────
+    // ── fetch_fee_history ──────────────────────────────────────────────────
 
     #[tokio::test]
     async fn fetch_fee_history_records_percentiles_into_dispatcher() {
@@ -2747,7 +2861,7 @@ mod tests {
             "reward": [["0x3b9aca00", "0x77359400"]],
         }));
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
 
         let recorded = fetch_fee_history(&provider, &dispatcher, 1, 100, &[10.0, 50.0]).await;
 
@@ -2765,7 +2879,7 @@ mod tests {
         let asserter = Asserter::new();
         asserter.push_failure_msg("eth_feeHistory failed");
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
 
         let recorded = fetch_fee_history(&provider, &dispatcher, 1, 100, &[10.0, 50.0]).await;
 
@@ -2787,7 +2901,7 @@ mod tests {
             "reward": [["0x3b9aca00", "0x77359400", "0x0", "0x0"]],
         }));
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
 
         // p10 valid; 50.5 fractional (rejected); -1.0 negative (rejected);
         // NaN (rejected). Only p10 lands in the ring.
@@ -2829,10 +2943,12 @@ mod tests {
 
         let provider = Arc::new(mock_provider(&provider_asserter));
         let relay = Arc::new(mock_provider(&relay_asserter));
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
-        let extra: Vec<Arc<AlloyProvider>> = vec![Arc::clone(&relay), Arc::clone(&provider)];
+        // Additive contract: an extra list naming ONLY the private relay must
+        // still fan out to the read provider as the public fallback.
+        let extra: Vec<Arc<AlloyProvider>> = vec![Arc::clone(&relay)];
 
         let outcome = dispatch_and_submit(
             vec![candidate(1, 5_000_000_000u128, &[POOL_A])],
@@ -2851,13 +2967,37 @@ mod tests {
         .unwrap();
 
         assert_eq!(outcome.submitted_count(), 1);
-        assert!(
-            relay_asserter.read_q().is_empty(),
-            "the explicit relay must receive the raw broadcast"
+        let relay_requests = relay_asserter.requests();
+        assert_eq!(
+            relay_requests.len(),
+            1,
+            "the explicit relay receives exactly the raw broadcast"
         );
-        assert!(
-            provider_asserter.read_q().is_empty(),
-            "the read provider must receive the raw broadcast too"
+        assert_eq!(relay_requests[0].method(), "eth_sendRawTransaction");
+        let relay_raw =
+            serde_json::from_str::<serde_json::Value>(relay_requests[0].serialized().get())
+                .expect("request json")["params"][0]
+                .as_str()
+                .expect("raw hex")
+                .to_string();
+        let provider_requests = provider_asserter.requests();
+        assert_eq!(
+            provider_requests
+                .iter()
+                .map(|request| request.method())
+                .collect::<Vec<_>>(),
+            vec!["eth_createAccessList", "eth_sendRawTransaction"],
+            "the read provider receives the access-list call and its own raw broadcast"
+        );
+        let provider_raw =
+            serde_json::from_str::<serde_json::Value>(provider_requests[1].serialized().get())
+                .expect("request json")["params"][0]
+                .as_str()
+                .expect("raw hex")
+                .to_string();
+        assert_eq!(
+            provider_raw, relay_raw,
+            "both transports receive the same signed bytes"
         );
         let SubmitRecord::Submitted { tx_hash, .. } = &outcome.records[0] else {
             panic!("expected Submitted, got {:?}", outcome.records[0]);
@@ -2866,14 +3006,46 @@ mod tests {
             *tx_hash, relay_hash,
             "private-first: the relay's acceptance wins the tracked hash"
         );
-        dispatcher.lock().unwrap().abort_all_tasks();
     }
 
     // ── test helpers ──────────────────────────────────────────────────────
 
-    /// A `ReceiptProbe` that never confirms (the monitor would poll forever —
-    /// but the spawned tasks are aborted at the end of each test via
-    /// `abort_all_tasks`).
+    /// Aborts every monitor task the test spawned when the dispatcher handle
+    /// goes out of scope, including on panic.
+    struct AbortOnDrop(Arc<Mutex<Dispatcher>>);
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Ok(mut dispatcher) = self.0.lock() {
+                dispatcher.abort_all_tasks();
+            }
+        }
+    }
+
+    /// A dispatcher plus the teardown guard that aborts its spawned monitor
+    /// tasks at test end.
+    fn test_dispatcher() -> (Arc<Mutex<Dispatcher>>, AbortOnDrop) {
+        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        (Arc::clone(&dispatcher), AbortOnDrop(dispatcher))
+    }
+
+    /// A test-local span capture installed as this thread's subscriber, so the
+    /// async tests on the current-thread runtime never share the process-global
+    /// capture with sibling tests.
+    fn local_span_capture() -> (
+        Arc<crate::span_capture::SpanCapture>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let cap = Arc::new(crate::span_capture::SpanCapture::default());
+        let subscriber = tracing_subscriber::registry()
+            .with(crate::span_capture::CaptureLayer(Arc::clone(&cap)));
+        let guard = tracing::subscriber::set_default(subscriber);
+        (cap, guard)
+    }
+
+    /// A `ReceiptProbe` that never confirms; the test's dispatcher guard aborts
+    /// the monitor task at teardown.
     struct NoopProbe;
 
     impl ReceiptProbe for NoopProbe {
@@ -2886,18 +3058,14 @@ mod tests {
             Box::pin(async { Ok(false) })
         }
     }
-    /// The `dispatch_and_submit` span records the
-    /// candidate count and outcome counts (`dry_run` marker path: 1 candidate
-    /// -> 0 submitted, 1 skipped).
-    /// The unique `block.number` creation field filters this test's span from the
-    /// shared global capture.
+    /// The `dispatch_and_submit` span records the candidate count and outcome
+    /// counts (`dry_run` marker path: 1 candidate -> 0 submitted, 1 skipped).
     #[tokio::test]
     async fn dispatch_span_records_candidate_and_outcome_counts() {
-        const MY_BLOCK: u64 = 999_999_999;
-        let cap = crate::span_capture::global();
+        let (cap, _guard) = local_span_capture();
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
 
@@ -2908,7 +3076,7 @@ mod tests {
             &s,
             probe,
             &lane(0),
-            MY_BLOCK,
+            100,
             true, // dry_run
             false,
             &[],
@@ -2919,49 +3087,36 @@ mod tests {
         assert_eq!(outcome.submitted_count(), 0);
         assert_eq!(outcome.skipped_count(), 1);
 
-        let mut mine = 0;
-        for (name, fields) in cap.snapshot() {
-            if name != "degenbot.bundle.dispatch" {
-                continue;
-            }
-            if fields.get("block.number").map(String::as_str) != Some(MY_BLOCK.to_string().as_str())
-            {
-                continue;
-            }
-            mine += 1;
-            assert_eq!(fields.get("dry_run").map(String::as_str), Some("true"));
-            assert_eq!(fields.get("candidates").map(String::as_str), Some("1"));
-            assert_eq!(
-                fields.get("dispatch.submitted").map(String::as_str),
-                Some("0")
-            );
-            assert_eq!(
-                fields.get("dispatch.skipped").map(String::as_str),
-                Some("1"),
-                "all fields: {fields:?}"
-            );
-        }
+        let spans: Vec<_> = cap
+            .snapshot()
+            .into_iter()
+            .filter(|(name, _)| name == "degenbot.bundle.dispatch")
+            .collect();
+        assert_eq!(spans.len(), 1, "one dispatch span captured: {spans:?}");
+        let fields = &spans[0].1;
+        assert_eq!(fields.get("block.number").map(String::as_str), Some("100"));
+        assert_eq!(fields.get("dry_run").map(String::as_str), Some("true"));
+        assert_eq!(fields.get("candidates").map(String::as_str), Some("1"));
         assert_eq!(
-            mine, 1,
-            "one dry-run dispatch span for block 999_999_999 captured"
+            fields.get("dispatch.submitted").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            fields.get("dispatch.skipped").map(String::as_str),
+            Some("1"),
+            "all fields: {fields:?}"
         );
     }
 
-    /// Traces of block 25913390: the 20 most-recent Jaeger traces
-    /// were ALL single-span `degenbot.bundle.dispatch` roots with
-    /// candidates=0 and every counter 0 - empty batches export a span AND
-    /// the Python-driven task has no ambient block context, so it also
-    /// exported as its own disconnected trace family. Both fixed at the
-    /// span seam: an empty batch must export NO dispatch span (the call
-    /// itself is unchanged - outcome/loop bookkeeping is a no-op with zero
-    /// candidates, but the counters the loop tails write are unchanged).
+    /// An empty-candidate batch must export NO `degenbot.bundle.dispatch`
+    /// span; the call itself is unchanged — outcome/loop bookkeeping is a no-op
+    /// with zero candidates.
     #[tokio::test]
     async fn empty_batch_exports_no_dispatch_span() {
-        const MY_BLOCK: u64 = 987_654_321;
-        let cap = crate::span_capture::global();
+        let (cap, _guard) = local_span_capture();
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
 
@@ -2972,7 +3127,7 @@ mod tests {
             &s,
             probe,
             &lane(0),
-            MY_BLOCK,
+            100,
             true,
             false,
             &[],
@@ -2982,17 +3137,13 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.submitted_count(), 0, "empty batch submits nothing");
 
-        let spans_for_block = cap
+        let dispatch_spans = cap
             .snapshot()
             .into_iter()
-            .filter(|(name, fields)| {
-                name == "degenbot.bundle.dispatch"
-                    && fields.get("block.number").map(String::as_str)
-                        == Some(MY_BLOCK.to_string().as_str())
-            })
+            .filter(|(name, _)| name == "degenbot.bundle.dispatch")
             .count();
         assert_eq!(
-            spans_for_block, 0,
+            dispatch_spans, 0,
             "an empty-candidate batch must not export a dispatch span"
         );
     }
@@ -3059,7 +3210,7 @@ mod tests {
         let (url, relay) = relay_once().await;
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
 
@@ -3137,7 +3288,6 @@ mod tests {
             one.seen.lock().unwrap().contains(&tx_hash),
             "the probe was asked about the signed-bytes hash"
         );
-        dispatcher.lock().unwrap().abort_all_tasks();
     }
 
     #[tokio::test]
@@ -3149,11 +3299,11 @@ mod tests {
         // the block it was pinned to and the auction books a bid only by
         // acknowledging it, so the pin bounds the failure's liveness window and
         // a round trip that ends without an acknowledgement leaves no bid for
-        // that block. The lease therefore goes back, and the ledger keeps the
-        // signed record for reconciliation.
+        // that block. The lease therefore goes back and the ledger closes the
+        // released record stale so the slot can be reused.
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
         let (authority, ledger, lane, strategy) = books(0);
@@ -3201,7 +3351,7 @@ mod tests {
             None,
             "the pinned bid's failure is definitive non-liveness for its slot"
         );
-        assert_eq!(ledger.state_of(&strategy, 0), Some(SubmissionState::Signed));
+        assert_eq!(ledger.state_of(&strategy, 0), Some(SubmissionState::Stale));
         assert_eq!(dispatcher.lock().unwrap().active_task_count(), 0);
     }
 
@@ -3210,11 +3360,12 @@ mod tests {
         // No relay is listening, so every POST is a rejection and no relay
         // holds the bundle. As with the auction arm, the bid is pinned to one
         // block: the pin bounds the failure's liveness window, so the arm's
-        // classified policy is Release and the lease goes back.
+        // classified policy is Release, the lease goes back, and the ledger
+        // closes the record stale.
         let asserter = Asserter::new();
         asserter.push_success(&empty_access_list_response());
         let provider = mock_provider(&asserter);
-        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let (dispatcher, _abort) = test_dispatcher();
         let s = signer();
         let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
         let (authority, ledger, lane, strategy) = books(3);
@@ -3256,7 +3407,7 @@ mod tests {
             }]
         );
         assert_eq!(authority.lease_of(&strategy), None);
-        assert_eq!(ledger.state_of(&strategy, 3), Some(SubmissionState::Signed));
+        assert_eq!(ledger.state_of(&strategy, 3), Some(SubmissionState::Stale));
         assert_eq!(dispatcher.lock().unwrap().active_task_count(), 0);
     }
 }

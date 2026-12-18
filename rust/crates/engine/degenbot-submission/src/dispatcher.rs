@@ -1,11 +1,10 @@
 //! Dispatcher nonce/pool/task coordination state.
 //!
-//! The dispatcher's coordination state, composing `PathSuppression`. Pure state:
-//! `HashSet`/`HashMap` containers + a single-element `Arc<Mutex<u64>>` for the
-//! by-reference block clock (read by monitor tasks across the consumer/
-//! monitor boundary without a per-access lock in Python — Rust uses the
-//! `Mutex`). Hot per-tx; GIL-held today across claim/release; property-
-//! testable.
+//! The dispatcher owns the pool mutual-exclusion set, the tracked submission
+//! tasks, the by-reference block clock (`Arc<Mutex<u64>>` shared across the
+//! consumer/monitor boundary), the head-event broadcast, and the block time /
+//! fee rings. Pure Rust state: `HashSet`/`HashMap`/`BTreeMap` containers, no
+//! Python or `pyo3`, property-testable.
 //!
 //! # Standalone-core constraint (ADR-005)
 //!
@@ -106,10 +105,9 @@ impl std::fmt::Display for PoolKey {
 /// Matches the `SubmittedTx` fields consumed by the Python
 /// `Dispatcher.release_tx(tx)` — `set(tx.pools)` (the `tx_hash`/`nonce`/
 /// `submission_block` fields are monitor-only and not dispatcher state).
-/// Nonce release belongs to the `NonceAuthority`, not the dispatcher. Owned by
-/// the N6 submit-orchestration sibling; this crate consumes only the
-/// release-coordination projection (ADR-005 — compose the producer's record,
-/// don't duplicate it).
+/// Nonce release belongs to the `NonceAuthority`, not the dispatcher; this
+/// crate consumes only the release-coordination projection (ADR-005 — compose
+/// the producer's record, don't duplicate it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedTx {
     /// The pool keys locked by this tx (held in `pending_pools` until
@@ -163,7 +161,7 @@ pub struct PathSuppression {
     last_retry_block: BTreeMap<CandidateId, u64>,
     /// `candidate_id` set currently suppressed.
     suppressed: HashSet<CandidateId>,
-    /// Total paths suppressed (for logging parity with `total_suppressed`).
+    /// Total paths suppressed (cumulative; never decremented).
     total_suppressed: u64,
 }
 
@@ -221,8 +219,7 @@ impl PathSuppression {
         true
     }
 
-    /// Total paths suppressed (cumulative — matches the Python
-    /// `total_suppressed` property; never decremented).
+    /// Total paths suppressed (cumulative; never decremented).
     #[must_use]
     pub fn total_suppressed(&self) -> u64 {
         self.total_suppressed
@@ -288,12 +285,10 @@ impl PathSuppression {
 
 /// Coordination state for the dispatch loop.
 ///
-/// Bundles the seven mutable containers `consume_result_batches`,
-/// `dispatch_profitable_results`, and `monitor_pending_transaction` thread as
-/// one unit. The
-/// containers are mutated in place by the methods. `PathSuppression` is
-/// composed (and delegated) so all dispatch coordination lives behind one
-/// object.
+/// Owns the pool mutual-exclusion set, the tracked submission-task set, the
+/// by-reference block clock, the head-event broadcast, and the block time /
+/// priority-fee rings. `PathSuppression` is standalone (see
+/// [`PathSuppression`]) and is not composed here.
 #[derive(Debug)]
 pub struct Dispatcher {
     /// Pool keys locked by an in-flight tx (mutual exclusion across the
@@ -338,8 +333,6 @@ impl Default for Dispatcher {
 
 impl Dispatcher {
     /// Construct a fresh `Dispatcher` seeded at `current_block`.
-    ///
-    /// Matches the Python `for_block(current_block)` classmethod.
     #[must_use]
     pub fn for_block(current_block: u64) -> Self {
         Self {
@@ -380,8 +373,6 @@ impl Dispatcher {
         if path_pools.is_empty() {
             return false;
         }
-        // Fast path: the smaller of pending/committed is scanned in the outer
-        // loop against the path pool set.
         path_pools
             .iter()
             .any(|p| self.pending_pools.contains(p) || committed_pools.contains(p))
@@ -401,10 +392,8 @@ impl Dispatcher {
     /// Register an in-flight submission task; auto-discard on completion.
     ///
     /// Spawns `task` onto the internal `JoinSet` (the dispatcher is the spawn
-    /// point for tracked submission tasks — the N6 dispatch orchestration
-    /// feeds futures in). Matches Python `track_task(task)` + the
-    /// `add_done_callback(discard)` auto-removal; `JoinSet` reaps finished
-    /// tasks on [`Self::reap_finished`] / abort.
+    /// point for tracked submission tasks; the dispatch loop feeds futures in).
+    /// `JoinSet` reaps finished tasks on [`Self::reap_finished`] / abort.
     pub fn track_task<F>(&mut self, task: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
@@ -418,9 +407,8 @@ impl Dispatcher {
         self.active_tasks.len()
     }
 
-    /// Reap finished tasks (auto-discard parity). Polls once per ready task;
-    /// returns the number reaped. The N6 dispatch loop calls this on its
-    /// tick.
+    /// Reap finished tasks. Polls once per ready task; returns the number
+    /// reaped. The dispatch loop calls this on its tick.
     pub fn reap_finished(&mut self) -> usize {
         let mut reaped = 0;
         while self.active_tasks.try_join_next().is_some() {
@@ -498,7 +486,7 @@ impl Dispatcher {
 
     /// Look up the recorded timestamp for `block` (the in-process `evm` sim
     /// uses it as the EVM `block.timestamp` so the V2 pair's `_update()` does
-    /// not overflow `timeElapsed` ). `None` if `block` is outside
+    /// not overflow `timeElapsed`). `None` if `block` is outside
     /// the recorded window (falls back to 0 at the sim seam).
     #[must_use]
     pub fn block_timestamp_for(&self, block: u64) -> Option<u64> {
@@ -512,7 +500,6 @@ impl Dispatcher {
     pub fn record_priority_fees(&mut self, block: u64, fees: BTreeMap<u64, u128>) {
         self.block_priority_fees.insert(block, fees);
         if self.block_priority_fees.len() > FEE_HISTORY_WINDOW {
-            // BTreeMap keeps keys sorted; pop_first removes the oldest block.
             self.block_priority_fees.pop_first();
         }
     }
@@ -695,6 +682,8 @@ mod tests {
         #[test]
         fn prop_suppression_state_machine(
             path_id in 0u64..10,
+            first_retry in PATH_SUPPRESS_RETRY_INTERVAL..(4 * PATH_SUPPRESS_RETRY_INTERVAL),
+            within_window in 0u64..PATH_SUPPRESS_RETRY_INTERVAL,
         ) {
             let path_id = CandidateId::new(path_id, degenbot_execution::DeploymentId::new(1));
             let mut s = PathSuppression::new();
@@ -704,19 +693,26 @@ mod tests {
             for _ in 0..(PATH_SUPPRESS_THRESHOLD - 1) {
                 s.record_failure(path_id);
             }
-            proptest::prop_assert!(!s.is_suppressed(path_id, 0));
+            proptest::prop_assert!(!s.is_suppressed(path_id, PATH_SUPPRESS_RETRY_INTERVAL - 1));
             // one more failure: suppressed
             s.record_failure(path_id);
-            proptest::prop_assert!(s.is_suppressed(path_id, 0));
-            proptest::prop_assert_eq!(s.total_suppressed(), 1);
-            // within retry interval: stays suppressed
             proptest::prop_assert!(s.is_suppressed(path_id, PATH_SUPPRESS_RETRY_INTERVAL - 1));
-            // at retry interval: allowed once (returns false) then re-suppressed
-            proptest::prop_assert!(!s.is_suppressed(path_id, PATH_SUPPRESS_RETRY_INTERVAL));
-            proptest::prop_assert!(s.is_suppressed(path_id, PATH_SUPPRESS_RETRY_INTERVAL));
+            proptest::prop_assert_eq!(s.total_suppressed(), 1);
+            // at the chosen retry block: allowed once and stamped
+            proptest::prop_assert!(!s.is_suppressed(path_id, first_retry));
+            // inside the re-suppression window: still suppressed
+            proptest::prop_assert!(s.is_suppressed(path_id, first_retry + within_window));
+            // at the window's end: allowed again
+            proptest::prop_assert!(!s.is_suppressed(
+                path_id,
+                first_retry + PATH_SUPPRESS_RETRY_INTERVAL
+            ));
             // record_success permanently un-suppresses
             s.record_success(path_id);
-            proptest::prop_assert!(!s.is_suppressed(path_id, PATH_SUPPRESS_RETRY_INTERVAL * 2));
+            proptest::prop_assert!(!s.is_suppressed(
+                path_id,
+                first_retry + PATH_SUPPRESS_RETRY_INTERVAL * 2
+            ));
         }
     }
 

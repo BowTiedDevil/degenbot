@@ -21,7 +21,7 @@ use degenbot_db::sync::registry::{
 use degenbot_db::sync::{
     require_current_admits, ContinuousEligibility, CursorOrigin, DeclaredClear, Health, Lifecycle,
     Machine, Mode, PendingAction, ProjectionFamily, ProjectionId, RecordOrigin, RecordedMode,
-    RefusedRequest, RunId, StopReason, SyncError, TerminalDisposition,
+    RefusedRequest, RunId, StopReason, SyncError, SyncField, TerminalDisposition,
 };
 use degenbot_db::{upgrade_database, UpgradeOutcome};
 
@@ -740,6 +740,11 @@ fn health_is_derived_from_the_fence_heartbeat_and_lag() {
 
     assert_eq!(record.health(held, Some(102), 2_000), Health::Live);
     assert_eq!(
+        record.health(held, None, 2_000),
+        Health::Unknown,
+        "an unobserved head cannot certify the run Live"
+    );
+    assert_eq!(
         record.health(held, Some(103 + LAG_THRESHOLD_BLOCKS), 2_000),
         Health::Lagging
     );
@@ -775,6 +780,28 @@ fn health_is_derived_from_the_fence_heartbeat_and_lag() {
         Lifecycle::Following,
         Health::Lagging
     ));
+    assert!(!require_current_admits(
+        Lifecycle::Following,
+        Health::Unknown
+    ));
+
+    registry
+        .record_status(
+            &mut conn,
+            &run,
+            StatusUpdate {
+                clear_cursor: true,
+                ..StatusUpdate::default()
+            },
+            1_500,
+        )
+        .unwrap();
+    let cleared = load(&registry, &conn, &db, 1);
+    assert_eq!(
+        cleared.health(held, Some(101), 2_000),
+        Health::Unknown,
+        "a NULL mirrored cursor cannot certify the run Live"
+    );
 
     registry
         .stop(
@@ -1629,7 +1656,7 @@ fn a_proven_eligible_repeat_clears_only_an_above_ceiling_action() {
     }
 }
 
-/// The exact registry state the RVGIA4 restore produced: a row the deleted
+/// The registry state a pre-cutover restore carries: a row the legacy
 /// backfill mode wrote. The schema's CHECK still admits the value, so the row is
 /// storable; what it stores and whether a run can advance under it are two
 /// questions.
@@ -1693,7 +1720,7 @@ fn a_pre_cutover_record_refuses_a_run_until_the_record_is_cleared() {
     assert!(
         matches!(
             &refused,
-            SyncError::Unknown { field, value } if *field == "mode" && value == "backfill"
+            SyncError::Unknown { field, value } if *field == SyncField::Mode && value == "backfill"
         ),
         "the strict boundary keeps its exact refusal, got {refused}"
     );

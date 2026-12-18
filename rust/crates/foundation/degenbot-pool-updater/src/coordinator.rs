@@ -1185,7 +1185,7 @@ impl<'db> DbPoolSyncStore<'db> {
     }
 
     /// Load the exchange's bounded receipt set and valid subject ids once for
-    /// a scan, avoiding millions of per-event point queries (LG5YFP).
+    /// a scan, avoiding millions of per-event point queries.
     fn load_receipt_cache(&self) -> Result<(), PoolSyncError> {
         if self.receipt_cache.borrow().is_some() {
             return Ok(());
@@ -1534,7 +1534,7 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
                 tx.advance_coverage(coverage.subjects(), coverage.through(), coverage.target())?;
             }
             // The verified scan frontier lands in the same commit as every
-            // effect, receipt and coverage coordinate it proves (RRR2AK).
+            // effect, receipt and coverage coordinate it proves.
             if let Some(advance) = frontier {
                 tx.advance_scan_frontier(chain_id, advance)?;
             }
@@ -3408,8 +3408,8 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
 
     /// Commit one scan's sequenced work: mark late arrivals for a
     /// resnapshot, then land the family effects, their receipts, the
-    /// coverage advance and the verified scan frontier as ONE unit (B2-S1,
-    /// RRR2AK). A chunk with no family effects still commits its coverage
+    /// coverage advance and the verified scan frontier as ONE unit. A chunk
+    /// with no family effects still commits its coverage
     /// and frontier atomically, including an empty-registry scan.
     #[expect(
         clippy::too_many_arguments,

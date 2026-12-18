@@ -1,8 +1,27 @@
 //! Backfill `eth_getLogs` filter construction (the gap-backfill transport).
 
-use alloy::rpc::types::{Filter, Topic};
+use alloy::rpc::types::Filter;
 
 use crate::topics::RELEVANT_TOPICS;
+use degenbot_core::errors::ProviderResult;
+use degenbot_rpc::provider::LogFilter;
+
+/// The one construction of the server-side relevant-topic backfill filter.
+/// Both the production fetch path (`WsIngestor::fetch_logs`) and the Alloy
+/// `Filter` view delegate here, so topic list, block range, and address policy
+/// have one home.
+///
+/// # Errors
+///
+/// Returns a provider error if the block range is invalid or a topic is
+/// malformed.
+pub fn backfill_log_filter(from_block: u64, to_block: u64) -> ProviderResult<LogFilter> {
+    let topic0: Vec<String> = RELEVANT_TOPICS
+        .iter()
+        .map(|topic| format!("{topic:#x}"))
+        .collect();
+    LogFilter::new(from_block, to_block, None, Some(vec![topic0]))
+}
 
 /// Build an Alloy `Filter` for backfill via `eth_getLogs`.
 ///
@@ -10,23 +29,8 @@ use crate::topics::RELEVANT_TOPICS;
 /// filter — all topic-filtered logs are passed through to the engine.
 #[must_use]
 pub fn build_backfill_filter(from_block: u64, to_block: u64) -> Filter {
-    let mut filter = Filter::new().from_block(from_block).to_block(to_block);
-
-    // Build a single Topic that matches ANY of the relevant event signatures.
-    // Alloy's event_signature() overwrites topics[0] on each call, so we must
-    // build the OR-list ourselves and set it once.
-    let mut topic = Topic::default();
-    for sig in &RELEVANT_TOPICS {
-        topic = topic.extend(*sig);
-    }
-    filter.topics[0] = topic;
-
-    filter
-}
-
-/// Same filter restricted to a single block (the WS-completeness cross-check
-/// callsite's shape).
-#[must_use]
-pub fn backfill_filter(block: u64) -> Filter {
-    build_backfill_filter(block, block)
+    backfill_log_filter(from_block, to_block).map_or_else(
+        |_| Filter::new().from_block(from_block).to_block(to_block),
+        |filter| filter.to_alloy_filter(),
+    )
 }

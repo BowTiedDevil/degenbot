@@ -169,6 +169,7 @@ fn memo_cached_negative_skips_the_walk_on_replay() {
     // Second solve: the cached negative answers without the walk.
     let second = solve_concentrated_liquidity_piecewise(&prepared, Some(&memo), None, &cfg, None);
     assert!(second.result.is_none());
+    #[cfg(feature = "telemetry")]
     assert_eq!(
         second.stats.sims, 0,
         "the walk must not run on a negative play"
@@ -216,6 +217,7 @@ fn memo_cached_hit_replays_the_solution_without_the_walk() {
         Some(first_result),
         "cached hit replays exactly"
     );
+    #[cfg(feature = "telemetry")]
     assert_eq!(
         second.stats.sims, 0,
         "the walk must not run on a hit replay"
@@ -225,11 +227,10 @@ fn memo_cached_hit_replays_the_solution_without_the_walk() {
     assert_eq!(st2.negatives_played, 0, "a hit is not a negative play");
 }
 
-/// The 4096 wholesale clear is gone: a burst of new distinct compositions
-/// in one epoch must not wipe previously cached entries. The cache is
-/// bounded by the census working set, so every fingerprint probed in the
-/// epoch survives the epoch swap (driven through probe + store, the real
-/// flow, so each entry joins the census).
+/// A burst of new distinct compositions in one epoch keeps every previously
+/// cached entry: the cache is bounded by the census working set, so every
+/// fingerprint probed in the epoch survives the epoch swap (driven through
+/// probe + store, the real flow, so each entry joins the census).
 #[test]
 fn memo_cache_survives_a_burst_beyond_the_old_4096_cap() {
     let memo = WalkMemo::new(true, true);
@@ -243,9 +244,8 @@ fn memo_cache_survives_a_burst_beyond_the_old_4096_cap() {
         memo.store(fp, None);
     }
 
-    // Old behavior: the 4097th store cleared the cache, so the earliest
-    // fingerprint would be a Miss after the epoch swap. Census-scoped
-    // eviction keeps every probed fingerprint instead.
+    // Census-scoped eviction keeps every probed fingerprint across the
+    // epoch swap.
     memo.begin_block(1);
     assert_eq!(
         memo.probe(first_fp),
@@ -258,7 +258,7 @@ fn memo_cache_survives_a_burst_beyond_the_old_4096_cap() {
     let st = memo.take_stats();
     assert_eq!(
         st.negative_entries, 5000,
-        "all 5000 cached negatives are live; the wholesale clear is gone"
+        "all 5000 cached negatives are live"
     );
 }
 
@@ -307,19 +307,15 @@ fn memo_stale_unprobed_entry_is_evicted_by_the_census() {
     );
 }
 
-/// The monotone-epoch contract, exercised by the reorg scenario it guards:
-/// the block pump rewinds to a LOWER block number after a reorg, so
-/// `begin_block(4)` arrives after `begin_block(5)`. The regression must
-/// warn-and-hold (the same early-return shape as the equal-epoch path),
-/// NOT swap the census backwards: the higher epoch's state — epoch counter,
-/// census, costs, cache — survives untouched, so a probe of the epoch-5
-/// fingerprint still answers from the live cache. A backwards swap would
-/// evict the fingerprint (after the swap it sits in neither `prev` nor
-/// `curr`), downgrade the probe to a `Miss`, and drop the negative gauge —
-/// the memo would serve entries stamped from a future epoch. No panic on
-/// the regression path.
+/// The reorg handling, exercised by the scenario it guards: the block pump
+/// rewinds to a LOWER block number after a reorg, so `begin_block(4)` arrives
+/// after `begin_block(5)`. The memo must invalidate everything computed
+/// against the now-noncanonical higher epoch: the epoch counter resets to the
+/// rewound block, the census and costs clear, the cache drops the future
+/// epoch's negative, and the next probe is a `Miss` rather than a stale
+/// answer from a block that no longer exists.
 #[test]
-fn memo_reorg_rewind_holds_the_higher_epoch_state() {
+fn memo_reorg_rewind_invalidates_the_higher_epoch_state() {
     let fp = 0x4E1Du128;
     let memo = WalkMemo::new(true, true);
 
@@ -334,35 +330,36 @@ fn memo_reorg_rewind_holds_the_higher_epoch_state() {
     memo.begin_block(5);
 
     // REGRESSION: reorg rewind to a lower block number.
-    memo.begin_block(4);
+    let ended = memo.begin_block(4);
+    assert_eq!(
+        ended.epoch, 5,
+        "the completed epoch's stats still name epoch 5"
+    );
 
     let st = memo.take_stats();
     assert_eq!(
-        st.epoch, 5,
-        "the epoch must stay at the higher value; no backwards swap"
+        st.epoch, 4,
+        "the memo restarts at the rewound block, not the discarded future epoch"
     );
     assert_eq!(
-        st.negative_entries, 1,
-        "the cached negative survived; a backwards swap would have evicted it"
+        st.negative_entries, 0,
+        "the future epoch's cached negative was invalidated"
     );
 
-    // The memo still serves the epoch-5 state: the probe answers from the
-    // live cache (not a swapped-backwards census) and counts as a
-    // previous-epoch census recurrence.
     assert_eq!(
         memo.probe(fp),
-        MemoProbe::Negative,
-        "the epoch-5 cached entry must still answer after the rewind"
+        MemoProbe::Miss,
+        "a future-epoch entry is never served after the rewind"
     );
     let st = memo.take_stats();
-    assert_eq!(st.epoch, 5, "still epoch 5 after the probe");
+    assert_eq!(st.epoch, 4, "the memo stays on the rewound epoch");
     assert_eq!(
-        st.hits, 1,
-        "fp is still a previous-epoch census member at epoch 5"
+        st.hits, 0,
+        "the discarded census cannot produce a cross-epoch hit"
     );
     assert_eq!(
-        st.negatives_played, 1,
-        "answered from the cached negative, not a Miss"
+        st.negatives_played, 0,
+        "the discarded negative cannot answer the probe"
     );
 }
 
@@ -476,6 +473,7 @@ fn memo_mixed_cached_hit_replays_the_solution_without_the_walk() {
         Some(first_result),
         "cached mixed hit replays exactly"
     );
+    #[cfg(feature = "telemetry")]
     assert_eq!(
         second.stats.sims, 0,
         "the walk must not run on a hit replay"
@@ -532,6 +530,7 @@ fn memo_mixed_cached_negative_skips_the_walk_on_replay() {
 
     let second = solve_piecewise(&hops, Some(&memo), None, &cfg, None);
     assert!(second.result.is_none());
+    #[cfg(feature = "telemetry")]
     assert_eq!(
         second.stats.sims, 0,
         "the walk must not run on a negative play"
@@ -758,12 +757,9 @@ fn all_concentrated_liquidity_intake_forwards_to_the_unified_entry_byte_exact() 
         solve_concentrated_liquidity_piecewise(&prepared, Some(&memo_a), None, &cfg, None);
     let direct_active = solve_piecewise(&views, Some(&memo_b), None, &cfg, None);
     assert_eq!(via_active.result, direct_active.result);
-    assert_eq!(via_active.stats.sims, direct_active.stats.sims);
-    // The cost-parity half is only meaningful over real walks — without the
-    // telemetry feature the counters read zero and the equality above is
-    // vacuous.
     #[cfg(feature = "telemetry")]
     {
+        assert_eq!(via_active.stats.sims, direct_active.stats.sims);
         assert!(
             via_active.stats.sims > 0,
             "the intake arm's Miss path must walk"

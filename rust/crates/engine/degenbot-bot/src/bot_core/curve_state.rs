@@ -1,9 +1,8 @@
-//! **Partially relocated.** The lib code (state structs + inherent value
-//! methods) now lives in `degenbot_pools::curve_state`; re-exported here at the
-//! historical `bot_core::curve_state` path so consumers resolve unchanged. The
+//! Curve stableswap state structs and inherent value methods live in
+//! `degenbot_pools::curve_state` and are re-exported here at the historical
+//! `bot_core::curve_state` path so consumers resolve unchanged. The
 //! `#[cfg(test)]` integration-test mod stays here (it exercises the state
-//! through the `BotState` registry, which stays in bot). Transient re-export —
-//! repointed at `degenbot_pools::curve_state` natively.
+//! through the `BotState` registry, which stays in bot).
 
 pub use ::degenbot_pools::*;
 

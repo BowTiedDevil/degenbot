@@ -6,34 +6,31 @@
 //! SAME core the FFI fan-out drives — `Evm2BlockSimHandle` (the layered DB:
 //! `AlloyAsyncDb` → `BlockingAsyncDb` → `BotStateDb` → `WarmCodeCache` →
 //! `CacheDB`, the state overrides applied once) → `simulate_path_on_evm` —
-//! so the two arms' verdicts are comparable by construction (the soak's
-//! premise). The deliberate differences:
+//! so the two arms' verdicts are comparable by construction. The deliberate
+//! differences:
 //!
-//! - ZERO FFI: the sim runs entirely in the solve worker's thread context.
-//! - The per-path handle build (the amortization target) still happens
-//!   per candidate — the soak MEASURES that.
+//! - ZERO FFI: the sim is driven in-process from the solve worker, never
+//!   through a Python call.
+//! - The per-path handle build remains per candidate.
 //! - `block_priority_fees` is `None` (the dispatcher's fee ring is
 //!   Python-owned): the priority fee falls to the core's self-targeting
-//!   formula without the percentile clamp. The soak compares LATENCY
-//!   primarily; the formula (target/decay) dominates the clamp on mainnet.
+//!   formula without the percentile clamp, which dominates the clamp on
+//!   mainnet.
 //!
 //! Runtime caveat:
 //! `BlockingAsyncDb::new` captures `Handle::try_current()` at build time,
-//! and its DB calls escalate to `block_in_place` on a multi-threaded
-//! worker. The fleet worker seats are `std` threads — NO ambient runtime
-//! (the fleet wedge test pins this structurally) — so the sim body spawns onto
-//! this
-//! hook's DEDICATED multi-thread runtime and the SYNC sim
-//! drive runs on that runtime's BLOCKING pool (`tokio::task::spawn_blocking`):
-//! a blocking-pool thread still carries the runtime handle (the
-//! build-time capture succeeds), and the sync DB bridge's `block_on`
-//! bridging (`block_in_place` under a multi-thread handle) collapses to a
-//! plain call there — a DB wait never converts a runtime worker, and the
-//! runtime never spawns replacement workers mid-block. The worker only
-//! awaits the blocking section; the plain caller thread blocks on the
-//! join. Out-of-band work
-//! (affect-cache misses, escalations) rides the injected `EscalationPort`
-//! — never an ambient `Handle`.
+//! and its DB calls escalate to `block_in_place` on a multi-threaded worker.
+//! The fleet worker seats are `std` threads — NO ambient runtime (the fleet
+//! wedge test pins this structurally) — so the sim body spawns onto this hook's
+//! DEDICATED multi-thread runtime and the SYNC sim drive runs on that runtime's
+//! BLOCKING pool (`tokio::task::spawn_blocking`): a blocking-pool thread still
+//! carries the runtime handle (the build-time capture succeeds), and the sync DB
+//! bridge's `block_on` bridging (`block_in_place` under a multi-thread handle)
+//! collapses to a plain call there — a DB wait never converts a runtime worker,
+//! and the runtime never spawns replacement workers mid-block. The worker only
+//! awaits the blocking section; the plain caller thread blocks on the join.
+//! Out-of-band work (affect-cache misses, escalations) rides the injected
+//! `EscalationPort` — never an ambient `Handle`.
 
 use degenbot_core::op_info;
 use std::sync::Arc;
@@ -44,9 +41,10 @@ use degenbot_arbitrage::{
     SimulationBlock, SimulationDeployment, SolveStep, CAPITAL_PLAN_REFUSED_BUCKET,
 };
 use degenbot_bot::arb_engine::{
-    AccessListRow, CapturedSwapRow, HookedLeg, HookedLegAnchor, HookedLegAnswer, HookedLegQuote,
-    HookedLegReQuote, InlineRevertingFrame, InlineSimFailure, InlineSimRequest, InlineSimulator,
-    InlineSwapFamily, LegQuoteRequest, SimulatedPathResult,
+    AccessListRow, CapturedSwapRow, CapturedSwapScalars, CapturedSwapState, HookedLeg,
+    HookedLegAnchor, HookedLegAnswer, HookedLegQuote, HookedLegReQuote, InlineRevertingFrame,
+    InlineSimFailure, InlineSimRefusal, InlineSimRequest, InlineSimulator, InlineSwapFamily,
+    LegQuoteRequest, SimulatedPathResult,
 };
 use degenbot_execution::CandidateId;
 use degenbot_rpc::provider::AlloyProvider;
@@ -76,10 +74,10 @@ pub(crate) struct InlineSimHook {
     /// The dedicated multi-thread sim runtime (see the module doc's runtime
     /// caveat). Built once, shared for the hook's lifetime.
     sim_runtime: Arc<tokio::runtime::Runtime>,
-    /// Per-block storage memo shared by every payload sim of
-    /// the same sim height (recreated on block advance). Collapses the
+    /// Per-anchor storage memo shared by every payload sim at the same read
+    /// anchor (recreated when the anchor moves). Collapses the
     /// ~20-cold-storage-RPC-per-sim into ~per-pool-unique per cycle.
-    storage_memo: std::sync::Mutex<(u64, Arc<degenbot_simulation::StorageMemo>)>,
+    storage_memo: std::sync::Mutex<Option<Arc<degenbot_simulation::StorageMemo>>>,
     /// Paths whose LAST sim failed - their next sim re-verifies
     /// with the divergence probe armed (engine-vs-RPC comparison on the same
     /// storage reads). Cleared after one armed sim (verify once per failure).
@@ -164,16 +162,16 @@ fn captured_swap_rows(swaps: &[degenbot_arbitrage::CapturedSwap]) -> Vec<Capture
             },
             amount0: s.amount0,
             amount1: s.amount1,
-            // The mirror row is flat; a family that states no post-swap state
-            // carries the row's own stand-in (its redesign is the mirror-parity
-            // task's, not this conversion's).
-            sqrt_price_x96: s
-                .post_swap_scalars()
-                .map_or(U256::ZERO, |scalars| scalars.sqrt_price_x96),
-            liquidity: s
-                .post_swap_scalars()
-                .map_or(U256::ZERO, |scalars| scalars.liquidity),
-            tick: s.post_swap_scalars().map_or(0, |scalars| scalars.tick),
+            state: match s.state {
+                degenbot_simulation::PostSwapState::AmountsOnly => CapturedSwapState::AmountsOnly,
+                degenbot_simulation::PostSwapState::Concentrated(scalars) => {
+                    CapturedSwapState::Concentrated(CapturedSwapScalars {
+                        sqrt_price_x96: scalars.sqrt_price_x96,
+                        liquidity: scalars.liquidity,
+                        tick: scalars.tick,
+                    })
+                }
+            },
         })
         .collect()
 }
@@ -211,49 +209,55 @@ impl InlineSimHook {
             deployment,
             bot_state,
             warm_cache,
-            storage_memo: std::sync::Mutex::new((
-                0,
-                Arc::new(degenbot_simulation::StorageMemo::new()),
-            )),
+            storage_memo: std::sync::Mutex::new(None),
             reverify_armed: std::sync::Mutex::new(std::collections::HashSet::new()),
             spotcheck_n: std::sync::atomic::AtomicU64::new(0),
             sim_runtime: Arc::new(build_inline_sim_runtime()),
         }
     }
 
-    /// The per-block storage memo for `block` — the SAME memo the block's
+    /// The per-anchor storage memo for `anchor` — the SAME memo the anchor's
     /// inline sims and its finalist re-quotes read through, minted once per
-    /// block and retired when the block moves.
+    /// anchor and retired when the anchor (number or hash) moves.
     ///
     /// One owner, two consumers, one anchor: the memo holds only values the RPC
-    /// fallback itself fetched at `block`, so both consumers read exactly the
-    /// node's answer, so the re-quote and the block's inline sims cannot
-    /// disagree (ADR-090: one anchor, one memo).
-    fn memo_for_block(&self, block: u64) -> Arc<degenbot_simulation::StorageMemo> {
-        // A poisoned memo lock is recoverable: the memo is block-scoped
+    /// fallback itself fetched at `anchor`, so both consumers read exactly the
+    /// node's answer, so the re-quote and the anchor's inline sims cannot
+    /// disagree (ADR-090: one anchor, one memo). The memo's own anchor is the
+    /// key, so a caller cannot pair a retired memo with the moved reads
+    /// silently.
+    fn memo_for_anchor(
+        &self,
+        anchor: degenbot_simulation::sim::ReadAnchor,
+    ) -> Arc<degenbot_simulation::StorageMemo> {
+        // A poisoned memo lock is recoverable: the memo is anchor-scoped
         // and purely advisory (the fallback path re-fetches on a miss).
         let mut guard = match self.storage_memo.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if guard.0 != block {
-            // Visibility: the retiring block's memo tally - the hit
+        if let Some(existing) = guard.as_ref() {
+            if existing.anchor() == anchor {
+                return Arc::clone(existing);
+            }
+            // Visibility: the retiring anchor's memo tally - the hit
             // share is the RPC-trip compression the memo buys. The
             // degenbot::diag target stays off the Python log cap (console
             // + OTel only).
-            let (hits, misses) = guard.1.stats();
+            let (hits, misses) = existing.stats();
             if hits + misses > 0 {
                 op_info!(
                     domain = sim,
-                    block_number = guard.0,
+                    block_number = existing.anchor().number(),
                     memo.hits = hits,
                     memo.misses = misses,
                     "storage memo stats (block retired)"
                 );
             }
-            *guard = (block, Arc::new(degenbot_simulation::StorageMemo::new()));
         }
-        Arc::clone(&guard.1)
+        let memo = Arc::new(degenbot_simulation::StorageMemo::new(anchor));
+        *guard = Some(Arc::clone(&memo));
+        memo
     }
 
     /// The EIP-1559 `next_base_fee` — the worker-side twin of the driver's
@@ -355,6 +359,20 @@ pub(crate) struct SimRuntimeEscalationPort {
     gate: Arc<degenbot_workers::lane::EscalationGate>,
 }
 
+/// Signals a test observer once an escalation's permit has retired (or its
+/// task panicked); always present, a no-op without an observer.
+struct EscalationCompletion {
+    done: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl Drop for EscalationCompletion {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            let _ = done.send(());
+        }
+    }
+}
+
 impl SimRuntimeEscalationPort {
     /// Build the port over the sim runtime; the cold-miss budget is the
     /// runtime's worker count (its drive capacity). The cap is WORKER-PARITY
@@ -370,12 +388,11 @@ impl SimRuntimeEscalationPort {
             gate: degenbot_workers::lane::EscalationGate::new(budget.max(1)),
         }
     }
-}
 
-impl degenbot_workers::lane::EscalationPort for SimRuntimeEscalationPort {
-    fn escalate(
+    fn spawn_escalation(
         &self,
         work: degenbot_workers::lane::EscalationWork,
+        done: Option<std::sync::mpsc::Sender<()>>,
     ) -> Result<(), degenbot_workers::lane::EscalationError> {
         // Fail-fast: the cold-miss budget is the escalation capacity
         // ceiling — a refusal is typed and synchronous, never a hang.
@@ -385,13 +402,37 @@ impl degenbot_workers::lane::EscalationPort for SimRuntimeEscalationPort {
         let parent = tracing::Span::current();
         // FinishOnDrop moves INTO the task: completion, panic and cancel
         // all reclaim the in-flight slot identically (no budget leak), and
-        // only work that RUNS TO COMPLETION tallies into `completed`.
+        // only work that RUNS TO COMPLETION tallies into `completed`. The
+        // completion signal is declared before the permit so unwind drops the
+        // permit first and the observer sees the reclamation.
         self.runtime.spawn(async move {
+            let completion = EscalationCompletion { done };
+            let permit = permit;
             let _guard = parent.enter();
             work.await;
             permit.retire();
+            drop(completion);
         });
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn escalate_with_completion(
+        &self,
+        work: degenbot_workers::lane::EscalationWork,
+    ) -> Result<std::sync::mpsc::Receiver<()>, degenbot_workers::lane::EscalationError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.spawn_escalation(work, Some(tx))?;
+        Ok(rx)
+    }
+}
+
+impl degenbot_workers::lane::EscalationPort for SimRuntimeEscalationPort {
+    fn escalate(
+        &self,
+        work: degenbot_workers::lane::EscalationWork,
+    ) -> Result<(), degenbot_workers::lane::EscalationError> {
+        self.spawn_escalation(work, None)
     }
 
     fn counters(&self) -> degenbot_workers::lane::EscalationCountersSnapshot {
@@ -478,7 +519,10 @@ fn inline_sim_worker_count() -> usize {
 
 impl InlineSimulator for InlineSimHook {
     #[expect(clippy::too_many_lines)]
-    fn simulate_path(&self, req: InlineSimRequest) -> Option<SimulatedPathResult> {
+    fn simulate_path(
+        &self,
+        req: InlineSimRequest,
+    ) -> Result<SimulatedPathResult, InlineSimRefusal> {
         // PathInfo straight off the core — engine-lock-free. The calling
         // cycle holds the engine `Mutex` for its whole duration (the busy
         // loop that owns this worker), so re-entering the engine lock from
@@ -493,7 +537,12 @@ impl InlineSimulator for InlineSimHook {
                 .read_at(degenbot_substrate::state_lock::LockSite::Python);
             match degenbot_substrate::path_info::build_path_info(&core, &req.hops) {
                 Ok(pi) => pi,
-                Err(_) => return None,
+                Err(degenbot_substrate::path_info::PathInfoBuildError::PoolNotRegistered {
+                    ..
+                }) => return Err(InlineSimRefusal::UnregisteredPool),
+                Err(degenbot_substrate::path_info::PathInfoBuildError::UnsupportedHopType {
+                    ..
+                }) => return Err(InlineSimRefusal::HookRefused),
             }
         };
 
@@ -508,11 +557,13 @@ impl InlineSimulator for InlineSimHook {
         // The sim path comes from the clamp-committed solve outputs (u128
         // steps; >u128 values are the int-overflow class anyway).
         let to_u128 = |v: &U256| u128::try_from(*v).ok();
-        let optimal_input = to_u128(&req.optimal_input)?;
+        let Some(optimal_input) = to_u128(&req.optimal_input) else {
+            return Err(InlineSimRefusal::ProjectionOverflow);
+        };
         let consumed: Vec<Option<u128>> = req.consumed_inputs.iter().map(to_u128).collect();
         let outputs: Vec<Option<u128>> = req.hop_outputs.iter().map(to_u128).collect();
         if consumed.iter().any(Option::is_none) || outputs.iter().any(Option::is_none) {
-            return None;
+            return Err(InlineSimRefusal::ProjectionOverflow);
         }
         let steps: Vec<SolveStep> = consumed
             .into_iter()
@@ -573,7 +624,8 @@ impl InlineSimulator for InlineSimHook {
                 "divergence probe armed (on-demand verification)"
             );
         }
-        let storage_memo = self.memo_for_block(req.sim_block);
+        let storage_anchor = degenbot_simulation::sim::ReadAnchor::unresolved(req.sim_block);
+        let storage_memo = self.memo_for_anchor(storage_anchor);
         let deployment = Arc::clone(&self.deployment);
 
         // The sim body runs as a task on the dedicated runtime (see the
@@ -669,11 +721,12 @@ impl InlineSimulator for InlineSimHook {
                         // The request carries no resolved header identity (its block env
                         // is number-only), so the reads state that height explicitly —
                         // the ingress form, never a fabricated hash. A dispatch fan-out
-                        // arrives with its solve anchor instead and pins by hash.
+                        // arrives with its solve anchor instead and pins by hash. The
+                        // memo was minted for this exact anchor.
                         if let Some(mut handle) = degenbot_simulation::Evm2BlockSimHandle::build(
                             &provider,
                             base_fee_next,
-                            degenbot_simulation::sim::ReadAnchor::unresolved(req.sim_block),
+                            storage_anchor,
                             req.block_timestamp,
                             &overrides,
                             &anchor,
@@ -754,7 +807,7 @@ impl InlineSimulator for InlineSimHook {
         // through the buckets (one record — single path).
         let task_excepted = result.is_err();
         if let Ok(Some(sim)) = result {
-            Some(Self::payload_from_sim(path_id, &sim))
+            Ok(Self::payload_from_sim(path_id, &sim))
         } else {
             {
                 let mut failures = buckets.into_failures();
@@ -778,8 +831,10 @@ impl InlineSimulator for InlineSimHook {
                     }
                     arm.insert(path_id);
                 }
-                let f = failures.pop()?;
-                Some(SimulatedPathResult {
+                let Some(f) = failures.pop() else {
+                    return Err(InlineSimRefusal::HookRefused);
+                };
+                Ok(SimulatedPathResult {
                     path_id,
                     gross_profit: U256::ZERO,
                     net_profit: U256::ZERO,
@@ -819,12 +874,10 @@ fn quote_leg_at_anchor(
     anchor: HookedLegAnchor,
     leg: &HookedLeg,
 ) -> HookedLegAnswer {
+    let read_anchor = degenbot_simulation::sim::ReadAnchor::unresolved(anchor.block);
     let counter = Arc::new(degenbot_simulation::sim::frame_replay::FrameRpcCounter::default());
     let Some(blocking) = degenbot_simulation::sim::evm2::blocking_async_db::BlockingAsyncDb::new(
-        degenbot_simulation::sim::evm2::alloy_async_db::AlloyAsyncDb::new(
-            provider,
-            degenbot_simulation::sim::ReadAnchor::unresolved(anchor.block),
-        ),
+        degenbot_simulation::sim::evm2::alloy_async_db::AlloyAsyncDb::new(provider, read_anchor),
     ) else {
         // No runtime to drive the anchor's DB on this thread: no tier answer
         // (never a pool fact).
@@ -834,18 +887,31 @@ fn quote_leg_at_anchor(
         blocking,
         Arc::clone(&counter),
     );
-    // The block's own storage memo ahead of the RPC leaf (ADR-090): the
-    // anchor's earlier reads — the block's inline sims' and previous re-quotes'
+    // The anchor's own storage memo ahead of the RPC leaf (ADR-090): the
+    // anchor's earlier reads — the anchor's inline sims' and previous re-quotes'
     // — serve this quote, and a miss is recorded for the next one. Values are
-    // the node's answers at `anchor.block`; nothing is cached across anchors
-    // (the memo retires when the block moves).
-    let memoized = degenbot_simulation::sim::evm2::memoized_storage::MemoizedStorage::new(
+    // the node's answers at `read_anchor`; nothing is cached across anchors
+    // (the memo retires when the anchor moves), and a mismatched pairing is
+    // refused by the layer itself.
+    let memoized = match degenbot_simulation::sim::evm2::memoized_storage::MemoizedStorage::new(
         cold,
         Arc::clone(memo),
-    );
+        read_anchor,
+    ) {
+        Ok(memoized) => memoized,
+        Err(error) => {
+            op_info!(
+                domain = sim,
+                block = anchor.block,
+                error = %error,
+                "storage memo anchor mismatch — no exact quote"
+            );
+            return HookedLegAnswer::Unavailable;
+        }
+    };
     let warm = degenbot_simulation::sim::evm2::warm_code_cache::WarmCodeCache::with_owner(
         Arc::clone(warm_cache),
-        degenbot_simulation::sim::ReadAnchor::unresolved(anchor.block),
+        read_anchor,
         memoized,
     );
     let mut ext = ::evm2::evm::CacheDB::new(::evm2::evm::Db::new(warm));
@@ -994,7 +1060,9 @@ impl HookedLegReQuote for InlineSimHook {
         let anchor = request.anchor();
         let provider = Arc::clone(&self.provider);
         let warm_cache = Arc::clone(&self.warm_cache);
-        let memo = self.memo_for_block(anchor.block);
+        let memo = self.memo_for_anchor(degenbot_simulation::sim::ReadAnchor::unresolved(
+            anchor.block,
+        ));
         let leg = request.leg().clone();
         // The sync quote BLOCKS on the anchor-pinned DB (the evm2 sync DB
         // bridge, `BlockingAsyncDb`, bridges the async provider via
@@ -1174,9 +1242,16 @@ mod tests {
         assert_eq!(rows[0].emitter, swap.emitter);
         assert_eq!(rows[0].amount0, swap.amount0);
         assert_eq!(rows[0].amount1, swap.amount1);
-        assert_eq!(rows[0].sqrt_price_x96, super::U256::from(12_345_u64));
-        assert_eq!(rows[0].liquidity, super::U256::from(7_u64));
-        assert_eq!(rows[0].tick, -7);
+        assert_eq!(
+            rows[0].state,
+            degenbot_bot::arb_engine::CapturedSwapState::Concentrated(
+                degenbot_bot::arb_engine::CapturedSwapScalars {
+                    sqrt_price_x96: super::U256::from(12_345_u64),
+                    liquidity: super::U256::from(7_u64),
+                    tick: -7,
+                },
+            )
+        );
         // An empty capture stays empty (the no-op shape's evidence).
         assert_eq!(
             super::captured_swap_rows(&[]),
@@ -1205,14 +1280,16 @@ mod tests {
         // capacity (the worker count).
         let (release1, parked1) = tokio::sync::oneshot::channel::<()>();
         let (release2, parked2) = tokio::sync::oneshot::channel::<()>();
-        port.escalate(Box::pin(async move {
-            let _ = parked1.await;
-        }))
-        .expect("first escalation within budget");
-        port.escalate(Box::pin(async move {
-            let _ = parked2.await;
-        }))
-        .expect("second escalation within budget");
+        let done1 = port
+            .escalate_with_completion(Box::pin(async move {
+                let _ = parked1.await;
+            }))
+            .expect("first escalation within budget");
+        let done2 = port
+            .escalate_with_completion(Box::pin(async move {
+                let _ = parked2.await;
+            }))
+            .expect("second escalation within budget");
         let refused = port
             .escalate(Box::pin(std::future::ready(())))
             .expect_err("the cold-miss budget must refuse SYNCHRONOUSLY, not hang");
@@ -1225,15 +1302,17 @@ mod tests {
             1,
             "the refusal must be visible on the gauge surface"
         );
-        drop((release1, release2)); // retire the parked escalations
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while port.counters().completed < 2 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "parked escalations did not retire in time"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        release1.send(()).expect("first parked escalation releases");
+        release2
+            .send(())
+            .expect("second parked escalation releases");
+        done1.recv().expect("first parked escalation retires");
+        done2.recv().expect("second parked escalation retires");
+        assert_eq!(
+            port.counters().in_flight,
+            0,
+            "the completion signal lands after the permit retires"
+        );
         port.escalate(Box::pin(std::future::ready(())))
             .expect("completed escalations re-free capacity");
     }
@@ -1249,29 +1328,29 @@ mod tests {
     fn a_panicking_escalation_does_not_leak_the_in_flight_slot() {
         let port =
             super::SimRuntimeEscalationPort::new(Arc::new(super::build_inline_sim_runtime()));
-        port.escalate(Box::pin(async {
-            // The panic IS the fixture's signal (the slot must reclaim on
-            // panic exactly as on completion).
-            #[expect(
-                clippy::panic,
-                reason = "panicking escalated work is the reclaimed-slot contract under test"
-            )]
-            {
-                panic!("cold-miss escalation panics mid-work");
-            }
-        }))
-        .expect("escalation admitted");
+        let done = port
+            .escalate_with_completion(Box::pin(async {
+                // The panic IS the fixture's signal (the slot must reclaim on
+                // panic exactly as on completion).
+                #[expect(
+                    clippy::panic,
+                    reason = "panicking escalated work is the reclaimed-slot contract under test"
+                )]
+                {
+                    panic!("cold-miss escalation panics mid-work");
+                }
+            }))
+            .expect("escalation admitted");
+        done.recv()
+            .expect("the panicking escalation retires after its permit drops");
         // The admission must be RECLAIMED whether the work panicked,
         // completed or was cancelled: in_flight returns to 0 with no other
         // signal, and a subsequent escalation succeeds.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while port.counters().in_flight != 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the panicking escalation leaked the in-flight slot"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        assert_eq!(
+            port.counters().in_flight,
+            0,
+            "the panicking escalation leaked the in-flight slot"
+        );
         port.escalate(Box::pin(std::future::ready(())))
             .expect("a leaked slot must NOT hard-refuse subsequent escalations");
     }

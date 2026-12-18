@@ -19,14 +19,22 @@ fn count_definitions(src: &str, verb: &str) -> usize {
         .filter(|line| {
             let mut line = line.trim_start();
             loop {
-                if let Some(rest) = line.strip_prefix("pub(crate) ") {
-                    line = rest;
-                } else if let Some(rest) = line.strip_prefix("pub ") {
-                    line = rest;
-                } else if let Some(rest) = line.strip_prefix("pub(super) ") {
-                    line = rest;
-                } else {
-                    break;
+                let stripped = line
+                    .strip_prefix("pub(crate) ")
+                    .or_else(|| line.strip_prefix("pub(super) "))
+                    .or_else(|| line.strip_prefix("pub "))
+                    .or_else(|| line.strip_prefix("const "))
+                    .or_else(|| line.strip_prefix("unsafe "))
+                    .or_else(|| line.strip_prefix("async "))
+                    .or_else(|| line.strip_prefix("extern "))
+                    .or_else(|| {
+                        line.strip_prefix("#[")
+                            .and_then(|rest| rest.find(']').map(|end| &rest[end + 1..]))
+                            .map(str::trim_start)
+                    });
+                match stripped {
+                    Some(rest) if rest != line => line = rest,
+                    _ => break,
                 }
             }
             let Some(rest) = line.strip_prefix("fn ") else {

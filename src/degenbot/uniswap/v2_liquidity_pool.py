@@ -28,16 +28,12 @@ class UniswapV2Pool(V2PoolState, UniswapV2PoolCalc, AbstractLiquidityPool):
 
     variant: ClassVar[str | None] = None
 
-    # Camelot solidly-stable strategy. The
-    # companion sets these as INSTANCE attrs off the `Pool` handle's
-    # `V2PoolDescriptor` (see `from_handle`) — `stable_swap` selects the
-    # stable calc branch for Camelot stable pools; False
-    # otherwise. ``fee_denominator`` carries Camelot's integer fee scaling
-    # (used by the stable math); None for non-Camelot V2 (volatile calc ignores
-    # it). The class-level defaults are the read path ONLY for instances that
-    # bypassed `from_handle` (none — the construction guard blocks `__init__`).
-    stable_swap: bool = False
-    fee_denominator: int | None = None
+    # Camelot solidly-stable strategy fields set as INSTANCE attrs by
+    # `from_handle` off the `Pool` handle's `V2PoolDescriptor`: `stable_swap`
+    # selects the stable calc branch for Camelot stable pools; ``fee_denominator``
+    # carries Camelot's integer fee scaling (used by the stable math).
+    stable_swap: bool
+    fee_denominator: int | None
 
     # Instance attributes set in `from_handle` (the only construction seam —
     # `__init__` raises). Declared at class scope so the type checker tracks
@@ -257,8 +253,8 @@ class UniswapV2Pool(V2PoolState, UniswapV2PoolCalc, AbstractLiquidityPool):
         """State.
 
         Returns:
-            The current pool state, built from one atomic Rust snapshot
-            (``_py_pool.snapshot()``) so a Rust-side ``sync_reserves``
+            The current pool state, built from one atomic Rust
+            ``reserve_pair()`` snapshot so a Rust-side ``sync_reserves``
             (pump update) can't interleave between the reserve reads.
 
         Raises:

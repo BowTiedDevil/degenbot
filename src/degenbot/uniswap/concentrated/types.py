@@ -10,10 +10,10 @@ from degenbot.validation.evm_values import ValidatedInt128, ValidatedUint128
 
 @dataclasses.dataclass(slots=True, frozen=True)
 class SwapResult:
-    """Core mutable state produced by a concentrated-liquidity swap simulation.
+    """Result of a concentrated-liquidity swap simulation (frozen value).
 
-    This is algorithmically identical for V3 and V4. Variant-specific wrappers
-    (e.g. V3 five-tuple or V4 SwapDelta) are assembled from these fields.
+    This shape is shared by V3 and V4. Variant-specific wrappers (e.g. V3
+    five-tuple or V4 SwapDelta) are assembled from these fields.
     """
 
     amount0: int

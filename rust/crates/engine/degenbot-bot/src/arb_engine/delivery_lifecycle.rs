@@ -521,13 +521,13 @@ mod tests {
         );
     }
 
-    /// WGRVKK-F04: the door an engine actually uses is the ORDERED one. A batch
-    /// published before its block clock never reaches the transport, and its
-    /// facts ride the ordering verdict out.
+    /// The door an engine actually uses is the ORDERED one. A batch published
+    /// before its block clock never reaches the transport, and its facts ride
+    /// the ordering verdict out.
     ///
-    /// WGRVKK-F08: the verdict is also readable WITHOUT writing, which is what
-    /// lets a producer refuse before it advances a row — and the preview and the
-    /// send are the same rule, so they cannot disagree.
+    /// The verdict is also readable WITHOUT writing, which is what lets a
+    /// producer refuse before it advances a row — and the preview and the send
+    /// are the same rule, so they cannot disagree.
     #[test]
     fn an_unclocked_batch_is_refused_by_the_ordering_door() {
         let source = Arc::new(SessionEventSource::default());

@@ -157,7 +157,7 @@ impl Database for FallbackDown {
 /// the view, so the next read of the same word is a hit with no fallback read.
 #[test]
 fn a_storage_view_serves_a_hit_and_settles_a_miss() {
-    let memo = Arc::new(StorageMemo::new());
+    let memo = Arc::new(StorageMemo::new(ReadAnchor::unresolved(HEIGHT)));
     let mut db =
         BotStateDb::new(&NO_SIM_ANCHOR, CountingDb::serving(42)).with_storage_view(memo.clone());
 
@@ -196,7 +196,7 @@ fn a_legacy_memo_view_keeps_the_existing_call_sites_working() {
 /// conflated with a miss.
 #[test]
 fn a_zero_word_is_served_and_settled_like_any_other() {
-    let memo = Arc::new(StorageMemo::new());
+    let memo = Arc::new(StorageMemo::new(ReadAnchor::unresolved(HEIGHT)));
     let mut db =
         BotStateDb::new(&NO_SIM_ANCHOR, CountingDb::serving(0)).with_storage_memo(memo.clone());
 
@@ -215,7 +215,7 @@ fn a_zero_word_is_served_and_settled_like_any_other() {
 /// read never reaches the async hub.
 #[tokio::test]
 async fn a_delta_view_hit_answers_from_the_generation_with_no_fallback_read() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     stub.serve_at(HEIGHT, POOL, slot(), 7);
     let cache = DeltaSnapshotCache::new(&provider);
@@ -245,7 +245,7 @@ async fn a_delta_view_hit_answers_from_the_generation_with_no_fallback_read() {
 /// settles into the generation that asked — the next read is a chain hit.
 #[tokio::test]
 async fn a_delta_view_miss_settles_the_fallback_word_into_its_generation() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let cache = DeltaSnapshotCache::new(&provider);
     let hub = start(&stub, &cache);
@@ -274,11 +274,11 @@ async fn a_delta_view_miss_settles_the_fallback_word_into_its_generation() {
 /// apart.
 #[tokio::test]
 async fn a_legacy_memo_view_and_a_delta_view_answer_a_zero_word_alike() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let cache = DeltaSnapshotCache::new(&provider);
     let hub = start(&stub, &cache);
-    let memo = Arc::new(StorageMemo::new());
+    let memo = Arc::new(StorageMemo::new(ReadAnchor::unresolved(HEIGHT)));
 
     let mut legacy =
         BotStateDb::new(&NO_SIM_ANCHOR, CountingDb::serving(0)).with_storage_memo(memo);
@@ -314,7 +314,7 @@ async fn a_legacy_memo_view_and_a_delta_view_answer_a_zero_word_alike() {
 /// wrapper stopped reading.
 #[tokio::test]
 async fn a_view_read_refreshes_recency_so_the_unread_entry_expires_first() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let cache = DeltaSnapshotCache::with_retention(&provider, Retention::IdleBlocks(2));
     let first = start(&stub, &cache);
@@ -376,7 +376,7 @@ async fn a_view_read_refreshes_recency_so_the_unread_entry_expires_first() {
 /// with a fresh window.
 #[tokio::test]
 async fn an_expired_entry_is_a_fallback_miss_and_never_serves_the_stale_word() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let cache = DeltaSnapshotCache::with_retention(&provider, Retention::IdleBlocks(1));
     let first = start(&stub, &cache);
@@ -421,7 +421,7 @@ async fn an_expired_entry_is_a_fallback_miss_and_never_serves_the_stale_word() {
 /// handle-local: this handle serves it, no ancestor and no child does.
 #[tokio::test]
 async fn a_settle_through_a_sealed_generation_stays_handle_local() {
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let cache = DeltaSnapshotCache::new(&provider);
     let parent = start(&stub, &cache);
@@ -470,7 +470,7 @@ async fn a_settle_through_a_sealed_generation_stays_handle_local() {
 /// is installed: no value can be manufactured out of a failed read.
 #[tokio::test]
 async fn a_fallback_error_propagates_unchanged_and_settles_nothing() {
-    let memo = Arc::new(StorageMemo::new());
+    let memo = Arc::new(StorageMemo::new(ReadAnchor::unresolved(HEIGHT)));
     let mut legacy = BotStateDb::new(&NO_SIM_ANCHOR, FallbackDown).with_storage_memo(memo.clone());
     let error = legacy.get_storage(&POOL, &slot()).unwrap_err();
     assert_eq!(error.to_string(), "the fallback is down");
@@ -484,7 +484,7 @@ async fn a_fallback_error_propagates_unchanged_and_settles_nothing() {
         "an error settles nothing into the memo"
     );
 
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let cache = DeltaSnapshotCache::new(&provider);
     let hub = start(&stub, &cache);
@@ -506,7 +506,7 @@ async fn a_fallback_error_propagates_unchanged_and_settles_nothing() {
 async fn a_forwarded_read_observes_and_a_view_hit_observes_nothing() {
     let core = bot_state_with_pool();
     let anchor = SimAnchorState::snapshot(&core);
-    let stub = ChainStub::serving();
+    let stub = ChainStub::serving_unscripted();
     let provider = stub.provider();
     let cache = DeltaSnapshotCache::new(&provider);
     let hub = start(&stub, &cache);

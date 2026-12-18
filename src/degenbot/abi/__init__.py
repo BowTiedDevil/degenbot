@@ -14,15 +14,11 @@ from degenbot._ffi.abi import encode as rs_encode
 from degenbot._ffi.abi import encode_packed as rs_encode_packed
 from degenbot._ffi.abi import encode_single as rs_encode_single
 from degenbot.exceptions.base import DegenbotError
-from degenbot.utils.bytes import to_bytes
-
-# Re-exported for consumers that still reference the bytes-like alias.
-type BytesLike = bytes
+from degenbot.utils.bytes import BytesLikeSource, to_bytes
 
 __all__ = (
     "AbiDecodeError",
     "AbiEncodeError",
-    "BytesLike",
     "canonical_type",
     "decode",
     "decode_single",
@@ -104,7 +100,7 @@ def encode_single(abi_type: str, value: Any) -> bytes:  # ruff:ignore[any-type] 
         raise AbiEncodeError(message=f"ABI encoding failed: {e}") from e
 
 
-def decode(types: Sequence[str], data: BytesLike) -> tuple[Any, ...]:
+def decode(types: Sequence[str], data: BytesLikeSource) -> tuple[Any, ...]:
     """Decode ABI-encoded bytes into Python values.
 
     Args:
@@ -126,7 +122,7 @@ def decode(types: Sequence[str], data: BytesLike) -> tuple[Any, ...]:
     return tuple(result)
 
 
-def decode_single(abi_type: str, data: BytesLike) -> Any:  # ruff:ignore[any-type] - return depends on abi_type
+def decode_single(abi_type: str, data: BytesLikeSource) -> Any:  # ruff:ignore[any-type] - return depends on abi_type
     """Decode a single ABI value.
 
     Args:
@@ -163,9 +159,19 @@ def canonical_type(abi_input: dict[str, Any]) -> str:
     Returns:
         The canonical type string, e.g. ``"((address,uint256),bytes)[2]"``.
 
+    Raises:
+        ValueError: If a tuple-typed parameter carries no components.
+
     """
     typ: str = abi_input["type"]
     if not typ.startswith("tuple"):
         return typ
-    members = ",".join(canonical_type(component) for component in abi_input.get("components") or [])
+    components = abi_input.get("components")
+    if not isinstance(components, list) or not components:
+        msg = (
+            f"tuple ABI parameter {abi_input.get('name')!r} ({typ}) carries no "
+            f"components; refusing to derive a wrong canonical type text"
+        )
+        raise ValueError(msg)
+    members = ",".join(canonical_type(component) for component in components)
     return f"({members}){typ[len('tuple') :]}"

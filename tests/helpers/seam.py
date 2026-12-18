@@ -127,6 +127,9 @@ from degenbot._ffi.concentrated_liquidity_math import (
     get_tick_at_sqrt_ratio,
     get_tick_word_and_bit_position,
 )
+
+# contract: the async contract seam (the sync twin lives on degenbot.contract).
+from degenbot._ffi.contract import AsyncContract
 from degenbot._ffi.curve_dy import DyCalculationInputs, calculate_dy
 
 # db: the schema migration entry.
@@ -205,6 +208,7 @@ __all__ = [
     "AnvilFork",
     "ArbitrageEngine",
     "AsyncAlloyProvider",
+    "AsyncContract",
     "Bot",
     "BotIo",
     "BuildFailureKind",

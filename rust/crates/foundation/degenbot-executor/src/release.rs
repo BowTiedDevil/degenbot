@@ -1004,8 +1004,9 @@ pub enum OpcodeKind {
 pub struct FieldDeclaration {
     /// The field name.
     pub name: String,
-    /// The field type (`uint8`, `uint16`, `int16`, `uint96`, `uint256`,
-    /// `address`, or `bytes`).
+    /// The field type — the closed set of [`known_field_width`]: `uint8`,
+    /// `bool`, `uint16`, `int16`, `uint96`, `uint256`, `address`, or
+    /// `bytes`.
     pub r#type: String,
 }
 
@@ -1833,8 +1834,8 @@ pub enum ReleaseMismatch {
     /// refusal.
     #[error(
         "deployment declares capability commitment {observed}, but release {release:?}'s manifest \
-         derives {declared} from its capabilities.ids: diff the deployment's declared ID list \
-         against that manifest"
+         derives {declared} from its capabilities.ids: hypothesize the candidate ID list, \
+         re-derive CapabilityCommitment, and compare it with {observed}"
     )]
     CapabilityCommitment {
         /// The release the deployment named.
@@ -1883,9 +1884,7 @@ pub fn known_field_width(field_type: &str) -> Option<u32> {
 
 /// The manifest's one hex spelling rule, applied by BOTH hex doors in this
 /// module — the capability commitment and the opcode/sentinel bytes: exactly one
-/// `0x`/`0X` prefix is required, and a second is refused. The commitment door
-/// once refused a capital prefix while the byte door accepted it, so whether a
-/// spelling named a byte depended on which field the reader was looking at.
+/// `0x`/`0X` prefix is required, and a second is refused.
 fn prefixed_hex_body(value: &str) -> Result<&str, String> {
     if !(value.starts_with("0x") || value.starts_with("0X")) {
         return Err(format!("{value:?} is not 0x-prefixed hex"));
@@ -2154,10 +2153,7 @@ mod tests {
     }
 
     /// The manifest's ONE hex spelling rule, proven at both doors that apply it:
-    /// a `0x`/`0X` prefix is required, and exactly one is allowed. The
-    /// commitment door refused `0X` while the opcode/sentinel byte door
-    /// accepted it, so whether a spelling named a byte depended on which field
-    /// the reader was looking at — one dialect, two rules.
+    /// a `0x`/`0X` prefix is required, and exactly one is allowed.
     #[test]
     fn a_capital_prefix_is_one_prefix_at_both_manifest_hex_doors() {
         let declared = CURRENT_COMMITMENT;
@@ -2703,19 +2699,17 @@ mod tests {
     }
 
     #[test]
-    fn a_capability_list_above_the_retired_bound_validates() {
+    fn a_capability_list_is_unbounded() {
         let ids: Vec<u32> = (1..=48).collect();
         let manifest = manifest_with_ids(&ids);
 
         assert_eq!(manifest.capability_ids().collect::<Vec<_>>(), ids);
-        // The "more than 32" golden: the manifest is unbounded, the on-chain
-        // answer is still one word.
+        // The manifest's capability list is unbounded; the on-chain answer is
+        // still one commitment word.
         assert_eq!(
             manifest.capability_commitment().to_string(),
             "0xbd17dd15fa96f3e11b9115d7b2103cb5157d7f46937fd698225b2644e85ca12b"
         );
-        // A restatement of the map, not a reimplementation of it: the release
-        // really does declare more than the retired ceiling.
         assert!(manifest.declared_metadata().is_ok());
     }
 

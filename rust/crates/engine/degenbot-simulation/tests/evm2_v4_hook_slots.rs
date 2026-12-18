@@ -52,7 +52,6 @@ use ::evm2::bytecode::Bytecode;
 use ::evm2::evm::{AccountInfo, CacheDB, Database, Db};
 
 use degenbot_execution::{HopInfo, PathInfo, V4HopInfo};
-use degenbot_executor::compute_simulation_warmup_slots;
 use degenbot_pools::{v4_pool_id, V4PoolKey};
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_simulation::sim::evm2::alloy_async_db::AlloyAsyncDb;
@@ -319,11 +318,11 @@ async fn hook_slots_warm_the_second_quote() {
     );
     let warm = WarmCodeCacheInner::shared_default();
     let facts = PrefetchFacts {
-        settlement: Some(degenbot_simulation::SettlementWarmup {
-            weth_address: WETH,
-            pool_manager_address: Some(V4_POOL_MANAGER),
-            slots: compute_simulation_warmup_slots(Address::ZERO, WETH),
-        }),
+        settlement: Some(degenbot_simulation::SettlementWarmup::new(
+            WETH,
+            Some(V4_POOL_MANAGER),
+            Address::ZERO,
+        )),
     };
 
     // Pick the first priceable pool per hook (the H1 fixture's own order).
@@ -334,7 +333,7 @@ async fn hook_slots_warm_the_second_quote() {
         &provider,
         PIN,
         &at_pin,
-        Arc::new(StorageMemo::new()),
+        Arc::new(StorageMemo::new(ReadAnchor::unresolved(PIN))),
         &warm,
         Arc::clone(&probe_reads),
     );
@@ -385,7 +384,7 @@ async fn hook_slots_warm_the_second_quote() {
                 &provider,
                 PIN,
                 &at_pin,
-                Arc::new(StorageMemo::new()),
+                Arc::new(StorageMemo::new(ReadAnchor::unresolved(PIN))),
                 &warm,
                 Arc::clone(&reads),
             );
@@ -433,7 +432,7 @@ async fn hook_slots_warm_the_second_quote() {
             hook_address: *hook,
             zfo: leg.zero_for_one,
         })]);
-        let next_memo = Arc::new(StorageMemo::new());
+        let next_memo = Arc::new(StorageMemo::new(ReadAnchor::unresolved(NEXT)));
         let report = prefetch_paths_into_memo(
             &provider,
             ReadAnchor::unresolved(NEXT),
@@ -557,7 +556,7 @@ async fn hook_slots_warm_the_second_quote() {
         &provider,
         PIN,
         &at_pin,
-        Arc::new(StorageMemo::new()),
+        Arc::new(StorageMemo::new(ReadAnchor::unresolved(PIN))),
         &warm,
         Arc::clone(&heal_reads),
     );

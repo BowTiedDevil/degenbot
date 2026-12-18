@@ -26,12 +26,12 @@ use degenbot_decoders::v4_modify_liquidity_decoder::decode_v4_modify_liquidity_l
 use degenbot_decoders::v4_swap_decoder::decode_v4_swap_log;
 use degenbot_pools::BufferedPoolEvent;
 
-/// Whether `topic0` is one of the six degenbot pool-event signatures we
+/// Whether `topic0` is one of the seven degenbot pool-event signatures we
 /// dispatch on (`crate::RELEVANT_TOPICS`). A log carrying
 /// a KNOWN signature that nonetheless fails every decoder is malformed event
 /// data — a silent-drop class `dispatch` asserts on loudly rather than silently
 /// skipping (the WS-decoder-drop failure mode).
-fn is_known_pool_topic(topic0: Option<&alloy::primitives::B256>) -> bool {
+pub(crate) fn is_known_pool_topic(topic0: Option<&alloy::primitives::B256>) -> bool {
     matches!(topic0, Some(t) if crate::RELEVANT_TOPICS.contains(t))
 }
 
@@ -167,8 +167,8 @@ impl DecodedPoolEvent {
     /// Apply this event to `bot_state`, returning the affected `pool_id` (or
     /// `None` if the pool isn't registered / the event is a no-op).
     fn apply(self, bot_state: &mut BotState) -> ApplyOutcome {
-        // Family-cost telemetry: self tropical atomic split of the
-        // apply wall per family, surfaced on the block-end event.
+        // Family-cost telemetry: per-family apply wall time, surfaced on the
+        // block-end event.
         let family = match self {
             Self::V2Sync { .. } => crate::apply_telemetry::ApplyFamily::V2Sync,
             Self::V3Swap { .. } => crate::apply_telemetry::ApplyFamily::V3Swap,
@@ -334,121 +334,165 @@ impl DecodedPoolEvent {
 ///
 /// The strategy-extension seam: a future Curve/Aave decoder registers here
 /// without `Bot` knowing its event shapes.
+/// A recognized log whose payload violates its wire bound (e.g. an amount
+/// outside int128): refused by NAME, never collapsed into the generic
+/// "no decoder recognized this log" miss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeRefusal {
+    /// The decoder that recognized the log and refused its payload.
+    pub decoder: &'static str,
+    /// Why the payload was refused.
+    pub reason: String,
+}
+
 pub trait LogDecoder: Send + Sync {
-    /// Decode `log` into a [`DecodedPoolEvent`], or `None` if unrecognized.
+    /// Decode `log` into a [`DecodedPoolEvent`], `Ok(None)` if unrecognized,
+    /// or `Err(DecodeRefusal)` when this decoder recognizes the log but its
+    /// payload violates a wire bound.
+    ///
     /// `default_block` stamps the event's block number when the log carries
     /// none: 0 on the forward path, the log's own validated block number on the
     /// backfill path.
-    fn try_decode(&self, log: &Log, default_block: u64) -> Option<DecodedPoolEvent>;
+    fn try_decode(
+        &self,
+        log: &Log,
+        default_block: u64,
+    ) -> Result<Option<DecodedPoolEvent>, DecodeRefusal>;
 }
 
-/// Decode V2 `Sync` events. (No state — the topic check lives in the free fn.)
 struct V2SyncDecoder;
 impl LogDecoder for V2SyncDecoder {
-    fn try_decode(&self, log: &Log, default_block: u64) -> Option<DecodedPoolEvent> {
-        let ev = decode_sync_log(log)?;
-        Some(DecodedPoolEvent::V2Sync {
+    fn try_decode(
+        &self,
+        log: &Log,
+        default_block: u64,
+    ) -> Result<Option<DecodedPoolEvent>, DecodeRefusal> {
+        Ok(decode_sync_log(log).map(|ev| DecodedPoolEvent::V2Sync {
             pool_address: ev.pool_address,
             reserve0: ev.reserve0,
             reserve1: ev.reserve1,
             block_number: log.block_number.unwrap_or(default_block),
-        })
+        }))
     }
 }
 
-/// Decode V3 `Swap` events.
 struct V3SwapDecoder;
 impl LogDecoder for V3SwapDecoder {
-    fn try_decode(&self, log: &Log, default_block: u64) -> Option<DecodedPoolEvent> {
-        let ev = decode_v3_swap_log(log)?;
-        Some(DecodedPoolEvent::V3Swap {
+    fn try_decode(
+        &self,
+        log: &Log,
+        default_block: u64,
+    ) -> Result<Option<DecodedPoolEvent>, DecodeRefusal> {
+        Ok(decode_v3_swap_log(log).map(|ev| DecodedPoolEvent::V3Swap {
             pool_address: ev.pool_address,
             sqrt_price_x96: ev.sqrt_price_x96,
             liquidity: alloy::primitives::U256::from(ev.liquidity.to::<u128>()),
             tick: ev.tick,
             block_number: log.block_number.unwrap_or(default_block),
-        })
+        }))
     }
 }
 
-/// Decode PancakeSwap V3 `Swap` events (a forked V3 Swap with a non-canonical
-/// topic0 — see `v3_pancakeswap_swap_decoder`). Same `DecodedPoolEvent::V3Swap`
-/// shape as the canonical V3 decoder; only `topic0` and the trailing words
-/// differ, so the decoded state feeds the live swap path unchanged.
 struct V3PancakeSwapDecoder;
 impl LogDecoder for V3PancakeSwapDecoder {
-    fn try_decode(&self, log: &Log, default_block: u64) -> Option<DecodedPoolEvent> {
-        let ev = decode_v3_pancakeswap_swap_log(log)?;
-        Some(DecodedPoolEvent::V3Swap {
-            pool_address: ev.pool_address,
-            sqrt_price_x96: ev.sqrt_price_x96,
-            liquidity: alloy::primitives::U256::from(ev.liquidity.to::<u128>()),
-            tick: ev.tick,
-            block_number: log.block_number.unwrap_or(default_block),
-        })
+    fn try_decode(
+        &self,
+        log: &Log,
+        default_block: u64,
+    ) -> Result<Option<DecodedPoolEvent>, DecodeRefusal> {
+        Ok(
+            decode_v3_pancakeswap_swap_log(log).map(|ev| DecodedPoolEvent::V3Swap {
+                pool_address: ev.pool_address,
+                sqrt_price_x96: ev.sqrt_price_x96,
+                liquidity: alloy::primitives::U256::from(ev.liquidity.to::<u128>()),
+                tick: ev.tick,
+                block_number: log.block_number.unwrap_or(default_block),
+            }),
+        )
     }
 }
 
-/// Decode V3 `Mint`/`Burn` events (both produce a liquidity delta on a tick range).
 struct V3MintBurnDecoder;
 impl LogDecoder for V3MintBurnDecoder {
-    fn try_decode(&self, log: &Log, default_block: u64) -> Option<DecodedPoolEvent> {
+    fn try_decode(
+        &self,
+        log: &Log,
+        default_block: u64,
+    ) -> Result<Option<DecodedPoolEvent>, DecodeRefusal> {
         if let Some(mint) = decode_v3_mint_log(log) {
-            return Some(DecodedPoolEvent::V3Liquidity {
+            let liquidity_delta = i128::try_from(mint.amount).map_err(|_| DecodeRefusal {
+                decoder: "V3Mint",
+                reason: format!("mint amount {} exceeds int128", mint.amount),
+            })?;
+            return Ok(Some(DecodedPoolEvent::V3Liquidity {
                 pool_address: mint.pool_address,
                 tick_lower: mint.tick_lower,
                 tick_upper: mint.tick_upper,
-                liquidity_delta: i128::try_from(mint.amount).ok()?,
+                liquidity_delta,
                 block_number: log.block_number.unwrap_or(default_block),
-            });
+            }));
         }
         if let Some(burn) = decode_v3_burn_log(log) {
-            return Some(DecodedPoolEvent::V3Liquidity {
+            let liquidity_delta = i128::try_from(burn.amount).map_err(|_| DecodeRefusal {
+                decoder: "V3Burn",
+                reason: format!("burn amount {} exceeds int128", burn.amount),
+            })?;
+            return Ok(Some(DecodedPoolEvent::V3Liquidity {
                 pool_address: burn.pool_address,
                 tick_lower: burn.tick_lower,
                 tick_upper: burn.tick_upper,
                 // Burn removes liquidity → negative delta.
-                liquidity_delta: -i128::try_from(burn.amount).ok()?,
+                liquidity_delta: -liquidity_delta,
                 block_number: log.block_number.unwrap_or(default_block),
-            });
+            }));
         }
-        None
+        Ok(None)
     }
 }
 
-/// Decode V4 `Swap` events.
 struct V4SwapDecoder;
 impl LogDecoder for V4SwapDecoder {
-    fn try_decode(&self, log: &Log, default_block: u64) -> Option<DecodedPoolEvent> {
-        let ev = decode_v4_swap_log(log)?;
-        Some(DecodedPoolEvent::V4Swap {
+    fn try_decode(
+        &self,
+        log: &Log,
+        default_block: u64,
+    ) -> Result<Option<DecodedPoolEvent>, DecodeRefusal> {
+        Ok(decode_v4_swap_log(log).map(|ev| DecodedPoolEvent::V4Swap {
             pool_manager: log.address(),
             pool_id: ev.pool_id,
             sqrt_price_x96: ev.sqrt_price_x96,
             liquidity: alloy::primitives::U256::from(ev.liquidity.to::<u128>()),
             tick: ev.tick,
             block_number: log.block_number.unwrap_or(default_block),
-        })
+        }))
     }
 }
 
-/// Decode V4 `ModifyLiquidity` events.
 struct V4ModifyLiquidityDecoder;
 impl LogDecoder for V4ModifyLiquidityDecoder {
-    fn try_decode(&self, log: &Log, default_block: u64) -> Option<DecodedPoolEvent> {
-        let ev = decode_v4_modify_liquidity_log(log)?;
-        Some(DecodedPoolEvent::V4Liquidity {
+    fn try_decode(
+        &self,
+        log: &Log,
+        default_block: u64,
+    ) -> Result<Option<DecodedPoolEvent>, DecodeRefusal> {
+        let Some(ev) = decode_v4_modify_liquidity_log(log) else {
+            return Ok(None);
+        };
+        // `toInt128()` reverts outside this bound on-chain, so an out-of-bound
+        // delta is a forged log or a patched emitter — refused by name, never
+        // clamped and never folded into a generic decode miss.
+        let liquidity_delta = i128::try_from(ev.liquidity_delta).map_err(|_| DecodeRefusal {
+            decoder: "V4ModifyLiquidity",
+            reason: format!("liquidity_delta {} exceeds int128", ev.liquidity_delta),
+        })?;
+        Ok(Some(DecodedPoolEvent::V4Liquidity {
             pool_manager: log.address(),
             pool_id: ev.pool_id,
             tick_lower: ev.tick_lower,
             tick_upper: ev.tick_upper,
-            // The V4 twin of the V3 mint/burn decoder's `i128::try_from(..).ok()?`:
-            // `toInt128()` reverts outside this bound on-chain, so an out-of-bound
-            // delta is a forged log or a patched emitter — refused, never clamped.
-            // This is the ONE place the V4 wire bound is enforced.
-            liquidity_delta: i128::try_from(ev.liquidity_delta).ok()?,
+            liquidity_delta,
             block_number: log.block_number.unwrap_or(default_block),
-        })
+        }))
     }
 }
 
@@ -474,9 +518,9 @@ pub struct LogDispatcher {
     tally: EpochLogTally,
 }
 
-/// the per-epoch leg of the log funnel. Order of magnitude of each
-/// leg (seen \u2265 received \u2265 [applied + ignored]); the pump samples and
-/// resets this at each accepted header, so a snapshot covers exactly the
+/// The per-epoch leg of the log funnel: seen (WS-delivered, pre-topic-filter),
+/// received, decoded, undecoded, apply_missed, and applied. The pump samples
+/// and resets this at each accepted header, so a snapshot covers exactly the
 /// epoch that just closed.
 #[derive(Debug, Default)]
 pub struct EpochLogTally {
@@ -588,11 +632,16 @@ impl LogDispatcher {
     ///
     /// # Panics
     ///
-    /// Panics (in strict `DEGENBOT_WS_COMPLETENESS` mode) if a log carrying a
-    /// KNOWN pool-event topic0 fails every decoder — malformed event data that
-    /// must fail loudly rather than be silently dropped.
+    /// Panics when the strict decode-fault gate is enabled (the typed
+    /// `pump.ws_completeness` schema default AND'ed with the per-pump
+    /// `set_strict_decode_fault` opt-out) and a log carrying a KNOWN
+    /// pool-event topic0 fails every decoder — malformed event data that must
+    /// fail loudly rather than be silently dropped.
     #[tracing::instrument(name = "degenbot.log.dispatch", skip(self, log, state, delta), fields(block = %log.block_number.unwrap_or_default()))]
-    #[expect(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the one dispatch funnel: decode, tally, route under the write guard, and record the ledger"
+    )]
     pub fn dispatch(
         &self,
         log: &Log,
@@ -605,7 +654,6 @@ impl LogDispatcher {
         // Each appears as its own row in the hotpath functions-timing table
         // with a per-phase call count — zero-cost no-ops when the `hotpath`
         // feature is off. See `src/profiling.rs`.
-        // T2: relevant-topic log entering the dispatcher.
         EpochLogTally::inc(&self.tally.received);
         if let Some(p) = crate::telemetry_port::pipeline() {
             p.count_log_received();
@@ -621,21 +669,41 @@ impl LogDispatcher {
             "log received"
         );
         let decode_start = std::time::Instant::now();
-        let decoded = hotpath::measure_block!("dispatch.decode", {
-            self.decoders.iter().find_map(|d| d.try_decode(log, 0))
-        });
+        let decode_outcome =
+            hotpath::measure_block!("dispatch.decode", self.decode_log_with_block(log, 0));
         if let Some(p) = crate::telemetry_port::pipeline() {
             p.observe_log_decode(decode_start.elapsed().as_secs_f64());
         }
-        if decoded.is_some() {
-            EpochLogTally::inc(&self.tally.decoded);
-            if let Some(p) = crate::telemetry_port::pipeline() {
-                p.count_log_decoded();
+        let refusal = match decode_outcome {
+            Ok(Some(event)) => {
+                EpochLogTally::inc(&self.tally.decoded);
+                if let Some(p) = crate::telemetry_port::pipeline() {
+                    p.count_log_decoded();
+                }
+                Some(event)
             }
-        } else if let Some(p) = crate::telemetry_port::pipeline() {
-            EpochLogTally::inc(&self.tally.undecoded);
-            p.count_log_undecoded();
-        }
+            Err(refusal) => {
+                EpochLogTally::inc(&self.tally.undecoded);
+                if let Some(p) = crate::telemetry_port::pipeline() {
+                    p.count_log_undecoded();
+                }
+                tracing::error!(
+                    decoder = refusal.decoder,
+                    reason = %refusal.reason,
+                    block = log.block_number,
+                    "DECODE REFUSAL — recognized log violated its wire bound"
+                );
+                None
+            }
+            Ok(None) => {
+                EpochLogTally::inc(&self.tally.undecoded);
+                if let Some(p) = crate::telemetry_port::pipeline() {
+                    p.count_log_undecoded();
+                }
+                None
+            }
+        };
+        let decoded = refusal;
         let Some(decoded) = decoded else {
             // [trace-dispatch] (the dispatch trace): a relevant-topic log that
             // NO decoder recognized. Distinct from "apply miss". Zero-cost unless
@@ -653,20 +721,10 @@ impl LogDispatcher {
                 "DECODE MISS — relevant-topic log matched no decoder"
             );
             // LOUD failure: a log carrying a KNOWN degenbot event signature
-            // (topic0 in RELEVANT_TOPICS) failed every decoder. The forward
-            // path only dispatches logs that already passed the relevant-topic
-            // pre-filter, so a decode miss means malformed event data — a
-            // silently-dropped event is exactly the class that stalls the
-            // engine. Panic loudly rather than silently skip. Gated on
-            // `DEGENBOT_WS_COMPLETENESS` (the strict loud mode) so synthetic
-            // test fixtures that use a relevant-topic log purely as a block
-            // tombstone (not for state) don't trip it; production enables it
-            // explicitly by setting the env var. Deliberately opt-in (presence-
-            // gated), distinct from the block-pump completeness cross-check
-            // which is default-ON: surfacing a decode miss is a malformed-data
-            // hard-fault that should be switched on deliberately, not silently
-            // defaulted, and it has no per-pump opt-out here to keep the
-            // synthetic-fixture tests deterministic.
+            // (topic0 in RELEVANT_TOPICS) failed every decoder. The gate is the
+            // typed `pump.ws_completeness` schema default AND'ed with the
+            // per-pump opt-out (`set_strict_decode_fault`); synthetic fixtures
+            // that use a relevant-topic tombstone set the opt-out OFF.
             assert!(
                 !self
                     .strict_decode_fault
@@ -685,34 +743,11 @@ impl LogDispatcher {
         // Capture displayable identity BEFORE apply consumes the event
         // - the APPLY MISS trace below needs to name WHICH pool was missed.
         let identity = decoded.display_identity();
-        // Verdict-only fast path (concentrated_liquidity_route contract): a decoded event whose
-        // routing-table row is a confirmed Drop may skip the exclusive lock —
-        // absence of work IS the semantics (the router would return NoOp
-        // without mutating anything). Everything else falls through to the
-        // write-lock router: registered pools (any lifecycle), and
-        // unregistered TICK-MUTATION events which must stage into a buffer
-        // (these were silently lost when this pre-check used to
-        // decide their fate itself).
-        let confirmed_drop = decoded
-            .resolve_pool_id(&state.read_at(crate::state_lock::LockSite::Core))
-            .is_none()
-            && matches!(
-                decoded,
-                DecodedPoolEvent::V2Sync { .. }
-                    | DecodedPoolEvent::V3Swap { .. }
-                    | DecodedPoolEvent::V4Swap { .. }
-            );
-        if confirmed_drop {
-            diag!(domain = ingest, block = log.block_number,
-                pool = %identity,
-                "APPLY MISS - unregistered scalar refresh (row re-seed trust); skipped write lock"
-            );
-            EpochLogTally::inc(&self.tally.apply_missed);
-            if let Some(p) = crate::telemetry_port::pipeline() {
-                p.count_log_apply_missed();
-            }
-            return;
-        }
+        // No unlocked pre-check: the routing verdict and the apply must happen
+        // under the SAME write guard so a registration completing between a
+        // read-then-drop decision cannot cause a live event to be discarded as
+        // an unregistered scalar refresh. Unregistered scalar events now reach
+        // the router and resolve to ApplyOutcome::NoOp under the lock.
         // Route + execute under the write guard (concentrated_liquidity_route table owns policy),
         // then RELEASE before notifying.
         // the event's hop family must be read BEFORE `apply`
@@ -750,7 +785,6 @@ impl LogDispatcher {
                     pool = %identity,
                     "pool event applied"
                 );
-                // T2: successful apply to a registered pool.
                 EpochLogTally::inc(&self.tally.applied);
                 if let Some(p) = crate::telemetry_port::pipeline() {
                     p.count_log_applied();
@@ -779,6 +813,7 @@ impl LogDispatcher {
                     pool = %identity,
                     "APPLY MISS - no-op"
                 );
+                EpochLogTally::inc(&self.tally.apply_missed);
                 if let Some(p) = crate::telemetry_port::pipeline() {
                     p.count_log_apply_missed();
                 }
@@ -834,9 +869,36 @@ impl LogDispatcher {
         log: &Log,
         default_block: u64,
     ) -> Option<DecodedPoolEvent> {
-        self.decoders
-            .iter()
-            .find_map(|d| d.try_decode(log, default_block))
+        match self.decode_log_with_block(log, default_block) {
+            Ok(event) => event,
+            Err(refusal) => {
+                tracing::error!(
+                    decoder = refusal.decoder,
+                    reason = %refusal.reason,
+                    block = log.block_number,
+                    "DECODE REFUSAL — recognized log violated its wire bound"
+                );
+                None
+            }
+        }
+    }
+
+    /// The forward and public decode paths share this registry walk; a wire
+    /// refusal is returned to the caller (dispatch reports it as its own tally
+    /// arm, while [`Self::try_decode_log_with_block`] logs and drops it).
+    fn decode_log_with_block(
+        &self,
+        log: &Log,
+        default_block: u64,
+    ) -> Result<Option<DecodedPoolEvent>, DecodeRefusal> {
+        for decoder in &self.decoders {
+            match decoder.try_decode(log, default_block) {
+                Ok(Some(event)) => return Ok(Some(event)),
+                Ok(None) => {}
+                Err(refusal) => return Err(refusal),
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -861,23 +923,52 @@ mod tests {
     }
 
     impl LogDecoder for FakeDecoder {
-        fn try_decode(&self, log: &Log, _default_block: u64) -> Option<DecodedPoolEvent> {
+        fn try_decode(
+            &self,
+            log: &Log,
+            _default_block: u64,
+        ) -> Result<Option<DecodedPoolEvent>, DecodeRefusal> {
             // Match a synthetic single-topic log whose topic0 is the sentinel.
             if log.topics().first().map(|t| t.0) == Some(SENTRY_TOPIC) {
-                Some(DecodedPoolEvent::V2Sync {
+                Ok(Some(DecodedPoolEvent::V2Sync {
                     pool_address: self.pool_address,
                     reserve0: alloy::primitives::aliases::U112::from(1),
                     reserve1: alloy::primitives::aliases::U112::from(2),
                     block_number: 0,
-                })
+                }))
             } else {
-                None
+                Ok(None)
             }
         }
     }
 
     /// Sentinel topic (arbitrary nonzero value).
     const SENTRY_TOPIC: [u8; 32] = [0xff; 32];
+
+    /// Register one V2 fixture pool on a fresh state lock (shared test setup).
+    fn register_v2_fixture(
+        state: &StateLock<BotState>,
+        address: alloy::primitives::Address,
+    ) -> u64 {
+        state
+            .write_at(crate::state_lock::LockSite::Core)
+            .register_v2_pool(&crate::RegisterV2PoolParams {
+                address,
+                token0: alloy::primitives::Address::ZERO,
+                token1: alloy::primitives::Address::ZERO,
+                reserve0: alloy::primitives::aliases::U112::from(1000),
+                reserve1: alloy::primitives::aliases::U112::from(2000),
+                fee_token0: fee_ratio(997, 1000),
+                fee_token1: fee_ratio(997, 1000),
+                factory: alloy::primitives::Address::ZERO,
+                deployer: alloy::primitives::Address::ZERO,
+                init_hash: alloy::primitives::B256::ZERO,
+                update_block: 0,
+                variant: degenbot_uniswap::dex_identity::DexVariant::UniswapV2,
+                stable_swap: false,
+            })
+            .expect("test setup: V2 registration")
+    }
 
     fn sentinel_log() -> Log {
         use alloy::primitives::B256;
@@ -908,24 +999,7 @@ mod tests {
         let registered = alloy::primitives::Address::from([0x33u8; 20]);
         let unregistered = alloy::primitives::Address::from([0x44u8; 20]);
         let state = Arc::new(StateLock::new(BotState::new()));
-        state
-            .write_at(crate::state_lock::LockSite::Core)
-            .register_v2_pool(&crate::RegisterV2PoolParams {
-                address: registered,
-                token0: alloy::primitives::Address::ZERO,
-                token1: alloy::primitives::Address::ZERO,
-                reserve0: alloy::primitives::aliases::U112::from(1000),
-                reserve1: alloy::primitives::aliases::U112::from(2000),
-                fee_token0: fee_ratio(997, 1000),
-                fee_token1: fee_ratio(997, 1000),
-                factory: alloy::primitives::Address::ZERO,
-                deployer: alloy::primitives::Address::ZERO,
-                init_hash: alloy::primitives::B256::ZERO,
-                update_block: 0,
-                variant: degenbot_uniswap::dex_identity::DexVariant::UniswapV2,
-                stable_swap: false,
-            })
-            .expect("test setup: V2 registration");
+        let registered_id = register_v2_fixture(&state, registered);
 
         let mk = |addr, block| DecodedPoolEvent::V2Sync {
             pool_address: addr,
@@ -938,12 +1012,12 @@ mod tests {
         let ev = mk(registered, 1);
         assert_eq!(
             ev.resolve_pool_id(&state.read_at(crate::state_lock::LockSite::Core)),
-            Some(1),
+            Some(registered_id),
             "resolve must find the registered pool"
         );
         assert_eq!(
             ev.apply(&mut state.write_at(crate::state_lock::LockSite::Core)),
-            ApplyOutcome::Applied(1),
+            ApplyOutcome::Applied(registered_id),
             "apply must apply the registered pool"
         );
 
@@ -968,11 +1042,8 @@ mod tests {
         );
     }
 
-    /// RED: dispatching a log that decodes but targets an unregistered pool is
-    /// a silent apply-miss through the funnel early-return - no subscriber
-    /// notify, no state mutation.
-    /// the per-epoch log tally sums the dispatcher's outcomes and
-    /// snapshot_and_reset is one-shot (a second snapshot returns zeros).
+    /// The per-epoch log tally sums the dispatcher's outcomes and
+    /// `snapshot_and_reset` is one-shot (a second snapshot returns zeros).
     #[test]
     fn epoch_tally_sums_and_resets() {
         let applied_addr = alloy::primitives::Address::from([0x55u8; 20]);
@@ -984,24 +1055,7 @@ mod tests {
         }));
         dispatcher.dispatch(&sentinel_log(), &state, None); // apply miss (pool unregistered)
 
-        state
-            .write_at(crate::state_lock::LockSite::Core)
-            .register_v2_pool(&crate::RegisterV2PoolParams {
-                address: applied_addr,
-                token0: alloy::primitives::Address::ZERO,
-                token1: alloy::primitives::Address::ZERO,
-                reserve0: alloy::primitives::aliases::U112::from(1000),
-                reserve1: alloy::primitives::aliases::U112::from(2000),
-                fee_token0: fee_ratio(997, 1000),
-                fee_token1: fee_ratio(997, 1000),
-                factory: alloy::primitives::Address::ZERO,
-                deployer: alloy::primitives::Address::ZERO,
-                init_hash: alloy::primitives::B256::ZERO,
-                update_block: 0,
-                variant: degenbot_uniswap::dex_identity::DexVariant::UniswapV2,
-                stable_swap: false,
-            })
-            .expect("test setup: V2 registration");
+        register_v2_fixture(&state, applied_addr);
         dispatcher.dispatch(&sentinel_log(), &state, None); // applied
 
         let c = dispatcher.snapshot_epoch_logs_and_reset();
@@ -1054,17 +1108,6 @@ mod tests {
         );
     }
 
-    /// RED-CAPABLE LOOP (V3 tick-map desync, perm logs): a real Mint event for
-    /// pool 0x88e6A0c2 (USDC/ETH 0.05%) at block 25390812 touches tick
-    /// tickLower=201020 (tickUpper=201814) with amount `24_703_323_223_522`.
-    /// On-chain, tick 201020's liquidityGross goes `689_141_000_492_849` →
-    /// `713_844_323_716_371` (exact: seed + amount). In production the engine
-    /// stays FROZEN at the seed across verify at blocks 25390812/38/85 while
-    /// the journal grows (3→4→12) — i.e. events land on the pool but not on
-    /// tick 201020. This test applies the exact Mint log through the real
-    /// `dispatch` path (`with_uniswap_decoders` → `V3MintBurnDecoder`) and
-    /// asserts tick 201020 == seed + amount. Red => the Mint is mis-routed/
-    /// dropped at the decode+apply seam.
     /// Dispatcher-level rule: dispatching a Mint whose pool is NOT yet
     /// registered must route the event into the V3 pump buffer (staged
     /// application at the later registration's drain+pin seam), NOT silently
@@ -1136,6 +1179,12 @@ mod tests {
         );
     }
 
+    /// A recorded mainnet Mint event for pool 0x88e6A0c2 (USDC/ETH 0.05%) at
+    /// block 25390812 touches tickLower=201020 (tickUpper=201814) with amount
+    /// 24_703_323_223_522. The wire log lives in
+    /// `tests/fixtures/v3_mint_block_25390812.txt` so the decoder is exercised
+    /// against a captured payload independent of the test body; tick 201020's
+    /// liquidityGross advances from the seed to seed + amount.
     #[test]
     #[expect(clippy::too_many_lines)]
     fn v3_mint_log_lands_on_decoded_tick_lower() {
@@ -1147,10 +1196,12 @@ mod tests {
         const SEED_203350: u128 = 1_000_000_000_000;
         const MINT_AMOUNT: u128 = 24_703_323_223_522;
 
-        let pool_addr: Address = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"
-            .parse()
-            .unwrap();
-        let block = 25_390_812_u64;
+        let mut fixture = include_str!("tests/fixtures/v3_mint_block_25390812.txt")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'));
+        let pool_addr: Address = fixture.next().expect("fixture address").parse().unwrap();
+        let block: u64 = fixture.next().expect("fixture block").parse().unwrap();
 
         let mut tick_data = hashbrown::HashMap::new();
         tick_data.insert(
@@ -1197,50 +1248,18 @@ mod tests {
         PoolLookup::from_address(pool_addr)
             .mark_registration_live(&mut state.write_at(crate::state_lock::LockSite::Core));
 
-        // The exact Mint log emitted at block 25390812 (decoded from cast).
-        // topics[1]=owner, topics[2]=tickLower=0x03113c=201020,
-        // topics[3]=tickUpper=0x031a56=201814.
-        let mint_topic =
-            B256::from_str("0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde")
-                .unwrap();
-        let owner_topic =
-            B256::from_str("0x000000000000000000000000c36442b4a4522e871399cd717abdd847ab11fe88")
-                .unwrap();
-        let tick_lower_topic =
-            B256::from_str("0x000000000000000000000000000000000000000000000000000000000003113c")
-                .unwrap();
-        let tick_upper_topic =
-            B256::from_str("0x0000000000000000000000000000000000000000000000000000000000031a56")
-                .unwrap();
-
-        // data = abi.encode(sender address [20B, left-pad], uint128 amount,
-        // uint256 amount0, uint256 amount1) — 128 bytes. Built from the decoded
-        // field values (amount = on-chain delta = 713844323716371 - seed).
-        let mut data: Vec<u8> = Vec::with_capacity(128);
-        // word 0: sender (left-padded 20-byte address)
-        let sender = [
-            0xc3, 0x64, 0x42, 0xb4, 0xa4, 0x52, 0x2e, 0x87, 0x13, 0x99, 0xcd, 0x71, 0x7a, 0xbd,
-            0xd8, 0x47, 0xab, 0x11, 0xfe, 0x88,
-        ];
-        data.extend_from_slice(&[0u8; 12]);
-        data.extend_from_slice(&sender);
-        // word 1: amount (uint128 → 32-byte ABI word = 16 zero bytes + 16 be)
-        data.extend_from_slice(&[0u8; 16]);
-        data.extend_from_slice(&MINT_AMOUNT.to_be_bytes());
-        // word 2: amount0 (uint256, fits in 128 bits)
-        data.extend_from_slice(&[0u8; 16]);
-        data.extend_from_slice(&0x2ab_6b07_u128.to_be_bytes());
-        // word 3: amount1 (uint256, fits in 128 bits)
-        data.extend_from_slice(&[0u8; 16]);
-        data.extend_from_slice(&0x0094_4200_9f44_c61du128.to_be_bytes());
-        let data = alloy::primitives::Bytes::from(data);
-        assert_eq!(data.len(), 128, "Mint data must be 4×32 bytes");
-
-        let inner = alloy::primitives::Log::new_unchecked(
-            pool_addr,
-            vec![mint_topic, owner_topic, tick_lower_topic, tick_upper_topic],
-            data,
+        let topics: Vec<B256> = (0..4)
+            .map(|_| {
+                B256::from_str(fixture.next().expect("fixture topic"))
+                    .expect("fixture topic is a B256")
+            })
+            .collect();
+        let data = alloy::primitives::Bytes::from(
+            degenbot_core::hex_utils::decode_hex(fixture.next().expect("fixture data"))
+                .expect("fixture data is hex"),
         );
+        assert_eq!(data.len(), 128, "Mint data must be 4×32 bytes");
+        let inner = alloy::primitives::Log::new_unchecked(pool_addr, topics, data);
         let log = Log {
             inner,
             block_hash: None,
@@ -1280,7 +1299,7 @@ mod tests {
     /// The decode home the backfill path consumes. A backfill
     /// log whose `block_number` is absent (malformed) must be stamped with the
     /// chunk fallback the caller supplies, never block 0 — a block-0 journal
-    /// stamp silently corrupts reorg restores .
+    /// stamp silently corrupts reorg restores.
     #[test]
     fn try_decode_log_with_block_stamps_chunk_fallback() {
         use alloy::primitives::{Bytes, B256, U256};
@@ -1388,6 +1407,72 @@ mod tests {
             ),
             "burn must decode to V3Liquidity with negative delta (decoder owns the flip): {ev:?}"
         );
+    }
+
+    #[test]
+    fn undecoded_tally_increments_without_telemetry_pipeline() {
+        use alloy::primitives::B256;
+        let dispatcher = LogDispatcher::with_uniswap_decoders();
+        let state = Arc::new(StateLock::new(BotState::new()));
+        let inner = alloy::primitives::Log::new_unchecked(
+            alloy::primitives::Address::ZERO,
+            vec![B256::from([0x01u8; 32])],
+            alloy::primitives::Bytes::default(),
+        );
+        let log = Log {
+            inner,
+            block_hash: None,
+            block_number: Some(1),
+            block_timestamp: None,
+            transaction_hash: None,
+            transaction_index: None,
+            log_index: None,
+            removed: false,
+        };
+        dispatcher.dispatch(&log, &state, None);
+        let counts = dispatcher.snapshot_epoch_logs_and_reset();
+        assert_eq!(counts.received, 1);
+        assert_eq!(counts.decoded, 0);
+        assert_eq!(
+            counts.undecoded, 1,
+            "a decode miss must tally without a telemetry port"
+        );
+    }
+
+    #[test]
+    fn v3_mint_decoder_refuses_an_out_of_int128_amount_by_name() {
+        use alloy::primitives::{Address, B256};
+        let inner = alloy::primitives::Log::new_unchecked(
+            Address::from([0x77u8; 20]),
+            vec![
+                degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC,
+                B256::left_padding_from(&[0x11u8; 20]),
+                B256::from(alloy::primitives::U256::from(60u64)),
+                B256::from(alloy::primitives::U256::from(120u64)),
+            ],
+            {
+                let mut data = vec![0u8; 128];
+                // amount is the low 16 bytes of the second word; 1<<127 fits
+                // uint128 but overflows int128.
+                data[48] = 0x80;
+                alloy::primitives::Bytes::from(data)
+            },
+        );
+        let log = Log {
+            inner,
+            block_hash: None,
+            block_number: None,
+            block_timestamp: None,
+            transaction_hash: None,
+            transaction_index: None,
+            log_index: None,
+            removed: false,
+        };
+        let err = V3MintBurnDecoder
+            .try_decode(&log, 0)
+            .expect_err("out-of-int128 mint amount must be a named refusal");
+        assert_eq!(err.decoder, "V3Mint");
+        assert!(err.reason.contains("int128"));
     }
 
     /// `apply_backfill` skips V2 Sync (backfill is concentrated-liquidity-only: historical

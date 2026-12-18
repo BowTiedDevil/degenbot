@@ -38,5 +38,5 @@ pub mod scan_topk;
 
 #[cfg(feature = "envelope")]
 pub use envelope::EnvelopeIndex;
-pub use order_index::OrderIndex;
+pub use order_index::{OrderIndex, OrderIndexError, GAS_CAP, GROSS_CAP, X_CAP};
 pub use scan_topk::ScanTopK;

@@ -21,8 +21,8 @@ class AavePriceOracle:
     A typed Aave price-oracle reader.
 
     Constructed with the oracle contract address + a shared `AlloyProvider`;
-    `fetch` issues one `getAssetPrice(address)` `eth_call` per asset through
-    the Rust path, tolerantly skipping assets that revert or fail to decode.
+    `fetch` batches one `getAssetPrice(address)` `eth_call` per asset and
+    refuses the whole batch naming any unpriced asset.
     """
     def __new__(cls, /, oracle_address: str, provider: AlloyProvider) -> AavePriceOracle:
         """

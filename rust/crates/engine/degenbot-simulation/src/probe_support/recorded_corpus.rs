@@ -636,8 +636,8 @@ fn parse_reads(value: &Value) -> Result<ReadGroups, CorpusError> {
 /// reaching shapes are the bare prefixes (`"0x"`/`"0X"`) and padded ones:
 /// ruint's `FromStr` reads the empty body as zero, so the strict reader
 /// (`degenbot_core::hex_utils`) refuses them instead of recording a read of
-/// slot zero. The historical radix choice is kept — a `0x`/`0X` prefix selects
-/// hex, otherwise decimal.
+/// slot zero. A `0x`/`0o`/`0b` prefix (either case) selects its radix,
+/// otherwise decimal.
 ///
 /// # Errors
 ///

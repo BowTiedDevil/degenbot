@@ -104,30 +104,15 @@ fn register_v4_on_core(
     pool_id: V4PoolId,
     update_block: u64,
 ) -> u64 {
-    use crate::{RegisterV4PoolParams, V4PoolKey};
-
-    core.register_v4_pool(&RegisterV4PoolParams {
+    core.register_v4_pool(&v4_pool_params(
         pool_manager,
         pool_id,
-        pool_key: V4PoolKey {
-            currency0: Address::ZERO,
-            currency1: Address::from([1u8; 20]),
-            fee: 3_000,
-            tick_spacing: 60,
-            hooks: Address::ZERO,
-        },
-        state_view: Address::ZERO,
-        protocol_fee: 0,
-        sqrt_price_x96: U256::from(1u128) << 96,
-        liquidity: 1_000_000,
-        tick: 0,
-        tick_data: HashMap::new(),
+        3_000,
+        60,
         update_block,
-        tick_data_block: None,
-        coverage: PoolTickCoverage::Sparse,
-        fetcher: None,
-        known_bitmap_words: Vec::new(),
-    })
+        PoolTickCoverage::Sparse,
+        HashMap::new(),
+    ))
     .expect("test setup: V4 registration")
 }
 
@@ -232,6 +217,42 @@ fn backfill_refuses_late_malformed_log_before_applying_earlier_logs() {
     assert!(
         state.journal.is_empty(),
         "no journal delta from a refused batch"
+    );
+    assert_eq!(state.update_block, seed_block);
+}
+
+/// A log whose topic names a known pool event but whose payload fails to decode
+/// refuses the batch (like the malformed-block arm) instead of vanishing.
+#[test]
+fn backfill_refuses_a_known_topic_log_that_fails_to_decode() {
+    let mut core = BotState::new();
+    let pool_addr = Address::from([0x77u8; 20]);
+    let seed_block = 5u64;
+    let pool_id = register_v3_on_core(&mut core, pool_addr, seed_block);
+    let dispatcher = LogDispatcher::with_uniswap_decoders();
+    let base_price = U256::from(1u128) << 96;
+
+    let mut truncated = v3_swap_log(pool_addr, base_price + U256::from(1u64), 1_100_000, 1, 10);
+    truncated.inner.data.data = Bytes::from(vec![0u8; 12]);
+    let err = core
+        .process_backfill_logs(&dispatcher, &[truncated], 2_000)
+        .expect_err("a known-topic undecodable log must fail the batch");
+    assert_eq!(err.position, 0, "the refusal names the offending position");
+    assert!(
+        err.to_string().contains("failed to decode"),
+        "the failure names the decode refusal: {err}"
+    );
+
+    let state = core
+        .pool_slice::<V3PoolState>(pool_id)
+        .expect("V3 pool registered");
+    assert_eq!(
+        state.sqrt_price_x96, base_price,
+        "the undecodable log must not move the pool's scalars"
+    );
+    assert!(
+        state.journal.is_empty(),
+        "no journal delta from the refused batch"
     );
     assert_eq!(state.update_block, seed_block);
 }

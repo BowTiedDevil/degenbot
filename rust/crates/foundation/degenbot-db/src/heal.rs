@@ -1,8 +1,9 @@
 //! ADR-011: the **out-of-place dump-and-restore heal operation**.
 //!
 //! [`heal_database`] reads an old DB **read-only**, rebuilds a fresh DB
-//! against the Rust head schema, copies rows preserving primary keys + FK
-//! integrity, stamps the new DB [`SchemaState::RustOwned`] directly (running
+//! against the Rust head schema, copies rows preserving primary keys and
+//! comparing the FK graph so no new violation is introduced, stamps the new DB
+//! [`SchemaState::RustOwned`] directly (running
 //! **no** Alembic code), and atomically swaps it into place — preserving the
 //! old DB as `*.bak`. This is the rugpull-protection complement to
 //! [`crate::migrate::convert_alembic_to_rust_owned`] (the in-place
@@ -119,25 +120,19 @@ pub struct HealReport {
 /// Disambiguate renamed columns whose old name is absent on the new schema.
 /// Consulted only when a column on the NEW schema has no direct match on
 /// the OLD and a column on the OLD has no direct match on the NEW (a potential
-/// rename). Three rename migrations (verified by reading the migration source):
+/// rename). The three value-preserving renames heal bridges:
 ///
-/// - `6a77c4e07151` (`rename_column`): `pools.token0_id_` → `pools.token0_id`,
-///   `pools.token1_id_` → `pools.token1_id`.
-/// - `5c8805573ab3` (`convert_pool_hash_to_text`): adds
-///   `uniswap_v4_pools.pool_hash_hex` (`TEXT`) copying `'0x' || hex(pool_hash)`;
-///   `a4f59783919f` (`rename_pool_hash_column`) renames `pool_hash_hex` →
-///   `pool_hash` — so the value-preserving mapping for a DB that carries
-///   `pool_hash_hex` (`TEXT`) is `uniswap_v4_pools.pool_hash_hex` →
-///   `uniswap_v4_pools.pool_hash`.
+/// - `pools.token0_id_` / `pools.token1_id_` → `pools.token0_id` /
+///   `pools.token1_id`.
+/// - `uniswap_v4_pools.pool_hash_hex` (`TEXT`, `'0x' || hex(pool_hash)`) →
+///   `uniswap_v4_pools.pool_hash` (same value, text spelling).
 ///
-/// For the **common heal case** (old DB at/near Alembic head) old and new
+/// For the common heal case (old DB at/near the head schema) old and new
 /// schemas are byte-identical, so this table is never exercised. It matters
 /// only for genuinely stale old DBs missing the rename.
 const RENAME_OVERRIDES: &[(&str, &str, &str)] = &[
-    // 6a77c4e07151 rename_column
     ("pools", "token0_id_", "token0_id"),
     ("pools", "token1_id_", "token1_id"),
-    // 5c8805573ab3 + a4f59783919f (value-preserving hex→text + rename)
     ("uniswap_v4_pools", "pool_hash_hex", "pool_hash"),
 ];
 
@@ -549,8 +544,8 @@ fn cleanup_temp(tmp_path: &Path) {
 /// `PRAGMA foreign_keys=OFF` on the new DB before copying, so `SQLite` imposes
 /// no parent-before-child ordering — a plain alphabetical scan is sufficient.
 /// (The copy preserves PK `id` values as-is, so FK references resolve once the
-/// full set is loaded; integrity is re-checked by [`verify_row_counts`] and the
-/// post-heal application's own invariants.)
+/// full set is loaded; [`verify_row_counts`] and [`verify_foreign_keys`]
+/// re-check the counts and the FK graph before the swap.)
 fn content_tables(new_conn: &Connection) -> Result<Vec<String>, rusqlite::Error> {
     let mut all: Vec<String> = new_conn
         .prepare(

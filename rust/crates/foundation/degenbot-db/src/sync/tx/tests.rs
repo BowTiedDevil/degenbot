@@ -24,11 +24,15 @@ use crate::sync::registry::{RunRegistry, RunStart, StatusUpdate};
 const ROUNDS: u64 = 3;
 const SEED_HEIGHT: u64 = 1000;
 const NOW_MS: i64 = 1_000;
-/// How long the contention helper holds its chunk commit's write lock: longer
-/// than the 5 s budget that killed siblings before this seam was pinned, and
-/// far longer than the measured steady-state window (13-88 ms), so a sibling
-/// window that survives it waited rather than found the lock free.
+/// How long the contention helper holds its chunk commit's write lock: inside
+/// `crate::pragma::BUSY_TIMEOUT_MS` so the sibling waits it out rather than
+/// failing, and far longer than the measured steady-state window (13-88 ms), so
+/// a sibling window that survives it waited rather than found the lock free.
 const HELD_CHUNK_COMMIT: Duration = Duration::from_secs(6);
+const _: () = assert!(
+    HELD_CHUNK_COMMIT.as_millis() < crate::pragma::BUSY_TIMEOUT_MS as u128,
+    "the held commit window must stay inside the busy-timeout budget"
+);
 /// How long each writer holds its read before it writes. Each round's read is
 /// taken before either process writes, so the pair always meets the same
 /// read-then-write shape an independent-market commit has.
@@ -257,9 +261,9 @@ fn wait_for_held_window(held_marker: &Path) {
     }
 }
 
-/// The cross-family contention seam (card X7GVPD): one run holds a chunk
-/// commit's write lock for longer than the pre-fix `busy_timeout` budget while a
-/// sibling run commits its own read-then-write windows on the same file.
+/// The cross-family contention seam: one run holds a chunk
+/// commit's write lock for 6 s while a sibling run commits its own
+/// read-then-write windows on the same file.
 ///
 /// The two runs hold disjoint projection scopes, so no fence serializes them;
 /// what serializes them is `SQLite`'s file-level write lock, absorbed by

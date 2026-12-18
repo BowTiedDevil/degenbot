@@ -6,11 +6,12 @@
 //! I/O-free `crate::aerodrome_v2_state` / `crate::v2_state` types, ADR-001),
 //! the swap-read arm (every variant behind one entry), the resolve projection
 //! as a pure function of the family state slice, and the family-local
-//! apply/observe behavior over those slices. It reads NO state owner and
-//! consumes NO solver kernel — [`capture_hop`] returns the sibling family
-//! module's hop payload (`solve::SolidlyHopState`, ADR-073 A7) directly; the
-//! substrate resolve row only wraps it into the `ResolvedHop` variant and
-//! carries the state nonce.
+//! apply/observe behavior over those slices. The read half reads NO state
+//! owner and consumes NO solver kernel — [`capture_hop`] returns the sibling
+//! family module's hop payload (`solve::SolidlyHopState`, ADR-073 A7)
+//! directly; the substrate resolve row only wraps it into the `ResolvedHop`
+//! variant and carries the state nonce. The `solve` module at the bottom of
+//! this file is the family's solve half and consumes the solver kernel.
 //!
 //! # The family map
 //!
@@ -42,15 +43,15 @@
 //!
 //! No separate calc doors: the family's contract-level view surface (the
 //! on-chain `getAmountOut` over the stable invariant) IS the read door; the
-//! solve-side envelope lines stay in the solver's family module
+//! solve-side envelope lines stay in the `solve` module below
 //! (GLOSSARY "Family module").
 //!
 //! # The sentinel contract is NOT re-litigated here
 //!
 //! The legacy `Ok(U256::ZERO)` sentinel semantics stay AS-IS: a zero
 //! exact-input read answers `Ok(ZERO)` (on-chain `getAmountOut(0) = 0`).
-//! (The not-yet-Rust-side sentinel on non-STANDARD Curve styles is C6's
-//! retirement, untouched here.)
+//! Non-STANDARD Curve styles still answer the typed `NotComputable` sentinel;
+//! this module does not change that contract.
 //!
 //! # Design-private math (structural, load-bearing)
 //!
@@ -82,9 +83,9 @@ use alloy::primitives::U256;
 
 use degenbot_math::solidly;
 
-use crate::state::v3_state::SimulateSwapError;
-
-use super::door::{Observe, Observed, ReadOutcome, SwapReadRequest};
+use super::door::{
+    Observe, Observed, ReadOutcome, SimpleReadError, SwapReadRefusal, SwapReadRequest,
+};
 #[cfg(test)]
 use degenbot_core::fee::{fee_fraction, fee_ratio};
 
@@ -210,6 +211,11 @@ pub fn capture_hop(
 /// a Solidly slice has no tick words to miss.)
 #[must_use]
 pub fn read_swap(design: SolidlyState<'_>, request: SwapReadRequest) -> ReadOutcome {
+    if let SwapReadRequest::ExactIn { amount_in, .. } = request {
+        if amount_in.is_zero() {
+            return ReadOutcome::ZeroInput;
+        }
+    }
     let read = match design {
         SolidlyState::Aerodrome { identity, state } => {
             read_aerodrome_stable_swap(state, identity, request)
@@ -220,7 +226,7 @@ pub fn read_swap(design: SolidlyState<'_>, request: SwapReadRequest) -> ReadOutc
             decimals,
         } => read_camelot_stable_swap(state, identity, decimals, request),
     };
-    ReadOutcome::simple(read)
+    ReadOutcome::from_simple(read)
 }
 
 /// The observe door — family-local GET behavior over one slice. Both probes
@@ -264,12 +270,12 @@ fn read_aerodrome_stable_swap(
     state: &AerodromeV2PoolState,
     identity: &AerodromeV2PoolIdentity,
     request: SwapReadRequest,
-) -> Result<U256, SimulateSwapError> {
+) -> Result<U256, SimpleReadError> {
     if !identity.stable {
         // The constant-product invariant is the reserve-pair family's
         // Aerodrome door (ADR-073 D1): the central rows route a volatile
         // identity there. Refuse rather than mis-price with stable math.
-        return Err(SimulateSwapError::NotComputable);
+        return Err(SimpleReadError::NotComputable);
     }
     let fee = identity.fee;
     let (reserves_0, reserves_1) = (state.reserve0.to::<U256>(), state.reserve1.to::<U256>());
@@ -297,7 +303,7 @@ fn read_aerodrome_stable_swap(
                 U256::from(fee.fee_numer()),
                 U256::from(fee.denominator()),
             )
-            .map_err(|_| SimulateSwapError::NotComputable)
+            .map_err(|_| SimpleReadError::NotComputable)
         }
         SwapReadRequest::ExactOut {
             zero_for_one,
@@ -318,10 +324,12 @@ fn read_aerodrome_stable_swap(
                 U256::from(fee.fee_numer()),
                 U256::from(fee.denominator()),
             )
-            .map_err(|_| SimulateSwapError::NotComputable)
+            .map_err(|_| SimpleReadError::NotComputable)
         }
-        // A variant this family doesn't answer is a typed refusal.
-        _ => Err(SimulateSwapError::NotComputable),
+        // A variant this family doesn't answer names the request.
+        _ => Err(SimpleReadError::Refused(
+            SwapReadRefusal::UnsupportedRequest(request.kind_name()),
+        )),
     }
 }
 
@@ -338,11 +346,6 @@ fn read_aerodrome_stable_swap(
 /// reaches this arm (the central rows route it to the reserve-pair family's
 /// V2 door); refused defensively here.
 ///
-/// No central row routes the Camelot stable READ through this door yet (the
-/// resolve row routes the family's PROJECTION through [`capture_hop`]); the
-/// read arm completes the family's contract so a routed row has one door to
-/// call — the family's read story is whole even where the wiring lags.
-///
 /// Exact output stays refused for THIS species: the Camelot `k`/`get_y` pair
 /// has no inverse leaf in the math tree (`calc_exact_out_stable_solidly` is
 /// the Solidly pair's, and the companion has no Camelot tokens-in arm either),
@@ -353,19 +356,21 @@ fn read_camelot_stable_swap(
     identity: &V2PoolIdentity,
     decimals: (U256, U256),
     request: SwapReadRequest,
-) -> Result<U256, SimulateSwapError> {
+) -> Result<U256, SimpleReadError> {
     if !identity.stable_swap {
         // The constant-product invariant is the reserve-pair family's V2
         // door (ADR-073 D1): the central rows route a volatile identity
         // there. Refuse rather than mis-price with stable math.
-        return Err(SimulateSwapError::NotComputable);
+        return Err(SimpleReadError::NotComputable);
     }
     let SwapReadRequest::ExactIn {
         zero_for_one,
         amount_in,
     } = request
     else {
-        return Err(SimulateSwapError::NotComputable);
+        return Err(SimpleReadError::Refused(
+            SwapReadRefusal::UnsupportedRequest(request.kind_name()),
+        ));
     };
     // Legacy sentinel semantics, AS-IS: `getAmountOut(0) = 0`.
     if amount_in.is_zero() {
@@ -387,7 +392,7 @@ fn read_camelot_stable_swap(
         U256::from(ratio.fee_numer()),
         U256::from(ratio.denominator()),
     )
-    .map_err(|_| SimulateSwapError::NotComputable)
+    .map_err(|_| SimpleReadError::NotComputable)
 }
 
 #[cfg(test)]
@@ -531,7 +536,7 @@ mod tests {
                     amount_in: U256::ZERO,
                 }
             ),
-            ReadOutcome::Amount(U256::ZERO)
+            ReadOutcome::ZeroInput
         );
     }
 
@@ -645,7 +650,26 @@ mod tests {
                     amount_in: U256::ZERO,
                 }
             ),
-            ReadOutcome::Amount(U256::ZERO)
+            ReadOutcome::ZeroInput
+        );
+    }
+
+    #[test]
+    fn camelot_exact_out_is_a_named_refusal_not_not_computable() {
+        let (identity, state) = camelot_fixture();
+        assert_eq!(
+            read_swap(
+                SolidlyState::Camelot {
+                    identity: &identity,
+                    state: &state,
+                    decimals: camelot_scales(),
+                },
+                SwapReadRequest::ExactOut {
+                    zero_for_one: true,
+                    amount_out: U256::from(10u64),
+                },
+            ),
+            ReadOutcome::Refused(SwapReadRefusal::UnsupportedRequest("exact-out"))
         );
     }
 
@@ -751,9 +775,6 @@ mod tests {
         assert_eq!(hop.token_in, 1);
         assert_eq!(hop.fee_numer, U256::from(30u64));
         assert_eq!(hop.fee_denom, U256::from(10_000u64));
-
-        let _ = identity;
-        let _ = state;
     }
 
     #[test]
@@ -984,9 +1005,21 @@ pub(crate) mod solve {
             return Ok(None);
         };
 
-        solve_golden_section_path_int(&v2_equiv, &|x| simulate_solidly_path(x, hops), &|x| {
-            simulate_solidly_path_outputs(x, hops)
-        })
+        solve_golden_section_path_int(
+            &v2_equiv,
+            &|x| simulate_solidly_path(x, hops),
+            &|x| simulate_solidly_path_outputs(x, hops),
+            HopType::SolidlyStable,
+            &|error| {
+                matches!(
+                    error.kind,
+                    MixedPathErrorKind::V2(degenbot_math::v2::HopSwapError::Overflow)
+                        | MixedPathErrorKind::Solidly(
+                            degenbot_math::solidly::SolidlyMathError::Overflow
+                        )
+                )
+            },
+        )
     }
 
     /// Build the V2-equivalent [`IntHopState`] for a hop in a Solidly solve
@@ -1558,8 +1591,11 @@ pub(crate) mod solve {
                     gamma_numer: U256::from(997u64),
                     fee_denom: U256::from(1000u64),
                 };
-                let bound = path_output_bound_at(&[Some(hop)], &U256::from(x), &crate::solve::runtime::SolveRuntimeConfig::default())
-                    .unwrap_or(U256::ZERO);
+                let Some(bound) = path_output_bound_at(&[Some(hop)], &U256::from(x), &crate::solve::runtime::SolveRuntimeConfig::default()) else {
+                    return Err(proptest::test_runner::TestCaseError::fail(format!(
+                        "solidly-volatile bound could not be derived (r0={r0},r1={r1},x={x},t={token_in})"
+                    )));
+                };
                 let state = crate::solve::SolidlyHopState {
                     reserves_0: U256::from(r0),
                     reserves_1: U256::from(r1),
@@ -1591,8 +1627,11 @@ pub(crate) mod solve {
             ) {
                 let reserve_out = if token_in == 0 { r1 } else { r0 };
                 let hop = HopMath::ReserveCap { reserve_out: U256::from(reserve_out) };
-                let bound = path_output_bound_at(&[Some(hop)], &U256::from(x), &crate::solve::runtime::SolveRuntimeConfig::default())
-                    .unwrap_or(U256::ZERO);
+                let Some(bound) = path_output_bound_at(&[Some(hop)], &U256::from(x), &crate::solve::runtime::SolveRuntimeConfig::default()) else {
+                    return Err(proptest::test_runner::TestCaseError::fail(format!(
+                        "solidly-stable bound could not be derived (r0={r0},r1={r1},x={x},t={token_in})"
+                    )));
+                };
                 let state = crate::solve::SolidlyHopState {
                     reserves_0: U256::from(r0),
                     reserves_1: U256::from(r1),

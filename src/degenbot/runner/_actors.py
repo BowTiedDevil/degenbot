@@ -52,12 +52,9 @@ def build_bot(cfg: ArbitrageConfig) -> Bot:
     """Build the Python-companion bot actor over the configured node.
 
     ADR-005: the Bot's build path (ERC20 + V2/V3/V4 pool construction) issues
-    many ``eth_call``s via ``BotIo`` → ``provider.call``. A web3.py sync backend
-    (``from_web3``) holds the GIL through every ``requests.post`` on the
-    event-loop thread, starving the asyncio loop during ``build_paths``. Use the
-    Rust ``AlloyProvider`` instead — ``PyAlloyProvider.call`` releases the GIL
-    (``py.detach``) and does HTTP in Rust, so the pump/consumer can proceed and
-    RPC is faster.
+    many ``eth_call``s via ``BotIo`` → ``provider.call``. ``PyAlloyProvider.call``
+    releases the GIL (``py.detach``) and does HTTP in Rust, so the pump/consumer
+    can proceed while builds run and RPC is faster.
 
     Returns:
         The bot actor over an Alloy-backed provider.
@@ -136,16 +133,10 @@ def build_sim_ctx(
         contracts_dir=cfg.contracts_dir or None,
     )
     # The inline-sim stance (`DEGENBOT_SOLVE_INLINE_SIM`) needs the ENGINE hook
-    # installed from this session's sim config — without it stance=1 carries no
-    # payloads (harmless but inert). Cheap Arc-clone wiring; the engine only
-    # calls the hook under the stance, so installing it unconditionally is a
-    # no-op when off. The object installed is the PyO3 adapter, not engine
-    # policy: it wraps this session's `PySimulateContext` and the Python
-    # escalation port, so only this binding layer can build it. That is the
-    # permanent reason the install stays here — the core owns the simulator
-    # contract and the stance-gated call, and this adapter is its thin bridge.
-    # The before-resume placement is structural rather than a separate rule: it
-    # is the point where the session's sim context and the engine both exist.
+    # installed before the session resumes; the engine calls it only under the
+    # stance, so installing it unconditionally is inert when off. The installed
+    # object is the PyO3 adapter wrapping this session's `PySimulateContext`
+    # and Python escalation port, not engine policy.
     engine_registry.engine.install_inline_simulator(sim_ctx)
     return sim_ctx
 

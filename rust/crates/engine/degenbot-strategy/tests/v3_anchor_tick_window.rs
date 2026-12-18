@@ -174,6 +174,9 @@ fn runtime(ticks: &[i32]) -> (MarketContext, u64, u64) {
         token1_id: weth_id,
         address: MID,
         fees: v2_fee_pair(),
+        variant: degenbot_pools::DexVariant::UniswapV2,
+        factory: alloy::primitives::Address::ZERO,
+        stable_swap: false,
     });
     (
         market_context(
@@ -240,6 +243,9 @@ fn admit_mid(solver: &mut BackrunSolver) -> u64 {
                     address: MID,
                     token0: TOK,
                     token1: WETH,
+                    variant: degenbot_pools::DexVariant::UniswapV2,
+                    factory: alloy::primitives::Address::ZERO,
+                    stable_swap: false,
                 },
                 state: V2State {
                     reserve0: 2_000,

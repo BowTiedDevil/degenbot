@@ -7,34 +7,45 @@ client) writes ONE JSON command line and reads ONE JSON response line. The wire
 format is minimal and versioned so a client built earlier still talks to a
 running host built later.
 
-Wire protocol (one JSON object per line, newline-terminated). Request lines::
+Wire protocol (one JSON object per line, newline-terminated). Each request
+carries ``op`` and a ``payload`` object::
 
     {
         "op": "add_path",
-        "steps": [
-            {"family": "V2|V3|V4", "address": "0x..", "hash": "0x..(32-byte v4 pool_id, v4 only)"},
-            ...,
-        ],
-        "directions": [true, false],
-    }  # optional; auto-resolved if absent
-    {"op": "discover", "bound": 5}  # bounded on-demand discovery
+        "payload": {
+            "steps": [
+                {
+                    "family": "V2|V3|V4",
+                    "address": "0x..",
+                    "hash": "0x..(32-byte v4 pool_id, v4 only)",
+                },
+                ...,
+            ],
+            "directions": [true, false],  # optional; auto-resolved if absent
+        },
+    }
+    {"op": "discover", "payload": {"bound": 5}}  # bounded on-demand discovery
 
     {
         "op": "probe_path",
-        "path_id": 42,
-        "optimal_input": 1000000000000000,
-        "capital": "self_fund",  # "production" | "self_fund" | "zero_balance"
+        "payload": {
+            "path_id": 42,
+            "optimal_input": 1000000000000000,
+            "capital": "self_fund",  # "production" | "self_fund" | "zero_balance"
+        },
     }  # optional capital/optimal_input; capital defaults to self_fund
     {
         "op": "set_fleet_posture",
-        "cordon_enter_events": 2,  # ANY subset of the six cordon_* keys
-        "cordon_enter_window_ms": 1000,  # (the typed DEGENBOT_FLEET_CORDON_*
-        "cordon_duty_percent": 2.0,  # keys); at least one is required;
-        "cordon_duty_window_ms": 5000,  # absent keys keep the live value;
-        "cordon_exit_clean_ms": 10000,  # cordon_sim_intake_floor also takes
-        "cordon_sim_intake_floor": 2,  # null = restore half the slot cap
+        "payload": {
+            "cordon_enter_events": 2,  # ANY subset of the six cordon_* keys
+            "cordon_enter_window_ms": 1000,  # (the typed DEGENBOT_FLEET_CORDON_*
+            "cordon_duty_percent": 2.0,  # keys); at least one is required;
+            "cordon_duty_window_ms": 5000,  # absent keys keep the live value;
+            "cordon_exit_clean_ms": 10000,  # cordon_sim_intake_floor also takes
+            "cordon_sim_intake_floor": 2,  # null = restore half the slot cap
+        },
     }
-    {"op": "get_fleet_posture"}  # read the live thresholds + posture
+    {"op": "get_fleet_posture", "payload": {}}  # read thresholds + posture
 
 Response lines::
 
@@ -72,13 +83,12 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from degenbot import fleet
 from degenbot.logging import logger
-from degenbot.pathfinding import POOL_KIND_BY_LABEL, POOL_KIND_LABELS, PoolKind
+from degenbot.pathfinding import POOL_KIND_BY_LABEL, POOL_KIND_LABELS, PathStep, PoolKind
 from degenbot.runner._sim_submit import ProbeCapital
 from degenbot.utils.tasks import cancel_and_reap
 
@@ -90,6 +100,7 @@ if TYPE_CHECKING:
         SimulateVerdict,
         ZeroCapitalDeficit,
     )
+    from degenbot.types.chain import ChecksummedAddress
 
 #: Map the PUBLIC wire labels (`V2`/`V3`/`V4`) to the typed pool families used
 #: by pathfinding, minted from the core's exported label list
@@ -101,22 +112,6 @@ _FAMILY_TO_POOL_KIND = POOL_KIND_BY_LABEL
 #: Handler signature: ``async def (op: str, payload: dict) -> dict`` returning a
 #: response with ``detail`` (ok) or ``error`` (failure).
 OperatorHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
-
-
-@dataclass
-class StepSpec:
-    """A hop descriptor in the discovery-item shape the pipeline consumes.
-
-    Attributes:
-        type: The typed pool family for the hop (V2/V3/V4).
-        address: The pool address (``0x`` + 40 hex).
-        hash: The V4 pool id (``0x`` + 64 hex) when ``type`` is ``PoolKind.V4``.
-
-    """
-
-    type: PoolKind
-    address: str
-    hash: object | None = None
 
 
 def capital_from_wire(payload: dict[str, Any]) -> ProbeCapital:
@@ -157,17 +152,19 @@ def capital_from_wire(payload: dict[str, Any]) -> ProbeCapital:
         raise ValueError(msg) from None
 
 
-def step_from_wire(step: dict[str, Any]) -> StepSpec:
-    """Translate a wire ``steps`` entry into a :class:`StepSpec`.
+def step_from_wire(step: dict[str, Any]) -> PathStep:
+    """Translate a wire ``steps`` entry into the pathfinding :class:`PathStep`.
 
     Args:
         step: ``{"family": "V2|V3|V4", "address": "0x..", "hash": "0x.."?}``.
 
     Returns:
-        A :class:`StepSpec` mapping ``family`` to its typed pool kind.
+        A :class:`PathStep` mapping ``family`` to its typed pool kind.
 
     Raises:
-        ValueError: if ``family`` is not V2/V3/V4 or ``address`` is absent.
+        ValueError: if family is not V2/V3/V4 or address is absent.
+        TypeError: if address or hash is not a string, the V4 hash is missing,
+            or a non-V4 step carries a hash.
 
     """
     family = step.get("family")
@@ -182,7 +179,24 @@ def step_from_wire(step: dict[str, Any]) -> StepSpec:
     if not address:
         msg = f"{family} step is missing an address"
         raise ValueError(msg)
-    return StepSpec(type=pool_kind, address=address, hash=step.get("hash"))
+    if not isinstance(address, str):
+        msg = f"{family} step address must be a string"
+        raise TypeError(msg)
+    step_hash = step.get("hash")
+    if step_hash is not None and not isinstance(step_hash, str):
+        msg = f"{family} step hash must be a string"
+        raise TypeError(msg)
+    if pool_kind is PoolKind.V4 and step_hash is None:
+        msg = f"{family} step is missing a hash"
+        raise ValueError(msg)
+    if pool_kind is not PoolKind.V4 and step_hash is not None:
+        msg = f"{family} step carries a hash but is not V4"
+        raise TypeError(msg)
+    return PathStep(
+        type=pool_kind,
+        address=cast("ChecksummedAddress", address),
+        hash=step_hash,
+    )
 
 
 #: The six fleet-posture threshold key names `set_fleet_posture` accepts
@@ -674,7 +688,8 @@ async def send_command(socket_path: str, op: str, payload: dict[str, Any]) -> di
 
     Args:
         socket_path: the Unix domain socket path the server listens on.
-        op: command op (``add_path`` / ``discover``).
+        op: command op (``add_path`` / ``discover`` / ``probe_path`` /
+            ``set_fleet_posture`` / ``get_fleet_posture``).
         payload: the command payload.
 
     Returns:

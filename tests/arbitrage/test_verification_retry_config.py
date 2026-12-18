@@ -151,7 +151,7 @@ def test_the_engine_registry_carries_the_seed_and_forwards_the_value() -> None:
         snapshot_block=registry.verify_snapshot_block,
         policy=policy,
     )
-    registry.run_registration_lifecycle(value)
+    registry.run_registration_lifecycle_blocking(value)
 
     assert registry.verify_snapshot_block == 18_000_050
     assert len(engine.calls) == 1, "exactly one core lifecycle entry"

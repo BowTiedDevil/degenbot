@@ -1,4 +1,4 @@
-//! Exact affine-shifted Möbius closed form for a single path piece .
+//! Exact affine-shifted Möbius closed form for a single path piece.
 //!
 //! Within one ending-range tuple piece, an N-hop V2/concentrated liquidity path's output is
 //! EXACTLY Möbius in the path input `x`: per-hop constant-product maps
@@ -13,11 +13,10 @@
 //! ```
 //!
 //! with signed integer coefficients composed by 2×2 matrix multiplication.
-//! This module computes `(A, B, C, D)` directly, replacing the transitional
-//! unshifted-coefficients + additive-gross anchor of the active-set walk
-//! (`concentrated_liquidity::walk_piece_anchor`), which mispriced downstream
-//! crossings (they are paid from an upstream hop's OUTPUT, not the path
-//! input).
+//! This module computes `(A, B, C, D)` directly for a piece; production reaches
+//! the memoizing [`ShiftedPieceComposer`], while the transitional
+//! unshifted-coefficients + additive-gross anchor remains in
+//! `concentrated_liquidity::active_set` as the test A/B baseline.
 //!
 //! The piece argmax of `P(x) = O(x) − x` is closed form:
 //!
@@ -60,9 +59,8 @@
 //! [`shifted_piece_model_optimal_input`] and never branch on which path
 //! ran.
 
-// The Möbius 2×2 matrix entries are canonically `a, b, c, d`; the module is
-// already `non_snake_case`-allowed for that reason, so the matching
-// clippy lint is allowed here too.
+// The Möbius 2×2 matrix entries are canonically `a, b, c, d`, so the
+// matching clippy lint is allowed here.
 #![expect(clippy::many_single_char_names)]
 // `ShiftedMobiusPieceCoefficients::Fast` holds four fixed-width I1024 stack
 // values on purpose — the fast path's zero-allocation storage IS the point.
@@ -538,7 +536,7 @@ pub fn compute_shifted_piece_mobius_coefficients(
 }
 
 // ---------------------------------------------------------------------------
-// Incremental prefix-fold composer (loop-17 anchor memoization)
+// Incremental prefix-fold composer
 // ---------------------------------------------------------------------------
 
 /// Byte-exact incremental composer for the walk's successive piece anchors.
@@ -563,6 +561,10 @@ pub fn compute_shifted_piece_mobius_coefficients(
 #[derive(Default)]
 pub struct ShiftedPieceComposer {
     last_ks: Vec<usize>,
+    /// The hop table the staged prefix was composed from. A new table with the
+    /// same `ks` tuple is a different piece, so the prefix is only reusable
+    /// for hops that also match byte-for-byte.
+    last_hops: Vec<ShiftedPieceHop>,
     /// Prefix partials of the last piece, one per hop. All entries share one
     /// representation (`Fast` or `Big`), enforced by the commit paths.
     stages: Vec<StageCoeffs>,
@@ -579,6 +581,7 @@ impl ShiftedPieceComposer {
     pub fn new() -> Self {
         Self {
             last_ks: Vec::new(),
+            last_hops: Vec::new(),
             stages: Vec::new(),
         }
     }
@@ -599,16 +602,18 @@ impl ShiftedPieceComposer {
         assert!(!hops.is_empty(), "shifted piece needs at least one hop");
         let n = hops.len();
 
-        // Longest common prefix with the previous piece's tuple.
-        let shared = if self.last_ks.len() == n && self.stages.len() == n {
-            self.last_ks
-                .iter()
-                .zip(ks.iter())
-                .take_while(|(a, b)| a == b)
-                .count()
-        } else {
-            0
-        };
+        // Longest common prefix with the previous piece's tuple AND hop table:
+        // the memo key is the pair (ks, hops), so a reused composer cannot
+        // return a prefix computed from a different hop sequence.
+        let mut shared = 0;
+        if self.last_ks.len() == n && self.stages.len() == n && self.last_hops.len() == n {
+            for i in 0..n {
+                if self.last_ks[i] != ks[i] || !same_shifted_hop(&self.last_hops[i], &hops[i]) {
+                    break;
+                }
+                shared += 1;
+            }
+        }
 
         // Fast extension only when the reusable prefix is fast-typed.
         let fast_extensible = shared > 0
@@ -623,7 +628,7 @@ impl ShiftedPieceComposer {
                     Some(StageCoeffs::Fast(c)) => c.clone(),
                     _ => unreachable!("fast extension produces only fast stages"),
                 };
-                self.commit(stages, ks);
+                self.commit(stages, ks, hops);
                 return ShiftedMobiusPieceCoefficients::Fast(final_coeffs);
             }
             // Fast failed at or after the shared prefix: the memo stages are
@@ -634,7 +639,7 @@ impl ShiftedPieceComposer {
                 Some(StageCoeffs::Big(c)) => c.clone(),
                 _ => unreachable!("big extension produces only big stages"),
             };
-            self.commit(stages, ks);
+            self.commit(stages, ks, hops);
             return ShiftedMobiusPieceCoefficients::Big(final_coeffs);
         }
 
@@ -644,7 +649,7 @@ impl ShiftedPieceComposer {
             Some(StageCoeffs::Big(c)) => c.clone(),
             _ => unreachable!("big extension produces only big stages"),
         };
-        self.commit(stages, ks);
+        self.commit(stages, ks, hops);
         ShiftedMobiusPieceCoefficients::Big(final_coeffs)
     }
 
@@ -701,10 +706,20 @@ impl ShiftedPieceComposer {
         stages
     }
 
-    fn commit(&mut self, stages: Vec<StageCoeffs>, ks: &[usize]) {
+    fn commit(&mut self, stages: Vec<StageCoeffs>, ks: &[usize], hops: &[ShiftedPieceHop]) {
         self.stages = stages;
         self.last_ks = ks.to_vec();
+        self.last_hops = hops.to_vec();
     }
+}
+
+fn same_shifted_hop(a: &ShiftedPieceHop, b: &ShiftedPieceHop) -> bool {
+    a.hop.reserve_in == b.hop.reserve_in
+        && a.hop.reserve_out == b.hop.reserve_out
+        && a.hop.gamma_numer == b.hop.gamma_numer
+        && a.hop.fee_denom == b.hop.fee_denom
+        && a.gross_input_offset == b.gross_input_offset
+        && a.output_offset == b.output_offset
 }
 
 /// Attempt the I1024 fast-path composition. Returns `None` as soon as any
@@ -936,7 +951,8 @@ mod tests {
     /// Degenerate compositions do not panic and return None.
     #[test]
     fn degenerate_compositions_return_none() {
-        // Zero gamma → C = 0 → degenerate.
+        // γ=1/1e6 on equal 1e6 reserves is not a profitable envelope:
+        // det <= D^2, so no positive input maximizes profit.
         let zero_gamma = IntHopState::new(u256(1_000_000), u256(1_000_000), 1, 1_000_000);
         let hops = [ShiftedPieceHop {
             hop: zero_gamma,
@@ -999,9 +1015,72 @@ mod tests {
             })
             .collect();
         let coeffs = compute_shifted_piece_mobius_coefficients(&hops);
-        // Must have taken the Big path AND returned without panic.
+        // Must have taken the Big path.
         assert!(matches!(coeffs, ShiftedMobiusPieceCoefficients::Big(_)));
-        let _ = shifted_piece_model_optimal_input(&coeffs); // no panic
+        let result = shifted_piece_model_optimal_input(&coeffs);
+        let fresh = compute_big(&hops);
+        assert_eq!(
+            result,
+            big_model_optimal_input(&fresh),
+            "the dispatched Big optimum must equal the direct Big computation"
+        );
+        assert!(
+            result.is_none(),
+            "every hop in this fixture shrinks its reserve, so no profitable envelope exists"
+        );
+    }
+
+    #[test]
+    fn composer_memo_separates_different_hop_tables_at_the_same_ks() {
+        let table_a: Vec<ShiftedPieceHop> = vec![
+            ShiftedPieceHop {
+                hop: v2_hop(1_000_000, 5_000_000),
+                gross_input_offset: U256::ZERO,
+                output_offset: U256::ZERO,
+            },
+            ShiftedPieceHop {
+                hop: v2_hop(1_500_000, 3_000_000),
+                gross_input_offset: U256::ZERO,
+                output_offset: U256::ZERO,
+            },
+        ];
+        let table_b: Vec<ShiftedPieceHop> = vec![
+            ShiftedPieceHop {
+                hop: v2_hop(2_000_000, 4_000_000),
+                gross_input_offset: u256(17),
+                output_offset: u256(23),
+            },
+            ShiftedPieceHop {
+                hop: v2_hop(1_100_000, 6_000_000),
+                gross_input_offset: u256(29),
+                output_offset: u256(31),
+            },
+        ];
+        let ks = [3usize, 7usize];
+        let mut composer = ShiftedPieceComposer::new();
+        let first = composer.piece_coefficients(&table_a, &ks);
+        let second = composer.piece_coefficients(&table_b, &ks);
+        let fresh_b = compute_shifted_piece_mobius_coefficients(&table_b);
+        let fresh_a = compute_shifted_piece_mobius_coefficients(&table_a);
+
+        let (
+            ShiftedMobiusPieceCoefficients::Fast(first_a),
+            ShiftedMobiusPieceCoefficients::Fast(second_fast),
+            ShiftedMobiusPieceCoefficients::Fast(fresh_a_fast),
+            ShiftedMobiusPieceCoefficients::Fast(fresh_b_fast),
+        ) = (first, second, fresh_a, fresh_b)
+        else {
+            panic!("u64-reserve fixtures must take the fast path");
+        };
+        assert_eq!(first_a, fresh_a_fast, "table A matches its fresh fold");
+        assert_eq!(
+            second_fast, fresh_b_fast,
+            "a different hop table with the same ks tuple must recompute, not reuse A's prefix"
+        );
+        assert_ne!(
+            second_fast, fresh_a_fast,
+            "the different table produced a distinct coefficient set"
+        );
     }
 
     /// Loop-17: the memoizing composer must be byte-exact against a fresh

@@ -80,8 +80,7 @@ impl OraclePriceBatch {
 ///
 /// Constructed with the oracle contract address + the shared RPC provider; the
 /// caller resolves *which* oracle address applies (e.g. from the Aave
-/// `getAssetPrice`/reserve-config DB path — ) — this crate CONSUMES
-/// the resolved `Address`.
+/// reserve-config DB path) — this crate CONSUMES the resolved `Address`.
 #[derive(Clone)]
 pub struct AavePriceOracle {
     contract: Contract,
@@ -128,13 +127,12 @@ impl AavePriceOracle {
             .contract
             .call_typed(GET_ASSET_PRICE_SIG, &args, block_number)
             .await?;
-        if values.len() != 1 {
-            return Err(PriceError::Decode(format!(
-                "getAssetPrice() expected 1 return value, got {}",
-                values.len()
-            )));
-        }
-        as_uint(&values[0])
+        let Some(value) = values.first() else {
+            return Err(PriceError::Decode(
+                "getAssetPrice() returned no value".to_string(),
+            ));
+        };
+        as_uint(value)
     }
 
     /// Fetch a batch of prices, keeping every refusal on the record.
@@ -184,75 +182,76 @@ mod tests {
     use super::*;
     use degenbot_abi::abi_types::type_::{AbiType, BitWidth};
     use degenbot_abi::abi_types::value::AbiValue;
-    use degenbot_abi::decoder::decode_for_types;
     use degenbot_abi::encoder::encode_for_types;
 
     // Pinned reference: Aave V3 `AavePriceOracle` on Ethereum mainnet.
-    // The return bytes below are canonical ABI encodings of representative
-    // price values (the sandbox has no live RPC, so bytes are constructed via
-    // the same ABI encoder the chain produces; decode parity vs. the Python
-    // `abi_decode(["uint256"], …)` holds because both implement canonical ABI
-    // decode of the identical bytes).
+    // The tests drive the real reader through `OfflineProvider` with recorded
+    // canonical ABI return bytes; live-node parity is covered by the crate's
+    // integration tests.
     const PINNED_AAVE_V3_ORACLE: &str = "0x54586bE62E3143580F063f948614F4f9F3D2C2D8";
 
-    #[test]
-    fn get_asset_price_uint256_decodes_byte_exact() {
-        // Representative WETH price from a v3 oracle: 1 ETH ≈ $1845 with a
-        // market-agreed 8-decimal USD base unit (oracle emits the USD price in
-        // 8 decimals, like the Chainlink feed it sources from).
+    #[tokio::test]
+    async fn get_asset_price_decodes_the_recorded_return_and_refuses_malformed_bytes() {
+        use degenbot_rpc::offline::{OfflineProvider, RecordedBlock};
+        use std::collections::{BTreeMap, HashMap};
+        use std::sync::Arc;
+
+        const BLOCK: u64 = 21_000_000;
+        let asset = Address::repeat_byte(0x42);
         let price = U256::from(184_500_000_000u64);
         let types = [AbiType::Uint(BitWidth::BITS_256)];
         let encoded = encode_for_types(&types, &[AbiValue::Uint(price, BitWidth::BITS_256)])
             .expect("encode getAssetPrice return");
-        let decoded = decode_for_types(&types, &encoded).expect("decode uint256");
-        // The extract path AavePriceOracle::get_asset_price uses:
-        assert_eq!(as_uint(&decoded[0]).unwrap(), price);
-    }
-
-    #[test]
-    fn get_asset_price_rejects_wrong_arity() {
-        let types = [AbiType::Uint(BitWidth::BITS_256)];
-        // Encode two uint256s on purpose — the decoder returns 2 slots, and
-        // get_asset_price's arity guard must surface a Decode error.
-        let encoded = encode_for_types(
-            &[
-                AbiType::Uint(BitWidth::BITS_256),
-                AbiType::Uint(BitWidth::BITS_256),
-            ],
-            &[
-                AbiValue::Uint(U256::from(1u64), BitWidth::BITS_256),
-                AbiValue::Uint(U256::from(2u64), BitWidth::BITS_256),
-            ],
-        )
-        .expect("encode two uint256s");
-        let decoded = decode_for_types(&types, &encoded).expect("decode (consumes only first)");
-        // decode_for_types with a single-type spec reads exactly one uint256
-        // and ignores trailing bytes; confirm we still get one slot and the
-        // arity check elsewhere is on the meaningful call path. Smoke:
-        assert_ne!(decoded, [] as [degenbot_abi::abi_types::value::AbiValue; 0]);
-
-        // Direct arity guard (what the reader enforces):
-        let empty: [AbiValue; 0] = [];
-        let err = PriceError::Decode(format!(
-            "getAssetPrice() expected 1 return value, got {}",
-            empty.len()
-        ));
-        assert_eq!(
-            err.to_string(),
-            "price-feed decode error: getAssetPrice() expected 1 return value, got 0"
-        );
-    }
-
-    #[test]
-    fn pinned_oracle_constant_is_documented_reference() {
-        // Sanity: the pinned oracle address is the canonical Aave V3
-        // price oracle on Ethereum mainnet. Documentation parity — the actual
-        // return bytes above are encoded by us, but the oracle identity is the
-        // reference the Python OraclePriceFetcher would be pointed at.
-        assert_eq!(
+        let mut calldata = alloy::primitives::keccak256("getAssetPrice(address)").0[0..4].to_vec();
+        calldata.extend_from_slice(&[0u8; 12]);
+        calldata.extend_from_slice(asset.as_slice());
+        let key = format!(
+            "{}:0x{}",
             PINNED_AAVE_V3_ORACLE.to_lowercase(),
-            "0x54586be62e3143580f063f948614f4f9f3d2c2d8"
+            alloy::hex::encode(&calldata)
         );
-        let _ = PINNED_AAVE_V3_ORACLE;
+
+        let provider_for = |result_hex: String| {
+            let calls = HashMap::from([(key.clone(), Some(result_hex))]);
+            let blocks = BTreeMap::from([(
+                BLOCK,
+                RecordedBlock {
+                    timestamp: 17_000_000_000,
+                    calls,
+                    ..RecordedBlock::default()
+                },
+            )]);
+            let recorded = serde_json::json!({ "chain_id": 1, "blocks": blocks }).to_string();
+            OfflineProvider::from_json_str(&recorded)
+                .expect("recorded chain data parses")
+                .as_alloy_provider()
+        };
+
+        let oracle = AavePriceOracle::new(
+            PINNED_AAVE_V3_ORACLE,
+            Arc::new(provider_for(alloy::hex::encode(&encoded))),
+        )
+        .expect("oracle address parses");
+        assert_eq!(
+            oracle
+                .get_asset_price(asset, Some(BLOCK))
+                .await
+                .expect("the recorded return decodes"),
+            price
+        );
+
+        let malformed = AavePriceOracle::new(
+            PINNED_AAVE_V3_ORACLE,
+            Arc::new(provider_for(alloy::hex::encode([0u8; 16]))),
+        )
+        .expect("oracle address parses");
+        let error = malformed
+            .get_asset_price(asset, Some(BLOCK))
+            .await
+            .expect_err("a 16-byte return cannot decode as a uint256");
+        assert!(
+            matches!(error, PriceError::Provider(_) | PriceError::Decode(_)),
+            "malformed return is a decode refusal, got {error:?}"
+        );
     }
 }

@@ -116,6 +116,22 @@ impl AnchoredGraph {
         cap: usize,
         max_hops: usize,
     ) -> (Vec<DfsCycle>, usize) {
+        let (cycles, refusals) =
+            self.weth_entry_cycles_with_refusals(touched, weth_token_id, cap, max_hops);
+        (cycles, refusals.transform)
+    }
+
+    /// The WETH-stake admission with the complete refusal breakdown: the
+    /// enumeration's duplicate-pool and non-chaining refusals beside the
+    /// admission transform's non-WETH refusals.
+    #[must_use]
+    pub fn weth_entry_cycles_with_refusals(
+        &self,
+        touched: &[AnchorPool],
+        weth_token_id: u64,
+        cap: usize,
+        max_hops: usize,
+    ) -> (Vec<DfsCycle>, CycleRefusals) {
         self.enumerate_cycles(touched, cap, max_hops, |cycle| {
             self.rotate_to_entry(&cycle, weth_token_id)
         })
@@ -158,26 +174,28 @@ impl AnchoredGraph {
     /// The shared enumeration loop behind [`Self::cycles_through_touched`] and
     /// [`Self::weth_entry_cycles`]: `transform` maps each freshly
     /// deduplicated directed cycle to the rotation the caller admits, or
-    /// `None` to refuse it. A refused cycle is counted so a caller's trace can
-    /// name the refusal without enumerating it again.
+    /// `None` to refuse it. Every refusal — a duplicate-pool walk, a
+    /// non-chaining/edge-less directed key, and the caller's transform — is
+    /// counted so a caller's trace can name the refusal without enumerating it
+    /// again.
     fn enumerate_cycles<F>(
         &self,
         touched: &[AnchorPool],
         cap: usize,
         max_hops: usize,
         transform: F,
-    ) -> (Vec<DfsCycle>, usize)
+    ) -> (Vec<DfsCycle>, CycleRefusals)
     where
         F: Fn(DfsCycle) -> Option<DfsCycle>,
     {
         if cap == 0 || touched.is_empty() || max_hops < 2 {
-            return (Vec::new(), 0);
+            return (Vec::new(), CycleRefusals::default());
         }
         let touched_keys: HashSet<EdgeKey> =
             touched.iter().map(|p| (p.pool_id, p.pool_kind)).collect();
         let mut seen: HashSet<Vec<(u64, u8, u64)>> = HashSet::new();
         let mut best: Vec<Candidate> = Vec::new();
-        let mut refused = 0usize;
+        let mut refusals = CycleRefusals::default();
         'passes: for pass in 0..2u8 {
             for anchor in touched {
                 let anchor_key = (anchor.pool_id, anchor.pool_kind);
@@ -216,9 +234,11 @@ impl AnchoredGraph {
                     pools.push(anchor_key);
                     pools.extend(open);
                     if has_duplicate(&pools) {
+                        refusals.duplicate_pool += 1;
                         continue;
                     }
                     let Some(key) = self.directed_key(&pools, entry) else {
+                        refusals.non_chaining += 1;
                         continue;
                     };
                     if !seen.insert(key.clone()) {
@@ -229,7 +249,7 @@ impl AnchoredGraph {
                         pools,
                         entry_token_id: entry,
                     }) else {
-                        refused += 1;
+                        refusals.transform += 1;
                         continue;
                     };
                     insert_top(
@@ -249,7 +269,7 @@ impl AnchoredGraph {
         }
         best.sort_by(rank);
         best.truncate(cap);
-        (best.into_iter().map(|c| c.cycle).collect(), refused)
+        (best.into_iter().map(|c| c.cycle).collect(), refusals)
     }
 
     /// Canonical form of a directed cycle for dedup: the minimum rotation of
@@ -286,6 +306,19 @@ impl AnchoredGraph {
     }
 }
 
+/// Why the enumeration loop dropped candidate walks, by branch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CycleRefusals {
+    /// Walks that re-rode a pool (a degenerate duplicate-pool path).
+    pub duplicate_pool: usize,
+    /// Walks whose directed key could not be derived (a non-chaining walk or a
+    /// pool absent from the edge-token index).
+    pub non_chaining: usize,
+    /// Cycles the caller's transform refused (for `weth_entry_cycles`, a
+    /// cycle with no WETH-entry rotation).
+    pub transform: usize,
+}
+
 /// A ranked enumeration candidate: the cycle, its canonical dedup key, and
 /// how many touched pools it carries.
 struct Candidate {
@@ -295,13 +328,13 @@ struct Candidate {
 }
 
 /// The core hop bound for an operator cycle cap: a cap of `n >= 2` hops bounds
-/// a walk to `n - 1` connectors. A cap wider than the core's representable hop
-/// domain admits every trail any graph can hold, so it maps to `None` — the
-/// search's explicit no-cutoff bound — rather than to a largest-value sentinel.
-///
-/// Callers apply the enumeration's `max_hops < 2` guard first.
+/// a walk to `n - 1` connectors. A cap below 2 has no predecessor connector
+/// (returns `None` instead of underflowing). A cap whose `n - 1` is
+/// `u32::MAX` yields `Some(u32::MAX)`; only a cap wider than that
+/// (`n - 1 > u32::MAX`) maps to `None`, the explicit no-cutoff bound.
 fn cycle_hop_bound(max_hops: usize) -> Option<u32> {
-    u32::try_from(max_hops - 1).ok()
+    let connectors = max_hops.checked_sub(1)?;
+    u32::try_from(connectors).ok()
 }
 
 /// Cycles carrying more touched pools rank first; ties break on the canonical
@@ -421,13 +454,19 @@ mod tests {
     use super::*;
     use alloy::primitives::Address;
 
+    #[expect(clippy::expect_used)] // pool_id % 254 is always below 254
     fn v2_edge(pool_id: u64, token0_id: u64, token1_id: u64) -> V2Edge {
         V2Edge {
             pool_id,
             token0_id,
             token1_id,
-            address: Address::new([u8::try_from(pool_id % 254).unwrap_or(0); 20]),
+            address: Address::new(
+                [u8::try_from(pool_id % 254).expect("pool_id % 254 fits in a byte"); 20],
+            ),
             fees: degenbot_core::fee::V2FeePair::from_discovered(Some(3), Some(3), Some(1_000)),
+            variant: degenbot_pools::DexVariant::UniswapV2,
+            factory: alloy::primitives::Address::ZERO,
+            stable_swap: false,
         }
     }
 
@@ -459,8 +498,7 @@ mod tests {
 
     #[test]
     fn touched_pool_mid_cycle_is_found_at_four_hops() {
-        // P:1-2, Q:2-3, R:3-4, S:4-1. Q is touched but never anchors a
-        // connector of P under the old two-connector cap; the only cycle it
+        // P:1-2, Q:2-3, R:3-4, S:4-1. Q is touched and the only cycle it
         // rides is four hops long.
         let graph = build_graph(&[(101, 1, 2), (102, 2, 3), (103, 3, 4), (104, 4, 1)]);
         let cycles =
@@ -481,6 +519,20 @@ mod tests {
         assert!(
             cycles.is_empty(),
             "a cycle that re-rides the pin must be rejected: {cycles:?}"
+        );
+        let (admitted, refusals) =
+            graph.weth_entry_cycles_with_refusals(&[anchor_of(101, 1, 2)], 1, 8, 4);
+        assert!(
+            admitted.is_empty(),
+            "a duplicate-pool walk is never admitted"
+        );
+        assert!(
+            refusals.duplicate_pool > 0,
+            "the duplicate-pool refusal is counted, not dropped silently: {refusals:?}"
+        );
+        assert_eq!(
+            refusals.transform, 0,
+            "no admissible cycle reached the transform"
         );
     }
 
@@ -508,6 +560,12 @@ mod tests {
 
     #[test]
     fn cycle_hop_bound_is_the_connector_count_of_a_valid_cap() {
+        assert_eq!(cycle_hop_bound(0), None, "zero hops cannot underflow");
+        assert_eq!(
+            cycle_hop_bound(1),
+            Some(0),
+            "one hop bounds zero connectors"
+        );
         assert_eq!(cycle_hop_bound(2), Some(1));
         assert_eq!(cycle_hop_bound(3), Some(2));
         assert_eq!(cycle_hop_bound(5), Some(4));

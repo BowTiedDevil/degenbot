@@ -15,13 +15,10 @@ _ZERO = 0
 
 
 def add(a: int, b: int) -> int:
-    """Return add.
-
-    Returns:
-        The computed integer value.
+    """Add two fixed-point numbers.
 
     Raises:
-        EVMRevertError: See function documentation.
+        EVMRevertError: ADD_OVERFLOW when a + b exceeds MAX_UINT256.
 
     """
     if a + b > MAX_UINT256:
@@ -30,13 +27,10 @@ def add(a: int, b: int) -> int:
 
 
 def sub(a: int, b: int) -> int:
-    """Return sub.
-
-    Returns:
-        The computed integer value.
+    """Subtract two fixed-point numbers.
 
     Raises:
-        EVMRevertError: See function documentation.
+        EVMRevertError: SUB_OVERFLOW when b > a.
 
     """
     if b > a:
@@ -45,29 +39,23 @@ def sub(a: int, b: int) -> int:
 
 
 def mul_down(a: int, b: int) -> int:
-    """Return mul down.
-
-    Returns:
-        The computed integer value.
+    """Multiply two fixed-point numbers, rounding down.
 
     Raises:
-        EVMRevertError: See function documentation.
+        EVMRevertError: MUL_OVERFLOW when a * b exceeds MAX_UINT256.
 
     """
     product = a * b
-    if not (a == 0 or product // a == b):
+    if product > MAX_UINT256:
         raise EVMRevertError(error="MUL_OVERFLOW")
     return product // ONE
 
 
 def mul_up(a: int, b: int) -> int:
-    """Return mul up.
-
-    Returns:
-        The computed integer value.
+    """Multiply two fixed-point numbers, rounding up.
 
     Raises:
-        EVMRevertError: See function documentation.
+        EVMRevertError: MUL_OVERFLOW when a * b exceeds MAX_UINT256.
 
     """
     product = a * b
@@ -81,13 +69,11 @@ def mul_up(a: int, b: int) -> int:
 
 
 def div_down(a: int, b: int) -> int:
-    """Return div down.
-
-    Returns:
-        The computed integer value.
+    """Divide two fixed-point numbers, rounding down.
 
     Raises:
-        EVMRevertError: See function documentation.
+        EVMRevertError: ZERO_DIVISION when b == 0; DIV_INTERNAL when a * ONE
+            exceeds MAX_UINT256.
 
     """
     if b == 0:
@@ -104,13 +90,11 @@ def div_down(a: int, b: int) -> int:
 
 
 def div_up(a: int, b: int) -> int:
-    """Return div up.
-
-    Returns:
-        The computed integer value.
+    """Divide two fixed-point numbers, rounding up.
 
     Raises:
-        EVMRevertError: See function documentation.
+        EVMRevertError: ZERO_DIVISION when b == 0; DIV_INTERNAL when a * ONE
+            exceeds MAX_UINT256.
 
     """
     if b == 0:
@@ -186,10 +170,5 @@ def pow_up(x: int, y: int, *, version: PowVersion = PowVersion.V1) -> int:
 
 
 def complement(x: int) -> int:
-    """Return complement.
-
-    Returns:
-        The computed integer value.
-
-    """
+    """Return the fixed-point complement of x: ONE - x when x < ONE, else zero."""
     return ONE - x if x < ONE else _ZERO

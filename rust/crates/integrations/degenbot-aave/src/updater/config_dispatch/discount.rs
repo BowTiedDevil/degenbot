@@ -10,11 +10,10 @@
 //! every settled read position.
 //!
 //! The pre-pass consumes the vToken revision its caller re-resolved per
-//! transaction (stage 1 of `ChunkContext::begin_dispatch`) — with the
-//! deprecation applied, the snapshot must serve the applied revision + the
-//! recorded corpus must carry ZERO `getDiscountPercent` entries (a
-//! chunk-start revision snapshot produces exactly the mutated replay's RPC
-//! shape).
+//! transaction (stage 1 of `ChunkContext::begin_dispatch`). On a pre-deprecation
+//! revision, an unsettled user issues `getDiscountPercent`; a deprecation-applied
+//! revision (V4+) serves zero without an RPC read. The mutated upgrade-span
+//! replay pins that per-tx revision re-resolve.
 //!
 //! Surface table: `tests/fixtures/cassettes/aave_upgrade_spans/UPGRADE-MAP.md` §(A)
 //! row 7 (consumer side of the per-tx revision re-resolve) + §(C) + the
@@ -54,28 +53,21 @@ pub(super) fn dispatch_discount_percent_updated(
 }
 
 /// Discount-token (stkAAVE) ERC20 `Transfer(from, to, value)` →
-/// [`ConfigurationEffect::StkAaveTransfer`] — the canonical + only stkAAVE
-/// balance-mutation channel. Mirrors `stkaave.process_stk_aave_transfer_event`
-/// EXACTLY: processes EVERY Transfer event (including both zero-leg arms),
-/// treating `from == ZERO_ADDRESS` / `to == ZERO_ADDRESS` as a half-event
-/// (skip the zero side, always mutate the real user) via `Option<i64>`
-/// user_ids that are `None` iff the corresponding address is `ZERO_ADDRESS`.
+/// [`ConfigurationEffect::StkAaveTransfer`] — the canonical and only stkAAVE
+/// balance-mutation channel. Processes every Transfer event (including both
+/// zero-leg arms); `from == ZERO_ADDRESS` / `to == ZERO_ADDRESS` is a half-event
+/// that skips the zero side and mutates the real user, carried by
+/// `Option<i64>` user ids that are `None` iff the address is `ZERO_ADDRESS`.
 ///
-/// Scoping:
-/// - Returns `None` if the emitter is NOT `gho_asset.v_gho_discount_token` —
-///   aToken/vToken/scaled-token Transfers are handled by the ops path
-///   (`OperationReducer::reduce_transaction`); only the stkAAVE discount token is this fn's
-///   scope (matches the Python `assert contract_address == discount_token`).
+/// Scoping: returns `None` if the emitter is not
+/// `gho_asset.v_gho_discount_token`; aToken/vToken/scaled-token Transfers are
+/// handled by the ops path (`OperationReducer::reduce_transaction`).
 ///
-/// A zero-leg `Transfer` is a half-event: the `ZERO_ADDRESS` side is skipped
-/// and the real user mutated. It must NOT be dedupe-skipped in favour of a
-/// paired `Staked`/`Redeem` semantic event — that pairing is not an invariant.
-/// Some actions emit ONLY the `Transfer(X→0)` event with no paired `Redeem`,
-/// leaving the sender's `stk_aave_balance` stuck at its pre-burn cache value
-/// → wrong `calculate_gho_discount_rate` → GHO-burn delta overshoots
-/// `prev_scaled_balance` → a negative balance. Staked/Redeem never mutate
-/// balances (they're fetched only for classification in
-/// `fetch_stk_aave_events`); all balance mutation flows through this fn.
+/// A zero-leg Transfer is a half-event: a paired `Staked`/`Redeem` semantic
+/// event is not an invariant, so it must not be dedupe-skipped in favour of
+/// one. Staked/Redeem never mutate balances (they are fetched only for
+/// classification in `fetch_stk_aave_events`); all balance mutation flows
+/// through this fn.
 pub(super) async fn dispatch_stk_aave_transfer(
     ctx: &mut ChunkContext<'_>,
     decoded: &degenbot_decoders::aave_event_decoder::AaveV3Erc20TransferEvent,
@@ -89,30 +81,24 @@ pub(super) async fn dispatch_stk_aave_transfer(
     let Some(g) = gho.as_ref() else {
         return Ok(None);
     };
-    let Some(discount_token) = g
-        .v_gho_discount_token
-        .as_deref()
-        .and_then(|s| s.parse::<Address>().ok())
-    else {
+    let Some(raw_discount_token) = g.v_gho_discount_token.as_deref() else {
         return Ok(None);
     };
+    let discount_token = raw_discount_token.parse::<Address>().map_err(|error| {
+        ConfigDispatchError::DecodeShape(format!(
+            "stored v_gho_discount_token {raw_discount_token:?} is not an address: {error}"
+        ))
+    })?;
     if decoded.token_address != discount_token {
         return Ok(None); // not a stkAAVE Transfer → the ops path handles it.
     }
-    // Matches the Python `if from_address == to_address: return`.
     if decoded.from == decoded.to {
+        // A self-transfer has no balance change.
+
         return Ok(None);
     }
-    // Half-event handling for the zero-leg: skip the
-    // ZERO_ADDRESS side, always resolve + mutate the real user. Mirrors
-    // `process_stk_aave_transfer_event` — the Python skips ZERO_ADDRESS
-    // entirely (`from_user=None`/`to_user=None` collapses to a no-op on that
-    // side). Dedupe-skipping the zero-leg in favour of a paired
-    // Staked/Redeem semantic event is not safe: some actions emit ONLY the
-    // `Transfer(X→0)` event with no paired `Redeem`, leaving the sender's
-    // balance stuck at the pre-burn cache value → wrong
-    // `calculate_gho_discount_rate` → GHO-burn delta overshoots
-    // `prev_scaled_balance` → a negative balance.
+    // Half-event handling: skip the ZERO_ADDRESS side and resolve + mutate the
+    // real user.
     let from_user_id = if decoded.from == Address::ZERO {
         None // the mint-from-zero leg — skipped at apply.
     } else {
@@ -129,10 +115,9 @@ pub(super) async fn dispatch_stk_aave_transfer(
                 .user_id_or_create(&checksum(&decoded.to), 0)?,
         )
     };
-    // Pre-apply backfill of either side when the column is `NULL` — mirrors
-    // Python's `get_or_init_stk_aave_balance` at `block_number - 1` (without
-    // it, an apply would treat `NULL` as zero and omit the pre-event on-chain
-    // balance). No-op when the column is already populated.
+    // Pre-apply backfill of either side when the column is NULL (at
+    // block_number - 1), so apply never treats an unset balance as zero. No-op
+    // when the column is already populated.
     if let Some(uid) = from_user_id {
         backfill_user_stk_aave_balance_if_none(ctx, uid, discount_token).await?;
     }
@@ -177,32 +162,38 @@ async fn backfill_user_stk_aave_balance_if_none(
     Ok(())
 }
 
+/// The chain-wide discount-config fetch has no address filter, so the emitter
+/// guard is the only scope: the GHO asset's vToken must name the decoded
+/// emitter. Returns `None` when the GHO asset is absent or the emitter does not
+/// match (a same-tx `ReserveInitialized` at an earlier logIndex is visible
+/// through the ctx-owned always-fresh accessor).
+fn discount_emitter_asset(
+    ctx: &mut ChunkContext<'_>,
+    v_token_address: &Address,
+) -> Option<degenbot_db::aave::AaveGhoAsset> {
+    let g = ctx.gho_asset()?;
+    if g.v_token_address.as_deref() != Some(&checksum(v_token_address)) {
+        return None;
+    }
+    Some(g)
+}
+
 /// `DiscountTokenUpdated(old, new)` → [`ConfigurationEffect::GhoDiscountTokenUpdated`].
 ///
 /// # Emitter-validation guard
 ///
 /// `fetch_discount_config_logs` is chain-wide (no address filter — the events
 /// emit from any contract). The load-bearing guard filters spurious
-/// chain-wide discount events: returns `Ok(None)` when the GHO vToken FK is
-/// missing OR the decoded
-/// emitter (`decoded.v_token_address` = `log.address()`) doesn't match
-/// `gho_asset.v_token_address`. The apply fn never sees the skip.
+/// chain-wide discount events through [`discount_emitter_asset`]. The apply fn
+/// never sees the skip.
 #[expect(clippy::unnecessary_wraps)]
 pub(super) fn dispatch_discount_token_updated(
     ctx: &mut ChunkContext<'_>,
     decoded: &degenbot_decoders::aave_event_decoder::AaveV3DiscountTokenUpdatedEvent,
 ) -> Result<Option<ConfigurationEffect>, ConfigDispatchError> {
-    // The GHO asset through the ctx-owned always-fresh accessor — the guard
-    // below compares against the just-linked `v_token_address` (a same-tx
-    // `ReserveInitialized` at an earlier logIndex is visible), never a per-tx
-    // snapshot. No row → `Ok(None)` (a chain-wide fetch can surface events from
-    // chains without a seeded GHO market).
-    let Some(g) = ctx.gho_asset() else {
+    let Some(g) = discount_emitter_asset(ctx, &decoded.v_token_address) else {
         return Ok(None);
     };
-    if g.v_token_address.as_deref() != Some(&checksum(&decoded.v_token_address)) {
-        return Ok(None);
-    }
     Ok(Some(ConfigurationEffect::GhoDiscountTokenUpdated {
         gho_token_id: g.id,
         new_discount_token: Some(checksum(&decoded.new_discount_token)),
@@ -220,12 +211,9 @@ pub(super) fn dispatch_discount_rate_strategy_updated(
     ctx: &mut ChunkContext<'_>,
     decoded: &degenbot_decoders::aave_event_decoder::AaveV3DiscountRateStrategyUpdatedEvent,
 ) -> Result<Option<ConfigurationEffect>, ConfigDispatchError> {
-    let Some(g) = ctx.gho_asset() else {
+    let Some(g) = discount_emitter_asset(ctx, &decoded.v_token_address) else {
         return Ok(None);
     };
-    if g.v_token_address.as_deref() != Some(&checksum(&decoded.v_token_address)) {
-        return Ok(None);
-    }
     Ok(Some(ConfigurationEffect::GhoDiscountRateStrategyUpdated {
         gho_token_id: g.id,
         new_strategy: Some(checksum(&decoded.new_strategy)),
@@ -254,13 +242,16 @@ pub(super) fn dispatch_discount_rate_strategy_updated(
 ///   mechanism is deprecated → 0 — the `is_discount_supported` gate
 ///   (revision < 4).
 ///
-/// Returns an empty map when there's no GHO vToken (`gho_vtoken_address` is
-/// `None`) or the revision couldn't be resolved.
+/// Returns an empty map only when the market has no GHO vToken
+/// (`gho_vtoken_address` is `None`). A market whose GHO vToken revision cannot
+/// be resolved refuses: an empty snapshot would silently reduce every user at
+/// discount 0.
 pub(super) async fn build_discount_snapshot(
     reads: &BlockReads<'_>,
     tx_logs: &[&alloy::rpc::types::Log],
     gho_vtoken_address: Option<Address>,
     vtoken_revision: Option<u32>,
+    market_id: i64,
     substrate: &mut crate::updater::run::substrate::ChunkSubstrate,
 ) -> Result<HashMap<Address, U256>, ConfigDispatchError> {
     use degenbot_decoders::aave_event_decoder::{AAVE_BURN_TOPIC, AAVE_MINT_TOPIC};
@@ -269,7 +260,7 @@ pub(super) async fn build_discount_snapshot(
         return Ok(HashMap::new());
     };
     let Some(rev) = vtoken_revision else {
-        return Ok(HashMap::new());
+        return Err(ConfigDispatchError::MissingVtokenRevision(market_id));
     };
 
     let mut snapshot: HashMap<Address, U256> = HashMap::new();
@@ -297,7 +288,7 @@ pub(super) async fn build_discount_snapshot(
             continue;
         };
         if snapshot.contains_key(&user) || rpc_pending.contains(&user) {
-            continue; // first-encounter wins (matches the Python `if user_address not in user_discounts`)
+            continue; // first-encounter wins for duplicate Mint/Burn in one tx
         }
         // The one classification (path #1 settled / #2 chain read / #3
         // deprecated): every caller states the same three inputs, so no two of
@@ -312,16 +303,28 @@ pub(super) async fn build_discount_snapshot(
             },
         ) {
             crate::projection::DiscountPath::Settled(discount) => {
-                snapshot.insert(user, U256::from(u64::try_from(discount).unwrap_or(0)));
+                let discount = u64::try_from(discount).map_err(|_| {
+                    ConfigDispatchError::DecodeShape(format!(
+                        "stored GHO discount {discount} for user {} is negative",
+                        checksum(&user)
+                    ))
+                })?;
+                snapshot.insert(user, U256::from(discount));
             }
             crate::projection::DiscountPath::ChainRead => {
                 rpc_pending.insert(user);
                 rpc_users.push(user);
             }
-            crate::projection::DiscountPath::Deprecated
-            | crate::projection::DiscountPath::NoGhoToken
-            | crate::projection::DiscountPath::UnresolvedRevision => {
+            crate::projection::DiscountPath::Deprecated => {
                 snapshot.insert(user, U256::ZERO);
+            }
+            crate::projection::DiscountPath::NoGhoToken => {
+                return Err(ConfigDispatchError::DecodeShape(
+                    "discount pre-pass classified a known GHO token as absent".to_string(),
+                ));
+            }
+            crate::projection::DiscountPath::UnresolvedRevision => {
+                return Err(ConfigDispatchError::MissingVtokenRevision(market_id));
             }
         }
     }

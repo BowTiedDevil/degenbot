@@ -71,6 +71,9 @@ pub struct ChainStub {
     down: Arc<AtomicBool>,
     values: Arc<Mutex<ChainValues>>,
     refused: Arc<Mutex<HashSet<(u64, Address, U256)>>>,
+    /// Explicit opt-in for the legacy constant default word `SERVED` on an
+    /// unscripted triple; default OFF so a misspelled slot refuses loudly.
+    serve_default_word: Arc<AtomicBool>,
     hold: Arc<AtomicBool>,
     slow: Arc<AtomicBool>,
     /// The deferred BAL gate: while armed, a BAL fetch is genuinely in flight
@@ -99,6 +102,7 @@ impl Default for ChainStub {
             down: Arc::default(),
             values: Arc::default(),
             refused: Arc::default(),
+            serve_default_word: Arc::default(),
             hold: Arc::default(),
             slow: Arc::default(),
             bal_deferred: Arc::default(),
@@ -113,6 +117,24 @@ impl ChainStub {
     #[must_use]
     pub fn serving() -> Self {
         Self::default()
+    }
+
+    /// Serving mode WITH the explicit legacy opt-in: any unscripted storage
+    /// triple answers the constant `SERVED` word. Fixtures that script every
+    /// read they care about should stay on `serving()` so a misspelt slot
+    /// refuses loudly.
+    #[must_use]
+    pub fn serving_unscripted() -> Self {
+        let stub = Self::default();
+        stub.serve_unscripted_default_word();
+        stub
+    }
+
+    /// Explicitly opt into serving the constant `SERVED` word for any
+    /// `(height, address, slot)` the scenario never scripted. Off by default:
+    /// a misspelled slot or forgotten leg must refuse loudly, not read 42.
+    pub fn serve_unscripted_default_word(&self) {
+        self.serve_default_word.store(true, Ordering::Relaxed);
     }
 
     /// Serve one storage word of one block's post state — the chain truth a
@@ -512,13 +534,21 @@ impl ChainStub {
                 data: None,
             });
         }
-        let value = self
+        let value = match self
             .values
             .lock()
             .unwrap()
             .get(&(height, address, slot))
             .copied()
-            .unwrap_or(SERVED);
+        {
+            Some(value) => value,
+            None if self.serve_default_word.load(Ordering::Relaxed) => SERVED,
+            None => {
+                return rpc_failure(&format!(
+                    "the scripted chain serves no storage word for ({height}, {address}, {slot})"
+                ));
+            }
+        };
         ResponsePayload::Success(to_raw_value(&Value::String(format!("{value:#x}"))).unwrap())
     }
 }
@@ -543,19 +573,20 @@ fn bal_json(raw: &[u8]) -> Value {
     }
 }
 
-/// The `n`th request param as raw text.
 /// One `eth_getStorageAt` slot parameter, as the stub node reads it.
 ///
 /// The caller expects it — a slot the probe misspells is a broken probe call,
-/// not a serving decision — so this door only owns the READ. It keeps the
-/// historical radix choice (a `0x`/`0X` prefix selects hex, otherwise decimal)
-/// and refuses a digit-free body, which ruint would answer as zero: the zero
-/// word the probe never asked for.
+/// not a serving decision — so this door only owns the READ. Quantities follow
+/// [`degenbot_core::hex_utils::parse_prefixed_quantity`]: `0x`/`0X` selects
+/// hex, `0o`/`0O` octal, `0b`/`0B` binary, otherwise decimal; a digit-free body
+/// is refused rather than answered as zero (the zero word the probe never
+/// asked for).
 fn storage_slot(text: &str) -> Result<U256, String> {
     degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text)
         .map_err(|error| format!("the slot {text:?} does not parse: {error}"))
 }
 
+/// The `n`th request param as raw text.
 fn param(req: &SerializedRequest, n: usize) -> String {
     let params: Value = serde_json::from_str(req.params().expect("a member carries params").get())
         .expect("member params are JSON");
@@ -649,13 +680,15 @@ impl ChainStub {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::storage_slot;
-    use alloy::primitives::U256;
+    use super::{storage_slot, ChainStub, ResponsePayload, SERVED};
+    use alloy::primitives::{Address, U256};
+    use alloy::rpc::json_rpc::{Id, Request, SerializedRequest};
 
-    /// The digit-free family at the stub node's slot door: ruint's `FromStr`
-    /// reads `""` as zero and skips `_` separators, so a slot with no digits
-    /// refuses instead of serving the zero word the probe never asked for.
+    /// The digit-free family at the stub node's slot door: the shared
+    /// `parse_prefixed_quantity` reader refuses a digit-free body, so the slot
+    /// door refuses instead of serving the zero word the probe never asked for.
     /// (The caller `expect`s, so a misspelled slot still fails the run loudly.)
     #[test]
     fn the_stub_slot_door_refuses_digit_free_bodies_in_every_spelling() {
@@ -669,20 +702,45 @@ mod tests {
         assert_eq!(storage_slot("0x7").expect("a wire slot"), U256::from(7u8));
         assert_eq!(storage_slot("7").expect("a decimal slot"), U256::from(7u8));
 
-        // The domain is the old bare `.parse::<U256>()` one — ruint's `FromStr`
-        // (0x hex, 0o octal, 0b binary, else DECIMAL) with NO outer trim.
-        for (text, expected) in [("0x10", 16u64), ("0o10", 8), ("0b10", 2), ("10", 10)] {
-            assert_eq!(
-                storage_slot(text).expect("a readable slot"),
-                U256::from(expected),
-                "{text:?}"
-            );
-        }
         for text in [" 10", "10 ", " 0x10 "] {
             assert!(
                 storage_slot(text).is_err(),
                 "{text:?} must refuse a padded body"
             );
         }
+    }
+
+    /// An unscripted `(height, address, slot)` refuses by default; the legacy
+    /// constant word is served only after an explicit opt-in.
+    #[test]
+    fn an_unscripted_storage_triple_refuses_unless_the_default_word_is_opted_in() {
+        let stub = ChainStub::serving();
+        let address = Address::new([0x11; 20]);
+        let slot = U256::from(2u64);
+        let request = SerializedRequest::try_from(Request::new(
+            "eth_getStorageAt",
+            Id::Number(1),
+            serde_json::json!([format!("{address:#x}"), format!("{slot:#x}"), "0x64"]),
+        ))
+        .expect("a storage request serializes");
+
+        let ResponsePayload::Failure(payload) = stub.answer_storage(&request) else {
+            panic!("an unscripted storage triple must refuse, not serve a plausible word");
+        };
+        assert!(
+            payload.message.contains("serves no storage word"),
+            "the refusal names the unscripted triple: {}",
+            payload.message
+        );
+
+        stub.serve_unscripted_default_word();
+        let ResponsePayload::Success(raw) = stub.answer_storage(&request) else {
+            panic!("the opted-in default word answers");
+        };
+        assert!(
+            raw.get().contains(&format!("{SERVED:#x}")),
+            "the explicit opt-in serves SERVED: {}",
+            raw.get()
+        );
     }
 }

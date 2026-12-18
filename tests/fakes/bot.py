@@ -54,6 +54,11 @@ class FakeBot:
         if self._events is not None:
             self._events.append(name)
 
+    def close_snapshot_tx(self) -> None:
+        """Commit the snapshot read tx on the Rust handle when one exists."""
+        if self._py_bot is not None:
+            self._py_bot.close_snapshot_tx()  # type: ignore[attr-defined]
+
     def release_python_state(self) -> None:
         """Record the state trim; dropping the Python refs is the caller's job."""
         self.released = True

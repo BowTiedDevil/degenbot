@@ -8,22 +8,15 @@ use alloy::primitives::Address;
 /// Register a V4 pool (manager `[0x44; 20]`, on-chain id `[0xee; 32]`) so the
 /// id round-trip covers the key-shaped family too.
 fn register_v4(core: &mut BotState) -> u64 {
-    core.register_v4_pool(&RegisterV4PoolParams {
-        pool_manager: Address::from([0x44u8; 20]),
-        pool_id: [0xeeu8; 32],
-        pool_key: V4PoolKey {
-            currency0: Address::ZERO,
-            currency1: Address::from([1u8; 20]),
-            fee: 500,
-            tick_spacing: 10,
-            hooks: Address::ZERO,
-        },
-        sqrt_price_x96: U256::from(1u128) << 96,
-        liquidity: 0,
-        tick: 0,
-        tick_data: HashMap::new(),
-        ..Default::default()
-    })
+    core.register_v4_pool(&v4_pool_params(
+        Address::from([0x44u8; 20]),
+        [0xeeu8; 32],
+        500,
+        10,
+        0,
+        PoolTickCoverage::Sparse,
+        HashMap::new(),
+    ))
     .expect("test setup: V4 registration")
 }
 

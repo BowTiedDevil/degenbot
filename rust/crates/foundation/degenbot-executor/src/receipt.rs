@@ -8,9 +8,9 @@
 //! the executor actually transferred to the bribe recipient, after any
 //! available-balance cap.
 //!
-//! The decode lives here, beside the release model that declares its shape
-//! (`execute_abi.returns` in the release manifest), so a release's receipt
-//! encoding travels with the release rather than with one consumer.
+//! The decode lives here as one `ExecutionReceipt` shape shared by every
+//! release this build decodes (`ReleaseEncoding::decode_receipt` returns this
+//! struct); a release manifest does not declare a separate receipt shape.
 
 use alloy::primitives::{Bytes, U256};
 

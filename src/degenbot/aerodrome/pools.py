@@ -81,8 +81,8 @@ class AerodromeV2Pool(
         Internal seam (ADR-005, Polars-style ``_from_pydf`` pattern). Every
         identity field (address, tokens, factory, fee, stable, variant) is
         read off the handle; reserves live in Rust (``AerodromeV2PoolState``)
-        and are read via ``snapshot_aerodrome()`` — the Python ``StateCache``
-        is gone.
+        and are read via ``reserve_pair()`` — the Python ``StateCache`` is
+        gone.
 
         Returns:
             A ``cls`` instance wrapping ``py_pool``.

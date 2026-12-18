@@ -20,7 +20,8 @@ pub enum CmdExecutorDecline {
     UnsupportedHopShape,
     /// An amount cannot fit the executor command wire format.
     AmountExceedsUint96,
-    /// The command grammar has no producer for this path.
+    /// The path cannot be encoded into a command stream, or the stream exceeds
+    /// the grammar's declared size bound.
     CommandStream,
     /// The executor call or its configuration cannot be encoded.
     ExecuteCall,

@@ -111,6 +111,13 @@ pub(super) type SimulatedCandidate = (CandidateId, FailBuckets, Result<Option<Si
 /// `None` arm is the unreachable anti-pattern guard — a non-empty batch
 /// without a `BotState` can only be a wiring bug (ADR-019 D1 makes the
 /// in-process evm2 path the sole executor).
+///
+/// # Errors
+///
+/// [`DispatchRefusal::SimulationHandle`] when the per-block EVM handle cannot
+/// be built (the async DB bridge refused: no ambient multi-threaded tokio
+/// runtime). A handle-build refusal is never synthesised into one `rpc-failed`
+/// row per candidate.
 #[expect(clippy::too_many_lines)] // one ordered fan-out pass, read top to bottom
 pub(super) fn simulate_fanout(
     candidates: Vec<DispatchCandidate>,
@@ -121,7 +128,7 @@ pub(super) fn simulate_fanout(
         Arc<RwLock<degenbot_simulation::sim::evm2::warm_code_cache::WarmCodeCacheInner>>,
     >,
     current_block: u64,
-) -> Vec<SimulatedCandidate> {
+) -> Result<Vec<SimulatedCandidate>, DispatchRefusal> {
     // Snapshot BEFORE the fan-out so the exit log carries this fan-out's
     // cold-fetch/build/sim deltas.
     let lab_before = degenbot_simulation::sim::sim_metrics::snapshot();
@@ -180,11 +187,24 @@ pub(super) fn simulate_fanout(
             // rows name; the pump threads that one block as every candidate's
             // `solve_block`, so the `max` is the invariant assertion, not a
             // re-anchor.
-            let solved_block = candidates
+            // Every candidate in one fan-out shares ONE solve anchor (ADR-105
+            // D10): the pump threads the same block into the batch, so a
+            // mixed-anchor input is refused rather than silently read at a
+            // max-reduced height every row did not solve against. An empty
+            // batch simulates nothing (no handle to build).
+            let Some(first_candidate) = candidates.first() else {
+                return Ok(Vec::new());
+            };
+            let solved_block = first_candidate.solve_block;
+            if let Some(conflict) = candidates
                 .iter()
-                .map(|c| c.solve_block)
-                .max()
-                .unwrap_or(ctx.block.current_block);
+                .find(|candidate| candidate.solve_block != solved_block)
+            {
+                return Err(DispatchRefusal::MixedSolveAnchors {
+                    first: solved_block,
+                    other: conflict.solve_block,
+                });
+            }
             let read_anchor = solve_read_anchor(&ctx.block, solved_block);
             let sim_block = read_anchor.number();
             // The engine fan-out (ADR-089): `Evm2BlockSimHandle` + the
@@ -423,21 +443,12 @@ pub(super) fn simulate_fanout(
                             (candidate_id, buckets, result)
                         })
                         .collect(),
-                    None => candidates
-                        .into_iter()
-                        .map(|c| {
-                            let mut buckets = FailBuckets::new();
-                            buckets.record(
-                                c.candidate_id,
-                                "rpc-failed",
-                                None,
-                                alloy::primitives::Bytes::new(),
-                                c.optimal_input,
-                                c.expected_outputs_vec(),
-                            );
-                            (c.candidate_id, buckets, Ok(None))
-                        })
-                        .collect(),
+                    None => {
+                        return Err(DispatchRefusal::SimulationHandle {
+                            detail: "the per-block EVM handle could not be built (no ambient multi-threaded tokio runtime for the async DB bridge)"
+                                .to_owned(),
+                        });
+                    }
                 }
             };
             fanout
@@ -488,7 +499,7 @@ pub(super) fn simulate_fanout(
             line
         );
     }
-    sim_results
+    Ok(sim_results)
 }
 
 #[cfg(test)]
@@ -542,22 +553,32 @@ mod tests {
 
     /// The fan-out phase answers exactly one row per candidate, in the
     /// candidate order it was handed.
+    #[expect(clippy::expect_used)] // test-only: the fan-out outcome is the asserted fixture
     #[test]
     fn the_fan_out_phase_answers_one_row_per_candidate() {
         let provider = mock_provider(&Asserter::new());
         let deployment = deployment(Bytes::from_static(&[0xfe]));
         let override_params = deployment.override_params(&[]).unwrap();
-        let rows = simulate_fanout(
-            vec![
-                candidate(40, 1_000_000_000_000_000_000u128, 1_000),
-                candidate(41, 1_000_000_000_000_000_000u128, 1_000),
-            ],
-            &ctx(&provider, &deployment),
-            &override_params,
-            Some(Arc::new(StateLock::new(BotState::new()))),
-            Some(degenbot_simulation::WarmCodeCacheInner::shared_default()),
-            100,
-        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let rows = runtime
+            .block_on(async {
+                simulate_fanout(
+                    vec![
+                        candidate(40, 1_000_000_000_000_000_000u128, 1_000),
+                        candidate(41, 1_000_000_000_000_000_000u128, 1_000),
+                    ],
+                    &ctx(&provider, &deployment),
+                    &override_params,
+                    Some(Arc::new(StateLock::new(BotState::new()))),
+                    Some(degenbot_simulation::WarmCodeCacheInner::shared_default()),
+                    100,
+                )
+            })
+            .expect("the fan-out builds one handle");
         let ids: Vec<CandidateId> = rows
             .iter()
             .map(|(candidate_id, _, _)| *candidate_id)
@@ -569,6 +590,30 @@ mod tests {
                 CandidateId::new(41, deployment_id())
             ],
             "one row per candidate, in order"
+        );
+    }
+
+    /// A handle that cannot be built is one typed refusal for the fan-out, never
+    /// a batch of synthsised `rpc-failed` rows masquerading as per-path reverts.
+    #[expect(clippy::expect_used)] // test-only: the handle-build refusal is the asserted outcome
+    #[test]
+    fn a_handle_build_refusal_is_typed_not_per_candidate_rpc_failed() {
+        let provider = mock_provider(&Asserter::new());
+        let deployment = deployment(Bytes::from_static(&[0xfe]));
+        let override_params = deployment.override_params(&[]).unwrap();
+        let refusal = simulate_fanout(
+            vec![candidate(42, 1_000_000_000_000_000_000u128, 1_000)],
+            &ctx(&provider, &deployment),
+            &override_params,
+            Some(Arc::new(StateLock::new(BotState::new()))),
+            Some(degenbot_simulation::WarmCodeCacheInner::shared_default()),
+            100,
+        )
+        .expect_err("a handle-build refusal fails the fan-out");
+        assert!(matches!(refusal, DispatchRefusal::SimulationHandle { .. }));
+        assert!(
+            refusal.to_string().contains("simulation handle"),
+            "{refusal}"
         );
     }
 }

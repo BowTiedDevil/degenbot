@@ -11,8 +11,8 @@ use degenbot_substrate::executor_hop::{v2_hop, v3_hop, v4_hop};
 ///
 /// Family and fee data stay in the candidate because they are strategy
 /// concerns; the returned values contain only the vocabulary consumed by the
-/// production adapter. The candidate path id is the workspace declaration id,
-/// so a valid zero remains a real first-path identity rather than a sentinel.
+/// production adapter. The candidate path id is copied through verbatim; a
+/// zero id is a real path identity and no sentinel is substituted for it.
 #[must_use]
 pub fn project_candidate(candidate: &LaneCandidate) -> (PathInfo, SolveResult) {
     let path = PathInfo::new(

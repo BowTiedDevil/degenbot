@@ -111,6 +111,7 @@ pub(crate) struct PumpShared {
     rejected_parse: AtomicU64,
     mine_misses: AtomicU64,
     reconnects: AtomicU64,
+    invalid_url: AtomicU64,
     last_event_unix_ms: AtomicU64,
 }
 
@@ -125,6 +126,7 @@ impl PumpShared {
             rejected_parse: AtomicU64::new(0),
             mine_misses: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
+            invalid_url: AtomicU64::new(0),
             last_event_unix_ms: AtomicU64::new(0),
         }
     }
@@ -144,6 +146,7 @@ impl PumpShared {
             Count::RejectedParse => &self.rejected_parse,
             Count::MineMisses => &self.mine_misses,
             Count::Reconnects => &self.reconnects,
+            Count::InvalidUrl => &self.invalid_url,
         };
         c.fetch_add(1, Ordering::Relaxed);
     }
@@ -158,6 +161,7 @@ impl PumpShared {
             rejected_parse: self.rejected_parse.load(Ordering::Relaxed),
             mine_misses: self.mine_misses.load(Ordering::Relaxed),
             reconnects: self.reconnects.load(Ordering::Relaxed),
+            invalid_url: self.invalid_url.load(Ordering::Relaxed),
             last_event_unix_ms: self.last_event_unix_ms.load(Ordering::Relaxed),
         }
     }
@@ -170,6 +174,7 @@ pub(crate) enum Count {
     RejectedParse,
     MineMisses,
     Reconnects,
+    InvalidUrl,
 }
 
 /// One snapshot of the pump counters; the shared vocabulary both feeds'
@@ -183,6 +188,7 @@ pub(crate) struct PumpCounters {
     pub(crate) rejected_parse: u64,
     pub(crate) mine_misses: u64,
     pub(crate) reconnects: u64,
+    pub(crate) invalid_url: u64,
     pub(crate) last_event_unix_ms: u64,
 }
 
@@ -330,6 +336,8 @@ pub(crate) async fn run_loop<S: FeedSession>(
             Ok(r) => r,
             Err(e) => {
                 op_warn!(domain = rpc, url = %cfg.url, e = %e, "{}: invalid url", S::LABEL);
+                shared.count(Count::InvalidUrl);
+                shared.connected.store(false, Ordering::Relaxed);
                 return;
             }
         };
@@ -498,8 +506,6 @@ async fn run_session<S: FeedSession>(
                 };
             }
             Message::Binary(_) => shared.count(Count::RejectedParse),
-            // ExpectedAbsent: raw frames never surface on read; pong answers
-            // our keepalive ping.
             Message::Pong(_) | Message::Frame(_) => {}
         }
     }
@@ -622,6 +628,27 @@ mod tests {
             SessionEnd::Stopped,
             "a dropped stop sender must end the session as Stopped, not wait out the watchdog"
         );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_url_is_counted_in_the_status_and_ends_the_loop() {
+        let (source, _ring) = detached_pending_ring(NonZeroUsize::new(8).unwrap());
+        let shared = Arc::new(PumpShared::new(source));
+        let cfg = PumpConfig::new(
+            "not a websocket url".to_string(),
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        );
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        run_loop(cfg, Arc::clone(&shared), SilentWire, stop_rx).await;
+
+        let counters = shared.counters();
+        assert_eq!(counters.invalid_url, 1);
+        assert!(!counters.connected);
+        assert_eq!(counters.accepted, 0);
+        drop(stop_tx);
     }
 
     /// A client socket against a mock server that answers the subscribe request

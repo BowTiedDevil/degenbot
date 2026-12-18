@@ -5,12 +5,11 @@
 //! (Quiesced), resolve (Resolved), solve (Solved), simulate (Simulated),
 //! gate (Gated), publish (Published), finalize (Finalized), and rewind
 //! (`Rewind{to_epoch}`). This module encodes that table as a single trait.
-//! The arb engine's existing logic becomes a `StageHandlers` implementation
-//! in the stage-machine task ; the `NoopStubEngine` conformance stub
-//! in this file's test support is the *other* implementer that keeps the
-//! trait honest from day one (ADR-041 non-goals: no multi-engine machinery,
-//! no registry, no runtime selection — the stub is a test-declared
-//! conformance harness, never a configurable engine).
+//! The arb engine implements `StageHandlers` for production blocks; the
+//! `NoopStubEngine` conformance stub in this file's test support is the
+//! *other* implementer that keeps the trait honest (ADR-041 non-goals: no
+//! multi-engine machinery, no registry, no runtime selection — the stub is a
+//! test-declared conformance harness, never a configurable engine).
 //!
 //! # Compile-fails-if-incomplete
 //!
@@ -438,8 +437,9 @@ pub enum StageError {
         /// The fresh epoch to rewind to.
         to_epoch: Epoch,
     },
-    /// A hard hook failure. The stage-machine task  decides the
-    /// runtime posture (fail-loud per ADR-021) — never a silent skip.
+    /// A hard hook failure. The pump logs it loudly (`op_error`) and abandons
+    /// the current stage's remaining work; the loop continues (never a silent
+    /// skip, ADR-021 fail-loud posture).
     Failed {
         /// The hook that failed.
         stage: Stage,
@@ -1734,8 +1734,7 @@ mod conformance {
 }
 
 // ======================================================================
-// Pins for the candidate-2 stage-seam contract.
-// Written against the TARGET contract; production code is NOT changed.
+// Pins for the stage-seam contract.
 // ======================================================================
 #[cfg(test)]
 mod candidate2_seam_pins {
@@ -1747,8 +1746,8 @@ mod candidate2_seam_pins {
     /// `StageHandlers` keeps
     /// ONLY the eight stage hooks (`on_streaming_complete`, `on_resolve`,
     /// `on_solve`, `on_simulate`, `on_gate`, `on_publish`, `on_finalize`, `on_rewind`).
-    /// This test names the trait + all seven poke signatures, so it cannot
-    /// compile until `PumpControl` exists.
+    /// This test names the trait + all seven poke signatures, so a missing
+    /// poke is a compile error.
     #[test]
     fn candidate2_pumpcontrol_is_the_seven_poke_seam() {
         use crate::bot_core::PumpControl;

@@ -27,6 +27,7 @@ use degenbot_pools::ConcentratedLiquiditySlotLayout;
 use degenbot_rpc::multicall3::{multicall3_batch, MulticallOutcome};
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_uniswap::deployments::{layout_verdict, LayoutVerdict};
+use degenbot_uniswap::dex_identity::DexVariant;
 use parking_lot::RwLock;
 
 /// `keccak256("getReserves()")[..4]` — the V2 pair depth probe (asserted
@@ -46,6 +47,36 @@ pub struct V2Edge {
     pub address: Address,
     /// Direction-specific discovered species fees projected from the pool row.
     pub fees: V2FeePair,
+    /// The DEX+variant the row's kind/stable columns name.
+    pub variant: DexVariant,
+    /// The exchange row's factory address.
+    pub factory: Address,
+    /// The Solidly/Camelot stable-invariant flag the row names.
+    pub stable_swap: bool,
+}
+
+/// Resolve a discovered V2 row's DEX identity from its kind/stable columns.
+/// Unknown or ambiguous rows return None so the index never invents an
+/// identity for a pool it cannot name.
+fn v2_dex_identity(kind: &str, stable: Option<bool>) -> Option<(DexVariant, bool)> {
+    match kind {
+        "uniswap_v2" => Some((DexVariant::UniswapV2, false)),
+        "sushiswap_v2" => Some((DexVariant::SushiswapV2, false)),
+        "pancakeswap_v2" => Some((DexVariant::PancakeswapV2, false)),
+        "swapbased_v2" => Some((DexVariant::SwapbasedV2, false)),
+        "camelot_v2" => Some((DexVariant::CamelotV2Volatile, false)),
+        "aerodrome_v2" => stable.map(|stable| {
+            (
+                if stable {
+                    DexVariant::AerodromeV2Stable
+                } else {
+                    DexVariant::AerodromeV2Volatile
+                },
+                stable,
+            )
+        }),
+        _ => None,
+    }
 }
 
 /// One V4 managed-pool edge of the connector index — the identity the backrun
@@ -94,6 +125,18 @@ pub struct V4RosterLoad {
     /// Hooked rows excluded (backrun replay does not model hook intervention).
     pub excluded_hooked: usize,
     /// Rows dropped because a column did not fit its target type.
+    pub skipped: usize,
+}
+
+/// Outcome counts of one V2/V3 roster population projection.
+/// Every fetched row lands in `loaded` or `skipped`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FamilyRosterLoad {
+    /// Rows the chain-scoped scan returned for this family.
+    pub total: usize,
+    /// Rows pushed into the roster.
+    pub loaded: usize,
+    /// Rows dropped because a column/identity did not fit its target type.
     pub skipped: usize,
 }
 
@@ -162,7 +205,9 @@ impl OnChainLiquidityRanker {
         let r0 = U256::from_be_slice(&return_data[..32]);
         let r1 = U256::from_be_slice(&return_data[32..64]);
         let quote = if quote_is_token0 { r0 } else { r1 };
-        u128::try_from(quote).unwrap_or(u128::MAX)
+        // Wider than uint128 is non-standard/garbage return data: score it 0
+        // (sorts last, like reverted/short arms), never saturate to MAX.
+        u128::try_from(quote).unwrap_or(0)
     }
 
     /// V3 depth: the in-range `liquidity()` (uint128). A reverted probe
@@ -176,36 +221,73 @@ impl OnChainLiquidityRanker {
             return 0;
         }
         let liq = U256::from_be_slice(&return_data[..32]);
-        u128::try_from(liq).unwrap_or(u128::MAX)
+        // Wider than uint128 is non-standard/garbage return data: score it 0
+        // (sorts last, like reverted/short arms), never saturate to MAX.
+        u128::try_from(liq).unwrap_or(0)
+    }
+}
+
+/// Decode a storage word's low 128 bits (the liquidity field). B256 is a
+/// fixed 32-byte value, so no short-word default exists.
+fn low_u128(word: &B256) -> u128 {
+    let bytes = word.as_slice();
+    let mut low = [0u8; 16];
+    low.copy_from_slice(&bytes[16..32]);
+    u128::from_be_bytes(low)
+}
+
+/// The depth probe a pool kind answers, or `None` when this index has no
+/// probe for it. V4 (and any future kind the non-exhaustive enum grows) has no
+/// depth probe here and scores 0 rather than being probed with `liquidity()`.
+fn depth_selector(kind: PoolKind) -> Option<&'static [u8; 4]> {
+    match kind {
+        PoolKind::V2 => Some(&GET_RESERVES_SELECTOR),
+        PoolKind::V3 => Some(&LIQUIDITY_SELECTOR),
+        PoolKind::V4 => None,
+        _ => None,
+    }
+}
+
+/// The depth score for a completed probe of `kind`: V2 scores the quote-side
+/// reserve, V3 its in-range liquidity, and a kind with no probe scores 0.
+fn depth_score(kind: PoolKind, result: &MulticallOutcome, quote_is_token0: bool) -> u128 {
+    match kind {
+        PoolKind::V2 => OnChainLiquidityRanker::v2_score(result, quote_is_token0),
+        PoolKind::V3 => OnChainLiquidityRanker::v3_score(result),
+        PoolKind::V4 => 0,
+        _ => 0,
     }
 }
 
 #[async_trait]
 impl ConnectorLiquidityRanker for OnChainLiquidityRanker {
     async fn rank(&self, candidates: &[RankCandidate]) -> ProviderResult<Vec<(u64, u128)>> {
-        let calls: Vec<(Address, Bytes)> = candidates
+        let probes: Vec<(usize, Address, Bytes)> = candidates
             .iter()
-            .map(|c| {
-                let selector: &[u8; 4] = match c.kind {
-                    PoolKind::V2 => &GET_RESERVES_SELECTOR,
-                    // Non-exhaustive upstream: V4 (and any future kind) has
-                    // no depth probe here — never emitted by this index.
-                    _ => &LIQUIDITY_SELECTOR,
-                };
-                (c.address, Bytes::copy_from_slice(selector))
+            .enumerate()
+            .filter_map(|(index, c)| {
+                let selector = depth_selector(c.kind)?;
+                Some((index, c.address, Bytes::copy_from_slice(selector)))
             })
             .collect();
-        let results = multicall3_batch(&self.provider, &calls, None).await?;
+        let calls: Vec<(Address, Bytes)> = probes
+            .iter()
+            .map(|(_, address, data)| (*address, data.clone()))
+            .collect();
+        let results = if calls.is_empty() {
+            Vec::new()
+        } else {
+            multicall3_batch(&self.provider, &calls, None).await?
+        };
+        let mut scores = vec![0_u128; candidates.len()];
+        for ((index, _, _), result) in probes.iter().zip(results) {
+            let candidate = &candidates[*index];
+            scores[*index] = depth_score(candidate.kind, &result, candidate.quote_is_token0);
+        }
         Ok(candidates
             .iter()
-            .zip(results)
-            .map(|(c, result)| {
-                let score = match c.kind {
-                    PoolKind::V2 => Self::v2_score(&result, c.quote_is_token0),
-                    _ => Self::v3_score(&result),
-                };
-                (c.pool_id, score)
-            })
+            .zip(scores)
+            .map(|(candidate, score)| (candidate.pool_id, score))
             .collect())
     }
 }
@@ -311,26 +393,168 @@ fn emit_connectors<'a, E: EdgeIds>(
 /// Memoized descending-depth edge order per connector pair key.
 type RankedEdgeOrder = HashMap<(u64, u64), Arc<Vec<usize>>>;
 
-/// Startup-loaded V2 adjacency (token id -> edges).
-#[derive(Default)]
-pub struct V2ConnectorIndex {
-    edges: Vec<V2Edge>,
+/// The parameters of one token-pair family fan query.
+#[derive(Clone, Copy)]
+struct FanQuery {
+    token_id: u64,
+    quote_id: u64,
+    exclude_pool: u64,
+    limit: usize,
+    kind: PoolKind,
+}
+
+/// One token-pair edge family (V2 or V3): the edge list plus the pool-id,
+/// address, and token adjacency every family fan reads. The two families
+/// share this owner so adjacency, degree, pool/address lookup, ranking and
+/// emit cannot drift between them; only the edge payload and `PoolKind` tag
+/// differ.
+struct TokenPairEdgeIndex<E> {
+    edges: Vec<E>,
     by_pool: HashMap<u64, usize>,
     by_address: HashMap<Address, usize>,
     by_token: HashMap<u64, Vec<usize>>,
-    /// V3 edges + their adjacency (the concentrated liquidity connector lane, B2-concentrated-liquidity).
-    v3_edges: Vec<V3Edge>,
-    v3_by_pool: HashMap<u64, usize>,
-    v3_by_address: HashMap<Address, usize>,
-    v3_by_token: HashMap<u64, Vec<usize>>,
-    /// V4 managed-pool roster + its `pool_hash`, token-pair, and manager
-    /// adjacency (the backrun V4 connector lane).
-    v4_edges: Vec<V4Edge>,
-    v4_by_pool_hash: HashMap<B256, usize>,
-    v4_by_pair: HashMap<(Address, Address), Vec<usize>>,
-    v4_by_manager: HashMap<Address, Vec<usize>>,
+}
+
+impl<E> Default for TokenPairEdgeIndex<E> {
+    fn default() -> Self {
+        Self {
+            edges: Vec::new(),
+            by_pool: HashMap::new(),
+            by_address: HashMap::new(),
+            by_token: HashMap::new(),
+        }
+    }
+}
+
+impl<E: EdgeIds> TokenPairEdgeIndex<E> {
+    fn push(&mut self, edge: E) {
+        let idx = self.edges.len();
+        self.by_pool.insert(edge.pool_id(), idx);
+        self.by_address.insert(edge.address(), idx);
+        self.by_token.entry(edge.token0_id()).or_default().push(idx);
+        self.by_token.entry(edge.token1_id()).or_default().push(idx);
+        self.edges.push(edge);
+    }
+
+    fn len(&self) -> usize {
+        self.edges.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+
+    fn edge_degree(&self, token_id: u64, quote_id: u64, kind: PoolKind) -> usize {
+        let Some(idxs) = self.by_token.get(&token_id) else {
+            return 0;
+        };
+        rank_candidates(&self.edges, idxs, token_id, quote_id, kind).len()
+    }
+
+    fn pool_edge(&self, pool_id: u64) -> Option<&E> {
+        self.by_pool.get(&pool_id).map(|&i| &self.edges[i])
+    }
+
+    fn edge_by_address(&self, address: Address) -> Option<&E> {
+        self.by_address.get(&address).map(|&i| &self.edges[i])
+    }
+
+    async fn connectors(
+        &self,
+        ranker: Option<&Arc<dyn ConnectorLiquidityRanker>>,
+        memo: &RwLock<RankedEdgeOrder>,
+        query: FanQuery,
+    ) -> Vec<(&E, bool)> {
+        let FanQuery {
+            token_id,
+            quote_id,
+            exclude_pool,
+            limit,
+            kind,
+        } = query;
+        let Some(idxs) = self.by_token.get(&token_id) else {
+            return Vec::new();
+        };
+        let candidates = rank_candidates(&self.edges, idxs, token_id, quote_id, kind);
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let order =
+            V2ConnectorIndex::ranked_order(ranker, memo, (token_id, quote_id), &candidates).await;
+        emit_connectors(&self.edges, &order, token_id, quote_id, exclude_pool, limit)
+    }
+}
+
+/// The V4 managed-pool roster and its `pool_hash`, unordered token-pair, and
+/// manager adjacency (the backrun V4 connector lane).
+#[derive(Default)]
+struct V4EdgeIndex {
+    edges: Vec<V4Edge>,
+    by_pool_hash: HashMap<B256, usize>,
+    by_pair: HashMap<(Address, Address), Vec<usize>>,
+    by_manager: HashMap<Address, Vec<usize>>,
+}
+
+impl V4EdgeIndex {
+    fn push(&mut self, edge: V4Edge) {
+        let idx = self.edges.len();
+        self.by_pool_hash.insert(edge.pool_hash, idx);
+        // V4 enforces currency0 < currency1, but a neighborhood walk may query
+        // either orientation, so the pair key is canonicalized symmetric.
+        let pair = if edge.token0 <= edge.token1 {
+            (edge.token0, edge.token1)
+        } else {
+            (edge.token1, edge.token0)
+        };
+        self.by_pair.entry(pair).or_default().push(idx);
+        self.by_manager.entry(edge.manager).or_default().push(idx);
+        self.edges.push(edge);
+    }
+
+    fn edge_by_pool_hash(&self, pool_hash: B256) -> Option<&V4Edge> {
+        self.by_pool_hash.get(&pool_hash).map(|&i| &self.edges[i])
+    }
+
+    fn edges_for_pair(&self, token_a: Address, token_b: Address) -> Vec<&V4Edge> {
+        let pair = if token_a <= token_b {
+            (token_a, token_b)
+        } else {
+            (token_b, token_a)
+        };
+        self.by_pair
+            .get(&pair)
+            .map_or_default(|idxs| idxs.iter().map(|&i| &self.edges[i]).collect())
+    }
+
+    fn edges_for_manager(&self, manager: Address) -> Vec<&V4Edge> {
+        self.by_manager
+            .get(&manager)
+            .map_or_default(|idxs| idxs.iter().map(|&i| &self.edges[i]).collect())
+    }
+
+    fn len(&self) -> usize {
+        self.edges.len()
+    }
+}
+
+/// Startup-loaded connector index: per-family edge indexes (V2/V3 token-pair
+/// adjacency and the V4 managed-pool roster), the depth ranker and its per-pair
+/// order memos, the roster load counters, and the unsupported-family address
+/// keys.
+#[derive(Default)]
+pub struct V2ConnectorIndex {
+    /// V2 edges + their token adjacency.
+    v2: TokenPairEdgeIndex<V2Edge>,
+    /// V3 edges + their token adjacency (the concentrated liquidity lane).
+    v3: TokenPairEdgeIndex<V3Edge>,
+    /// V4 managed-pool roster + its adjacency (the backrun V4 lane).
+    v4: V4EdgeIndex,
     /// Outcome counts of the most recent V4 population projection.
     v4_last_load: V4RosterLoad,
+    /// Outcome counts of the most recent V2 population projection.
+    v2_last_load: FamilyRosterLoad,
+    /// Outcome counts of the most recent V3 population projection.
+    v3_last_load: FamilyRosterLoad,
     /// Chain-scoped pool families this index does NOT type, keyed by the
     /// address a frame touches: a unified `pools` row's address is the pool
     /// contract, a `managed_pools` row's is the pool MANAGER
@@ -351,52 +575,49 @@ pub struct V2ConnectorIndex {
 impl fmt::Debug for V2ConnectorIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("V2ConnectorIndex")
-            .field("edges", &self.edges.len())
-            .field("v3_edges", &self.v3_edges.len())
+            .field("edges", &self.v2.edges.len())
+            .field("v3_edges", &self.v3.edges.len())
             .field("ranker", &self.ranker.is_some())
             .field("ranked_v2_pairs", &self.ranked_v2.read().len())
             .field("ranked_v3_pairs", &self.ranked_v3.read().len())
-            .field("by_pool", &self.by_pool.len())
-            .field("by_address", &self.by_address.len())
-            .field("by_token", &self.by_token.len())
-            .field("v3_by_pool", &self.v3_by_pool.len())
-            .field("v3_by_address", &self.v3_by_address.len())
-            .field("v3_by_token", &self.v3_by_token.len())
-            .field("v4_edges", &self.v4_edges.len())
-            .field("v4_by_pool_hash", &self.v4_by_pool_hash.len())
-            .field("v4_by_pair", &self.v4_by_pair.len())
-            .field("v4_by_manager", &self.v4_by_manager.len())
+            .field("by_pool", &self.v2.by_pool.len())
+            .field("by_address", &self.v2.by_address.len())
+            .field("by_token", &self.v2.by_token.len())
+            .field("v3_by_pool", &self.v3.by_pool.len())
+            .field("v3_by_address", &self.v3.by_address.len())
+            .field("v3_by_token", &self.v3.by_token.len())
+            .field("v4_edges", &self.v4.edges.len())
+            .field("v4_by_pool_hash", &self.v4.by_pool_hash.len())
+            .field("v4_by_pair", &self.v4.by_pair.len())
+            .field("v4_by_manager", &self.v4.by_manager.len())
             .field("v4_last_load", &self.v4_last_load)
+            .field("v2_last_load", &self.v2_last_load)
+            .field("v3_last_load", &self.v3_last_load)
             .field("unsupported_by_address", &self.unsupported_by_address.len())
             .finish()
     }
 }
 
-/// Every V3 fork this index decodes, in INDEX order, paired with the fork's
-/// storage-slot layout.
-///
-/// The order is the order a fan walks candidates for one pair, so it is part of
-/// the index's answer, not an implementation detail: it is the pre-ranking
-/// fallback for a pair no ranker has scored yet. A fork added to the species
-/// manifest MUST gain its row here — `every_manifest_v3_species_carries_a_layout`
-/// fails the moment the two disagree — because a variant without a layout is
-/// unindexed, and a MISLABELLED layout stages a garbage tick map and silently
-/// kills every anchored chain (`sequence_unavailable`).
-const V3_FORK_LAYOUTS: &[(&str, ConcentratedLiquiditySlotLayout)] = &[
-    ("uniswap_v3", ConcentratedLiquiditySlotLayout::UniswapV3),
-    ("pancakeswap_v3", ConcentratedLiquiditySlotLayout::PancakeV3),
-    ("sushiswap_v3", ConcentratedLiquiditySlotLayout::UniswapV3),
-    ("aerodrome_v3", ConcentratedLiquiditySlotLayout::UniswapV3),
-];
+/// Project the DB species manifest's layout id onto the pool engine's layout.
+const fn connector_slot_layout(
+    layout: degenbot_db::species::SlotLayout,
+) -> ConcentratedLiquiditySlotLayout {
+    match layout {
+        degenbot_db::species::SlotLayout::UniswapV3 => ConcentratedLiquiditySlotLayout::UniswapV3,
+        degenbot_db::species::SlotLayout::PancakeV3 => ConcentratedLiquiditySlotLayout::PancakeV3,
+    }
+}
 
 /// The storage-slot layout this index decodes a V3 fork's rows under, or `None`
-/// for a fork it does not index.
+/// for a fork it does not index. The DB species manifest is the one owner of
+/// the V3 fork list and its per-fork layout.
 #[must_use]
 pub fn v3_fork_layout(kind: &str) -> Option<ConcentratedLiquiditySlotLayout> {
-    V3_FORK_LAYOUTS
-        .iter()
-        .find(|(fork, _)| *fork == kind)
-        .map(|(_, layout)| *layout)
+    let species = degenbot_db::species::manifest().get(kind)?;
+    if species.family != degenbot_db::species::Family::V3 {
+        return None;
+    }
+    species.slot_layout.map(connector_slot_layout)
 }
 
 impl V2ConnectorIndex {
@@ -408,22 +629,40 @@ impl V2ConnectorIndex {
     /// The roster is ONE value read inside one database transaction
     /// ([`degenbot_db::read_session::PoolChainReadSession::connector_roster`]),
     /// so the four populations cannot come from four cuts. The projection below
-    /// keeps the per-family loads' conversions exactly: a column that does not
-    /// fit its target type is skipped and counted, never a boot failure.
+    /// converts each column to its target type: a column that does not fit is
+    /// skipped and counted, never a boot failure.
     ///
-    /// The V2 population is read before the V3, V4, and unsupported ones, which
-    /// is the edge order the pre-ranking fallback has always served. V3 rows are
+    /// The V2 population is read before the V3, V4, and unsupported ones — the
+    /// edge order the pre-ranking path serves. V3 rows are
     /// grouped by this index's fork table, so a fork's own rows stay contiguous
     /// in that table's order rather than the manifest's.
     #[must_use]
     pub fn from_connector_roster(roster: &ConnectorRoster) -> Self {
+        let chain_id = roster.chain_id();
         let mut index = Self::default();
-        for row in roster.v2() {
+        let v2_rows = roster.v2();
+        let v2_total = v2_rows.len();
+        let mut v2_loaded = 0usize;
+        for row in v2_rows {
             let (Ok(pool_id), Ok(token0_id), Ok(token1_id)) = (
                 u64::try_from(row.pool.id),
                 u64::try_from(row.pool.token0_id),
                 u64::try_from(row.pool.token1_id),
             ) else {
+                tracing::warn!(
+                    chain_id,
+                    pool_address = %row.pool.address,
+                    "v2 connector roster row skipped: column out of range for target type"
+                );
+                continue;
+            };
+            let Some((variant, stable_swap)) = v2_dex_identity(&row.pool.kind, row.stable) else {
+                tracing::warn!(
+                    chain_id,
+                    pool_address = %row.pool.address,
+                    kind = %row.pool.kind,
+                    "v2 connector roster row skipped: unsupported DEX identity"
+                );
                 continue;
             };
             index.push_edge(V2Edge {
@@ -436,24 +675,59 @@ impl V2ConnectorIndex {
                     Some(row.fee_token1),
                     Some(row.fee_denominator),
                 ),
+                variant,
+                factory: row.exchange.factory,
+                stable_swap,
             });
+            v2_loaded += 1;
         }
-        for (fork, layout) in V3_FORK_LAYOUTS {
-            for row in roster.v3().iter().filter(|row| row.kind == *fork) {
+        index.v2_last_load = FamilyRosterLoad {
+            total: v2_total,
+            loaded: v2_loaded,
+            skipped: v2_total - v2_loaded,
+        };
+        let v3_rows = roster.v3();
+        let v3_total = v3_rows.len();
+        let mut v3_loaded = 0usize;
+        for species in degenbot_db::species::species_of(degenbot_db::species::Family::V3) {
+            let Some(layout) = species.slot_layout.map(connector_slot_layout) else {
+                continue;
+            };
+            let fork = species.kind.as_str();
+            for row in v3_rows.iter().filter(|row| row.kind == fork) {
                 let (Ok(pool_id), Ok(token0_id), Ok(token1_id)) = (
                     u64::try_from(row.pool_id),
                     u64::try_from(row.token0_id),
                     u64::try_from(row.token1_id),
                 ) else {
+                    tracing::warn!(
+                        chain_id,
+                        fork,
+                        pool_id = row.pool_id,
+                        "v3 connector roster row skipped: column out of range for target type"
+                    );
                     continue;
                 };
                 let (Ok(fee), Ok(tick_spacing)) = (
                     u32::try_from(row.fee_token0),
                     i32::try_from(row.tick_spacing),
                 ) else {
+                    tracing::warn!(
+                        chain_id,
+                        fork,
+                        pool_id = row.pool_id,
+                        "v3 connector roster row skipped: fee/tick_spacing out of range for target type"
+                    );
                     continue;
                 };
                 let Ok(address) = row.address.parse() else {
+                    tracing::warn!(
+                        chain_id,
+                        fork,
+                        pool_id = row.pool_id,
+                        address = %row.address,
+                        "v3 connector roster row skipped: unparseable address"
+                    );
                     continue;
                 };
                 index.push_v3_edge(V3Edge {
@@ -463,10 +737,26 @@ impl V2ConnectorIndex {
                     address,
                     fee,
                     tick_spacing,
-                    layout: *layout,
+                    layout,
                 });
+                v3_loaded += 1;
             }
         }
+        for row in v3_rows {
+            if v3_fork_layout(&row.kind).is_none() {
+                tracing::warn!(
+                    chain_id,
+                    kind = %row.kind,
+                    pool_id = row.pool_id,
+                    "v3 connector roster row skipped: unknown fork"
+                );
+            }
+        }
+        index.v3_last_load = FamilyRosterLoad {
+            total: v3_total,
+            loaded: v3_loaded,
+            skipped: v3_total - v3_loaded,
+        };
         index.load_v4_roster(roster);
         index.load_unsupported_roster(roster);
         index
@@ -475,49 +765,19 @@ impl V2ConnectorIndex {
     /// In-memory edge insertion (the loader's body; pub so external
     /// pipelines/tests can assemble a fixture index without a DB).
     pub fn push_edge(&mut self, edge: V2Edge) {
-        let idx = self.edges.len();
-        self.by_pool.insert(edge.pool_id, idx);
-        self.by_address.insert(edge.address, idx);
-        self.by_token.entry(edge.token0_id).or_default().push(idx);
-        self.by_token.entry(edge.token1_id).or_default().push(idx);
-        self.edges.push(edge);
+        self.v2.push(edge);
     }
 
     /// In-memory V3 edge insertion (the loader's body; pub for fixture
     /// assembly — see [`Self::push_edge`]).
     pub fn push_v3_edge(&mut self, edge: V3Edge) {
-        let idx = self.v3_edges.len();
-        self.v3_by_pool.insert(edge.pool_id, idx);
-        self.v3_by_address.insert(edge.address, idx);
-        self.v3_by_token
-            .entry(edge.token0_id)
-            .or_default()
-            .push(idx);
-        self.v3_by_token
-            .entry(edge.token1_id)
-            .or_default()
-            .push(idx);
-        self.v3_edges.push(edge);
+        self.v3.push(edge);
     }
 
     /// In-memory V4 edge insertion (the loader's body; pub for fixture
     /// assembly — see [`Self::push_edge`]).
     pub fn push_v4_edge(&mut self, edge: V4Edge) {
-        let idx = self.v4_edges.len();
-        self.v4_by_pool_hash.insert(edge.pool_hash, idx);
-        // V4 enforces currency0 < currency1, but a neighborhood walk may query
-        // either orientation, so the pair key is canonicalized symmetric.
-        let pair = if edge.token0 <= edge.token1 {
-            (edge.token0, edge.token1)
-        } else {
-            (edge.token1, edge.token0)
-        };
-        self.v4_by_pair.entry(pair).or_default().push(idx);
-        self.v4_by_manager
-            .entry(edge.manager)
-            .or_default()
-            .push(idx);
-        self.v4_edges.push(edge);
+        self.v4.push(edge);
     }
 
     /// Attach the live depth ranker (call once at startup, before frames
@@ -573,32 +833,26 @@ impl V2ConnectorIndex {
     /// this to keep only quotes the touched token really trades against.
     #[must_use]
     pub fn edge_degree(&self, token_id: u64, quote_id: u64) -> usize {
-        let Some(idxs) = self.by_token.get(&token_id) else {
-            return 0;
-        };
-        rank_candidates(&self.edges, idxs, token_id, quote_id, PoolKind::V2).len()
+        self.v2.edge_degree(token_id, quote_id, PoolKind::V2)
     }
 
     /// The V3 edge degree — the V3 half of the per-frame quote selector.
     #[must_use]
     pub fn v3_edge_degree(&self, token_id: u64, quote_id: u64) -> usize {
-        let Some(idxs) = self.v3_by_token.get(&token_id) else {
-            return 0;
-        };
-        rank_candidates(&self.v3_edges, idxs, token_id, quote_id, PoolKind::V3).len()
+        self.v3.edge_degree(token_id, quote_id, PoolKind::V3)
     }
 
     /// The edge of a known pool id.
     #[must_use]
     pub fn pool_edge(&self, pool_id: u64) -> Option<&V2Edge> {
-        self.by_pool.get(&pool_id).map(|&i| &self.edges[i])
+        self.v2.pool_edge(pool_id)
     }
 
     /// The edge of a pool by on-chain address (the feed frames name pools by
     /// address; the index id map resolves them).
     #[must_use]
     pub fn edge_by_address(&self, address: Address) -> Option<&V2Edge> {
-        self.by_address.get(&address).map(|&i| &self.edges[i])
+        self.v2.edge_by_address(address)
     }
 
     /// Connector candidates for a two-hop WETH-denominated backrun: pools
@@ -614,37 +868,35 @@ impl V2ConnectorIndex {
         exclude_pool: u64,
         limit: usize,
     ) -> Vec<(&V2Edge, bool)> {
-        let Some(idxs) = self.by_token.get(&token_id) else {
-            return Vec::new();
-        };
-        let candidates = rank_candidates(&self.edges, idxs, token_id, quote_id, PoolKind::V2);
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-        let order = Self::ranked_order(
-            self.ranker.as_ref(),
-            &self.ranked_v2,
-            (token_id, quote_id),
-            &candidates,
-        )
-        .await;
-        emit_connectors(&self.edges, &order, token_id, quote_id, exclude_pool, limit)
+        self.v2
+            .connectors(
+                self.ranker.as_ref(),
+                &self.ranked_v2,
+                FanQuery {
+                    token_id,
+                    quote_id,
+                    exclude_pool,
+                    limit,
+                    kind: PoolKind::V2,
+                },
+            )
+            .await
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.edges.len()
+        self.v2.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.edges.is_empty()
+        self.v2.is_empty()
     }
 
     /// The loaded V3 edge count (the B2-concentrated-liquidity lane surface).
     #[must_use]
     pub fn v3_len(&self) -> usize {
-        self.v3_edges.len()
+        self.v3.len()
     }
 }
 
@@ -693,7 +945,7 @@ impl V2ConnectorIndex {
         // One deterministic sample per distinct layout (lowest pool_id).
         let mut samples: hashbrown::HashMap<ConcentratedLiquiditySlotLayout, &V3Edge> =
             hashbrown::HashMap::new();
-        for edge in &self.v3_edges {
+        for edge in &self.v3.edges {
             match samples.get(&edge.layout) {
                 Some(best) if best.pool_id <= edge.pool_id => {}
                 _ => {
@@ -718,7 +970,9 @@ impl V2ConnectorIndex {
                             error = %e,
                             "layout probe: node unreachable - fork layouts UNVERIFIED this boot"
                         );
-                        return Ok(());
+                        // This sample is inconclusive; continue verifying the
+                        // remaining sampled layouts instead of abandoning them.
+                        break;
                     }
                 };
                 let word = match provider
@@ -732,13 +986,16 @@ impl V2ConnectorIndex {
                             error = %e,
                             "layout probe: node unreachable - fork layouts UNVERIFIED this boot"
                         );
-                        return Ok(());
+                        // This sample is inconclusive; continue verifying the
+                        // remaining sampled layouts instead of abandoning them.
+                        break;
                     }
                 };
                 // The liquidity field packs the LOW 128 bits of the word
-                // (pinned by `v3_liquidity_slot_packs_low_128_bits`).
-                let stored =
-                    u128::from_be_bytes(word.as_slice()[16..32].try_into().unwrap_or([0; 16]));
+                // (pinned by `v3_liquidity_slot_packs_low_128_bits`). B256 is
+                // exactly 32 bytes, so the slice copy is infallible — never
+                // default a malformed read to zero.
+                let stored = low_u128(&word);
                 #[expect(
                     clippy::match_same_arms,
                     reason = "Conforms and Inconclusive are distinct layout verdicts; each comment records why it skips the sample"
@@ -756,7 +1013,7 @@ impl V2ConnectorIndex {
                     // Retry once (block-boundary races); then fail loud.
                     LayoutVerdict::Mismatch => {
                         mismatch = Some(format!(
-                            "on-chain liquidity()={onchain}, but storage at                              slot {} ({layout:?}.liquidity_slot) reads {stored}",
+                            "on-chain liquidity()={onchain}, but storage at slot {} for layout {layout:?} reads {stored}",
                             layout.liquidity_slot(),
                         ));
                     }
@@ -782,40 +1039,31 @@ impl V2ConnectorIndex {
         exclude_pool: u64,
         limit: usize,
     ) -> Vec<(&V3Edge, bool)> {
-        let Some(idxs) = self.v3_by_token.get(&token_id) else {
-            return Vec::new();
-        };
-        let candidates = rank_candidates(&self.v3_edges, idxs, token_id, quote_id, PoolKind::V3);
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-        let order = Self::ranked_order(
-            self.ranker.as_ref(),
-            &self.ranked_v3,
-            (token_id, quote_id),
-            &candidates,
-        )
-        .await;
-        emit_connectors(
-            &self.v3_edges,
-            &order,
-            token_id,
-            quote_id,
-            exclude_pool,
-            limit,
-        )
+        self.v3
+            .connectors(
+                self.ranker.as_ref(),
+                &self.ranked_v3,
+                FanQuery {
+                    token_id,
+                    quote_id,
+                    exclude_pool,
+                    limit,
+                    kind: PoolKind::V3,
+                },
+            )
+            .await
     }
 
     /// A V3 pool's edge by on-chain address.
     #[must_use]
     pub fn v3_edge_by_address(&self, address: Address) -> Option<&V3Edge> {
-        self.v3_by_address.get(&address).map(|&i| &self.v3_edges[i])
+        self.v3.edge_by_address(address)
     }
 
     /// A V3 pool's edge by pool id (the walker-cycle → index-edge join).
     #[must_use]
     pub fn v3_pool_edge(&self, pool_id: u64) -> Option<&V3Edge> {
-        self.v3_by_pool.get(&pool_id).map(|&i| &self.v3_edges[i])
+        self.v3.pool_edge(pool_id)
     }
 
     /// The flat `(token0_id, token1_id, pool_id, PoolKind)` edge list the
@@ -823,11 +1071,13 @@ impl V2ConnectorIndex {
     /// set every fan reads; `PoolKind` carries the pool-table family.
     #[must_use]
     pub fn path_edges(&self) -> Vec<(u64, u64, u64, PoolKind)> {
-        self.edges
+        self.v2
+            .edges
             .iter()
             .map(|e| (e.token0_id, e.token1_id, e.pool_id, PoolKind::V2))
             .chain(
-                self.v3_edges
+                self.v3
+                    .edges
                     .iter()
                     .map(|e| (e.token0_id, e.token1_id, e.pool_id, PoolKind::V3)),
             )
@@ -909,9 +1159,7 @@ impl V2ConnectorIndex {
     /// The V4 edge of a known `pool_hash`.
     #[must_use]
     pub fn v4_edge_by_pool_hash(&self, pool_hash: B256) -> Option<&V4Edge> {
-        self.v4_by_pool_hash
-            .get(&pool_hash)
-            .map(|&i| &self.v4_edges[i])
+        self.v4.edge_by_pool_hash(pool_hash)
     }
 
     /// Every V4 edge touching the unordered token pair `(token_a, token_b)` —
@@ -919,34 +1167,37 @@ impl V2ConnectorIndex {
     /// `token0` / `token1`.
     #[must_use]
     pub fn v4_edges_for_pair(&self, token_a: Address, token_b: Address) -> Vec<&V4Edge> {
-        let pair = if token_a <= token_b {
-            (token_a, token_b)
-        } else {
-            (token_b, token_a)
-        };
-        self.v4_by_pair
-            .get(&pair)
-            .map_or_default(|idxs| idxs.iter().map(|&i| &self.v4_edges[i]).collect())
+        self.v4.edges_for_pair(token_a, token_b)
     }
 
     /// Every V4 edge owned by `manager` — the per-manager descriptor set.
     #[must_use]
     pub fn v4_edges_for_manager(&self, manager: Address) -> Vec<&V4Edge> {
-        self.v4_by_manager
-            .get(&manager)
-            .map_or_default(|idxs| idxs.iter().map(|&i| &self.v4_edges[i]).collect())
+        self.v4.edges_for_manager(manager)
     }
 
     /// The loaded V4 edge count.
     #[must_use]
     pub fn v4_len(&self) -> usize {
-        self.v4_edges.len()
+        self.v4.len()
     }
 
     /// Outcome counts of the most recent V4 population projection.
     #[must_use]
     pub fn v4_last_load(&self) -> V4RosterLoad {
         self.v4_last_load
+    }
+
+    /// Outcome counts of the most recent V2 population projection.
+    #[must_use]
+    pub fn v2_last_load(&self) -> FamilyRosterLoad {
+        self.v2_last_load
+    }
+
+    /// Outcome counts of the most recent V3 population projection.
+    #[must_use]
+    pub fn v3_last_load(&self) -> FamilyRosterLoad {
+        self.v3_last_load
     }
 
     /// Project the roster's unsupported-family population onto the descriptor
@@ -1103,7 +1354,7 @@ mod tests {
 
     /// A throwaway directory a seeded database lives in: the roster read is
     /// path-scoped, so the seed and the read never share one in-memory handle.
-    struct TempDatabase {
+    pub(super) struct TempDatabase {
         dir: PathBuf,
     }
 
@@ -1128,10 +1379,26 @@ mod tests {
     }
 
     /// A fresh database file plus a write handle over it.
-    fn write_database() -> (TempDatabase, PathBuf, FixtureDb) {
+    pub(super) fn write_database() -> (TempDatabase, PathBuf, FixtureDb) {
         let (dir, path) = TempDatabase::new();
         let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
         (dir, path, db)
+    }
+
+    /// Insert the one exchange row a roster fixture seeds (id 1).
+    pub(super) fn insert_exchange(
+        conn: &rusqlite::Connection,
+        chain_id: i64,
+        name: &str,
+        active: i64,
+        factory: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+             VALUES (1, ?1, ?2, ?3, ?4)",
+            rusqlite::params![chain_id, name, active, factory],
+        )
+        .unwrap();
     }
 
     /// The roster one chain-only session reads through the production door.
@@ -1148,7 +1415,7 @@ mod tests {
     }
 
     /// The index one roster read builds.
-    fn index_at(path: &Path, chain_id: i64) -> V2ConnectorIndex {
+    pub(super) fn index_at(path: &Path, chain_id: i64) -> V2ConnectorIndex {
         V2ConnectorIndex::from_connector_roster(&roster_at(path, chain_id))
     }
 
@@ -1159,6 +1426,9 @@ mod tests {
             token1_id: t1,
             address: Address::new([u8::try_from(pool_id).unwrap_or(0); 20]),
             fees: V2FeePair::from_discovered(Some(3), Some(3), Some(1_000)),
+            variant: degenbot_uniswap::dex_identity::DexVariant::UniswapV2,
+            factory: alloy::primitives::Address::ZERO,
+            stable_swap: false,
         }
     }
 
@@ -1236,12 +1506,13 @@ mod tests {
         .unwrap();
         {
             let conn = db.lock();
-            conn.execute(
-                "INSERT INTO exchanges (id, chain_id, name, active, factory) \
-                 VALUES (1, 1, 'test', 0, '0x0000000000000000000000000000000000000001')",
-                [],
-            )
-            .unwrap();
+            insert_exchange(
+                &conn,
+                1,
+                "test",
+                0,
+                "0x0000000000000000000000000000000000000001",
+            );
             for (id, addr, kind) in [(1_i64, PAIR, "uniswap_v2"), (2_i64, LFJ, "lfj_binned")] {
                 conn.execute(
                     "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
@@ -1290,13 +1561,13 @@ mod tests {
         let (_dir, path, db) = write_database();
         {
             let conn = db.lock();
-            conn.execute(
-                "INSERT INTO exchanges (id, chain_id, name, active, factory) \
-                 VALUES (1, 8453, 'aerodrome_v2', 1, \
-                 '0x420DD381b31aEf6683db6B902084cB0FFECe40Da')",
-                [],
-            )
-            .unwrap();
+            insert_exchange(
+                &conn,
+                8453,
+                "aerodrome_v2",
+                1,
+                "0x420DD381b31aEf6683db6B902084cB0FFECe40Da",
+            );
         }
         db.upsert_v2_pools(
             8453,
@@ -1342,12 +1613,13 @@ mod tests {
             .unwrap();
 
         let conn = db.lock();
-        conn.execute(
-            "INSERT INTO exchanges (id, chain_id, name, active, factory) \
-             VALUES (1, 1, 'test', 0, '0x0000000000000000000000000000000000000001')",
-            [],
-        )
-        .unwrap();
+        insert_exchange(
+            &conn,
+            1,
+            "test",
+            0,
+            "0x0000000000000000000000000000000000000001",
+        );
 
         // One pool per V3 variant; Aerodrome is base-only in the registry.
         let variants: [(&str, &str, i64); 4] = [
@@ -1426,12 +1698,13 @@ mod tests {
             .get_or_create_erc20_token(1, &OTHER.to_checksum(None), None, None, None)
             .unwrap();
         let conn = db.lock();
-        conn.execute(
-            "INSERT INTO exchanges (id, chain_id, name, active, factory) \
-             VALUES (1, 1, 'test', 0, '0x0000000000000000000000000000000000000001')",
-            [],
-        )
-        .unwrap();
+        insert_exchange(
+            &conn,
+            1,
+            "test",
+            0,
+            "0x0000000000000000000000000000000000000001",
+        );
         for (i, (kind, table)) in [
             ("uniswap_v3", "uniswap_v3_pools"),
             ("pancakeswap_v3", "pancakeswap_v3_pools"),
@@ -1504,12 +1777,13 @@ mod tests {
             .unwrap();
         {
             let conn = db.lock();
-            conn.execute(
-                "INSERT INTO exchanges (id, chain_id, name, active, factory) \
-                 VALUES (1, 1, 'test', 0, '0x0000000000000000000000000000000000000001')",
-                [],
-            )
-            .unwrap();
+            insert_exchange(
+                &conn,
+                1,
+                "test",
+                0,
+                "0x0000000000000000000000000000000000000001",
+            );
             // One row per indexed fork table.
             for (i, (kind, table)) in [
                 ("uniswap_v3", "uniswap_v3_pools"),
@@ -1603,13 +1877,18 @@ mod tests {
         let hooked_hooks = Address::new([0x01; 20]).to_checksum(None);
         {
             let conn = db.lock();
+            insert_exchange(
+                &conn,
+                1,
+                "uniswap_v4",
+                1,
+                "0x0000000000000000000000000000000000000001",
+            );
             conn.execute_batch(&format!(
                 "PRAGMA foreign_keys=OFF;
                  INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES
                    (1, 1, '{t0}', 'T0', 'T0', 18),
                    (2, 1, '{t1}', 'T1', 'T1', 6);
-                 INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
-                   (1, 1, 'uniswap_v4', 1, '0x0000000000000000000000000000000000000001');
                  INSERT INTO pool_managers (id, address, chain, kind, state_view, exchange_id) VALUES
                    (1, '{manager}', 1, 'uniswap_v4', NULL, 1),
                    (2, '{manager2}', 8453, 'uniswap_v4', NULL, 1);
@@ -1718,40 +1997,29 @@ mod tests {
         );
     }
 
-    /// The connector fork table and the species manifest declare the same V3
-    /// forks. A fork added to one place only is the regression this pins: the
-    /// manifest's rows would load but no layout would decode them (silently
-    /// unindexed), or the index would decode a table the database never reads.
+    /// Every V3 species in the DB manifest carries its connector layout, and a
+    /// non-V3 kind never resolves one.
     #[test]
     fn every_manifest_v3_species_carries_a_layout() {
-        let manifest_forks = degenbot_db::species::species_of(degenbot_db::Family::V3)
-            .map(|species| species.kind.as_str())
-            .collect::<Vec<_>>();
-        for fork in &manifest_forks {
+        for species in degenbot_db::species::species_of(degenbot_db::species::Family::V3) {
             assert!(
-                v3_fork_layout(fork).is_some(),
-                "{fork}: a manifest V3 species must carry a connector-index layout"
+                species.slot_layout.is_some(),
+                "{}: a manifest V3 species must declare its storage layout",
+                species.kind
+            );
+            assert!(
+                v3_fork_layout(&species.kind).is_some(),
+                "{}: a manifest V3 species must carry a connector-index layout",
+                species.kind
             );
         }
-        for (fork, _) in V3_FORK_LAYOUTS {
-            assert!(
-                degenbot_db::species::manifest().get(fork).is_some(),
-                "{fork}: the connector index declares a fork the manifest does not"
-            );
-        }
-        assert_eq!(
-            V3_FORK_LAYOUTS.len(),
-            manifest_forks.len(),
-            "the connector fork table and the manifest declare the same forks"
-        );
+        assert!(v3_fork_layout("uniswap_v4").is_none());
     }
 
-    /// The index keeps its own V3 fork ORDER, not the manifest's: a fork's rows
-    /// stay contiguous in the order the pre-ranking fallback has always walked
-    /// them, so swapping two forks' index order cannot silently reorder an
-    /// unranked fan.
+    /// The index walks V3 forks in the species manifest's order, so a fork
+    /// added to the manifest lands in a deterministic, manifest-owned fan order.
     #[test]
-    fn roster_v3_index_order_follows_the_fork_table() {
+    fn roster_v3_index_order_follows_the_manifest() {
         const TOK: Address = Address::new([0x11; 20]);
         const OTHER: Address = Address::new([0x22; 20]);
         let (_dir, path, db) = write_database();
@@ -1763,12 +2031,13 @@ mod tests {
             .unwrap();
         {
             let conn = db.lock();
-            conn.execute(
-                "INSERT INTO exchanges (id, chain_id, name, active, factory) \
-                 VALUES (1, 1, 'test', 0, '0x0000000000000000000000000000000000000001')",
-                [],
-            )
-            .unwrap();
+            insert_exchange(
+                &conn,
+                1,
+                "test",
+                0,
+                "0x0000000000000000000000000000000000000001",
+            );
             for (id, kind, table) in [
                 (1_i64, "sushiswap_v3", "sushiswap_v3_pools"),
                 (2, "uniswap_v3", "uniswap_v3_pools"),
@@ -1808,8 +2077,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             v3_order,
-            vec![2, 4, 1, 3],
-            "uniswap, pancake, sushi, aerodrome: the fork table's order"
+            vec![2, 1, 4, 3],
+            "uniswap, sushi, pancake, aerodrome: the species manifest's order"
         );
     }
 }
@@ -1870,6 +2139,9 @@ mod ranking_tests {
             token1_id: t1,
             address: Address::new([u8::try_from(pool_id).unwrap_or(0); 20]),
             fees: V2FeePair::from_discovered(Some(3), Some(3), Some(1_000)),
+            variant: degenbot_uniswap::dex_identity::DexVariant::UniswapV2,
+            factory: alloy::primitives::Address::ZERO,
+            stable_swap: false,
         }
     }
 
@@ -1906,6 +2178,55 @@ mod ranking_tests {
         let top = ix.connectors(20, 10, 2, 2).await;
         assert_eq!(top[0].0.pool_id, 3);
         assert_eq!(top[1].0.pool_id, 1);
+    }
+
+    /// Both token-pair families now share one index owner: the same adjacency,
+    /// degree, ranking, orientation, exclusion, and limit semantics govern V2
+    /// and V3 edges.
+    #[tokio::test]
+    async fn v2_and_v3_family_indexes_share_adjacency_degree_and_rank_semantics() {
+        let mut ix = V2ConnectorIndex::default();
+        ix.push_edge(edge(1, 20, 10));
+        ix.push_edge(edge(2, 10, 20));
+        ix.push_edge(edge(3, 20, 30));
+        ix.push_v3_edge(v3_edge(11, 20, 10));
+        ix.push_v3_edge(v3_edge(12, 10, 20));
+        ix.push_v3_edge(v3_edge(13, 20, 30));
+        ix.set_ranker(table_ranker(&[
+            (1, 10),
+            (2, 300),
+            (3, 100),
+            (11, 10),
+            (12, 300),
+            (13, 100),
+        ]));
+
+        assert_eq!(ix.edge_degree(20, 10), 2);
+        assert_eq!(ix.edge_degree(20, 30), 1);
+        assert_eq!(ix.edge_degree(30, 10), 0);
+        assert_eq!(ix.v3_edge_degree(20, 10), 2);
+        assert_eq!(ix.v3_edge_degree(20, 30), 1);
+        assert_eq!(ix.v3_edge_degree(30, 10), 0);
+
+        let v2 = ix.connectors(20, 10, 0, 2).await;
+        let v3 = ix.v3_connectors(20, 10, 0, 2).await;
+        assert_eq!(
+            v2.iter()
+                .map(|(e, t0)| (e.pool_id, *t0))
+                .collect::<Vec<_>>(),
+            vec![(2, false), (1, true)]
+        );
+        assert_eq!(
+            v3.iter()
+                .map(|(e, t0)| (e.pool_id, *t0))
+                .collect::<Vec<_>>(),
+            vec![(12, false), (11, true)]
+        );
+
+        assert_eq!(ix.connectors(20, 10, 2, 8).await.len(), 1);
+        assert_eq!(ix.v3_connectors(20, 10, 12, 8).await.len(), 1);
+        assert_eq!(ix.connectors(20, 10, 0, 1).await.len(), 1);
+        assert_eq!(ix.v3_connectors(20, 10, 0, 1).await.len(), 1);
     }
 
     #[tokio::test]
@@ -2006,5 +2327,134 @@ mod ranking_tests {
         let failed = MulticallOutcome::Reverted(Bytes::new());
         assert_eq!(OnChainLiquidityRanker::v2_score(&failed, false), 0);
         assert_eq!(OnChainLiquidityRanker::v3_score(&failed), 0);
+
+        // V4 (and any future kind) has no depth probe: never synthesize a
+        // `liquidity()` probe for it, and score it 0.
+        assert_eq!(depth_selector(PoolKind::V2), Some(&GET_RESERVES_SELECTOR));
+        assert_eq!(depth_selector(PoolKind::V3), Some(&LIQUIDITY_SELECTOR));
+        assert_eq!(depth_selector(PoolKind::V4), None);
+        assert_eq!(depth_score(PoolKind::V4, &ok_liq, false), 0);
+    }
+
+    #[test]
+    fn depth_scores_refuse_wider_than_u128_as_zero_not_max() {
+        let wide_a: U256 = U256::from(1u64) << 200;
+        let wide_b: U256 = U256::from(1u64) << 201;
+        let mut ret = Vec::new();
+        ret.extend_from_slice(&wide_a.to_be_bytes::<32>());
+        ret.extend_from_slice(&wide_b.to_be_bytes::<32>());
+        let ok = MulticallOutcome::Returned(Bytes::from(ret));
+        assert_eq!(OnChainLiquidityRanker::v2_score(&ok, true), 0);
+        assert_eq!(OnChainLiquidityRanker::v2_score(&ok, false), 0);
+        let wide_liq: U256 = U256::from(1u64) << 130;
+        let too_wide_liq =
+            MulticallOutcome::Returned(Bytes::from(wide_liq.to_be_bytes::<32>().to_vec()));
+        assert_eq!(OnChainLiquidityRanker::v3_score(&too_wide_liq), 0);
+    }
+
+    #[test]
+    fn storage_word_decode_reads_low_128_bits_of_full_word() {
+        let word = B256::from(
+            (U256::from(1u64) << 200) | U256::from(0x1234_5678_9abc_def0_1234_5678_9abc_def0u128),
+        );
+        assert_eq!(
+            low_u128(&word),
+            0x1234_5678_9abc_def0_1234_5678_9abc_def0u128
+        );
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_used)]
+    fn roster_counts_skipped_v2_and_v3_rows() {
+        use super::tests::{index_at, insert_exchange, write_database};
+        let (_dir, path, db) = write_database();
+        {
+            let conn = db.lock();
+            conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+            insert_exchange(
+                &conn,
+                1,
+                "test",
+                0,
+                "0x0000000000000000000000000000000000000001",
+            );
+            for (id, addr) in [
+                (1_i64, Address::new([0x71; 20])),
+                (2_i64, Address::new([0x72; 20])),
+                (-1_i64, Address::new([0x73; 20])),
+            ] {
+                conn.execute(
+                    "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES (?1, 1, ?2, 'T', 'T', 18)",
+                    rusqlite::params![id, addr.to_checksum(None)],
+                )
+                .unwrap();
+            }
+            for (id, addr, t0) in [
+                (1_i64, Address::new([0x51; 20]), 1_i64),
+                (2_i64, Address::new([0x52; 20]), -1_i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES (?1, ?2, 1, 'uniswap_v2', ?3, 2, 1)",
+                    rusqlite::params![id, addr.to_checksum(None), t0],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO uniswap_v2_pools (pool_id, fee_token0, fee_token1, fee_denominator) VALUES (?1, 3, 3, 1000)",
+                    rusqlite::params![id],
+                )
+                .unwrap();
+            }
+            for (id, addr, fee0) in [
+                (11_i64, Address::new([0x61; 20]), 500_i64),
+                (12_i64, Address::new([0x62; 20]), 5_000_000_000_i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES (?1, ?2, 1, 'uniswap_v3', 1, 2, 1)",
+                    rusqlite::params![id, addr.to_checksum(None)],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO uniswap_v3_pools (pool_id, tick_spacing, liquidity_update_block, liquidity_update_log_index, fee_token0, fee_token1, fee_denominator) VALUES (?1, 10, NULL, NULL, ?2, 500, 1000000)",
+                    rusqlite::params![id, fee0],
+                )
+                .unwrap();
+            }
+        }
+        drop(db);
+        let ix = index_at(&path, 1);
+        assert_eq!(
+            ix.v2_last_load(),
+            FamilyRosterLoad {
+                total: 2,
+                loaded: 1,
+                skipped: 1
+            }
+        );
+        assert_eq!(
+            ix.v3_last_load(),
+            FamilyRosterLoad {
+                total: 2,
+                loaded: 1,
+                skipped: 1
+            }
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic,
+        reason = "a declared pool kind without an explicit depth-probe decision is a vocabulary defect"
+    )]
+    fn every_declared_pool_kind_has_an_explicit_depth_probe_decision() {
+        for kind in PoolKind::ALL {
+            match kind {
+                PoolKind::V2 => assert_eq!(depth_selector(kind), Some(&GET_RESERVES_SELECTOR)),
+                PoolKind::V3 => assert_eq!(depth_selector(kind), Some(&LIQUIDITY_SELECTOR)),
+                PoolKind::V4 => assert_eq!(depth_selector(kind), None),
+                other => panic!(
+                    "new PoolKind {other:?} needs an explicit depth-probe decision in depth_selector/depth_score"
+                ),
+            }
+        }
     }
 }

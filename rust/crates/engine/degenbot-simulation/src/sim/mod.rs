@@ -2,12 +2,10 @@
 //!
 //! `sim::evm2` is the in-process EVM execution core (evm2 over the
 //! `CacheDB<WarmCodeCache<BotStateDb<BlockingAsyncDb<AlloyAsyncDb>>>` stack).
-//! The revm engine it replaced retired at the ADR-089 hard cutover; the
-//! engine-neutral capture vocabulary lives in `sim::capture` (whose access
+//! The engine-neutral capture vocabulary lives in `sim::capture` (whose access
 //! lists feed the `sim::hot_slots` store that `sim::prefetch`'s prewarm reads),
 //! and the frame-replay vocabulary in `sim::frame_replay`. The settlement-arbitrage
-//! strategy (the dispatch fan-out + the 7-call bundle) lives in
-//! `degenbot-arbitrage` (ADR-019 D4/D7, decision R).
+//! strategy lives in `degenbot-arbitrage` (ADR-019 D4/D7, decision R).
 
 pub mod capital;
 pub mod capture;

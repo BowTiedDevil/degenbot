@@ -2161,12 +2161,10 @@ fn a_zero_capital_deficit_is_a_release_bound_decline() {
         Err(other) => panic!("a deficit is a typed capital-policy refusal: {other:?}"),
         Ok(_) => panic!("a losing zero-capital stream must not encode"),
     }
+    let held = bind(in_path_flash).adapter().encode(&path, &losing_inputs);
     assert!(
-        bind(in_path_flash)
-            .adapter()
-            .encode(&path, &losing_inputs)
-            .is_ok(),
-        "the held-capital stance keeps encoding the losing stream"
+        held.is_ok(),
+        "the held-capital stance keeps encoding the losing stream: {held:?}"
     );
     assert!(
         bind(self_funded)

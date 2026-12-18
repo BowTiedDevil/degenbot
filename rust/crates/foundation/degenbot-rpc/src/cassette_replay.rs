@@ -23,16 +23,15 @@
 //! A served-method request missing from the ledger is a **fixture gap** — a
 //! non-revert JSON-RPC error (the [`crate::offline`] unrecorded-call
 //! contract): a missing fixture entry is a harness problem, not on-chain
-//! semantics. The served surface includes the four read methods
-//! (`eth_call`, `eth_getCode`, `eth_getStorageAt`, `eth_getBalance`), because
-//! an exact read is served from this ledger too: a pin the capture does not
-//! carry is a missing fixture, never a node without the capability. Methods
-//! outside the served surface keep the offline "method not found" contract;
-//! anything the ledger carries replays even outside the served set. The surface
-//! is the read methods the account and storage lanes issue —
-//! `eth_call`, `eth_getCode`, `eth_getStorageAt`, `eth_getBalance`, and
-//! `eth_getTransactionCount` — because an account triple is ONE batch whose
-//! three members must answer or the whole hydration is a fixture problem.
+//! semantics. The served surface is the five read methods the account and
+//! storage lanes issue — `eth_call`, `eth_getCode`, `eth_getStorageAt`,
+//! `eth_getBalance`, and `eth_getTransactionCount` — because an exact read is
+//! served from this ledger too: a pin the capture does not carry is a missing
+//! fixture, never a node without the capability, and an account triple is ONE
+//! batch whose three members must answer or the whole hydration is a fixture
+//! problem. Methods outside the served surface keep the offline "method not
+//! found" contract; anything the ledger carries replays even outside the
+//! served set.
 //!
 //! # Hash-pinned reads resolve through the recorded headers
 //!
@@ -169,7 +168,24 @@ impl CassetteReplayTransport {
         let client = RpcClient::new(self.clone(), true);
         let root: RootProvider = RootProvider::new(client);
         let arc: Arc<dyn Provider<_>> = Arc::new(root);
-        AlloyProvider::from_provider(arc)
+        let recorded = self
+            .cassette
+            .entries
+            .get(&crate::cassette::entry_key("eth_chainId", &Value::Null))
+            .and_then(|entry| match &entry.response {
+                crate::cassette::CassetteResponse::Success { result } => result
+                    .as_str()
+                    .and_then(|raw| raw.strip_prefix("0x"))
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok()),
+                crate::cassette::CassetteResponse::Failure { .. } => None,
+            });
+        match recorded {
+            Some(stated) if stated == self.cassette.chain_id => {
+                AlloyProvider::from_provider_pinned_chain(arc, stated)
+            }
+            Some(_) => AlloyProvider::from_provider(arc),
+            None => AlloyProvider::from_provider_pinned_chain(arc, self.cassette.chain_id),
+        }
     }
 
     fn answer(&self, req: &SerializedRequest) -> Result<ResponsePayload, ErrorPayload> {
@@ -204,7 +220,7 @@ impl CassetteReplayTransport {
         match &entry.response {
             CassetteResponse::Success { result } => {
                 let wire = if method == "eth_getLogs" {
-                    wire_logs(result)
+                    wire_logs(result)?
                 } else {
                     wire_value(result)
                 };
@@ -431,34 +447,41 @@ struct ServedTraceInner {
 
 impl ServedTrace {
     fn record_request(&self, method: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.requests = inner.requests.saturating_add(1);
-            inner.per_method.entry(method.to_string()).or_default();
-        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.requests = inner.requests.saturating_add(1);
+        inner.per_method.entry(method.to_string()).or_default();
     }
 
     fn record_hash_resolved(&self, method: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.hash_resolved = inner.hash_resolved.saturating_add(1);
-            let entry = inner.per_method.entry(method.to_string()).or_default();
-            entry.hash_resolved = entry.hash_resolved.saturating_add(1);
-        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.hash_resolved = inner.hash_resolved.saturating_add(1);
+        let entry = inner.per_method.entry(method.to_string()).or_default();
+        entry.hash_resolved = entry.hash_resolved.saturating_add(1);
     }
 
     fn record_served(&self, method: &str, response_bytes: u64) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.served = inner.served.saturating_add(1);
-            inner.response_bytes = inner.response_bytes.saturating_add(response_bytes);
-            let entry = inner.per_method.entry(method.to_string()).or_default();
-            entry.served = entry.served.saturating_add(1);
-            entry.response_bytes = entry.response_bytes.saturating_add(response_bytes);
-        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.served = inner.served.saturating_add(1);
+        inner.response_bytes = inner.response_bytes.saturating_add(response_bytes);
+        let entry = inner.per_method.entry(method.to_string()).or_default();
+        entry.served = entry.served.saturating_add(1);
+        entry.response_bytes = entry.response_bytes.saturating_add(response_bytes);
     }
 
     fn snapshot(&self) -> ServedSnapshot {
-        let Ok(inner) = self.inner.lock() else {
-            return ServedSnapshot::default();
-        };
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ServedSnapshot {
             requests: inner.requests,
             served: inner.served,
@@ -596,33 +619,50 @@ pub(crate) fn wire_hex_quantity(s: &str) -> Option<String> {
 
 /// Serve a recorded `eth_getLogs` result: re-hexed to wire form and sorted by
 /// `(block_number, log_index)` — the fetchers' deterministic-ordering contract.
-fn wire_logs(result: &Value) -> Value {
+/// A logged entry whose block/log quantity is missing or unparseable is
+/// refused instead of being sorted as block zero.
+fn wire_logs(result: &Value) -> Result<Value, ErrorPayload> {
     let Value::Array(logs) = result else {
-        return wire_value(result);
+        return Ok(wire_value(result));
     };
-    let mut logs: Vec<Value> = logs.iter().map(wire_value).collect();
-    logs.sort_by_key(|log| {
-        (
-            log_quantity(log, "blockNumber"),
-            log_quantity(log, "logIndex"),
-        )
-    });
-    Value::Array(logs)
+    let mut logs: Vec<(u64, u64, Value)> = logs
+        .iter()
+        .map(|log| {
+            Ok((
+                log_quantity(log, "blockNumber")?,
+                log_quantity(log, "logIndex")?,
+                wire_value(log),
+            ))
+        })
+        .collect::<Result<Vec<_>, ErrorPayload>>()?;
+    logs.sort_by_key(|(block, log_index, _)| (*block, *log_index));
+    Ok(Value::Array(
+        logs.into_iter().map(|(_, _, log)| log).collect(),
+    ))
 }
 
 /// Read a recorded log quantity field (`blockNumber`/`logIndex`) as a u64 for
 /// ordering. The canonical form carries decimal strings; hex also parses
-/// defensively. Missing fields sort first (the fetchers' `unwrap_or(0)`
-/// fallback).
-fn log_quantity(log: &Value, field: &str) -> u64 {
+/// defensively. A missing or malformed field is refused, never sorted as 0.
+fn log_quantity(log: &Value, field: &str) -> Result<u64, ErrorPayload> {
     match log.get(field) {
         Some(Value::String(s)) => s
             .strip_prefix("0x")
             .and_then(|hex| u64::from_str_radix(hex, 16).ok())
             .or_else(|| s.parse().ok())
-            .unwrap_or(0),
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
-        _ => 0,
+            .ok_or_else(|| {
+                internal_err(format!(
+                    "cassette: recorded log {field} {s:?} is not a quantity"
+                ))
+            }),
+        Some(Value::Number(n)) => n.as_u64().ok_or_else(|| {
+            internal_err(format!(
+                "cassette: recorded log {field} {n} is not a u64 quantity"
+            ))
+        }),
+        _ => Err(internal_err(format!(
+            "cassette: recorded log carries no {field}"
+        ))),
     }
 }
 
@@ -1028,9 +1068,8 @@ mod tests {
             "every header read is a recorded entry — a fixture gap is loud"
         );
         assert_eq!(
-            served.served, 6,
-            "one chain read + one header read per block: an UNBOUND provider re-reads its chain id \
-             per lineage read, and a bound one pays none"
+            served.served, 3,
+            "the pinned provider reads one header per block and no extra chain-id request"
         );
     }
 
@@ -1062,8 +1101,8 @@ mod tests {
         assert_eq!(unit.headers().len(), 3, "every block of the range is named");
         assert_eq!(
             transport.served_snapshot().served,
-            7,
-            "one header per block (each with its chain read) and one logs answer"
+            4,
+            "the pinned provider reads one header per block and one logs answer"
         );
     }
 
@@ -1727,5 +1766,36 @@ mod tests {
             vec![Some(5), Some(7)],
             "replayed getLogs serve in (block_number, log_index) order"
         );
+    }
+
+    #[test]
+    fn a_recorded_log_without_a_quantity_is_refused_not_sorted_as_zero() {
+        let result = json!([
+            {"blockNumber": "0x10", "logIndex": "0x1"},
+            {"blockNumber": "not-a-number", "logIndex": "0x2"}
+        ]);
+        let error = wire_logs(&result).unwrap_err();
+        assert!(
+            error.message.contains("not a quantity"),
+            "a malformed recorded log must refuse, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn a_poisoned_trace_mutex_recovers_its_real_counters() {
+        let trace = ServedTrace::default();
+        trace.record_request("eth_call");
+        let expected = trace.snapshot();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = trace.inner.lock().unwrap();
+            panic!("poison the trace mutex");
+        }));
+        assert_eq!(
+            trace.snapshot(),
+            expected,
+            "a poisoned trace must not collapse to an all-zero healthy snapshot"
+        );
+        trace.record_request("eth_call");
+        assert_eq!(trace.snapshot().requests, 2);
     }
 }

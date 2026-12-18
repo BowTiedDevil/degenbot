@@ -93,11 +93,8 @@ pub(super) fn deliver_merged_result(
     // entry MUST drop). The merge emits the terminal
     // verdict as an EVENT on the enclosing merge span (both arms hold
     // `degenbot.arb.merge` here; the detached sidecar re-enters the solve
-    // span). The former `degenbot.bundle.simulate` marker span collided
-    // with the real EVM-sim spans of the same name and flooded every
-    // block trace with 90-300 microsecond lookalikes. The span name now
-    // belongs to simulation work only (worker seam + the FFI seam in
-    // degenbot-arbitrage/simulator.rs).
+    // span). The `degenbot.bundle.simulate` span name belongs to simulation
+    // work only (worker seam + the FFI seam in degenbot-arbitrage/simulator.rs).
     // The settle verdict for BOTH payload arms: a `None` payload (no sim landed
     // this cycle — stance off, the admission floor, or an inline degrade) is the
     // same diagnosis problem as a failed one, so it is named here rather than

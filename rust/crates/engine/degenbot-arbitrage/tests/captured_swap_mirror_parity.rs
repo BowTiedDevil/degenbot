@@ -10,7 +10,9 @@
 //! side moves an assertion here.
 
 use alloy::primitives::{Address, I256, U256};
-use degenbot_bot::arb_engine::{CapturedSwapRow, InlineSwapFamily};
+use degenbot_bot::arb_engine::{
+    CapturedSwapRow, CapturedSwapScalars, CapturedSwapState, InlineSwapFamily,
+};
 use degenbot_simulation::{CapturedSwap, PostSwapScalars, PostSwapState, SwapFamily};
 
 /// `sqrtPriceX96` of a 1:1 price (2^96) — a u128, the width the tree's other
@@ -74,29 +76,28 @@ fn signed(value: i128) -> I256 {
     I256::try_from(value).expect("a table literal fits i256")
 }
 
-/// The mirror row is FLAT (plain words) while the capture states its post-swap
-/// state as a family-tagged payload, so the two sides' scalar spellings differ
-/// by one rule, stated here once: a capture that states no post-swap state
-/// (V2) projects onto the row's zero stand-in, and a capture that states one
-/// projects its words verbatim.
-fn row_scalars(state: Option<(u128, u128, i32)>) -> (U256, U256, i32) {
-    state.map_or((U256::ZERO, U256::ZERO, 0), |(sqrt, liquidity, tick)| {
-        (U256::from(sqrt), U256::from(liquidity), tick)
+/// The mirror row carries the same family-tagged post-swap state the capture
+/// does: absence (V2) stays `AmountsOnly`, and a stated concentrated payload
+/// keeps its three words verbatim.
+fn mirror_state(state: Option<(u128, u128, i32)>) -> CapturedSwapState {
+    state.map_or(CapturedSwapState::AmountsOnly, |(sqrt, liquidity, tick)| {
+        CapturedSwapState::Concentrated(CapturedSwapScalars {
+            sqrt_price_x96: U256::from(sqrt),
+            liquidity: U256::from(liquidity),
+            tick,
+        })
     })
 }
 
 #[test]
 fn the_mirror_row_and_the_capture_read_one_convention() {
     for (family, amount0, amount1, output, input, state) in TABLE {
-        let (sqrt_price_x96, liquidity, tick) = row_scalars(state);
         let row = CapturedSwapRow {
             emitter: Address::ZERO,
             family: mirror_family(family),
             amount0: signed(amount0),
             amount1: signed(amount1),
-            sqrt_price_x96,
-            liquidity,
-            tick,
+            state: mirror_state(state),
         };
 
         // The mirror restates the capture: one family tag, the same signed
@@ -112,7 +113,7 @@ fn the_mirror_row_and_the_capture_read_one_convention() {
             amount0: row.amount0,
             amount1: row.amount1,
             // One table drives both: the capture's family-tagged state is the
-            // row's flat triple spelled as absence (V2) or measurement.
+            // row's own tagged state spelled as absence (V2) or measurement.
             state: state.map_or(PostSwapState::AmountsOnly, |(sqrt, liquidity, tick)| {
                 PostSwapState::Concentrated(PostSwapScalars {
                     sqrt_price_x96: U256::from(sqrt),
@@ -144,8 +145,8 @@ fn the_mirror_row_and_the_capture_read_one_convention() {
         );
 
         // Field parity on the post-swap state: the capture's payload and the
-        // row's words agree, and ABSENCE survives the projection (a V2 row's
-        // zero stand-in is not a measurement on the capture side).
+        // row's tagged state agree, and ABSENCE survives the projection on BOTH
+        // sides (a V2 row carries no zero word to be mistaken for a measurement).
         assert_eq!(
             capture.post_swap_scalars(),
             state.map(|(sqrt, liquidity, tick)| PostSwapScalars {
@@ -156,8 +157,17 @@ fn the_mirror_row_and_the_capture_read_one_convention() {
             "{family:?}: the capture states the row's scalars, or states none"
         );
         assert_eq!(
+            row.state.scalars().map(|scalars| PostSwapScalars {
+                sqrt_price_x96: scalars.sqrt_price_x96,
+                liquidity: scalars.liquidity,
+                tick: scalars.tick,
+            }),
+            capture.post_swap_scalars(),
+            "{family:?}: the mirror states the same absence or scalars as the capture"
+        );
+        assert_eq!(
             capture.state == PostSwapState::AmountsOnly,
-            state.is_none(),
+            row.state == CapturedSwapState::AmountsOnly,
             "{family:?}: absence is the same fact on both sides"
         );
     }

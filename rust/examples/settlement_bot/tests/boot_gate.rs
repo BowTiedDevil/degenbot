@@ -4,7 +4,7 @@
     clippy::doc_markdown,
     reason = "boot-gate integration test asserts on known-valid fixture output; the ledger identifiers in the parse contract are deliberately unbackticked in prose"
 )]
-//! RSP-8 fixture boot gate — the executable parity ledger .
+//! RSP-8 fixture boot gate — the executable parity ledger.
 //!
 //! Shells the built settlement-bot binary against the frozen parity.db
 //! fixture with no RPC (--smoke-offline) and diffs its machine-checkable

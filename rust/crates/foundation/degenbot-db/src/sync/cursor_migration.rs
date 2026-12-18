@@ -851,12 +851,11 @@ const MARKET_CURSOR_DDL: [(&str, &str); 5] = [
     ),
 ];
 
-/// The `exchanges` column the cursor-state step adds. Pools carry no adoption
-/// protocol in milestone one, so the pool column admits only the two pool meanings
-/// and deliberately declares no default: a fresh insert that states nothing stays
-/// NULL (unclassified) until a pool adoption protocol exists, while the v10
-/// evidence migration classifies a NULL marker as `cold_boot` and a non-NULL
-/// marker as `forward`.
+/// The `exchanges` column the cursor-state step adds. This step's CHECK admits
+/// the two pool origins it classifies (`cold_boot`, `forward`); later migrations
+/// widen the same column to `continuous`. It deliberately declares no default: a
+/// fresh insert that states nothing stays NULL (unclassified) until a later
+/// adoption step classifies it.
 const EXCHANGE_CURSOR_DDL: (&str, &str) = (
     "cursor_origin",
     "ALTER TABLE exchanges ADD COLUMN cursor_origin TEXT \

@@ -111,9 +111,10 @@ fn tick_data_json(ticks: &BTreeMap<i32, (i128, u128)>) -> Value {
 }
 
 impl FetchedState {
-    /// The refreshable keys this family's state carries — the ONE field list the
-    /// fixture projection and the recapture's fetch keys both read, so a field
-    /// cannot exist in one and not the other.
+    /// The refreshable keys this family's state carries. The const key tables
+    /// and `json_for`'s per-family match are two separate lists; a key present
+    /// here but absent from `json_for` is omitted from [`Self::state_json`], so
+    /// `state_keys_match_state_json` guards the committed fixtures' agreement.
     #[must_use]
     fn keys(&self) -> &'static [&'static str] {
         match self {
@@ -356,7 +357,7 @@ mod tests {
     #![expect(clippy::expect_used, clippy::cast_possible_truncation)]
 
     use super::*;
-    use crate::investigation::{build_v3_state, build_v4_state, PathFixture};
+    use crate::investigation::{build_v3_state, build_v4_state, PathFixture, PoolData};
 
     const FIXTURE_73385: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -372,33 +373,18 @@ mod tests {
         serde_json::from_str(&text).expect("fixture parses")
     }
 
-    fn u256(s: &str) -> U256 {
-        s.parse().expect("decimal amount")
-    }
-
-    /// Inverse of `FetchedState::state_json` for tests: feed a pool entry's own
-    /// recorded state back through the fetch path.
-    fn fetched_from_entry(entry: &Value) -> FetchedState {
-        let family = entry["family"].as_str().expect("family");
-        let ticks = |key: &str| -> BTreeMap<i32, (i128, u128)> {
-            entry[key]
-                .as_object()
-                .expect("tick_data object")
+    /// Project one `PoolData` entry's state back through the fetch path.
+    fn fetched_from_pool(pool: &PoolData) -> FetchedState {
+        let family = pool.family.as_deref().expect("family");
+        let ticks = || -> BTreeMap<i32, (i128, u128)> {
+            pool.tick_data
                 .iter()
                 .map(|(t, v)| {
                     (
                         t.parse().expect("tick"),
                         (
-                            v["liquidity_net"]
-                                .as_str()
-                                .expect("net")
-                                .parse()
-                                .expect("net i128"),
-                            v["liquidity_gross"]
-                                .as_str()
-                                .expect("gross")
-                                .parse()
-                                .expect("gross u128"),
+                            v.liquidity_net.parse().expect("net i128"),
+                            v.liquidity_gross.parse().expect("gross u128"),
                         ),
                     )
                 })
@@ -406,37 +392,44 @@ mod tests {
         };
         if family.ends_with("_v4") {
             FetchedState::V4 {
-                liquidity_update_block: entry["liquidity_update_block"].as_u64().expect("ublk"),
-                tick_data: ticks("tick_data"),
-                sqrt_price_x96: u256(entry["sqrt_price_x96"].as_str().expect("sqrt")),
-                tick: entry["tick"].as_i64().expect("tick") as i32,
-                liquidity: u256(entry["liquidity"].as_str().expect("liq")),
-                protocol_fee: entry["protocol_fee"].as_u64().expect("pf") as u32,
-                lp_fee: entry["lp_fee"].as_u64().expect("lf") as u32,
+                liquidity_update_block: pool.liquidity_update_block.expect("ublk"),
+                tick_data: ticks(),
+                sqrt_price_x96: pool.sqrt_price_x96.expect("sqrt").0,
+                tick: pool.tick.expect("tick"),
+                liquidity: pool.liquidity.expect("liq").0,
+                protocol_fee: pool.protocol_fee.expect("pf"),
+                lp_fee: pool.lp_fee.expect("lf"),
             }
         } else if family.ends_with("_v3") {
             FetchedState::V3 {
-                liquidity_update_block: entry["liquidity_update_block"].as_u64().expect("ublk"),
-                tick_data: ticks("tick_data"),
-                sqrt_price_x96: u256(entry["sqrt_price_x96"].as_str().expect("sqrt")),
-                tick: entry["tick"].as_i64().expect("tick") as i32,
-                liquidity: u256(entry["liquidity"].as_str().expect("liq")),
+                liquidity_update_block: pool.liquidity_update_block.expect("ublk"),
+                tick_data: ticks(),
+                sqrt_price_x96: pool.sqrt_price_x96.expect("sqrt").0,
+                tick: pool.tick.expect("tick"),
+                liquidity: pool.liquidity.expect("liq").0,
             }
         } else {
             FetchedState::V2 {
-                reserve0: u256(entry["reserve0"].as_str().expect("r0")),
-                reserve1: u256(entry["reserve1"].as_str().expect("r1")),
-                block_number: entry["block_number"].as_u64().expect("blk") as u32,
+                reserve0: pool.reserve0.expect("r0").0,
+                reserve1: pool.reserve1.expect("r1").0,
+                block_number: pool.block_number.expect("blk") as u32,
             }
         }
     }
 
+    /// Feed one pool entry through the PRODUCTION fixture schema.
+    fn fetched_from_entry(entry: &Value) -> FetchedState {
+        let pool: PoolData = serde_json::from_value(entry.clone()).expect("pool entry parses");
+        fetched_from_pool(&pool)
+    }
+
     fn fetch_all(doc: &Value) -> BTreeMap<String, FetchedState> {
-        doc["pools"]
-            .as_object()
-            .expect("pools object")
+        let fixture: PathFixture =
+            serde_json::from_value(doc.clone()).expect("fixture parses through PathFixture");
+        fixture
+            .pools
             .iter()
-            .map(|(k, e)| (k.clone(), fetched_from_entry(e)))
+            .map(|(k, p)| (k.clone(), fetched_from_pool(p)))
             .collect()
     }
 

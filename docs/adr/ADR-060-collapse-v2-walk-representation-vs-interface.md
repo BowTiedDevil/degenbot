@@ -369,3 +369,12 @@ of the probe regardless of pass/fail.
    **Disposition:** Moot. The probe failed A on the zero-tolerance bar, so
    the constant-product arm is never deleted and no degenerate-range profile
    is built for a V2 hop.
+
+## Operational notes
+
+Moved from `solve/concentrated_liquidity/crossings.rs` (2026-12-11): the KEEP
+ledger entry for dense word-boundary profiles. A dense profile builds once per
+(pool, direction) and is Arc-shared across every path reusing the projection —
+build cost is amortized over paths, clone is O(1), and memory is bounded to one
+profile per dense range. That amortization was cost-accounted against M=27 live
+dense pools at the time.

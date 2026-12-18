@@ -599,6 +599,11 @@ pub fn stableswap_newton_y(
 ///
 /// Direct port of `stableswap_reduction_coefficient`. Used by crypto pools for
 /// dynamic fee calculation. All values normalized to 1e18.
+///
+/// The `fee_gamma == 0` guard is retained on the documented legitimate external
+/// boundary: no deployed Vyper source is vendored in-repo to prove whether the
+/// contract divides unconditionally, and the frozen Curve oracle pins the
+/// current branch until that external diff settles it.
 pub fn stableswap_reduction_coefficient(
     x: &[U256],
     fee_gamma: U256,

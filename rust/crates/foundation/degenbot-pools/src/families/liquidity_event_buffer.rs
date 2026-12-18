@@ -77,28 +77,22 @@ where
         self.backfill.remove(key)
     }
 
-    /// Drain and return all pump events for a pool key.
+    /// Drain the retained pump tail when a pool moves from quarantine to the
+    /// steady-state `Live` contract.
     ///
-    /// Returns `None` if no pump events exist for this key.
-    /// The caller is responsible for applying the returned updates
-    /// to the pool's tick data.
-    ///
-    /// **Race warning:** this drains EVERY buffered pump event regardless of
-    /// whether the pump has finished processing the event's block. During a
-    /// rolling start (`build_paths` registering a pool while the live pump is
-    /// mid-block), this can drain a partial block — pinning a state with
-    /// `update_block == N` that is missing a later same-block log. Prefer
-    /// [`drain_pump_completed`](Self::drain_pump_completed) at the
-    /// registration (drain+pin) seam.
-    pub fn drain_pump(&mut self, key: &K) -> Option<Vec<U>> {
+    /// This is the ONLY drain that intentionally takes not-yet-complete blocks:
+    /// those events already arrived and are being replaced by direct live
+    /// apply, so leaving them buffered would double-apply or orphan them. It is
+    /// NOT a pin drain — registration pinning must use
+    /// [`drain_pump_completed`](Self::drain_pump_completed) so a half-delivered
+    /// block can never be pinned.
+    pub fn drain_pump_for_live_transition(&mut self, key: &K) -> Option<Vec<U>> {
         self.pump.remove(key)
     }
 
     /// Drain and return the pump events for `key` whose `block_number` is at
     /// or below `cutoff` — the highest block the pump has tombstoned (the
-    /// stage machine's tombstone completeness cutoff — the delivery cutoff,
-    /// named `BlockClock` in the retired Python code).
-    /// Events for a block
+    /// delivery cutoff). Events for a block
     /// the pump has NOT finished processing stay buffered, so a drain+pin at
     /// the registration seam cannot capture a half-delivered block.
     ///
@@ -128,11 +122,7 @@ where
 
     /// Count pump-buffer events for `key` whose `block_number` is at or below
     /// `cutoff`. Used by the `mark_block_complete` diagnostic so a block
-    /// marked complete with zero/partial pump events for a pool is visible —
-    /// the strongest single signal for the subscribe→resume "block W's first
-    /// logs were dropped" reproduction (a `mark_complete(W)` with
-    /// `pump_count_at_or_below(key, W) == 0` for an active pool proves the
-    /// pump never delivered block W's events for that pool).
+    /// marked complete with zero/partial pump events for a pool is visible.
     #[must_use]
     pub fn pump_count_at_or_below(&self, key: &K, cutoff: u64) -> usize
     where
@@ -145,9 +135,7 @@ where
 
     /// Total pump-buffer events (across ALL keys) whose `block_number` is at
     /// or below `cutoff`. Used by the `mark_block_complete` diagnostic to
-    /// answer "did ANY pool receive a pump event for this block?" — a
-    /// `mark_complete(W)` with `pump_total_at_or_below(W) == 0` proves the
-    /// pump delivered ZERO logs for block W (the subscribe→resume drop).
+    /// answer whether any pool received a pump event for the block.
     #[must_use]
     pub fn pump_total_at_or_below(&self, cutoff: u64) -> usize
     where
@@ -387,9 +375,7 @@ mod tests {
     // ── diagnostic measurement helpers (verify-dbg visibility probes) ─────
 
     /// `pump_count_at_or_below(key, cutoff)` counts only that key's pump
-    /// events at or below the cutoff — the per-pool witness used by the
-    /// `mark_block_complete` diagnostic to detect a block marked complete
-    /// with zero delivered pump events for an active pool.
+    /// events at or below the cutoff.
     #[test]
     fn pump_count_at_or_below_filters_key_and_block() {
         let mut buf: LiquidityEventBuffer<u32, Ev> = LiquidityEventBuffer::new();
@@ -409,10 +395,7 @@ mod tests {
         assert_eq!(buf.pump_count_at_or_below(&1, 99), 0);
     }
 
-    /// `pump_total_at_or_below(cutoff)` sums across ALL keys — the
-    /// "did ANY pool receive a pump event for this block?" witness. A
-    /// `mark_complete(W)` with `pump_total_at_or_below(W) == 0` proves the
-    /// pump delivered ZERO logs for block W (the subscribe→resume drop).
+    /// `pump_total_at_or_below(cutoff)` sums across ALL keys.
     #[test]
     fn pump_total_at_or_below_sums_across_keys() {
         let mut buf: LiquidityEventBuffer<u32, Ev> = LiquidityEventBuffer::new();

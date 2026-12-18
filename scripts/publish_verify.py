@@ -149,12 +149,14 @@ the lock file itself is never deleted, because removing an `flock`'d file
 would let a waiter acquire against an inode the holder no longer holds.
 Mirror fetches carry an explicit timeout, bounded retries with backoff, and a
 failure naming the crate and URL; the download handler's misses reuse the
-same bounded fetch policy. CLI-visible behavior is unchanged except network
-timing and cache work: eager pre-materialization of every external artifact
-became on-demand fetches served through the loopback download handler.
+same bounded fetch policy. Index metadata is materialized eagerly while
+external artifact bytes are fetched on demand through the loopback download
+handler.
 
-Exit codes: 0 covered, 1 plan-check findings / a withheld member refusal /
-upload-round / resolution failure, 2 the plan refused to certify.
+Exit codes: 0 covered; 1 for plan-check findings or a withheld member refusal;
+2 when the plan refused to certify; a failed cargo invocation (metadata,
+lockfile, population, or verification build) propagates cargo's own exit
+status.
 """
 
 from __future__ import annotations
@@ -836,7 +838,7 @@ class LoopbackRegistry:
     `--no-verify` production shape -- every `/dl` request is refused loudly
     before any resolution or fetch, because a no-verify run must download
     nothing. Cargo independently verifies the served bytes against the served
-    index, as before.
+    index.
 
     """
 
@@ -871,9 +873,6 @@ class LoopbackRegistry:
         self._timeout = timeout
         self._attempts = attempts
         self._backoff = backoff
-        # A follower must never wait past the leader's own bounded budget; one
-        # bound covers every retry and backoff the leader can spend.
-        self._wait_budget = timeout * attempts + backoff * attempts * (attempts + 1) / 2
         self._mutex = threading.Lock()
         self._inflight: dict[tuple[str, str], _InflightFetch] = {}
         self._server: ThreadingHTTPServer | None = None
@@ -1021,12 +1020,10 @@ class LoopbackRegistry:
             else:
                 leader = False
         if not leader:
-            if not entry.done.wait(self._wait_budget):
-                message = (
-                    f"{name}-{version}: a concurrent fetch did not finish within "
-                    f"{self._wait_budget:g}s"
-                )
-                raise _FetchError(message)
+            # The leader owns the fetch's retry/timeout policy and always
+            # sets the event in its finally; a synthetic follower deadline
+            # only races a healthy slow body read.
+            entry.done.wait()
             if entry.error is not None:
                 raise _FetchError(entry.error)
             if entry.path is None:
@@ -1137,12 +1134,7 @@ class LoopbackRegistry:
                     self.send_error(404)
                     return
                 name, version = parts[0], parts[1]
-                # With downloads disabled -- the `--no-verify` production
-                # shape -- every `/dl` request is refused before any
-                # uploaded/external resolution or upstream fetch: a no-verify
-                # run resolves from the index alone and must download
-                # nothing, so no defect in this handler could ever start
-                # fetching.
+                # No-verify refuses every download before resolution or fetch.
                 if not downloads_enabled:
                     self._send_body(
                         503,
@@ -1328,7 +1320,8 @@ def _store_upload(overlay: Path, body: bytes, port: int, auth: str) -> Json:
 
 
 def overlay_run_dir(root: Path) -> Path:
-    """Create a fresh overlay directory for one run, under the ignored target tree.
+    """Compose a fresh overlay directory path for one run under the ignored target
+    tree; the caller creates it.
 
     Two runs never share one: a shared directory forces whoever starts second
     to delete the files the first is serving mid-run. Each run removes only

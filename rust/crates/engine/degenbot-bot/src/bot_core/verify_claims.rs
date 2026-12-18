@@ -765,6 +765,10 @@ mod tests {
         ));
         let runs = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let v4_key = PreBuildIdentity::V4 {
+            pool_manager: alloy::primitives::Address::from([0x10u8; 20]),
+            pool_id: [0x01u8; 32],
+        };
 
         let mut handles = Vec::new();
         for _ in 0..8 {
@@ -774,7 +778,7 @@ mod tests {
             handles.push(tokio::spawn(async move {
                 barrier.wait().await;
                 verifications
-                    .run_exclusive(&PreBuildIdentity::V4([0x01u8; 32]), || {
+                    .run_exclusive(&v4_key, || {
                         let runs = Arc::clone(&runs);
                         async move {
                             runs.fetch_add(1, Ordering::SeqCst);
@@ -796,11 +800,18 @@ mod tests {
     /// The fact is KEY-scoped: two families at one address and two V4 pools
     /// under one `PoolManager` are independent — a success on one never
     /// verifies the other. The identity is the address (one contract address
-    /// holds one pool, whatever its family) or the V4 pool id.
+    /// holds one pool, whatever its family) or the V4 `(manager, pool id)`
+    /// pair (the same id under another manager is another pool).
     #[tokio::test]
     async fn pool_verifications_facts_are_key_scoped_not_address_scoped() {
         let verifications =
             PoolVerifications::<FakeVerifyError>::new(RegistrationLedgerHandle::new());
+        let manager = alloy::primitives::Address::from([0x10u8; 20]);
+        let other_manager = alloy::primitives::Address::from([0x11u8; 20]);
+        let v4_key = PreBuildIdentity::V4 {
+            pool_manager: manager,
+            pool_id: [0x01u8; 32],
+        };
 
         verifications
             .run_exclusive(&v3_key(0xab), || async { COMPLETED })
@@ -814,18 +825,28 @@ mod tests {
             "a different address is a different identity"
         );
         assert!(
-            !verifications.is_verified(&PreBuildIdentity::V4([0x01u8; 32])),
+            !verifications.is_verified(&v4_key),
             "a V4 pool id is a different identity from an address"
         );
 
         verifications
-            .run_exclusive(&PreBuildIdentity::V4([0x01u8; 32]), || async { COMPLETED })
+            .run_exclusive(&v4_key, || async { COMPLETED })
             .await
             .unwrap();
-        assert!(verifications.is_verified(&PreBuildIdentity::V4([0x01u8; 32])));
+        assert!(verifications.is_verified(&v4_key));
         assert!(
-            !verifications.is_verified(&PreBuildIdentity::V4([0x02u8; 32])),
+            !verifications.is_verified(&PreBuildIdentity::V4 {
+                pool_manager: manager,
+                pool_id: [0x02u8; 32],
+            }),
             "one PoolManager hosts many independently-verified pools"
+        );
+        assert!(
+            !verifications.is_verified(&PreBuildIdentity::V4 {
+                pool_manager: other_manager,
+                pool_id: [0x01u8; 32],
+            }),
+            "the same pool id under another PoolManager is another identity"
         );
     }
 

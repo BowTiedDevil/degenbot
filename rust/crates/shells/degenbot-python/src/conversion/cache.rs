@@ -3,13 +3,6 @@
 //! `PyO3`'s `py.import()` has non-trivial overhead even when the module is cached
 //! in `sys.modules`. This module stores function references in `PyOnceLock`
 //! for one-time initialization and subsequent fast access.
-//!
-//! # GIL Safety
-//!
-//! `Python::attach()` calls in this module run on Tokio worker threads after
-//! async RPC calls complete. These may block briefly while the Python event
-//! loop or another Python thread holds the GIL. This cannot deadlock — see
-//! `rpc::async_provider.rs` module-level comment for the full reasoning.
 
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAnyMethods, PyBytes, PyDictMethods};
@@ -141,12 +134,16 @@ mod tests {
     #[test]
     fn test_caching_works() {
         pyo3::Python::attach(|py| {
-            let _first = bytes_to_int(py, &[0u8; 32]).unwrap();
+            let first = bytes_to_int(py, &[0u8; 32]).unwrap();
+            let second = bytes_to_int(py, &[0u8; 32]).unwrap();
+            assert!(first.eq(&second).unwrap(), "cached conversion is stable");
 
-            let cached_ref = INT_FROM_BYTES.get(py).unwrap();
-
-            let from_bytes = get_int_from_bytes(py).unwrap();
-            assert!(from_bytes.is(cached_ref.bind(py)));
+            // The invariant is local: repeated reads hand back the SAME cached
+            // callable object, whether this test or an earlier one populated
+            // the PyOnceLock.
+            let first_ref = get_int_from_bytes(py).unwrap();
+            let second_ref = get_int_from_bytes(py).unwrap();
+            assert!(first_ref.is(second_ref), "the cache returns one callable");
         });
     }
 }

@@ -2,13 +2,8 @@
 
 import dataclasses
 
-from degenbot.types.abstract import AbstractPoolState, AbstractSimulationResult
+from degenbot.types.abstract import AbstractPoolState, UniswapSimulationResult
 from degenbot.types.aliases import BlockNumber
-
-
-@dataclasses.dataclass(slots=True, frozen=True)
-class UniswapSimulationResult(AbstractSimulationResult):
-    """Common attributes for Uniswap V2 & V3 simulations."""
 
 
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)

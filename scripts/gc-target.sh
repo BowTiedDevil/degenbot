@@ -189,7 +189,13 @@ for root in "${target_roots[@]}"; do
     for build_root in "$root/debug" "$root/release" "$root/release-tests" "$root/rust-analyzer/debug"; do
         [[ -d "$build_root" ]] || continue
         build_roots+=("$build_root")
-        add_candidate normal-cargo "$build_root/incremental"
+        # Incremental caches are age-gated like every other candidate: a
+        # concurrent cargo/just test writing a recent session must never lose
+        # its directory to an ungated sweep.
+        if [[ -e "$build_root/incremental" ]] && \
+            [[ -n "$(find "$build_root/incremental" -maxdepth 0 -mtime "+$age" -print -quit 2>/dev/null)" ]]; then
+            add_candidate normal-cargo "$build_root/incremental"
+        fi
         for subtree in deps examples .fingerprint; do
             select_stale_children normal-cargo "$build_root/$subtree"
         done

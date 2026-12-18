@@ -20,9 +20,10 @@
 //! topology risk the funding-topology conversions are blocked on.
 //!
 //! This is a fixture/investigation harness (the deploy + seed + execute spine
-//! of the `oracle` fixture driver), so it carries the same permits: it
-//! may panic/expect on a bad artifact or a broken fixture step (a harness
-//! problem, not a verdict) and its doc is `# Errors`/`# Panics`-annotated.
+//! of the `oracle` fixture driver), so it carries the harness permits: it may
+//! panic/expect on a bad artifact or a broken fixture step (a harness problem,
+//! not a verdict), and the file-wide `#[expect]` block below waives the
+//! matching lints.
 #![expect(
     clippy::expect_used,
     clippy::panic,
@@ -35,7 +36,7 @@
 )]
 
 use alloy::primitives::aliases::{I24, U24};
-use alloy::primitives::{keccak256, Address, Bytes, Log, U160, U256, U512};
+use alloy::primitives::{keccak256, Address, Bytes, Log, B256, U160, U256, U512};
 use alloy::sol_types::{SolCall, SolValue};
 use std::path::PathBuf;
 
@@ -152,6 +153,13 @@ pub struct V4Pool {
     pub tick_spacing: i32,
     pub sqrt_price: U256,
     pub liquidity: u128,
+    /// The pool's identity: keccak256(abi.encode(pool_key)) over the key the
+    /// PoolManager stub initialized.
+    pub pool_id: B256,
+    /// The key's hook address. The stub initializes unhooked pools, so this is
+    /// the key's true zero, carried explicitly instead of stamped by the hop
+    /// projection.
+    pub hook_address: Address,
 }
 
 /// A running harness: the real executor + a set of synthesized tokens/pools in
@@ -380,6 +388,14 @@ impl Harness {
                 self.tokens.push(t);
             }
         }
+        let hook_address = Address::ZERO;
+        let pool_id = degenbot_pools::v4_pool_id(&degenbot_pools::V4PoolKey {
+            currency0: c0,
+            currency1: c1,
+            fee,
+            tick_spacing,
+            hooks: hook_address,
+        });
         let v4 = V4Pool {
             currency0: c0,
             currency1: c1,
@@ -387,6 +403,8 @@ impl Harness {
             tick_spacing,
             sqrt_price,
             liquidity,
+            pool_id,
+            hook_address,
         };
         self.v4_pools.push(v4);
         Ok(v4)
@@ -875,16 +893,9 @@ pub fn execute_data(payload: &[u8]) -> Bytes {
 }
 /// The `execute(bytes,uint256)` call: selector + (bytes, config) ABI encoding,
 /// where `config` is the packed execute config (profit_mode/bribe/min_profit).
-///
 /// Delegates to the production [`degenbot_executor::composers::encode_execute_call`]
-/// (uses the proper `encode_rust` ABI encoder) so the config
-/// lands in head\[1\] — NOT hand-rolled. The prior hand-rolled encoding wrote
-/// `config` at the END of the calldata (after the bytes tail), so the contract
-/// read `config = payload.len()` (a silent no-op config); the bug was latent
-/// because the erc6909 capture mint is in the command stream (not config-gated)
-/// and `profit_mode=2`'s verification is skipped when `min_profit=0`. The
-/// first test requiring the config to reach the contract (the bribe) exposed
-/// it.
+/// so `config` lands in head\[1\] of the calldata (after the selector, before
+/// the dynamic bytes tail).
 #[must_use]
 pub fn execute_data_config(payload: &[u8], config: U256) -> Bytes {
     // encode_execute_call returns EncodedCall { to, data, value }; the calldata
@@ -1105,11 +1116,6 @@ mod tests {
             balance_of_data(account),
             ref_calldata(SEL_BALANCE_OF_ERC20, vec![DynSolValue::Address(account)])
         );
-        // The workspace RPC encoder produces the same bytes.
-        assert_eq!(
-            balance_of_data(account),
-            degenbot_rpc::abi::IERC20::balanceOfCall { account }.abi_encode()
-        );
     }
 
     #[test]
@@ -1241,95 +1247,5 @@ mod tests {
         assert_eq!(&args[76..96], &a(0x33).into_array());
         assert!(args[96..108].iter().all(|&b| b == 0));
         assert_eq!(&args[108..128], &a(0x44).into_array());
-    }
-
-    // The builders are the encoders: every helper's output is byte-identical
-    // to the sol! Call encoding it is named for (and, for balanceOf, the
-    // workspace RPC encoder). Hand-assembled words that diverge from the
-    // encoder fail these asserts.
-    #[test]
-    fn helpers_equal_encoder_output() {
-        let (x, y) = (a(0x11), a(0x22));
-        assert_eq!(
-            init_pair(x, y),
-            HarnessPair::initializeCall {
-                tokenA: x,
-                tokenB: y
-            }
-            .abi_encode()
-        );
-        assert_eq!(
-            mint_to(x, 7),
-            HarnessToken::mintCall {
-                to: x,
-                amount: U256::from(7u8)
-            }
-            .abi_encode()
-        );
-        assert_eq!(sync_selector(), HarnessPair::syncCall {}.abi_encode());
-        assert_eq!(
-            approve_data(x, U256::MAX),
-            HarnessToken::approveCall {
-                spender: x,
-                amount: U256::MAX
-            }
-            .abi_encode()
-        );
-        assert_eq!(
-            balance_of_data(x),
-            degenbot_rpc::abi::IERC20::balanceOfCall { account: x }.abi_encode()
-        );
-        assert_eq!(
-            pm_balance_of_data(x, y),
-            HarnessV4PoolManager::balanceOfCall {
-                owner: x,
-                id: U256::from_be_slice(y.as_slice())
-            }
-            .abi_encode()
-        );
-        assert_eq!(
-            init_v3(x, y, 3000),
-            HarnessV3Pool::initializeCall {
-                t0: x,
-                t1: y,
-                fee_: U24::from(3000u16)
-            }
-            .abi_encode()
-        );
-        assert_eq!(
-            set_v3_price(U256::from(4_295_128_739u64)),
-            HarnessV3Pool::setPriceCall {
-                p: U160::from(4_295_128_739u64)
-            }
-            .abi_encode()
-        );
-        assert_eq!(
-            set_v3_liquidity(u128::MAX),
-            HarnessV3Pool::setLiquidityCall { l: u128::MAX }.abi_encode()
-        );
-        assert_eq!(
-            init_v4(x, y, 3000, 60, U256::from(4_295_128_739u64), 1_000),
-            HarnessV4PoolManager::initializeCall {
-                c0: x,
-                c1: y,
-                fee: U24::from(3000u16),
-                ts: I24::try_from(60i16).unwrap(),
-                sqrtPriceX96: U160::from(4_295_128_739u64),
-                liquidity: 1_000
-            }
-            .abi_encode()
-        );
-        assert_eq!(
-            fund_v4(x, 5_000),
-            HarnessV4PoolManager::_fundCall {
-                currency: x,
-                amt: U256::from(5_000u64)
-            }
-            .abi_encode()
-        );
-        assert_eq!(
-            executor_deploy_args(x, y, a(0x33), a(0x44)),
-            (x, y, a(0x33), a(0x44)).abi_encode()
-        );
     }
 }

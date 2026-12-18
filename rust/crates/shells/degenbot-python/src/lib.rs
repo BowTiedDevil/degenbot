@@ -1,19 +1,13 @@
 //! Rust extension for degenbot: the `PyO3` driver shell over the pure-Rust
 //! core crates. See individual module documentation for usage.
 
-// Opt-in allocator swap for churn-heavy workloads. The measured pathology was glibc free-page
-// retention across per-thread arenas (system vs in-use spread of gigabytes,
-// reclaimed on demand by malloc_trim). mimalloc returns freed segments to the
-// OS aggressively instead of pooling them, at the cost of the system
-// allocator's free-list caching. TUNING: the purge cadence
-// is runtime-controlled by degenbot-bot/src/allocator_ctrl.rs — default
-// MADV_FREE (lazy) + purge_delay discovered from observed block cadence
-// (2 x mean interval, 10 percent hysteresis); measured on mainnet:
-// 89 percent lower per-block refault churn at equal/better solve p95.
-// Optional A/B builds opt in via the `mimalloc` feature; ordinary development
-// and release builds use the system allocator. NOTE: this switches only the
-// Rust global allocator — CPython's pymalloc and third-party C libs (sqlite,
-// etc.) keep glibc, so the blast radius is the Rust heap only.
+// Opt-in allocator swap for churn-heavy workloads: mimalloc returns freed
+// segments to the OS aggressively instead of pooling them like glibc's
+// per-thread arenas. The purge cadence is runtime-controlled by
+// degenbot-bot/src/allocator_ctrl.rs. Optional A/B builds opt in via the
+// `mimalloc` feature; ordinary development and release builds use the system
+// allocator. This switches only the Rust global allocator — CPython's pymalloc
+// and third-party C libs (sqlite, etc.) keep glibc.
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -173,6 +167,9 @@ pub use errors::{
 
 use pyo3::prelude::*;
 
+/// Guard for the one-time panic-hook install.
+static PANIC_HOOK: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
 /// Install the long-running-driver stack: the ONE shared runtime bound to
 /// pyo3-async, the tracing subscriber + Rust→Python log drainer, the metrics
 /// scrape thread, the panic hook, and the worker-census boot dump.
@@ -182,8 +179,6 @@ use pyo3::prelude::*;
 /// [`ambient_runtime::ensure_async_runtime_bound`] themselves, so a driver
 /// that forgets this call degrades to a deterministic first-use boot rather
 /// than a missing subscriber.
-static PANIC_HOOK: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-
 #[pyfunction]
 fn driver_boot(_py: Python<'_>) {
     ambient_runtime::ensure_async_runtime_bound();
@@ -524,8 +519,10 @@ mod _ffi {
     /// and the `sys.modules` entries for the declarative submodules.
     ///
     /// Runs AFTER the declarative member registration (the expansion calls it
-    /// last) — a reordering with no observable effect: the only failure exit
-    /// is `std::process::exit(2)`, which never returns to Python either way.
+    /// last): `register_submodules_in_sys` resolves each registered submodule
+    /// with `m.getattr(name)?`, so reordering would fail every submodule lookup.
+    /// The config, failure-policy, and exception-type steps also propagate
+    /// errors; boot refusals exit(2) before reaching Python.
     #[pymodule_init]
     fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
         // Boot wiring: install the typed BotConfig BEFORE any

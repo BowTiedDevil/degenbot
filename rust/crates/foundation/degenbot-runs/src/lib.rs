@@ -31,21 +31,44 @@ mod writer;
 #[cfg(feature = "tracing")]
 pub use writer::{LogSink, LogWriter};
 
+/// The first-install-wins default trace path slot. Kept as a value so tests
+/// exercise the install/precedence contract on a private instance instead of
+/// mutating the process-global default.
+struct TraceJsonlDefault {
+    slot: OnceLock<PathBuf>,
+}
+
+impl TraceJsonlDefault {
+    const fn new() -> Self {
+        Self {
+            slot: OnceLock::new(),
+        }
+    }
+
+    fn set(&self, path: PathBuf) -> bool {
+        self.slot.set(path).is_ok()
+    }
+
+    fn get(&self) -> Option<&Path> {
+        self.slot.get().map(PathBuf::as_path)
+    }
+}
+
 /// The process-wide default JSONL trace path, set once at boot by the engine
 /// that owns a [`RunDirectory`]. It lets the (env-first) trace helpers default
 /// to the session's `trace.jsonl` without threading a path through every call.
-static TRACE_JSONL_DEFAULT: OnceLock<PathBuf> = OnceLock::new();
+static TRACE_JSONL_DEFAULT: TraceJsonlDefault = TraceJsonlDefault::new();
 
 /// Install the default trace path. First caller wins; returns `false` when a
 /// path was already installed (boot is the only intended caller).
 pub fn set_trace_jsonl_default(path: PathBuf) -> bool {
-    TRACE_JSONL_DEFAULT.set(path).is_ok()
+    TRACE_JSONL_DEFAULT.set(path)
 }
 
 /// The installed default trace path, if any.
 #[must_use]
 pub fn trace_jsonl_default() -> Option<&'static Path> {
-    TRACE_JSONL_DEFAULT.get().map(PathBuf::as_path)
+    TRACE_JSONL_DEFAULT.get()
 }
 
 /// Resolve the JSONL trace path with explicit-override precedence: a
@@ -56,10 +79,17 @@ pub fn trace_jsonl_default() -> Option<&'static Path> {
 /// cannot silently become a path.
 #[must_use]
 pub fn resolve_trace_jsonl_path(explicit: Option<&str>) -> Option<PathBuf> {
+    resolve_trace_jsonl_path_with_default(explicit, trace_jsonl_default())
+}
+
+fn resolve_trace_jsonl_path_with_default(
+    explicit: Option<&str>,
+    default: Option<&Path>,
+) -> Option<PathBuf> {
     if let Some(value) = explicit.map(str::trim).filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(value));
     }
-    trace_jsonl_default().map(Path::to_path_buf)
+    default.map(Path::to_path_buf)
 }
 
 /// The configured JSONL trace path: the typed `logging.trace_jsonl` override
@@ -81,11 +111,10 @@ pub fn configured_trace_jsonl_path() -> Option<PathBuf> {
 /// caller).
 ///
 /// A process-wide lock serializes every append — the strategy stages, the
-/// submission wire log, and the test seams all share one capture file —
-/// because a `writeln!` onto an unbuffered `File` goes through the fmt
-/// machinery as several small `write` syscalls. Two threads appending
-/// concurrently then interleave mid-line and the JSONL capture becomes
-/// unparseable.
+/// submission wire log, and the test seams all share one capture file — so
+/// concurrent writers cannot interleave a line even if a write is short. Each
+/// append builds one owned line buffer and calls `write_all` once on an
+/// `O_APPEND` handle.
 pub fn append_trace_line(path: &Path, line: &str) {
     use std::io::Write;
     use std::sync::Mutex;
@@ -379,26 +408,36 @@ mod tests {
 
     #[test]
     fn trace_jsonl_override_precedence() {
+        let default = TraceJsonlDefault::new();
         assert!(
-            set_trace_jsonl_default(PathBuf::from("/run/default/trace.jsonl")),
+            default.set(PathBuf::from("/run/default/trace.jsonl")),
             "first install wins"
         );
+        assert!(
+            !default.set(PathBuf::from("/other.jsonl")),
+            "a later install is refused"
+        );
+        let installed = default.get();
         assert_eq!(
-            resolve_trace_jsonl_path(Some("/captures/explicit.jsonl")),
+            resolve_trace_jsonl_path_with_default(Some("/captures/explicit.jsonl"), installed),
             Some(PathBuf::from("/captures/explicit.jsonl")),
             "explicit override beats the run default"
         );
         assert_eq!(
-            resolve_trace_jsonl_path(None),
+            resolve_trace_jsonl_path_with_default(None, installed),
             Some(PathBuf::from("/run/default/trace.jsonl")),
             "absent override falls back to the session trace"
         );
         assert_eq!(
-            resolve_trace_jsonl_path(Some("   ")),
+            resolve_trace_jsonl_path_with_default(Some("   "), installed),
             Some(PathBuf::from("/run/default/trace.jsonl")),
             "blank override is absent, not an empty path"
         );
-        assert!(!set_trace_jsonl_default(PathBuf::from("/other.jsonl")));
+        assert_eq!(
+            resolve_trace_jsonl_path_with_default(None, None),
+            None,
+            "no default and no override disables capture"
+        );
     }
 
     #[test]

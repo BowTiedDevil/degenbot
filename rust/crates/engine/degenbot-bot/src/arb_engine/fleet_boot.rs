@@ -96,11 +96,9 @@ pub(crate) fn global_executor<T>(
         let stamp = courier.get().expect(desc.stamp_missing);
         boot(stamp.boot()).inspect_err(|err| {
             // the BOOT-REFUSAL family is typed and sticky,
-            // never a process abort — the library must never abort the host
-            // process on this arm (the 2026-09-11 CI failures: the fleet
-            // budget refusal SIGABRT'd pytest-xdist workers inside the
-            // extension). ONE loud refusal line per process (the operator
-            // record); the CALLER-facing contract is the typed BootError the
+            // never a process abort — a library must never abort the host
+            // process on a boot refusal. ONE loud refusal line per process (the
+            // operator record); the CALLER-facing contract is the typed BootError the
             // OnceLock hands every later submitter. Because FleetHost::boot
             // derives the budget FIRST — before any slot table, thread, or
             // channel exists — a refused boot created NOTHING: no pipe that
@@ -244,7 +242,6 @@ impl<T: 'static> BootSlot<T> {
 }
 /// The uniform, [`BootRole`]-keyed view of a registry slot.
 pub(crate) trait BootSlotView {
-    /// The role's seat descriptor.
     /// Install the role's construction boot (first-wins).
     ///
     /// # Errors
@@ -340,8 +337,7 @@ impl FleetBootRegistry {
     }
 }
 // ======================================================================
-// Pins for the candidate-4 FleetBootRegistry contract.
-// Written against the TARGET contract; production code is NOT changed.
+// Pins for the keyed FleetBootRegistry boot-owner contract.
 // ======================================================================
 #[cfg(test)]
 mod candidate4_seam_pins {
@@ -350,11 +346,10 @@ mod candidate4_seam_pins {
     use crate::arb_engine::fleet_registration_executor::FleetRegistrationExecutor;
     use crate::arb_engine::fleet_sim_executor::FleetSimExecutor;
     use crate::arb_engine::seat_host::SeatRoleDesc;
-    /// candidate4 pin 1 - RED at HEAD (compile: `seat_host` owns no
-    /// `FleetBootRegistry`). TARGET (post-T2): ONE keyed boot owner carrying
-    /// a per-`BootRole` accessor (`sim()` / `registration()`) that exposes
-    /// the role descriptor AND the TYPED executor slot, plus registry-level
-    /// `boot_installed()` / `process_boot()` first-wins process facts.
+    /// ONE keyed boot owner carries a per-`BootRole` accessor (`sim()` /
+    /// `registration()`) exposing the role descriptor and the typed executor
+    /// slot, plus registry-level `boot_installed()` / `process_boot()` first-wins
+    /// process facts.
     #[test]
     fn candidate4_registry_is_the_keyed_boot_owner() {
         type Registry = FleetBootRegistry;

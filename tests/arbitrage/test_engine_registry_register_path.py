@@ -21,7 +21,11 @@ import pytest
 
 from degenbot.arbitrage.engine_registry import ArbitrageEngine, EngineRegistry
 from degenbot.constants import ZERO_ADDRESS
-from degenbot.exceptions import UnsupportedCapabilityKind, UnsupportedPathCapabilityError
+from degenbot.exceptions import (
+    DegenbotTypeError,
+    UnsupportedCapabilityKind,
+    UnsupportedPathCapabilityError,
+)
 from degenbot.utils.bytes import to_0x_hex
 from tests.fakes.bot import FakeBot as _FakeBot
 from tests.helpers.aerodrome_pool_factory import make_aerodrome_v2_pool
@@ -119,6 +123,16 @@ def test_register_path_refuses_an_unregistered_identity(py_bot) -> None:
 
     with pytest.raises(ValueError, match="Pool not registered"):
         registry.register_path([(v2, True)])
+
+
+def test_pool_id_refuses_an_unsupported_pool_family() -> None:
+    """A non-pool object is refused by name, never queried as V3."""
+    fake = FakeArbitrageEngine()
+    registry = EngineRegistry(bot=None, engine=fake)
+
+    with pytest.raises(DegenbotTypeError, match="Unsupported pool family"):
+        registry.pool_id(object())  # type: ignore[arg-type]
+    assert fake.identity_asks == []
 
 
 # live-invariant gate (ADR-087 D2): watches the live `EngineRegistry` namespace against a

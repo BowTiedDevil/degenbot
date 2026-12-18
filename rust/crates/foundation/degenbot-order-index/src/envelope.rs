@@ -26,9 +26,7 @@
 //! - non-hull `remove`: O(1) — the snapshot hull already dominates the removed
 //!   (below-hull) point, so removing it cannot expose any gap.
 //! - **hull-vertex `update`/`remove`**: full `rebuild()` — correct, and bounded
-//!   by the (small) fraction of points that are actually on the frontier. The
-//!   S2 strategy's *deferred demotion* plus a periodic `rebuild()` to tighten
-//!   is the refinement layered on top of this in a later pass.
+//!   by the (small) fraction of points that are actually on the frontier.
 //!
 //! ## Per-block `top_k`: gas-ordered hot range
 //!
@@ -57,7 +55,7 @@
 //! (`gas_points: BTreeMap<U256, Vec<Id>>`, `O(log N)` to maintain per
 //! mutation), and per-block reclassification is one `BTreeMap` range walk —
 //! `O(log N + P_hot)` to enumerate exactly the hot points (worst case
-//! `P_hot = N`, a linear merge) instead of the former `O(N log h)` per-point
+//! `P_hot = N`, a linear merge) instead of a per-point
 //! hull search — followed by a bounded k-heap rank (`O(P_hot log k)`).
 //! Mutations touch `O(1)` gas buckets ("touched-buckets").
 //!
@@ -69,7 +67,9 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fmt::Debug;
 use std::ops::Bound;
 
-use crate::order_index::{clamp_gas, clamp_gross, net_of, IdKey, OrderIndex};
+use crate::order_index::{
+    net_of, validate_gas_price, validate_point, IdKey, OrderIndex, OrderIndexError,
+};
 
 /// A live point (ground truth) or a hull snapshot vertex (an upper-hull
 /// frontier point): id plus its two static dimensions.
@@ -156,23 +156,25 @@ impl<Id: IdKey> EnvelopeIndex<Id> {
 
     /// Number of candidates the hot/cold classifier keeps hot at `X` for a
     /// top-K of `k`. Measures pruning effectiveness.
-    #[must_use]
-    pub fn hot_len(&self, x: U256, k: usize) -> usize {
+    ///
+    /// # Errors
+    /// [`OrderIndexError`] when `X` exceeds the seam-guard cap.
+    pub fn hot_len(&self, x: U256, k: usize) -> Result<usize, OrderIndexError> {
+        validate_gas_price(x)?;
         if k == 0 || self.points.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let (lo, hi) = self.hot_gas_bounds(x, k);
-        self.gas_points.range((lo, hi)).map(|(_, v)| v.len()).sum()
+        Ok(self.gas_points.range((lo, hi)).map(|(_, v)| v.len()).sum())
     }
 }
 
 impl<Id: IdKey> OrderIndex<Id> for EnvelopeIndex<Id> {
-    fn insert(&mut self, id: Id, gas: U256, gross: U256) {
-        let gas = clamp_gas(gas);
-        let gross = clamp_gross(gross);
+    fn insert(&mut self, id: Id, gas: U256, gross: U256) -> Result<(), OrderIndexError> {
+        let (gas, gross) = validate_point(gas, gross)?;
         if self.ids.contains_key(&id) {
-            self.update(id, gas, gross);
-            return;
+            self.update(id, gas, gross)?;
+            return Ok(());
         }
         self.points.push(Entry { id, gas, gross });
         let idx = self.points.len() - 1;
@@ -180,25 +182,33 @@ impl<Id: IdKey> OrderIndex<Id> for EnvelopeIndex<Id> {
         self.gas_points.entry(gas).or_default().push(id);
         // Splice only if this new point pokes above the current hull.
         self.consider_splice(id, gas, gross);
+        Ok(())
     }
 
-    fn update(&mut self, id: Id, gas: U256, gross: U256) -> bool {
-        let gas = clamp_gas(gas);
-        let gross = clamp_gross(gross);
+    #[expect(
+        clippy::expect_used,
+        reason = "gas_points is a per-mutation mirror of ids; a missing bucket/entry is an invariant break and must not silently drop the moved point"
+    )]
+    fn update(&mut self, id: Id, gas: U256, gross: U256) -> Result<bool, OrderIndexError> {
+        let (gas, gross) = validate_point(gas, gross)?;
         let Some(&idx) = self.ids.get(&id) else {
-            return false;
+            return Ok(false);
         };
         let old = self.points[idx];
         self.points[idx] = Entry { id, gas, gross };
         // Gas move: the id keys exactly one bucket before and after.
         if old.gas != gas {
-            if let Some(bucket) = self.gas_points.get_mut(&old.gas) {
-                if let Some(pos) = bucket.iter().position(|i| *i == id) {
-                    bucket.swap_remove(pos);
-                }
-                if bucket.is_empty() {
-                    self.gas_points.remove(&old.gas);
-                }
+            let bucket = self
+                .gas_points
+                .get_mut(&old.gas)
+                .expect("gas_points must mirror every live point's gas bucket");
+            let pos = bucket
+                .iter()
+                .position(|i| *i == id)
+                .expect("gas_points bucket must contain the live id");
+            bucket.swap_remove(pos);
+            if bucket.is_empty() {
+                self.gas_points.remove(&old.gas);
             }
             self.gas_points.entry(gas).or_default().push(id);
         }
@@ -210,9 +220,13 @@ impl<Id: IdKey> OrderIndex<Id> for EnvelopeIndex<Id> {
             // A below-hull point moved: splice if it now pokes above, else no-op.
             self.consider_splice(id, gas, gross);
         }
-        true
+        Ok(true)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "gas_points is a per-mutation mirror of ids; a missing bucket/entry is an invariant break and must not silently leave a stale id"
+    )]
     fn remove(&mut self, id: &Id) -> bool {
         let Some(idx) = self.ids.remove(id) else {
             return false;
@@ -226,13 +240,17 @@ impl<Id: IdKey> OrderIndex<Id> for EnvelopeIndex<Id> {
             self.ids.insert(moved.id, idx);
         }
         // Gas-bucket bookkeeping (touched-buckets = 1):
-        if let Some(bucket) = self.gas_points.get_mut(&entry.gas) {
-            if let Some(pos) = bucket.iter().position(|i| i == id) {
-                bucket.swap_remove(pos);
-            }
-            if bucket.is_empty() {
-                self.gas_points.remove(&entry.gas);
-            }
+        let bucket = self
+            .gas_points
+            .get_mut(&entry.gas)
+            .expect("gas_points must mirror every live point's gas bucket");
+        let pos = bucket
+            .iter()
+            .position(|i| i == id)
+            .expect("gas_points bucket must contain the live id");
+        bucket.swap_remove(pos);
+        if bucket.is_empty() {
+            self.gas_points.remove(&entry.gas);
         }
         if was_vertex {
             // A frontier vertex is gone: recompute the hull snapshot.
@@ -243,7 +261,8 @@ impl<Id: IdKey> OrderIndex<Id> for EnvelopeIndex<Id> {
         true
     }
 
-    fn best(&self, x: U256) -> Option<Id> {
+    fn best(&self, x: U256) -> Result<Option<Id>, OrderIndexError> {
+        validate_gas_price(x)?;
         // The live argmax is always a (live) hull vertex; tie-break by ascending
         // id. Snapshot values equal live values for vertices (we rebuild on any
         // vertex change), so net is exact.
@@ -260,15 +279,17 @@ impl<Id: IdKey> OrderIndex<Id> for EnvelopeIndex<Id> {
                 best_id = Some(e.id);
             }
         }
-        best_id
+        Ok(best_id)
     }
 
-    fn top_k(&self, x: U256, k: usize) -> Vec<Id> {
-        self.top_k_inner(x, k, None)
+    fn top_k(&self, x: U256, k: usize) -> Result<Vec<Id>, OrderIndexError> {
+        validate_gas_price(x)?;
+        Ok(self.top_k_inner(x, k, None))
     }
 
-    fn top_k_floor(&self, x: U256, k: usize, min_net: I256) -> Vec<Id> {
-        self.top_k_inner(x, k, Some(min_net))
+    fn top_k_floor(&self, x: U256, k: usize, min_net: I256) -> Result<Vec<Id>, OrderIndexError> {
+        validate_gas_price(x)?;
+        Ok(self.top_k_inner(x, k, Some(min_net)))
     }
 
     fn len(&self) -> usize {
@@ -300,6 +321,10 @@ impl<Id: IdKey> EnvelopeIndex<Id> {
     /// former implementation paid `O(N log h)` regardless). The floor variant filters
     /// `net >= min_net` inside the hot set (a below-threshold point can never
     /// be in the floored top-k either).
+    #[expect(
+        clippy::expect_used,
+        reason = "gas_points is a per-mutation mirror of ids; a missing id is an invariant break and must not silently remove a top-k result"
+    )]
     fn top_k_inner(&self, x: U256, k: usize, min_net: Option<I256>) -> Vec<Id> {
         if self.points.is_empty() || k == 0 {
             return Vec::new();
@@ -310,9 +335,10 @@ impl<Id: IdKey> EnvelopeIndex<Id> {
             for &id in ids {
                 // The id is live (the mirror is maintained per mutation); the
                 // points lookup is the ground-truth (gross, gas) for `net`.
-                let Some(&pidx) = self.ids.get(&id) else {
-                    continue;
-                };
+                let pidx = *self
+                    .ids
+                    .get(&id)
+                    .expect("gas_points must mirror every live id");
                 let p = self.points[pidx];
                 let n = net_of(p.gross, p.gas, x);
                 if let Some(f) = min_net {
@@ -497,10 +523,6 @@ impl<Id: IdKey> EnvelopeIndex<Id> {
     fn rebuild_hull(&mut self) {
         self.hull_ids.clear();
         self.hull.clear();
-        // Insert a copy of each point; duplicates cannot occur (global real ids).
-        // We must sort by (gas, gross) like the original monotone chain. Doing a
-        // full splice for every live point is O(N log h) and fine for a rebuild;
-        // keep it simple and correct by inserting all points in gas order.
         let mut ord: Vec<usize> = (0..self.points.len()).collect();
         ord.sort_by(|&a, &b| {
             self.points[a]

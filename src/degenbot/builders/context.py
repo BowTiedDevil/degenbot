@@ -1,8 +1,7 @@
 """Shared dependency context for pool builders.
 
-Collected from Bot's constructor wiring so builders receive a single
-parameter instead of 5-6 individual dependencies. Adding a new builder
-requires zero additional wiring in Bot.
+A single parameter carries the dependencies a builder needs; each builder
+unpacks the fields it uses from the context.
 """
 
 from __future__ import annotations

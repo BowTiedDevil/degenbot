@@ -12,7 +12,7 @@
 //!
 //! ## One choreography, two transports
 //!
-//! The read ports the Python Branch 3 sparse-RPC loop verbatim:
+//! The sparse-RPC read choreography:
 //! 1. read the word's bitmap (`tickBitmap(int16)` for V3;
 //!    `getTickBitmap(bytes32,int16)` for V4);
 //! 2. if the bitmap is zero → return `Ok(None)` (no initialized ticks in this
@@ -31,8 +31,7 @@
 //! also where the bitmap-failure contract lives: a bitmap read that fails to
 //! decode propagates the transport's error UNCHANGED, so no caller can
 //! reinterpret malformed return data as empty tick state — only a DECODED zero
-//! bitmap is a known-empty word (`Ok(None)`). Before this loop the two arms
-//! carried divergent hand-rolled copies of the enumeration.
+//! bitmap is a known-empty word (`Ok(None)`).
 //!
 //! ## Sync bridging
 //!

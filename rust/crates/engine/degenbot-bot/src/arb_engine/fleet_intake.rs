@@ -4,7 +4,7 @@
 //! No pyo3 in any signature (`executor.rs` doc rule); the unit body stays
 //! `Box<dyn FnOnce() + Send + 'static>` — the `Python::attach` rides
 //! degenbot-python's closure body, never a port item. HARD RATCHET: the
-//! surface is this port + (after commit 2) 2 pub fns — add nothing.
+//! surface is this port + 2 pub fns — add nothing.
 //!
 //! The two hand-outs went fallible — a refused
 //! fleet boot surfaces the typed, sticky workers `BootError` instead of
@@ -26,7 +26,7 @@ use std::time::Duration;
 /// first-wins total that would hide a later drain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntakeFault {
-    /// The typed cause (today always `"lane-death"`).
+    /// The terminal fault cause (the sticky lane-death latch).
     pub cause: &'static str,
 }
 /// The fault watch: the bot-side seam the crawl window observes. The host
@@ -122,8 +122,7 @@ pub fn registration_intake() -> Result<&'static dyn FleetIntake, BootError> {
         .map(|exec| exec as &'static dyn FleetIntake)
 }
 /// Whether an engine installed the fleet registration boot descriptor (the
-/// gate read). A `bool` is fully public - the wrap stays legal across
-/// the commit-2 module-private flip.
+/// gate read).
 #[must_use]
 pub fn registration_boot_installed() -> bool {
     // candidate 4: the gate reads the registry's first-wins
@@ -257,8 +256,8 @@ mod tests {
     /// The never-drop flood, through the FACADE ADAPTER the pyo3 leaf holds
     /// (`&dyn FleetIntake`). Boots a PRIVATE hermetic executor - never the
     /// process global: the global lazy materialization is CONSTRUCTION-keyed
-    /// (it consumes the with_core_cfg-stamped boot; the ambient-deriving
-    /// absence hatch is deleted ) and UPSERTS the
+    /// (it consumes the with_core_cfg-stamped boot; there is no
+    /// ambient-deriving absence hatch) and UPSERTS the
     /// `fleet_pool_state_updater_slots` census row (process-wide storage,
     /// `worker_census.rs` `CENSUS` table - an exactness hazard for the
     /// census-row tests under parallel test threads). The flood scale rides

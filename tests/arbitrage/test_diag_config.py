@@ -173,3 +173,27 @@ class TestArmDiagnostics:
         assert int(row[3]) == 1234
         assert int(row[4]) == 42
         assert int(row[5]) == 99
+
+    def test_procmem_sampler_survives_a_transient_oserror(self, tmp_path) -> None:
+        proc_root = tmp_path / "late-proc"
+        csv_path = tmp_path / "recovered.csv"
+        cfg = DiagConfig(
+            tracemalloc_secs=0.0,
+            procmem_secs=0.01,
+            procmem_csv=str(csv_path),
+            faulthandler_timeout_secs=0.0,
+        )
+        assert arm_diagnostics(cfg, proc_root=proc_root) == ["procmem"]
+        time.sleep(0.05)
+        proc_root.mkdir()
+        (proc_root / "stat").write_bytes(b"1 (python) R 0 1 1 1 1 4194304 42 7 99 0")
+        (proc_root / "statm").write_bytes(b"1000 200 100 50 0 100 0")
+        (proc_root / "status").write_bytes(b"VmHWM:\t1234 kB\n")
+        deadline = time.monotonic() + DEADLOCK_GUARD_S
+        rows: list[str] = []
+        while time.monotonic() < deadline:
+            rows = csv_path.read_text(encoding="utf-8").splitlines() if csv_path.exists() else []
+            if len(rows) >= 2:
+                break
+            time.sleep(0.01)
+        assert len(rows) >= 2, f"sampler stopped after a transient OSError: {rows!r}"

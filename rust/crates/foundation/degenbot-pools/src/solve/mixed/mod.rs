@@ -26,6 +26,7 @@ use crate::{
     BalanceVectorVariant, Caveats, ConcentratedLiquidityVariant, Identity, ReservePairVariant,
 };
 use degenbot_math::balancer::BalancerMathError;
+use degenbot_math::curve::CurveMathError;
 use degenbot_math::solidly::SolidlyMathError;
 use degenbot_math::v2::{HopSwapError, IntHopState};
 use degenbot_uniswap::dex_identity::DexVariant;
@@ -43,6 +44,21 @@ pub type V4SnapshotData = HashMap<(Address, [u8; 32]), HashMap<i32, crate::TickI
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+
+/// The one rule relating a path's per-hop outputs to its consumed inputs:
+/// hop 0 consumes `optimal_input`; hop `i > 0` consumes `hop_outputs[i - 1]`.
+#[must_use]
+pub(crate) fn consumed_inputs_from_hop_outputs(
+    optimal_input: U256,
+    hop_outputs: &[U256],
+) -> Vec<U256> {
+    let mut consumed_inputs = Vec::with_capacity(hop_outputs.len());
+    consumed_inputs.push(optimal_input);
+    for i in 1..hop_outputs.len() {
+        consumed_inputs.push(hop_outputs[i - 1]);
+    }
+    consumed_inputs
+}
 
 /// Maximum value that fits in a signed 128-bit integer.
 ///
@@ -121,10 +137,8 @@ impl HopType {
     /// Deliberately a SECOND projection, not a read of the identity-layer family
     /// table (`degenbot_pools::state::capability`): this map is keyed by the
     /// solver's own closed set of seven hop types (one per solve branch), a
-    /// different key space than the four identity kinds the table is keyed over,
-    /// so deriving one from the other would have to invent keys. The solver lag
-    /// is the point — `HopType` refuses the binned identity entirely
-    /// ([`TryFrom<&Identity>`] answers `Err`).
+    /// different key space than the three identity kinds the table is keyed over,
+    /// so deriving one from the other would have to invent keys.
     #[must_use]
     pub const fn registered_family(self) -> crate::RegisteredPoolFamily {
         use crate::RegisteredPoolFamily as Family;
@@ -170,9 +184,10 @@ impl HopType {
     }
 }
 
-/// A taxonomy identity whose structure the mixed solver has no hop engine for
-/// — the roadmap-only binned-liquidity family (ADR-059 D8). The solver LAGS
-/// the taxonomy here: it names the family only by refusing it.
+/// A taxonomy identity whose structure the mixed solver has no hop engine for.
+/// Every current taxonomy identity projects onto a solver hop; the error type
+/// stays as the projection's refusal vocabulary for a future identity that
+/// outruns the solver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnsupportedHopIdentity;
 
@@ -186,9 +201,6 @@ impl TryFrom<&Identity> for HopType {
     /// `ReservePair::UniswapV2` is the constant-product family (its `dex` only
     /// names the fork; the V2 math is shared), and an `AerodromeV2` pair is
     /// constant-product when volatile, Solidly-stable when stable.
-    ///
-    /// Binned liquidity has no solve branch, so it is the lagging leg: a
-    /// `TryFrom` error naming the unsupported identity, never a guessed hop.
     ///
     /// The ladder is lossy by design: a fork whose behavior diverges inside a
     /// taxonomy variant (Camelot's `stable_swap` V2 species is not a distinct
@@ -210,7 +222,6 @@ impl TryFrom<&Identity> for HopType {
                 BalanceVectorVariant::BalancerWeighted => Self::BalancerWeighted,
                 BalanceVectorVariant::BalancerStable => Self::BalancerStable,
             }),
-            Identity::BinnedLiquidity { .. } => Err(UnsupportedHopIdentity),
         }
     }
 }
@@ -408,11 +419,11 @@ pub struct ResolvedMixedPath {
     /// hop's current nonce and skips candidates whose nonce has advanced —
     /// the solver computed against state the pump has since superseded.
     pub state_nonces: Vec<u64>,
-    /// The max price-clock `update_block` across the path's concentrated liquidity (and V2) hops,
-    /// captured at resolve time (two-stamp). The dispatch seam rejects a path
-    /// whose max `update_block` is AHEAD of the solve `block_number` (the
-    /// backfill/dispatch race, live path 10956) — solving with a future price
-    /// is never legitimate and is caught BEFORE the publish-point verifier.
+    /// The max price-clock `update_block` across the path's concentrated
+    /// liquidity (and V2) hops, captured at resolve time (two-stamp). The
+    /// dispatch seam rejects a path whose max `update_block` is AHEAD of the
+    /// solve `block_number` — solving with a future price is never legitimate
+    /// and is caught BEFORE the publish-point verifier.
     pub max_update_block: u64,
     /// The path-level trust flags, captured per hop at admission (resolve time)
     /// and unioned: a path is APPROXIMATE when ANY hop's registration-time tick
@@ -468,6 +479,10 @@ pub enum MixedPathErrorKind {
     Solidly(SolidlyMathError),
     /// A Balancer leaf reverted.
     Balancer(BalancerMathError),
+    /// A Curve stableswap leaf reverted.
+    Curve(CurveMathError),
+    /// The path's hop state could not be priced (empty or degenerate proxy).
+    Unpriceable,
     /// The hop carries a `stable` flag on a DEX whose leaves have no stable
     /// branch: there is no math to call.
     UnsupportedVariant { variant: DexVariant },
@@ -502,6 +517,8 @@ impl core::fmt::Display for MixedPathErrorKind {
             Self::V2(error) => write!(f, "V2 constant-product leaf reverted: {error:?}"),
             Self::Solidly(error) => write!(f, "Solidly math leaf reverted: {error:?}"),
             Self::Balancer(error) => write!(f, "Balancer math leaf reverted: {error:?}"),
+            Self::Curve(error) => write!(f, "Curve stableswap leaf reverted: {error:?}"),
+            Self::Unpriceable => write!(f, "path hop state cannot be priced"),
             Self::UnsupportedVariant { variant } => {
                 write!(f, "stable flag on a DEX with no stable leaf: {variant:?}")
             }
@@ -651,11 +668,8 @@ mod taxonomy_tests {
     //! hop engine the old hand classification produced. These are the tests
     //! that make a taxonomy change reviewable — a new variant fails to compile
     //! the exhaustive `match`, and a changed mapping fails here.
-    use super::{HopType, UnsupportedHopIdentity};
-    use crate::{
-        BalanceVectorVariant, BinnedLiquidityVariant, ConcentratedLiquidityVariant, Identity,
-        ReservePairVariant,
-    };
+    use super::HopType;
+    use crate::{BalanceVectorVariant, ConcentratedLiquidityVariant, Identity, ReservePairVariant};
 
     fn reserve_pair(variant: ReservePairVariant) -> Identity {
         Identity::ReservePair { variant, dex: None }
@@ -723,19 +737,6 @@ mod taxonomy_tests {
         assert_eq!(
             hop(balance_vector(BalanceVectorVariant::BalancerStable)),
             HopType::BalancerStable
-        );
-    }
-
-    #[test]
-    fn binned_liquidity_is_the_lagging_leg() {
-        let identity = Identity::BinnedLiquidity {
-            variant: BinnedLiquidityVariant::Lfj,
-            dex: None,
-        };
-        assert_eq!(
-            HopType::try_from(&identity),
-            Err(UnsupportedHopIdentity),
-            "binned liquidity has no solver hop engine and must refuse, not guess"
         );
     }
 }

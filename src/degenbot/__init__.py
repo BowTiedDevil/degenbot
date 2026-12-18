@@ -51,18 +51,9 @@ from .registry import (
     pool_type_registry,
 )
 
-# Populate the pool-type registry from the shipped deployments JSON
-# (single source of DEX deployment data — ADR-005). This replaces the
-# per-module `_register_*_deployments()` inline tuples that previously
-# lived in each DEX `__init__.py`. Runs once after all DEX classes are
-# imported. A user overlay may be declared in ``[deployments]`` in
-# ``~/.config/degenbot/config.toml``.
-from .registry.deployment_loader import (
-    load_deployments as _load_deployments,
-)
-from .registry.deployment_loader import (
-    register_from_deployments as _register_from_deployments,
-)
+# The pool-type registry loads the shipped deployments JSON itself, lazily on
+# first use (single source of DEX deployment data — ADR-005), so the
+# population is owned by the registry rather than by this import order.
 from .uniswap import (
     UniswapV2Pool,
     UniswapV2PoolExternalUpdate,
@@ -78,8 +69,6 @@ from .uniswap import (
     UniswapV4PoolExternalUpdate,
     UniswapV4PoolState,
 )
-
-_register_from_deployments(_load_deployments(), pool_type_registry)
 
 __all__ = (
     "AbiDecodeError",

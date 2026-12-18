@@ -9,17 +9,20 @@
 //! surviving shape logic is the v4v2/v4v3 tail swap (`v2_swap` /
 //! auto-repay `v3_flash`, both mechanics) and each arm's
 //! `v4_in_native` tail-dedebt swap (withdraw + native transfer + the
-//! NATIVE `v4_settle_delta`). Table staging order stays byte-pinned — the
-//! lead-pool re-add inside `v2_swap`/`v3_flash` must not precede the
-//! sentinel-staged pair indices — so the T1 golden pins (below) hold without
-//! a single edit.
+//! NATIVE `v4_settle_delta`). Table staging order (sentinels → lead pair →
+//! tail pool → PM) is owned by `stage_v4_lead_and_tail`, and the tail
+//! mechanics receive the staged pool index so no hidden re-add can overtake
+//! the pair staging; the T1 golden pins (below) hold without a single edit.
 
 use super::super::{fits_i128, mechanics, HopFacts};
 use crate::composers::{resolve_axes, ComposerInputs, CurrencyBridge, NATIVE_CURRENCY_ADDRESS};
 use crate::encoders::{AddressTable, SENTINEL_NATIVE, SENTINEL_SELF, SENTINEL_WETH};
 use crate::grammar_ledger::{ProfitCapture, Prot};
 use crate::grammar_plan::Plan;
-use crate::grammar_shape::{v4_bridge_steps, v4_scaffold_table, v4_terminal_capture_steps};
+use crate::grammar_shape::{
+    native_capture_declines, v4_bridge_steps, v4_scaffold_table, v4_terminal_capture_steps,
+    TerminalTakeRule,
+};
 
 pub(crate) fn derive(
     facts: &[HopFacts],
@@ -32,6 +35,29 @@ pub(crate) fn derive(
     } else {
         v4v3_arm(&facts[0], &facts[1], inputs)
     }
+}
+
+/// Stage the sentinels, the lead pair's currency indices, the tail pool, and
+/// the PoolManager in the one byte-pinned order the T1 goldens encode. Both
+/// v4-led non-V4 arms take their table and indices from here, and their
+/// mechanics receive the staged pool index rather than re-adding it, so a
+/// hidden table write cannot precede the pair staging.
+fn stage_v4_lead_and_tail(
+    inputs: &ComposerInputs<'_>,
+    fa: &HopFacts,
+    tail_pool: alloy::primitives::Address,
+    weth: alloy::primitives::Address,
+) -> Option<(AddressTable, u8, u8, u8, u8)> {
+    let mut at = AddressTable::with_sentinels(
+        Some(weth),
+        Some(inputs.executor_address),
+        Some(inputs.pool_manager_address),
+    );
+    let c0_a = at.add(fa.currency0_address).ok()?;
+    let c1_a = at.add(fa.currency1_address).ok()?;
+    let tail_idx = at.add(tail_pool).ok()?;
+    let pm_idx = at.add(inputs.pool_manager_address).ok()?;
+    Some((at, c0_a, c1_a, tail_idx, pm_idx))
 }
 
 /// v4v4: V4 mid + V4 tail inside one unlock — no flash anywhere. The batch
@@ -61,7 +87,7 @@ fn v4v4_arm(
     let (out_a, out_b) = (fa.out_currency, fb.out_currency);
     let bridge = CurrencyBridge::at_boundary(out_a, fb.in_currency);
     let capture = resolve_axes(inputs.opts).1;
-    if capture == ProfitCapture::Native && out_b != weth && out_b != NATIVE_CURRENCY_ADDRESS {
+    if native_capture_declines(capture, out_b, weth) {
         return None;
     }
 
@@ -114,7 +140,7 @@ fn v4v4_arm(
             out_idx,
             capture,
             batch,
-            explicit_take,
+            TerminalTakeRule::TokenTerminal { explicit_take },
             profit,
             weth,
         ));
@@ -153,21 +179,14 @@ fn v4v2_arm(
         return None;
     }
 
-    let mut at = AddressTable::with_sentinels(
-        Some(weth),
-        Some(inputs.executor_address),
-        Some(inputs.pool_manager_address),
-    );
-    let c0_a = at.add(fa.currency0_address).ok()?;
-    let c1_a = at.add(fa.currency1_address).ok()?;
-    let v2_idx = at.add(fb.pool_address).ok()?;
-    let pm_idx = at.add(inputs.pool_manager_address).ok()?;
+    let (mut at, c0_a, c1_a, v2_idx, pm_idx) =
+        stage_v4_lead_and_tail(inputs, fa, fb.pool_address, weth)?;
     let weth_idx = SENTINEL_WETH;
     let forward_idx = if fa.zfo { c1_a } else { c0_a };
     let input_idx = if fa.zfo { c0_a } else { c1_a };
     let v4_in_native = in_a == NATIVE_CURRENCY_ADDRESS;
 
-    let v2 = mechanics::v2_swap(&mut at, fb, tail_out, SENTINEL_SELF, None, false)?;
+    let v2 = mechanics::v2_swap_at(fb, v2_idx, tail_out, SENTINEL_SELF, None, false);
     let mut inner: Plan = vec![mechanics::v4_swap(&mut at, fa, optimal, fwd)?];
     if v4_out_native {
         inner.push(mechanics::v4_take_compact_at(
@@ -264,23 +283,16 @@ fn v4v3_arm(
         return None;
     }
 
-    let mut at = AddressTable::with_sentinels(
-        Some(weth),
-        Some(inputs.executor_address),
-        Some(inputs.pool_manager_address),
-    );
-    let c0_a = at.add(fa.currency0_address).ok()?;
-    let c1_a = at.add(fa.currency1_address).ok()?;
-    at.add(fb.pool_address).ok()?;
-    let pm_idx = at.add(inputs.pool_manager_address).ok()?;
+    let (mut at, c0_a, c1_a, tail_idx, pm_idx) =
+        stage_v4_lead_and_tail(inputs, fa, fb.pool_address, weth)?;
     let weth_idx = SENTINEL_WETH;
     let forward_idx = if fa.zfo { c1_a } else { c0_a };
     let input_idx = if fa.zfo { c0_a } else { c1_a };
     let v4_in_native = in_a == NATIVE_CURRENCY_ADDRESS;
 
-    let flash = mechanics::v3_flash(
-        &mut at,
+    let flash = mechanics::v3_flash_at(
         fb,
+        tail_idx,
         tail_out,
         b_swap_in,
         true,
@@ -339,6 +351,7 @@ mod walk_probe {
     )]
 
     use super::super::test_support as tf;
+    use crate::grammar_ledger::Prot;
     use degenbot_execution::PathInfo;
 
     /// The walk region: everything before the first test module, so the probe
@@ -371,10 +384,10 @@ mod walk_probe {
     /// v4v2/v4v3/v4v4 family × amount-set × `EncodeOptions` combo. The
     /// erc6909×batch WETH-terminal decline is lifted on the deployed artifact;
     /// the flipped cell is pinned by the shape/matrix tests, not this table.
-    const FAMILIES: &[(&str, &[&str])] = &[
-        ("V4_V2", &["V4", "V2"]),
-        ("V4_V3", &["V4", "V3"]),
-        ("V4_V4", &["V4", "V4"]),
+    const FAMILIES: &[(&str, &[Prot])] = &[
+        ("V4_V2", &[Prot::V4, Prot::V2]),
+        ("V4_V3", &[Prot::V4, Prot::V3]),
+        ("V4_V4", &[Prot::V4, Prot::V4]),
     ];
 
     const GOLDEN: &[&str] = &[

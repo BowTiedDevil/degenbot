@@ -8,13 +8,10 @@
 //! Python companion fetches these via a `CurveDataProvider` that does RPC
 //! `eth_call`/`eth_block` lookups.
 //!
-//! This is the **intermediate (layer-2) design** for Curve: a stored trait
-//! object (pyo3-free trait in this crate; `PyCurveDataProvider` adapter in the
-//! binding). Under full ADR-006 D4, the event-decodable values
-//! (`virtual_price`, `A`, `price_scale`, `admin_balances`) would be
-//! pump-decoded into `BotState` slots — that is a *follow-up epic* (layer 3),
-//! NOT this task. The stored trait object keeps the seam crate-clean (no pyo3
-//! in core, no debt across the crate boundary).
+//! The pyo3-free trait is stored on `PoolState` as
+//! `Option<Arc<dyn CurveDataProvider>>`; the binding's `PyCurveDataProvider`
+//! adapter implements it, keeping the seam crate-clean (no pyo3 in core, no
+//! debt across the crate boundary).
 //!
 //! Mirrors [`crate::sim::rate_provider::BalancerRateProvider`] and
 //! [`crate::sim::tick_fetch::TickWordSource`]: `Send + Sync` so it can live
@@ -45,6 +42,11 @@ pub enum CurveDataProviderError {
     /// (e.g. a future block, or a method unsupported by this pool family —
     /// `D`/`gamma`/`price_scale` are crypto-only).
     Unsupported,
+    /// Test-fixture sentinel: a stub method was called without its field being
+    /// configured. Distinct from [`Self::Unsupported`] so tests cannot mistake
+    /// a fixture omission for a production pool-family refusal.
+    #[cfg(test)]
+    FixtureUnset,
 }
 
 /// Off-chain on-chain-state reader for a Curve pool.
@@ -114,157 +116,15 @@ pub trait CurveDataProvider: Send + Sync + std::fmt::Debug {
     fn virtual_price(&self, block_number: u64) -> Result<U256, CurveDataProviderError>;
 }
 
-#[expect(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// A canned-value stub provider for the acceptance-test: every method
-    /// returns a fixed value independent of its args, so the trait-object
-    /// dispatch can be exercised without I/O.
-    #[derive(Clone, Debug)]
-    struct StubProvider {
-        block_number: u64,
-        block_timestamp: u64,
-        balance: U256,
-        total_supply: U256,
-        lending_rates: Vec<U256>,
-        invariant_d: U256,
-        gamma: U256,
-        price_scale: Vec<U256>,
-        admin_balances: Vec<U256>,
-        redemption_price: U256,
-        base_cache_updated: u64,
-        base_virtual_price: U256,
-        virtual_price: U256,
-    }
-
-    impl CurveDataProvider for StubProvider {
-        fn block_number(&self) -> Result<u64, CurveDataProviderError> {
-            Ok(self.block_number)
-        }
-        fn block_timestamp(&self, _block_number: u64) -> Result<u64, CurveDataProviderError> {
-            Ok(self.block_timestamp)
-        }
-        fn token_balance(
-            &self,
-            _token_address: Address,
-            _holder_address: Address,
-            _block_number: u64,
-        ) -> Result<U256, CurveDataProviderError> {
-            Ok(self.balance)
-        }
-        fn token_total_supply(
-            &self,
-            _token_address: Address,
-            _block_number: u64,
-        ) -> Result<U256, CurveDataProviderError> {
-            Ok(self.total_supply)
-        }
-        fn lending_rates(&self, _block_number: u64) -> Result<Vec<U256>, CurveDataProviderError> {
-            Ok(self.lending_rates.clone())
-        }
-        fn invariant_d(&self, _block_number: u64) -> Result<U256, CurveDataProviderError> {
-            Ok(self.invariant_d)
-        }
-        fn gamma(&self, _block_number: u64) -> Result<U256, CurveDataProviderError> {
-            Ok(self.gamma)
-        }
-        fn price_scale(&self, _block_number: u64) -> Result<Vec<U256>, CurveDataProviderError> {
-            Ok(self.price_scale.clone())
-        }
-        fn admin_balances(&self, _block_number: u64) -> Result<Vec<U256>, CurveDataProviderError> {
-            Ok(self.admin_balances.clone())
-        }
-        fn redemption_price(&self, _block_number: u64) -> Result<U256, CurveDataProviderError> {
-            Ok(self.redemption_price)
-        }
-        fn base_cache_updated(&self, _block_number: u64) -> Result<u64, CurveDataProviderError> {
-            Ok(self.base_cache_updated)
-        }
-        fn base_virtual_price(&self, _block_number: u64) -> Result<U256, CurveDataProviderError> {
-            Ok(self.base_virtual_price)
-        }
-        fn virtual_price(&self, _block_number: u64) -> Result<U256, CurveDataProviderError> {
-            Ok(self.virtual_price)
-        }
-    }
-
-    #[test]
-    fn stub_provider_returns_canned_values_through_trait_object() {
-        let stub = StubProvider {
-            block_number: 18_000_000,
-            block_timestamp: 1_700_000_000,
-            balance: U256::from(1_234_u64),
-            total_supply: U256::from(9_876_u64),
-            lending_rates: vec![U256::from(1_u64), U256::from(2_u64)],
-            invariant_d: U256::from(42_000_u64),
-            gamma: U256::from(7_000_000_000_u64),
-            price_scale: vec![U256::from(10u64).pow(U256::from(18u64)); 2],
-            admin_balances: vec![U256::from(0_u64), U256::from(0_u64)],
-            redemption_price: U256::from(10u64).pow(U256::from(18u64)),
-            base_cache_updated: 17_999_000,
-            base_virtual_price: U256::from(1_010_000_000_000_000_000_u128),
-            virtual_price: U256::from(1_020_000_000_000_000_000_u128),
-        };
-        // Read every method through the stored trait object — the
-        // acceptance criterion ("the calculator reads them through the stored
-        // trait object").
-        let provider: std::sync::Arc<dyn CurveDataProvider> = std::sync::Arc::new(stub);
-        assert_eq!(provider.block_number().unwrap(), 18_000_000);
-        assert_eq!(provider.block_timestamp(17_999_999).unwrap(), 1_700_000_000);
-        assert_eq!(
-            provider
-                .token_balance(Address::ZERO, Address::ZERO, 17_999_999)
-                .unwrap(),
-            U256::from(1_234_u64)
-        );
-        assert_eq!(
-            provider
-                .token_total_supply(Address::ZERO, 17_999_999)
-                .unwrap(),
-            U256::from(9_876_u64)
-        );
-        assert_eq!(
-            provider.lending_rates(17_999_999).unwrap(),
-            vec![U256::from(1_u64), U256::from(2_u64)]
-        );
-        assert_eq!(
-            provider.invariant_d(17_999_999).unwrap(),
-            U256::from(42_000_u64)
-        );
-        assert_eq!(
-            provider.gamma(17_999_999).unwrap(),
-            U256::from(7_000_000_000_u64)
-        );
-        assert_eq!(
-            provider.price_scale(17_999_999).unwrap(),
-            vec![U256::from(10u64).pow(U256::from(18u64)); 2]
-        );
-        assert_eq!(
-            provider.admin_balances(17_999_999).unwrap(),
-            vec![U256::from(0_u64), U256::from(0_u64)]
-        );
-        assert_eq!(
-            provider.redemption_price(17_999_999).unwrap(),
-            U256::from(10u64).pow(U256::from(18u64))
-        );
-        assert_eq!(provider.base_cache_updated(17_999_999).unwrap(), 17_999_000);
-        assert_eq!(
-            provider.base_virtual_price(17_999_999).unwrap(),
-            U256::from(1_010_000_000_000_000_000_u128)
-        );
-        assert_eq!(
-            provider.virtual_price(17_999_999).unwrap(),
-            U256::from(1_020_000_000_000_000_000_u128)
-        );
-    }
-
+    use super::CurveDataProvider;
+    /// Anchors the `Send + Sync` bound required for
+    /// `Option<Arc<dyn CurveDataProvider>>` on a `PoolState` shared across
+    /// threads. The trait-object consume path is covered by the real
+    /// `resolve_dy_inputs` tests in `curve_dy_io::tests`.
     #[test]
     fn trait_object_is_send_sync() {
-        // Anchors the `Send + Sync` bound required for
-        // `Option<Arc<dyn CurveDataProvider>>` on a `PoolState` shared across
-        // threads.
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<std::sync::Arc<dyn CurveDataProvider>>();
     }

@@ -11,6 +11,31 @@ use crate::prelude::*;
 use degenbot_substrate::session_registry::SessionObjectRegistry;
 use degenbot_substrate::state_lock::StateLock;
 
+fn hops_from_py_list(pool_refs: &Bound<'_, PyList>) -> PyResult<Vec<PoolHop>> {
+    let mut hops = Vec::with_capacity(pool_refs.len());
+    for item in pool_refs.iter() {
+        let tuple = item.cast::<pyo3::types::PyTuple>()?;
+        if tuple.len() != 2 {
+            let msg = format!(
+                "Expected 2-tuple (pool_id, zero_for_one), got {} elements",
+                tuple.len()
+            );
+            return Err(pyo3::exceptions::PyValueError::new_err(msg));
+        }
+        let pool_id: u64 = tuple.get_item(0)?.extract()?;
+        let zero_for_one: bool = tuple.get_item(1)?.extract()?;
+        hops.push(PoolHop {
+            pool_id,
+            zero_for_one,
+        });
+    }
+    if hops.len() < 2 {
+        let msg = format!("Need at least 2 pool refs, got {}", hops.len());
+        return Err(pyo3::exceptions::PyValueError::new_err(msg));
+    }
+    Ok(hops)
+}
+
 #[pymethods]
 impl PyArbEngine {
     #[new]
@@ -64,7 +89,7 @@ impl PyArbEngine {
         // has no provider yet — and the batch executor's construction arms it.
         let warm_code_cache = warm_code_cache_for(
             degenbot_simulation::sim::evm2::hook_slots::open_production_store(),
-            degenbot_config::holder::config().simulation.delta_dispatch,
+            super::strategy::boot_config_arc().simulation.delta_dispatch,
         );
         // The stage surface IS the engine
         // seam — it builds the engine internally from the shared core, so this
@@ -106,8 +131,7 @@ impl PyArbEngine {
         // fails the constructor before the engine is handed to Python. The boot
         // also files the settlement lane under this host's own lane namespace,
         // and the engine holds that filing for its life.
-        let booted = super::strategy::boot_session(Arc::clone(&bot), Arc::clone(&stages))
-            .map_err(super::strategy::map_session_boot_error)?;
+        let booted = super::strategy::boot_session(Arc::clone(&bot), Arc::clone(&stages))?;
         #[cfg(feature = "submission")]
         let (session, settlement) = (booted.session, booted.settlement);
         #[cfg(not(feature = "submission"))]
@@ -154,28 +178,7 @@ impl PyArbEngine {
         py: Python<'_>,
         pool_refs: &Bound<'_, PyList>,
     ) -> PyResult<(u64, bool)> {
-        let mut hops = Vec::with_capacity(pool_refs.len());
-        for item in pool_refs.iter() {
-            let tuple = item.cast::<pyo3::types::PyTuple>()?;
-            if tuple.len() != 2 {
-                let msg = format!(
-                    "Expected 2-tuple (pool_id, zero_for_one), got {} elements",
-                    tuple.len()
-                );
-                return Err(pyo3::exceptions::PyValueError::new_err(msg));
-            }
-            let pool_id: u64 = tuple.get_item(0)?.extract()?;
-            let zero_for_one: bool = tuple.get_item(1)?.extract()?;
-            hops.push(PoolHop {
-                pool_id,
-                zero_for_one,
-            });
-        }
-
-        if hops.len() < 2 {
-            let msg = format!("Need at least 2 pool refs, got {}", hops.len());
-            return Err(pyo3::exceptions::PyValueError::new_err(msg));
-        }
+        let hops = hops_from_py_list(pool_refs)?;
 
         let stages = Arc::clone(&self.stages);
         // release the GIL across the stage-surface registration
@@ -185,10 +188,10 @@ impl PyArbEngine {
         //
         // The refusal is TYPED — a full registry surfaces as the
         // benign `PathRegistryFullError` stop; everything else stays a
-        // `ValueError` with the legacy message. The `created` flag derives
-        // from the path-count delta inside the stage surface (dedup returns
-        // the existing id without growth), so the crawl keeps its
-        // new-vs-duplicate accounting without Python-side dedup state.
+        // `ValueError` with the legacy message. The `created` flag is the
+        // registry's own insert fact (dedup returns the existing id with
+        // `created = false`), so the crawl keeps its new-vs-duplicate
+        // accounting without Python-side dedup state.
         let (path_id, created) = py.detach(move || {
             stages
                 .register_path(hops)
@@ -212,28 +215,7 @@ impl PyArbEngine {
         py: Python<'_>,
         pool_refs: &Bound<'_, PyList>,
     ) -> PyResult<(u64, bool)> {
-        let mut hops = Vec::with_capacity(pool_refs.len());
-        for item in pool_refs.iter() {
-            let tuple = item.cast::<pyo3::types::PyTuple>()?;
-            if tuple.len() != 2 {
-                let msg = format!(
-                    "Expected 2-tuple (pool_id, zero_for_one), got {} elements",
-                    tuple.len()
-                );
-                return Err(pyo3::exceptions::PyValueError::new_err(msg));
-            }
-            let pool_id: u64 = tuple.get_item(0)?.extract()?;
-            let zero_for_one: bool = tuple.get_item(1)?.extract()?;
-            hops.push(PoolHop {
-                pool_id,
-                zero_for_one,
-            });
-        }
-
-        if hops.len() < 2 {
-            let msg = format!("Need at least 2 pool refs, got {}", hops.len());
-            return Err(pyo3::exceptions::PyValueError::new_err(msg));
-        }
+        let hops = hops_from_py_list(pool_refs)?;
 
         let stages = Arc::clone(&self.stages);
         // release the GIL across the stage-surface registration +

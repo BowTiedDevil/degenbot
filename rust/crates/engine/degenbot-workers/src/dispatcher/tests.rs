@@ -6,50 +6,17 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::harness::{boot, hermetic_owner, policy, test_census};
 use super::*;
-use crate::posture::{FleetPosture, PostureOwner, PosturePolicy};
-use parking_lot::{Mutex, MutexGuard};
+use crate::posture::{FleetPosture, PostureOwner};
+use crate::slot::{PinnedClaim, MERGE_PIN_KEY};
 
-fn policy() -> PosturePolicy {
-    PosturePolicy {
-        enter_events: 2,
-        enter_window_ms: 1_000,
-        duty_percent: 2.0,
-        duty_window_ms: 5_000,
-        exit_clean_ms: 10_000,
-        sim_intake_floor_override: None,
-    }
+fn claim(role: WorkerRole, key: Option<PinKey>) -> PinClaim {
+    PinClaim::new(role, key).expect("valid test claim")
 }
 
-/// A FRESH hermetic posture owner (leaked to `'static`): every test host
-/// gets its own owner, never the process global (isolation).
-fn hermetic_owner() -> &'static PostureOwner {
-    std::boxed::Box::leak(std::boxed::Box::new(PostureOwner::new(policy())))
-}
-
-/// The worker census is process-wide and upserts by resource id, while every
-/// host boot registers its budget-derived rows (`register_census`) — so under
-/// cargo's in-process parallel tests, a boot with a different budget can
-/// overwrite the rows another test is reading (the census contract is
-/// per-boot). One exclusivity lock: `host()` and every direct boot hold it
-/// across the boot, and the census-reading tests hold it across their whole
-/// read window. The `hermetic_owner` precedent serialized instead of
-/// injected: the census is the process's observability surface, not a
-/// swappable dependency.
-static CENSUS_EXCLUSIVITY: Mutex<()> = Mutex::new(());
-
-fn census_exclusivity() -> MutexGuard<'static, ()> {
-    CENSUS_EXCLUSIVITY.lock()
-}
-
-fn boot() -> FleetBoot {
-    FleetBoot {
-        profile: degenbot_config::FleetProfile::Auto,
-        quota_cpus: 8.0,
-        overrides: BudgetOverrides::default(),
-        posture: policy(),
-        owner: Some(hermetic_owner()),
-    }
+fn pinned_claim(role: WorkerRole, key: PinKey) -> PinnedClaim {
+    PinnedClaim::new(role, key).expect("valid test pinned claim")
 }
 
 fn boot_with_owner(owner: &'static PostureOwner) -> FleetBoot {
@@ -63,49 +30,50 @@ fn boot_with_owner(owner: &'static PostureOwner) -> FleetBoot {
 }
 
 fn host() -> FleetHost {
-    // Census registration is a boot side effect — see CENSUS_EXCLUSIVITY.
-    let _census = census_exclusivity();
-    FleetHost::boot(boot()).expect("8-core boot")
+    FleetHost::boot_with_census(boot(), test_census()).expect("8-core boot")
 }
 
 #[test]
 fn boot_fails_loudly_on_an_unhostable_quota() {
-    let _census = census_exclusivity();
     // The 2-5-core tier BOOTS the serial plan — the
     // loud refusal moved below the serial floor (HOST_FLOOR_CORES: a
     // 1.5-core host cannot host ANY tier).
-    let host = FleetHost::boot(FleetBoot {
-        profile: degenbot_config::FleetProfile::Auto,
-        quota_cpus: 4.5,
-        overrides: BudgetOverrides::default(),
-        posture: policy(),
-        owner: Some(hermetic_owner()),
-    })
+    let host = FleetHost::boot_with_census(
+        FleetBoot {
+            profile: degenbot_config::FleetProfile::Auto,
+            quota_cpus: 4.5,
+            overrides: BudgetOverrides::default(),
+            posture: policy(),
+            owner: Some(hermetic_owner()),
+        },
+        test_census(),
+    )
     .expect("a 4.5-core auto host boots the serial tier");
     assert_eq!(host.plan().binding, crate::plan::Binding::Serial);
-    let err = FleetHost::boot(FleetBoot {
-        profile: degenbot_config::FleetProfile::Auto,
-        quota_cpus: 1.5,
-        overrides: BudgetOverrides::default(),
-        posture: policy(),
-        owner: Some(hermetic_owner()),
-    })
+    let err = FleetHost::boot_with_census(
+        FleetBoot {
+            profile: degenbot_config::FleetProfile::Auto,
+            quota_cpus: 1.5,
+            overrides: BudgetOverrides::default(),
+            posture: policy(),
+            owner: Some(hermetic_owner()),
+        },
+        test_census(),
+    )
     .expect_err("H+A+R+M+2 > 1");
     assert!(matches!(err, BootError::Budget(_)));
 }
 
 #[test]
 fn boot_pins_exactly_one_merge_and_registers_the_census() {
-    // Held across the boot AND the read window — see CENSUS_EXCLUSIVITY.
-    let _census = census_exclusivity();
-    let host = FleetHost::boot(boot()).expect("8-core boot");
+    let census = test_census();
+    let host = FleetHost::boot_with_census(boot(), census).expect("8-core boot");
     assert_eq!(host.budget().declared_sum(), host.budget().quota_floor);
     let merge = host.merge_slot();
     assert_eq!(
         host.slot_state(merge),
         Some(SlotState::Pinned {
-            role: WorkerRole::Merge,
-            key: MERGE_PIN_KEY
+            claim: pinned_claim(WorkerRole::Merge, MERGE_PIN_KEY)
         })
     );
     // Exactly one merge pin exists.
@@ -114,17 +82,14 @@ fn boot_pins_exactly_one_merge_and_registers_the_census() {
             .iter()
             .filter(|(_, s)| matches!(
                 s,
-                SlotState::Pinned {
-                    role: WorkerRole::Merge,
-                    ..
-                }
+                SlotState::Pinned { claim } if claim.role() == WorkerRole::Merge
             ))
             .count(),
         1
     );
     // Census self-registration: the four v1-active roles are visible with
     // their budget-derived slot counts.
-    let snap = degenbot_core::worker_census::snapshot();
+    let snap = census.snapshot();
     let budget = host.budget();
     let expected = |role: WorkerRole| match role {
         WorkerRole::Solver => budget.solver_pin_count,
@@ -157,7 +122,7 @@ fn boot_pins_exactly_one_merge_and_registers_the_census() {
 fn exactly_one_pin_per_key_is_representable() {
     let mut host = host();
     // Claim key 7 through the dispatch path (T1→T2→T3).
-    host.enqueue(Unit::noop(1, WorkerRole::Solver, Some(7)))
+    host.enqueue(Unit::noop(1, claim(WorkerRole::Solver, Some(7))))
         .expect("queue");
     let grants = host.dispatch();
     let slot = grants
@@ -166,30 +131,29 @@ fn exactly_one_pin_per_key_is_representable() {
         .expect("the cold claim is granted")
         .0
         .slot;
-    host.start(slot, &Unit::noop(1, WorkerRole::Solver, Some(7)))
+    host.start(slot, &Unit::noop(1, claim(WorkerRole::Solver, Some(7))))
         .expect("T2");
     host.complete(slot).expect("T3");
-    let pinned = |host: &FleetHost| {
+    let pinned_slots_of = |host: &FleetHost| {
         host.slot_states()
             .into_iter()
             .filter_map(|(s, st)| match st {
-                SlotState::Pinned {
-                    role: WorkerRole::Solver,
-                    key,
-                } => Some((s, key)),
+                SlotState::Pinned { claim } if claim.role() == WorkerRole::Solver => {
+                    Some((s, claim.key()))
+                }
                 _ => None,
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(pinned(&host), vec![(slot, 7)]);
+    assert_eq!(pinned_slots_of(&host), vec![(slot, 7)]);
     assert_eq!(host.pin_slot(7), Some(slot));
     // A T6 cycle (start + complete) cannot produce a second `Pinned{7}`:
     // the seat re-pins to the SAME cell.
-    host.start(slot, &Unit::noop(2, WorkerRole::Solver, Some(7)))
+    host.start(slot, &Unit::noop(2, claim(WorkerRole::Solver, Some(7))))
         .expect("T6");
     host.complete(slot).expect("T3 again");
     assert_eq!(
-        pinned(&host),
+        pinned_slots_of(&host),
         vec![(slot, 7)],
         "still exactly one Pinned{{7}} after the continuation cycle"
     );
@@ -211,8 +175,7 @@ fn merge_slot_reads_the_boot_layout() {
     assert_eq!(
         last_state,
         SlotState::Pinned {
-            role: WorkerRole::Merge,
-            key: MERGE_PIN_KEY,
+            claim: pinned_claim(WorkerRole::Merge, MERGE_PIN_KEY)
         }
     );
     // No second merge pin anywhere in the table.
@@ -222,10 +185,7 @@ fn merge_slot_reads_the_boot_layout() {
             .filter(|(_, s)| {
                 matches!(
                     s,
-                    SlotState::Pinned {
-                        role: WorkerRole::Merge,
-                        ..
-                    }
+                    SlotState::Pinned { claim } if claim.role() == WorkerRole::Merge
                 )
             })
             .count(),
@@ -261,11 +221,8 @@ fn slot_layout_matches_the_production_q8_shape() {
     assert_eq!(layout.poolupd.end, layout.merge);
 }
 
-/// The `first_idle_of` replica bug story (the replica since died): the
-/// layout oracle says the merge sidecar is the LAST index (15 at Q=8);
-/// the replica — asked for the Merge home — returned the first
-/// `PoolStateUpdater` seat (11), its else-arm misclassifying every poolupd
-/// slot as Merge. The replica died instead of the layout.
+/// The layout oracle pins the merge sidecar at the LAST index: `layout.merge`
+/// is the last table index and its slot carries the Merge pin.
 #[test]
 fn slot_layout_pins_the_merge_sidecar_to_the_last_index() {
     let host = host();
@@ -280,14 +237,9 @@ fn slot_layout_pins_the_merge_sidecar_to_the_last_index() {
     assert_eq!(
         last_state,
         SlotState::Pinned {
-            role: WorkerRole::Merge,
-            key: MERGE_PIN_KEY,
+            claim: pinned_claim(WorkerRole::Merge, MERGE_PIN_KEY)
         }
     );
-    // Evidence (captured before the replica died): the stale
-    // `first_idle_of` replica returned 11 — the first PoolStateUpdater
-    // seat, misclassified as Merge by its else-arm — against this
-    // oracle's 15. The replica died; the layout stands.
 }
 
 /// the 1-bin edge — `solve_headroom` 5 at Q=6 sizes exactly one
@@ -295,17 +247,19 @@ fn slot_layout_pins_the_merge_sidecar_to_the_last_index() {
 /// every other hosted range intact and merge last.
 #[test]
 fn slot_layout_of_accepts_the_one_bin_edge() {
-    let _census = census_exclusivity();
-    let host = FleetHost::boot(FleetBoot {
-        profile: degenbot_config::FleetProfile::Auto,
-        quota_cpus: 6.0,
-        overrides: BudgetOverrides {
-            solve_headroom: Some(5),
-            ..BudgetOverrides::default()
+    let host = FleetHost::boot_with_census(
+        FleetBoot {
+            profile: degenbot_config::FleetProfile::Auto,
+            quota_cpus: 6.0,
+            overrides: BudgetOverrides {
+                solve_headroom: Some(5),
+                ..BudgetOverrides::default()
+            },
+            posture: policy(),
+            owner: Some(hermetic_owner()),
         },
-        posture: policy(),
-        owner: Some(hermetic_owner()),
-    })
+        test_census(),
+    )
     .expect("the one-bin edge boots");
     let layout = host.layout();
     assert_eq!(layout.solver.clone(), 0..1, "exactly one LPT bin seat");
@@ -321,7 +275,6 @@ fn slot_layout_of_accepts_the_one_bin_edge() {
 /// station.
 #[test]
 fn a_dead_station_boot_is_a_loud_invariant() {
-    let _census = census_exclusivity();
     for (name, overrides) in [
         (
             "pool_state_updater_slots = 0",
@@ -338,13 +291,16 @@ fn a_dead_station_boot_is_a_loud_invariant() {
             },
         ),
     ] {
-        let err = FleetHost::boot(FleetBoot {
-            profile: degenbot_config::FleetProfile::Auto,
-            quota_cpus: 8.0,
-            overrides,
-            posture: policy(),
-            owner: Some(hermetic_owner()),
-        })
+        let err = FleetHost::boot_with_census(
+            FleetBoot {
+                profile: degenbot_config::FleetProfile::Auto,
+                quota_cpus: 8.0,
+                overrides,
+                posture: policy(),
+                owner: Some(hermetic_owner()),
+            },
+            test_census(),
+        )
         .expect_err(name);
         assert!(
             matches!(err, BootError::Invariant(_)),
@@ -357,12 +313,12 @@ fn a_dead_station_boot_is_a_loud_invariant() {
 fn merge_is_never_queued_and_declared_roles_are_gated() {
     let mut host = host();
     assert_eq!(
-        host.enqueue(Unit::noop(1, WorkerRole::Merge, None)),
+        host.enqueue(Unit::noop(1, PinClaim::merge())),
         Err(EnqueueError::MergeNeverQueued)
     );
     for role in [WorkerRole::Registrar, WorkerRole::Submitter] {
         assert_eq!(
-            host.enqueue(Unit::noop(2, role, None)),
+            host.enqueue(Unit::noop(2, claim(role, None))),
             Err(EnqueueError::RoleNotActive(role))
         );
     }
@@ -379,17 +335,20 @@ fn a_busy_pinned_key_never_grants_a_second_seat() {
     // Claim the key-1 pin and leave it RUNNING (no T3 completion yet).
     let solver_slot =
         u64::try_from(host.layout().solver.start).expect("the layout's first Solver seat");
-    host.lease_claim(solver_slot, WorkerRole::Solver, Some(1))
+    host.lease_claim(solver_slot, claim(WorkerRole::Solver, Some(1)))
         .expect("T1 claim");
-    host.start(solver_slot, &Unit::noop(1, WorkerRole::Solver, Some(1)))
-        .expect("T2");
+    host.start(
+        solver_slot,
+        &Unit::noop(1, claim(WorkerRole::Solver, Some(1))),
+    )
+    .expect("T2");
     // Queue: a continuation for the BUSY key 1, plus a new claim on a
     // COLD key 2, plus another continuation for key 1 behind it.
-    host.enqueue(Unit::noop(10, WorkerRole::Solver, Some(1)))
+    host.enqueue(Unit::noop(10, claim(WorkerRole::Solver, Some(1))))
         .expect("continuation (busy key)");
-    host.enqueue(Unit::noop(11, WorkerRole::Solver, Some(2)))
+    host.enqueue(Unit::noop(11, claim(WorkerRole::Solver, Some(2))))
         .expect("cold-key claim");
-    host.enqueue(Unit::noop(12, WorkerRole::Solver, Some(1)))
+    host.enqueue(Unit::noop(12, claim(WorkerRole::Solver, Some(1))))
         .expect("second continuation (busy key)");
     let grants = host.dispatch();
     let solver_grants: Vec<_> = grants
@@ -419,13 +378,12 @@ fn queue_overflow_is_loud_and_counted_never_silent() {
     for i in 0..cap {
         host.enqueue(Unit::noop(
             u64::try_from(i).unwrap_or(u64::MAX) + 10,
-            WorkerRole::SimDriver,
-            None,
+            claim(WorkerRole::SimDriver, None),
         ))
         .expect("within the bound");
     }
     let err = host
-        .enqueue(Unit::noop(9999, WorkerRole::SimDriver, None))
+        .enqueue(Unit::noop(9999, claim(WorkerRole::SimDriver, None)))
         .expect_err("one past the bound overflows loudly");
     assert!(matches!(err, EnqueueError::QueueFull { .. }));
     assert_eq!(host.overflow_count(), 1);
@@ -438,11 +396,11 @@ fn queue_overflow_is_loud_and_counted_never_silent() {
 fn submitting_sims_and_solves_together_grants_all_sims_before_any_solve() {
     let mut host = host();
     for i in 0..3u64 {
-        host.enqueue(Unit::noop(i + 20, WorkerRole::SimDriver, None))
+        host.enqueue(Unit::noop(i + 20, claim(WorkerRole::SimDriver, None)))
             .expect("sim submitted");
     }
     for i in 0..3u64 {
-        host.enqueue(Unit::noop(i + 40, WorkerRole::Solver, Some(i + 50)))
+        host.enqueue(Unit::noop(i + 40, claim(WorkerRole::Solver, Some(i + 50))))
             .expect("solve submitted");
     }
     let grants = host.dispatch();
@@ -467,42 +425,42 @@ fn sim_before_solve_at_lease_time_and_solver_pins_first_via_continuations() {
     // Claim one solver pin (cycle-critical): T1→T2→T3 by hand.
     let solver_slot =
         u64::try_from(host.layout().solver.start).expect("the layout's first Solver seat");
-    host.lease_claim(solver_slot, WorkerRole::Solver, Some(1))
+    host.lease_claim(solver_slot, claim(WorkerRole::Solver, Some(1)))
         .expect("T1 claim");
-    host.start(solver_slot, &Unit::noop(1, WorkerRole::Solver, Some(1)))
-        .expect("T2");
+    host.start(
+        solver_slot,
+        &Unit::noop(1, claim(WorkerRole::Solver, Some(1))),
+    )
+    .expect("T2");
     host.complete(solver_slot).expect("T3");
 
     // Enqueue BOTH a sim and a walk with pooled slots scarce: the sim
     // queue drains first for new intake.
-    host.enqueue(Unit::noop(10, WorkerRole::SimDriver, None))
+    host.enqueue(Unit::noop(10, claim(WorkerRole::SimDriver, None)))
         .expect("sim");
-    host.enqueue(Unit::noop(11, WorkerRole::Solver, Some(2)))
+    host.enqueue(Unit::noop(11, claim(WorkerRole::Solver, Some(2))))
         .expect("walk claim");
     let grants = host.dispatch();
     let kinds: Vec<GrantKind> = grants.iter().map(|(g, _)| g.kind).collect();
     // The queued walk on the PINNED key 1 continues first (T6).
     // (Key 2's claim lands only after sims: enqueue a continuation now.)
-    host.enqueue(Unit::noop(12, WorkerRole::Solver, Some(1)))
+    host.enqueue(Unit::noop(12, claim(WorkerRole::Solver, Some(1))))
         .expect("continuation");
     let grants2 = host.dispatch();
-    if let Some(sim_pos) = kinds.iter().position(|k| *k == GrantKind::Sim) {
-        assert!(
-            !kinds[..sim_pos].contains(&GrantKind::NewPinClaim),
-            "new Solver intake must not precede queued sims: {kinds:?}"
-        );
-    }
+    let sim_pos = kinds
+        .iter()
+        .position(|k| *k == GrantKind::Sim)
+        .expect("the queued sim is granted");
+    assert!(
+        !kinds[..sim_pos].contains(&GrantKind::NewPinClaim),
+        "new Solver intake must not precede queued sims: {kinds:?}"
+    );
     let continuation = grants2
         .iter()
         .find(|(g, _)| g.kind == GrantKind::PinContinuation)
         .expect("pinned key continuations grant first");
     assert_eq!(continuation.0.slot, solver_slot, "the pin IS the key");
 }
-
-// (the deleted first_idle_of replica: PROVEN drifted against the
-// boot-frozen SlotLayout — its else-arm misclassified every poolupd seat
-// as Merge (RED: Merge home ⇒ 11, oracle ⇒ 15 at Q=8). Callers read the
-// layout directly.)
 
 #[test]
 fn cordon_floors_sim_intake_but_never_cancels_in_flight() {
@@ -512,8 +470,7 @@ fn cordon_floors_sim_intake_but_never_cancels_in_flight() {
     for i in 0..cap {
         host.enqueue(Unit::noop(
             100 + u64::try_from(i).unwrap_or(0),
-            WorkerRole::SimDriver,
-            None,
+            claim(WorkerRole::SimDriver, None),
         ))
         .expect("enqueue");
     }
@@ -546,10 +503,7 @@ fn cordon_floors_sim_intake_but_never_cancels_in_flight() {
             .iter()
             .filter(|(_, s)| matches!(
                 s,
-                SlotState::Running {
-                    role: WorkerRole::SimDriver,
-                    ..
-                }
+                SlotState::Running { claim } if claim.role() == WorkerRole::SimDriver
             ))
             .count(),
         cap
@@ -563,8 +517,7 @@ fn cordon_floors_sim_intake_but_never_cancels_in_flight() {
     for i in 0..cap {
         host.enqueue(Unit::noop(
             200 + u64::try_from(i).unwrap_or(0),
-            WorkerRole::SimDriver,
-            None,
+            claim(WorkerRole::SimDriver, None),
         ))
         .expect("enqueue");
     }
@@ -586,8 +539,7 @@ fn solver_admission_is_gated_by_the_cpu_share() {
     for (offset, key) in (1_u64..=(2 * u64::try_from(share).unwrap_or(0))).enumerate() {
         host.enqueue(Unit::noop(
             300 + u64::try_from(offset).unwrap_or(0),
-            WorkerRole::Solver,
-            Some(key),
+            claim(WorkerRole::Solver, Some(key)),
         ))
         .expect("enqueue");
     }
@@ -608,10 +560,9 @@ fn gauge_rows_and_the_dashboard_hook_see_the_fleet() {
     fn hook(samples: &[RoleGaugeSample]) {
         ROWS.store(samples.len(), Ordering::SeqCst);
     }
-    // Process-global first-wins: the funnel assertion holds only when THIS
-    // test installed the hook (parallel siblings may have won it).
-    let installed = crate::gauges::set_dashboard_hook(hook);
-    let host = host();
+    let slot = Box::leak(Box::new(crate::gauges::DashboardHookSlot::new()));
+    assert!(slot.install(hook), "the hermetic slot starts uninstalled");
+    let host = host().with_dashboard_hook(slot);
     let rows = host.role_gauges();
     assert_eq!(rows.len(), 8);
     // Busy + idle == total per role; merge is pinned at boot -> busy 1.
@@ -624,27 +575,28 @@ fn gauge_rows_and_the_dashboard_hook_see_the_fleet() {
         .expect("merge row");
     assert_eq!(merge_row.pinned, 1);
     assert_eq!(merge_row.busy(), 1);
-    if installed {
-        assert_eq!(ROWS.load(Ordering::SeqCst), 8);
-    }
+    assert_eq!(ROWS.load(Ordering::SeqCst), 8);
 }
 
 #[test]
 fn the_stranded_pipe_trips_the_loud_abort_path() {
-    let _census = census_exclusivity();
     let tripped = std::sync::Arc::new(AtomicUsize::new(0));
     let observer = std::sync::Arc::clone(&tripped);
-    let host = FleetHost::boot(boot())
+    let mut host = FleetHost::boot_with_census(boot(), test_census())
         .expect("boot")
         .with_tripwire_observer(Arc::new(move |_reason| {
             observer.fetch_add(1, Ordering::SeqCst);
         }));
-    let mut host = host;
     let sim_slot =
         u64::try_from(host.layout().sim.start).expect("the layout's first SimDriver seat");
-    host.lease_claim(sim_slot, WorkerRole::SimDriver, None)
+    host.lease_claim(sim_slot, claim(WorkerRole::SimDriver, None))
         .expect("T1");
-    let unit = Unit::new(1, WorkerRole::SimDriver, None, true, Box::new(|_ctx| {}));
+    let unit = Unit::new(
+        1,
+        claim(WorkerRole::SimDriver, None),
+        true,
+        Box::new(|_ctx| {}),
+    );
     host.start(sim_slot, &unit).expect("T2");
     // Abandoning a result-pipe unit mid-flight trips the loud abort path...
     assert!(host.strand_unit(sim_slot).is_err());
@@ -661,9 +613,8 @@ fn the_stranded_pipe_trips_the_loud_abort_path() {
 
 #[test]
 fn the_intake_station_is_booted_and_census_registered() {
-    // Held across the boot AND the read window — see CENSUS_EXCLUSIVITY.
-    let _census = census_exclusivity();
-    let host = FleetHost::boot(boot()).expect("8-core boot");
+    let census = test_census();
+    let host = FleetHost::boot_with_census(boot(), census).expect("8-core boot");
     let slots = host.budget().pool_state_updater_slots;
     assert!(slots >= 1, "the station hosts at least one slot by default");
     // The merge pin is still structurally the LAST slot.
@@ -671,15 +622,12 @@ fn the_intake_station_is_booted_and_census_registered() {
     assert!(
         matches!(
             last,
-            SlotState::Pinned {
-                role: WorkerRole::Merge,
-                ..
-            }
+            SlotState::Pinned { claim } if claim.role() == WorkerRole::Merge
         ),
         "merge pin is the last slot"
     );
     // Census row registered with the duty-counted budget.
-    let snap = degenbot_core::worker_census::snapshot();
+    let snap = census.snapshot();
     let entry = snap
         .iter()
         .find(|e| e.resource == WorkerRole::PoolStateUpdater.census_resource())
@@ -694,7 +642,7 @@ fn the_intake_station_is_booted_and_census_registered() {
 #[test]
 fn intake_units_admit_nominal_and_held_while_cordoned() {
     let mut host = host();
-    host.enqueue(Unit::noop(1, WorkerRole::PoolStateUpdater, None))
+    host.enqueue(Unit::noop(1, claim(WorkerRole::PoolStateUpdater, None)))
         .expect("nominal intake admits");
 
     // Cordon onset (same trigger the sim fixture uses).
@@ -707,28 +655,31 @@ fn intake_units_admit_nominal_and_held_while_cordoned() {
         },
     );
     assert!(matches!(change, crate::posture::PostureChange::Entered(_)));
-    host.enqueue(Unit::noop(2, WorkerRole::PoolStateUpdater, None))
+    host.enqueue(Unit::noop(2, claim(WorkerRole::PoolStateUpdater, None)))
         .expect_err("Deferrable intake is held while cordoned");
 }
 
 #[test]
+#[expect(clippy::panic, reason = "test assertions fail loudly")]
 fn intake_grants_run_behind_solve_sim_and_resolve_precedence() {
     let mut host = host();
     // Queue one unit for EVERY grant-step role plus the station.
-    host.enqueue(Unit::noop(1, WorkerRole::SimDriver, None))
+    host.enqueue(Unit::noop(1, claim(WorkerRole::SimDriver, None)))
         .expect("sim");
-    host.enqueue(Unit::noop(2, WorkerRole::Solver, Some(0x10)))
+    host.enqueue(Unit::noop(2, claim(WorkerRole::Solver, Some(0x10))))
         .expect("solver");
-    host.enqueue(Unit::noop(3, WorkerRole::Resolve, None))
+    host.enqueue(Unit::noop(3, claim(WorkerRole::Resolve, None)))
         .expect("resolve");
-    host.enqueue(Unit::noop(4, WorkerRole::PoolStateUpdater, None))
+    host.enqueue(Unit::noop(4, claim(WorkerRole::PoolStateUpdater, None)))
         .expect("intake");
     let grants = host.dispatch();
     let kinds: Vec<GrantKind> = grants.iter().map(|(g, _)| g.kind).collect();
-    let poolupd_pos = kinds
-        .iter()
-        .position(|k| *k == GrantKind::PoolStateUpdate)
-        .expect("the intake unit was granted");
+    let position = |kind: GrantKind| {
+        kinds
+            .iter()
+            .position(|k| *k == kind)
+            .unwrap_or_else(|| panic!("the {kind:?} unit was granted"))
+    };
     assert_eq!(
         grants
             .iter()
@@ -737,12 +688,15 @@ fn intake_grants_run_behind_solve_sim_and_resolve_precedence() {
         1,
         "one intake grant for one queued unit"
     );
-    // Every higher-precedence grant precedes the intake grant.
+    let intake = position(GrantKind::PoolStateUpdate);
+    assert!(position(GrantKind::Sim) < intake, "sim precedes intake");
     assert!(
-        kinds[..poolupd_pos]
-            .iter()
-            .all(|k| *k != GrantKind::PoolStateUpdate),
-        "intake grant is last"
+        position(GrantKind::NewPinClaim) < intake,
+        "solver pin claim precedes intake"
+    );
+    assert!(
+        position(GrantKind::Resolve) < intake,
+        "resolve precedes intake"
     );
 }
 
@@ -772,10 +726,13 @@ fn idle_intake_slot(host: &FleetHost) -> u64 {
 fn the_seatdone_of_a_shed_running_unit_lands_on_t8() {
     let mut host = host();
     let slot = idle_intake_slot(&host);
-    host.lease_claim(slot, WorkerRole::PoolStateUpdater, None)
+    host.lease_claim(slot, claim(WorkerRole::PoolStateUpdater, None))
         .expect("T1");
-    host.start(slot, &Unit::noop(1, WorkerRole::PoolStateUpdater, None))
-        .expect("T2");
+    host.start(
+        slot,
+        &Unit::noop(1, claim(WorkerRole::PoolStateUpdater, None)),
+    )
+    .expect("T2");
 
     // Cordon onset sheds the in-flight deferrable unit; the seat keeps
     // executing it ("the unit always completes").
@@ -802,14 +759,17 @@ fn the_seatdone_of_a_shed_running_unit_lands_on_t8() {
 /// units promptly (they always complete, T8; pins/merge never shed).
 #[test]
 fn the_t7_shed_is_driven_by_the_shared_owner_transition_feed() {
-    let _census = census_exclusivity();
     let owner = hermetic_owner();
-    let mut host = FleetHost::boot(boot_with_owner(owner)).expect("8-core boot");
+    let mut host =
+        FleetHost::boot_with_census(boot_with_owner(owner), test_census()).expect("8-core boot");
     let slot = idle_intake_slot(&host);
-    host.lease_claim(slot, WorkerRole::PoolStateUpdater, None)
+    host.lease_claim(slot, claim(WorkerRole::PoolStateUpdater, None))
         .expect("T1");
-    host.start(slot, &Unit::noop(1, WorkerRole::PoolStateUpdater, None))
-        .expect("T2");
+    host.start(
+        slot,
+        &Unit::noop(1, claim(WorkerRole::PoolStateUpdater, None)),
+    )
+    .expect("T2");
 
     // The owner's watch carries the transition; the host's shed loop
     // drained the deferrable in-flight unit on the same feed.
@@ -843,10 +803,11 @@ fn the_t7_shed_is_driven_by_the_shared_owner_transition_feed() {
     // drains the transition feed without incident (check-before-each-
     // grant; nothing deferrable is ADMITTED under cordon — the T1
     // ctx already blocks the lease — so the pass is a no-op).
-    let mut host2 = FleetHost::boot(boot_with_owner(owner)).expect("8-core boot");
+    let mut host2 =
+        FleetHost::boot_with_census(boot_with_owner(owner), test_census()).expect("8-core boot");
     assert!(host2.posture().is_cordoned());
     assert_eq!(
-        host2.enqueue(Unit::noop(2, WorkerRole::PoolStateUpdater, None)),
+        host2.enqueue(Unit::noop(2, claim(WorkerRole::PoolStateUpdater, None))),
         Err(EnqueueError::PostureHeld(WorkerRole::PoolStateUpdater)),
         "admission consults the shared owner — mid-cordon deferrable intake is held"
     );
@@ -854,6 +815,7 @@ fn the_t7_shed_is_driven_by_the_shared_owner_transition_feed() {
     // Lift the cordon on the shared owner; host2's admission follows
     // immediately (the exit edge lands on its watch and the gate reads
     // the owner live).
+    let exit_clean_ms = owner.policy().exit_clean_ms;
     let mut now = 1_000;
     loop {
         owner.observe_throttle(
@@ -868,10 +830,13 @@ fn the_t7_shed_is_driven_by_the_shared_owner_transition_feed() {
             break;
         }
         now += 1_000;
-        assert!(now <= 60_000, "the cordon never lifted");
+        assert!(
+            now <= exit_clean_ms + 1_000,
+            "the cordon never lifted within its own exit_clean_ms={exit_clean_ms} policy"
+        );
     }
     host2
-        .enqueue(Unit::noop(3, WorkerRole::PoolStateUpdater, None))
+        .enqueue(Unit::noop(3, claim(WorkerRole::PoolStateUpdater, None)))
         .expect("nominal admission the moment the shared cordon lifts");
     let grants = host2.dispatch();
     assert_eq!(
@@ -890,8 +855,10 @@ fn hermetic_owners_are_injected_never_the_process_global() {
     // postures: cordoning one never moves the other (isolation).
     let owner_a = hermetic_owner();
     let owner_b = hermetic_owner();
-    let mut host_a = FleetHost::boot(boot_with_owner(owner_a)).expect("8-core boot");
-    let host_b = FleetHost::boot(boot_with_owner(owner_b)).expect("8-core boot");
+    let mut host_a =
+        FleetHost::boot_with_census(boot_with_owner(owner_a), test_census()).expect("8-core boot");
+    let host_b =
+        FleetHost::boot_with_census(boot_with_owner(owner_b), test_census()).expect("8-core boot");
     assert_ne!(
         std::ptr::from_ref(owner_a),
         std::ptr::from_ref(owner_b),

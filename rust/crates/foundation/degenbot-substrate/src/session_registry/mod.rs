@@ -358,14 +358,17 @@ pub enum ObjectRefusal {
         /// The identity the request named.
         identity: TokenIdentity,
     },
-    /// No address-keyed pool object is registered at this address in this
-    /// session. The address view of a pool: it resolves a caller that knows
-    /// only an address to whichever family registered that address first, and
-    /// a V4 pool is deliberately not in it.
-    #[error("no address-keyed pool object is registered at {address} in this session")]
+    /// No unique address-keyed pool object is registered at this address in
+    /// this session: either no identity claims it (`candidates` empty) or
+    /// several families do (`candidates` names every claimant, and the
+    /// address-only lookup refuses rather than picking by registration order).
+    /// A V4 pool is deliberately not in the address index.
+    #[error("no unique address-keyed pool object is registered at {address} in this session (claimants: {candidates:?})")]
     UnknownPoolAddress {
         /// The address the request named.
         address: Address,
+        /// Every address-keyed identity claiming the address; empty when none.
+        candidates: Vec<PoolIdentity>,
     },
     /// No canonical path object is registered for this hop signature. The
     /// path-identity owner does not hold the route, so a resolve that may not
@@ -446,7 +449,8 @@ impl PoolObject {
         &self.identity
     }
 
-    /// The family tag (`"v2"` / `"v3"` / `"v4"`) of this object's identity.
+    /// The family tag of this object's identity (the closed vocabulary of
+    /// [`PoolIdentity::family_tag`]).
     #[must_use]
     pub const fn family_tag(&self) -> &'static str {
         self.identity.family_tag()
@@ -506,16 +510,13 @@ pub struct SessionObjectRegistry {
     chain_id: u64,
     /// Pool identities → the one canonical object per identity.
     pools: DashMap<PoolIdentity, Arc<PoolObject>>,
-    /// Address-keyed pool identity → the identity that address resolved to,
-    /// so a consumer that knows only an address (
-    /// [`Self::resolve_pool_by_address`]) joins the same object instead of
-    /// keeping a second address map of its own. An INDEX over `pools`, not a
-    /// second authority: it holds identities, never objects, and the identity
-    /// it names is the one already in `pools`. First registration for an
-    /// address wins, which is the order an address-keyed consumer observes.
-    /// V4 identities are absent by design — a `PoolManager` address is not a
-    /// pool address.
-    pool_addresses: DashMap<Address, PoolIdentity>,
+    /// Address-keyed pool address → EVERY identity that claims it, so an
+    /// address-only consumer gets an ambiguity refusal instead of a
+    /// registration-order winner. An INDEX over `pools`, not a second
+    /// authority: it holds identities, never objects, and each identity names
+    /// an object already in `pools`. V4 identities are absent by design — a
+    /// `PoolManager` address is not a pool address.
+    pool_addresses: DashMap<Address, Vec<PoolIdentity>>,
     /// Token identities → the one canonical object per identity.
     tokens: DashMap<TokenIdentity, Arc<TokenObject>>,
     /// The path-identity owner, installed once. A handle rather than a map
@@ -581,42 +582,79 @@ impl SessionObjectRegistry {
             .or_insert_with(move || Arc::new(PoolObject::from_identity(self.chain_id, seed)));
         let object = Arc::clone(entry.value());
         if !object.identity().is_v4() {
-            // First identity to claim an address is the one an address-only
-            // consumer resolves to, so a second family at the same address
-            // stays a distinct object without disturbing the address view.
-            self.pool_addresses
+            let mut claimants = self
+                .pool_addresses
                 .entry(object.identity().address())
-                .or_insert_with(|| object.identity().clone());
+                .or_default();
+            if !claimants.contains(object.identity()) {
+                claimants.push(object.identity().clone());
+            }
         }
         object
     }
 
-    /// The canonical pool object at `address`, resolved through the address
-    /// index — the read surface for a consumer that knows a pool's address but
-    /// not its family (a pool lookup by address, a tracker's per-block pool
-    /// read).
+    /// The canonical pool object at `address`, resolved ONLY when exactly one
+    /// address-keyed identity claims the address.
     ///
-    /// It answers with the object whose identity first claimed the address, so
-    /// the answer is a property of the session rather than of the call: when
-    /// two families share an address, the address view names the first
-    /// registered one and a caller that needs the other must name its family
-    /// ([`Self::resolve_pool`]). A V4 pool is not address-keyed and is never
-    /// named here.
+    /// The address index records every claimant; it never picks a family by
+    /// registration order. A unique claimant resolves to its canonical object;
+    /// zero or several claimants refuse with [`ObjectRefusal::UnknownPoolAddress`]
+    /// whose `candidates` lists the claimants (empty for none). A consumer that
+    /// needs one of an ambiguous address's families names the family through
+    /// [`Self::resolve_pool`], or inspects all of them through
+    /// [`Self::resolve_pools_by_address`]. A V4 pool is not address-keyed and
+    /// is never named here.
+    ///
+    /// # Errors
+    ///
+    /// [`ObjectRefusal::UnknownPoolAddress`] when no address-keyed identity in
+    /// this session claims `address`, or when more than one does. The refusal
+    /// registers nothing.
+    pub fn resolve_pool_by_address(
+        &self,
+        address: &Address,
+    ) -> Result<Arc<PoolObject>, ObjectRefusal> {
+        let candidates = self
+            .pool_addresses
+            .get(address)
+            .map_or_else(Vec::new, |entry| entry.value().clone());
+        match candidates.as_slice() {
+            [identity] => self.resolve_pool(identity),
+            _ => Err(ObjectRefusal::UnknownPoolAddress {
+                address: *address,
+                candidates,
+            }),
+        }
+    }
+
+    /// Every canonical pool object an address-keyed identity claims at
+    /// `address`, in first-registration order. Empty when none claims it; a
+    /// single family returns one object; several families return all of them
+    /// so an address-only consumer can see every claimant rather than a
+    /// silently chosen winner.
     ///
     /// # Errors
     ///
     /// [`ObjectRefusal::UnknownPoolAddress`] when no address-keyed identity in
     /// this session claims `address`. The refusal registers nothing.
-    pub fn resolve_pool_by_address(
+    pub fn resolve_pools_by_address(
         &self,
         address: &Address,
-    ) -> Result<Arc<PoolObject>, ObjectRefusal> {
-        let identity = self
+    ) -> Result<Vec<Arc<PoolObject>>, ObjectRefusal> {
+        let candidates = self
             .pool_addresses
             .get(address)
-            .map(|entry| entry.value().clone())
-            .ok_or(ObjectRefusal::UnknownPoolAddress { address: *address })?;
-        self.resolve_pool(&identity)
+            .map_or_else(Vec::new, |entry| entry.value().clone());
+        if candidates.is_empty() {
+            return Err(ObjectRefusal::UnknownPoolAddress {
+                address: *address,
+                candidates,
+            });
+        }
+        candidates
+            .iter()
+            .map(|identity| self.resolve_pool(identity))
+            .collect()
     }
 
     /// The canonical pool object for `identity`, without registering anything.

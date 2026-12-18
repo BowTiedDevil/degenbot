@@ -28,7 +28,6 @@ pub(crate) fn derive(
     let b_idx = at.add(fb.pool_address).ok()?;
     if fa.prot == Prot::V2 {
         // ── v2v3: funding-branched (SelfFund / FlashFund).
-        // ── 2-hop V2→V3 shape (folded from derive_2hop_v2v3; ADR-031 D6).
         let b_swap_in = *inputs.consumed_inputs.get(1)?;
         if !fits_i128(b_swap_in) {
             return None;
@@ -90,7 +89,6 @@ pub(crate) fn derive(
         return Some((plan, at));
     }
     // ── v3x (v3v2, v3v3): always SelfFund; terminal by fb.prot.
-    // ── 2-hop V3-led shape (folded from derive_2hop_v3x; ADR-031 D6).
     let mut callback: Plan = vec![PlanStep::Erc20Transfer {
         token_idx: SENTINEL_WETH,
         token_addr: weth,

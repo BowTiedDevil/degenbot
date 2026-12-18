@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use alloy::primitives::{Address, Bytes, B256, U256};
 use alloy::sol_types::SolCall;
+use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::bridged_block_on;
 use degenbot_pools::{CurveDataProvider, CurveDataProviderError};
 use degenbot_rpc::abi::{ContractRead, ICurvePool, ILendingRateReads};
@@ -239,16 +240,25 @@ impl CurveDataProvider for RpcCurveDataProvider {
 
     fn admin_balances(&self, block_number: u64) -> Result<Vec<U256>, CurveDataProviderError> {
         let mut balances = Vec::new();
-        for i in 0..8 {
-            match self.call_uint(
+        for i in 0..self.n_coins {
+            match bridged_block_on(ContractRead::read(
+                &self.rpc,
                 self.pool_address,
-                ICurvePool::admin_balancesCall { i: U256::from(i) },
-                block_number,
-            ) {
-                Ok(b) => balances.push(b),
-                // Stop at the first revert — the pool exposes fewer coins.
-                Err(_) => break,
+                ICurvePool::admin_balancesCall {
+                    i: U256::from(u64::try_from(i).unwrap_or(u64::MAX)),
+                },
+                Some(block_number),
+            )) {
+                Ok(balance) => balances.push(balance),
+                // A revert is Curve's own "fewer coins" answer; the length
+                // check below refuses the resulting short vector instead of
+                // feeding it to the stableswap calc.
+                Err(ProviderError::ExecutionReverted { .. }) => break,
+                Err(_) => return Err(CurveDataProviderError::FetchFailed),
             }
+        }
+        if balances.len() != self.n_coins {
+            return Err(CurveDataProviderError::LengthMismatch);
         }
         Ok(balances)
     }
@@ -292,7 +302,7 @@ impl CurveDataProvider for RpcCurveDataProvider {
 
 impl RpcCurveDataProvider {
     /// cToken style: `exchangeRateStored` + supply-rate accrual, precision-
-    /// multiplied. Mirrors `_fetch_ctoken_rates`.
+    /// multiplied.
     fn fetch_ctoken_rates(&self, block_number: u64) -> Result<Vec<U256>, CurveDataProviderError> {
         let mut result = Vec::with_capacity(self.token_addresses.len());
         for ((token, is_lending), multiplier) in self
@@ -329,7 +339,7 @@ impl RpcCurveDataProvider {
     }
 
     /// yToken style: `getPricePerFullShare` for lending coins, `10**18`
-    /// otherwise; precision-multiplied. Mirrors `_fetch_ytoken_rates`.
+    /// otherwise; precision-multiplied.
     fn fetch_ytoken_rates(&self, block_number: u64) -> Result<Vec<U256>, CurveDataProviderError> {
         let mut result = Vec::with_capacity(self.token_addresses.len());
         for ((token, multiplier), is_lending) in self
@@ -352,8 +362,7 @@ impl RpcCurveDataProvider {
         Ok(result)
     }
 
-    /// cyToken style: all coins lending, cToken accrual. Mirrors
-    /// `_fetch_cytoken_rates`.
+    /// cyToken style: all coins lending, cToken accrual, precision-multiplied.
     fn fetch_cytoken_rates(&self, block_number: u64) -> Result<Vec<U256>, CurveDataProviderError> {
         let mut result = Vec::with_capacity(self.token_addresses.len());
         let precision = U256::from(10u64).pow(U256::from(18u64));
@@ -384,8 +393,7 @@ impl RpcCurveDataProvider {
         Ok(result)
     }
 
-    /// aETH style: `ratio()` on the second token, inverted. Mirrors
-    /// `_fetch_aeth_rates`.
+    /// aETH style: `ratio()` on the second token, inverted, precision-scaled.
     fn fetch_aeth_rates(&self, block_number: u64) -> Result<Vec<U256>, CurveDataProviderError> {
         let ratio = self.call_uint(
             self.token_addresses[1],
@@ -396,8 +404,7 @@ impl RpcCurveDataProvider {
         Ok(vec![precision, precision * precision / ratio])
     }
 
-    /// rETH style: `getExchangeRate()` on the second token. Mirrors
-    /// `_fetch_reth_rates`.
+    /// rETH style: `getExchangeRate()` on the second token.
     fn fetch_reth_rates(&self, block_number: u64) -> Result<Vec<U256>, CurveDataProviderError> {
         let ratio = self.call_uint(
             self.token_addresses[1],
@@ -408,8 +415,7 @@ impl RpcCurveDataProvider {
         Ok(vec![precision, ratio])
     }
 
-    /// ORACLE style: `oracle_method()` bitmask dispatch. Mirrors
-    /// `_fetch_oracle_rates`.
+    /// ORACLE style: `oracle_method()` bitmask dispatch.
     fn fetch_oracle_rates(&self, block_number: u64) -> Result<Vec<U256>, CurveDataProviderError> {
         let oracle_method = self.call_uint(
             self.pool_address,
@@ -471,6 +477,7 @@ mod tests {
     #[derive(Default)]
     struct StubRpc {
         responses: HashMap<(Address, Vec<u8>), Vec<u8>>,
+        fail_calls: bool,
     }
 
     impl StubRpc {
@@ -479,6 +486,12 @@ mod tests {
         }
         fn set(&mut self, to: Address, calldata: Vec<u8>, bytes: Vec<u8>) {
             self.responses.insert((to, calldata), bytes);
+        }
+        fn failing() -> Self {
+            Self {
+                responses: HashMap::new(),
+                fail_calls: true,
+            }
         }
     }
 
@@ -505,6 +518,11 @@ mod tests {
             data: Bytes,
             _b: Option<u64>,
         ) -> Result<Bytes, ProviderError> {
+            if self.fail_calls {
+                return Err(ProviderError::Timeout {
+                    message: "stub transport timeout".into(),
+                });
+            }
             match self.responses.get(&(to, data.to_vec())) {
                 Some(b) => Ok(b.clone().into()),
                 None => Err(ProviderError::ExecutionReverted {
@@ -727,7 +745,32 @@ mod tests {
     }
 
     #[test]
-    fn admin_balances_decodes_and_reverts_stop() {
+    fn admin_balances_decodes_every_coin() {
+        let mut s = StubRpc::new();
+        s.set(
+            POOL,
+            ICurvePool::admin_balancesCall { i: U256::ZERO }.abi_encode(),
+            uint(7),
+        );
+        s.set(
+            POOL,
+            ICurvePool::admin_balancesCall {
+                i: U256::from(1u64),
+            }
+            .abi_encode(),
+            uint(9),
+        );
+        let p = provider(Arc::new(s));
+        assert_eq!(
+            p.admin_balances(18_000_000).unwrap(),
+            vec![U256::from(7u64), U256::from(9u64)]
+        );
+    }
+
+    /// A revert before every coin answered produces a short vector, which is a
+    /// LengthMismatch refusal — never measured-looking truncated data.
+    #[test]
+    fn admin_balances_refuses_a_truncated_vector() {
         let mut s = StubRpc::new();
         s.set(
             POOL,
@@ -736,8 +779,18 @@ mod tests {
         );
         let p = provider(Arc::new(s));
         assert_eq!(
-            p.admin_balances(18_000_000).unwrap(),
-            vec![U256::from(7u64)]
+            p.admin_balances(18_000_000).unwrap_err(),
+            CurveDataProviderError::LengthMismatch
+        );
+    }
+
+    /// A transport failure is FetchFailed, never folded into a short vector.
+    #[test]
+    fn admin_balances_reports_a_transport_failure() {
+        let p = provider(Arc::new(StubRpc::failing()));
+        assert_eq!(
+            p.admin_balances(18_000_000).unwrap_err(),
+            CurveDataProviderError::FetchFailed
         );
     }
 

@@ -6,10 +6,9 @@
 //! (`degenbot-fixture-tools`, rust/tools/fixture-tools) share a common
 //! core (pool list, hop list, tick map, recorded solve) with small per-family
 //! variation (a V4 pool adds `currency0/1`+`pool_id`; a V2 pool adds
-//! `reserve0/1`; amounts were authored as JSON numbers in some files and decimal
-//! strings in others). Every field is therefore optional / length-flexible here;
-//! `Amount` accepts a JSON number or a decimal string so all historical files
-//! load unchanged.
+//! `reserve0/1`). `Amount` accepts one JSON number or one decimal string and
+//! refuses every other shape; fields the current schema does not require are
+//! optional.
 
 use hashbrown::HashMap;
 
@@ -144,6 +143,13 @@ pub struct PoolData {
     pub reserve0: Option<Amount>,
     #[serde(default)]
     pub reserve1: Option<Amount>,
+    /// V2 pair `getReserves` timestamp as the corpus records it under
+    /// `block_number`.
+    #[serde(default)]
+    pub block_number: Option<u64>,
+    /// V4 pool LP fee (hundredths of a bip, as captured).
+    #[serde(default)]
+    pub lp_fee: Option<u32>,
     #[serde(default)]
     pub fee_gamma: Option<u64>,
     #[serde(default)]

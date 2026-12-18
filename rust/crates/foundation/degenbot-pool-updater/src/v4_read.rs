@@ -47,7 +47,7 @@ use degenbot_db::sync::{BlockCoordinate, PoolSubject};
 use degenbot_db::{ApplyLiquidityAtTick, BlockLog};
 use degenbot_pools::{PoolTickCoverage, V4PoolKey};
 use degenbot_rpc::abi::{ContractRead, V4Slot0};
-use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
+use degenbot_rpc::chain_evidence::{resolve_anchor_at_for_chain, ChainEvidenceError};
 use degenbot_rpc::liquidity_verifier::LiquidityMap;
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_rpc::v4_tick_map_bootstrap::{
@@ -638,8 +638,12 @@ impl<E: V4EventHalf> V4ChainAdapter<E> {
     fn head_coordinate(&self) -> Result<BlockCoordinate, AdapterError> {
         let number =
             bridged_block_on(self.provider.get_block_number()).map_err(|error| classify(&error))?;
-        let anchor = bridged_block_on(resolve_anchor_at(&self.provider, number))
-            .map_err(classify_evidence)?;
+        let anchor = bridged_block_on(resolve_anchor_at_for_chain(
+            &self.provider,
+            self.chain_id,
+            number,
+        ))
+        .map_err(classify_evidence)?;
         self.accept_anchor(anchor)
     }
 

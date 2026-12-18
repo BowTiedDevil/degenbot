@@ -51,6 +51,35 @@ pub enum PoolLookup {
     },
 }
 
+/// Project a registered entry onto the concentrated-liquidity lookup key its
+/// family addresses it by: V3 by contract address, V4 by
+/// `(pool_manager, pool_id)`, and every other family has no such key.
+///
+/// The ONE entry-to-key owner: it projects through the entry's own
+/// [`PoolEntry::v3`] / [`PoolEntry::v4`] family borrows rather than listing
+/// the non-concentrated variants, so a new `PoolEntry` arm needs no edit here.
+fn lookup_of_entry(entry: &PoolEntry) -> Option<PoolLookup> {
+    if let Some((identity, _)) = entry.v3() {
+        return Some(PoolLookup::Address(identity.address));
+    }
+    let (identity, _) = entry.v4()?;
+    Some(PoolLookup::V4 {
+        pool_manager: identity.pool_manager,
+        pool_id: identity.pool_id,
+    })
+}
+
+/// Clone the tick-map handle of a concentrated-liquidity entry, using the
+/// same family projection as [`lookup_of_entry`]; non-concentrated entries
+/// have no tick map.
+fn tick_map_of_entry(entry: &PoolEntry) -> Option<Box<dyn TickMap + Send + Sync>> {
+    if let Some((identity, pool)) = entry.v3() {
+        return Some(Box::new((*identity, pool.clone())));
+    }
+    let (identity, pool) = entry.v4()?;
+    Some(Box::new((identity.clone(), pool.clone())))
+}
+
 impl PoolLookup {
     /// The address-keyed lookup, for any key that converts to an `Address`.
     pub fn from_address(address: impl Into<Address>) -> Self {
@@ -59,25 +88,14 @@ impl PoolLookup {
 
     /// Resolve a `pool_id` to the key its family addresses the pool by.
     ///
-    /// The ONE family match behind the `*_by_pool_id` apply doors: a V3 pool is
+    /// The entry-to-key mapping is owned by [`lookup_of_entry`]: a V3 pool is
     /// keyed by its contract address, a V4 pool by `(pool_manager, pool_id)`,
     /// and a family with no concentrated-liquidity state — or an unregistered
     /// id — has no such key at all, so the doors that need one can refuse it.
     /// Round-trips with [`Self::resolve`], which maps the key back to `pool_id`.
     #[must_use]
     pub fn from_pool_id(state: &BotState, pool_id: u64) -> Option<Self> {
-        match state.pools.get(pool_id)? {
-            PoolEntry::V3(p) => Some(Self::Address(p.0.address)),
-            PoolEntry::V4(p) => Some(Self::V4 {
-                pool_manager: p.0.pool_manager,
-                pool_id: p.0.pool_id,
-            }),
-            PoolEntry::V2(..)
-            | PoolEntry::Curve(..)
-            | PoolEntry::BalancerWeighted(..)
-            | PoolEntry::BalancerStable(..)
-            | PoolEntry::AerodromeV2(..) => None,
-        }
+        state.pools.get(pool_id).and_then(lookup_of_entry)
     }
 
     /// The structural family this lookup names.
@@ -171,20 +189,12 @@ impl PoolLookup {
     /// handle so a verifier can compare it once the state lock is released.
     ///
     /// `None` when the key names no registered concentrated-liquidity pool.
-    /// The family match is the ONE place that decides which registry entry
-    /// holds the map; everything above reads it through [`TickMap`].
+    /// The entry-to-tick-map projection is owned by [`tick_map_of_entry`];
+    /// everything above reads the snapshot through [`TickMap`].
     #[must_use]
     pub fn tick_map_snapshot(&self, state: &BotState) -> Option<Box<dyn TickMap + Send + Sync>> {
         let pool_id = self.resolve(state)?;
-        match state.pools.get(pool_id)? {
-            PoolEntry::V3(pool) => Some(pool.clone()),
-            PoolEntry::V4(pool) => Some(pool.clone()),
-            PoolEntry::V2(..)
-            | PoolEntry::Curve(..)
-            | PoolEntry::BalancerWeighted(..)
-            | PoolEntry::BalancerStable(..)
-            | PoolEntry::AerodromeV2(..) => None,
-        }
+        state.pools.get(pool_id).and_then(tick_map_of_entry)
     }
 
     /// The pool's tick coverage, or `None` when the pool is not registered
@@ -410,10 +420,11 @@ impl BotState {
     ///
     /// The string twin of [`Self::registered_family`]. This is the uniform
     /// family-guard primitive every `from_handle` seam asserts against, so it
-    /// is correct for every registered family (unlike the V2-only `variant`
-    /// getter on `PyLiquidityPool`, which returns `""` for non-V2). `None` is
-    /// explicit so a caller cannot mistake an unregistered pool for a family
-    /// gap via an `""` sentinel.
+    /// is correct for every registered family. The Python `variant` getter on
+    /// `PyLiquidityPool` answers both reserve-pair families (V2 and AerodromeV2)
+    /// and returns `""` only for concentrated/balance families. `None` is explicit
+    /// so a caller cannot mistake an unregistered pool for a family gap via an
+    /// `""` sentinel.
     ///
     /// The family itself comes from the identity-layer family table
     /// (`degenbot_pools::state::capability`): this reader and the typed twin
@@ -610,7 +621,7 @@ mod tests {
             tick_data_block: None,
             coverage: PoolTickCoverage::Tracked,
             fetcher: None,
-            ..Default::default()
+            known_bitmap_words: Vec::new(),
         })
         .expect("test setup: V4 registration");
     }

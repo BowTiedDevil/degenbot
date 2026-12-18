@@ -12,10 +12,11 @@
 //! - **+1-wei** — solving below the state head consumes pools
 //!   whose state reflects a later block; the +1-wei / IIA mispricing class
 //!   followed. The `max(pool_state_head)` floor is load-bearing, not optional.
-//! - **Active-block promotion** — the pump promotes `active_block` once before
-//!   `on_drain`, so on the pump path the engine's re-anchor is a defensive
-//!   no-op; it stays load-bearing for callers that bypass the pump (tests
-//!   driving the cycle directly).
+//! - **State-head floor** — the pump's drain decision anchors on the state
+//!   head via `SolveAnchor::for_head` (`fsm.drain_decision(state_head)`), so
+//!   on the pump path the engine's re-anchor is a defensive no-op; it stays
+//!   load-bearing for callers that bypass the pump (tests driving the cycle
+//!   directly).
 //! - **B2 / 0x99ac8c** — during a backfill/drain desync the pools sit AHEAD
 //!   of the lagging drain clock. A hop at the head (`update_block > raw
 //!   block`) is *LIVE* state, not a future price; aborting on it killed a

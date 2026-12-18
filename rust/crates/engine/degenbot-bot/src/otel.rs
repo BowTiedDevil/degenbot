@@ -10,11 +10,9 @@
 //!
 //! The whole module is behind the `otel` Cargo feature — default builds
 //! compile zero OpenTelemetry code (stronger than hotpath's no-op stubs).
-//! Unlike the hotpath bullet there is **no env gate**: [`init_otel_tracing`]
-//! is an explicit call site for pure-Rust consumers (this crate is a cdylib
-//! with no Rust `main`; the Python-driven path adds the layer to its own
-//! registry in `degenbot-python`, behind `DEGENBOT_OTEL=1`  — the
-//! Python path composes it the same way).
+//! Pure-Rust consumers opt in explicitly through [`init_otel_tracing`] (this
+//! crate is a cdylib with no Rust `main`); the Python-driven path adds the
+//! layer to its own registry in `degenbot-python`, behind `DEGENBOT_OTEL=1`.
 //!
 //! # Who may install the global subscriber
 //!
@@ -95,7 +93,6 @@ static HANDLE: OnceLock<OtelHandle> = OnceLock::new();
 /// The process-lifetime handle installed by [`init_otel_tracing`], if any.
 /// Exit paths (cooperative shutdown) flush + shut the provider down
 /// through this instead of reaching for `process::exit`.
-#[cfg(feature = "otel")]
 #[must_use]
 pub fn global_handle() -> Option<&'static OtelHandle> {
     HANDLE.get()
@@ -240,14 +237,12 @@ pub fn layer(
     // OWN thread-local - already destroyed by then (destructor order across
     // the two crates' TLS vars is unspecified). Any thread that dies with a
     // leftover guard aborts: `AccessError` -> panic-in-dtor -> process abort.
-    // Observed on CPython ThreadPoolExecutor workers during mass V4
-    // registration (faulthandler + addr2line symbolized the full chain).
     //
     // Disabling activation empties GUARD_STACK forever - the hazard class
     // cannot occur. Parentage is unaffected: contextual parents fall back to
     // the tracing span tree (`ctx.lookup_current()`), which is our model
-    // anyway (explicit roots + tree); nothing in this
-    // workspace reads the ambient OTel context.
+    // anyway (explicit roots + tree); nothing in this workspace reads the
+    // ambient OTel context.
     tracing_opentelemetry::OpenTelemetryLayer::new(tracer).with_context_activation(false)
 }
 

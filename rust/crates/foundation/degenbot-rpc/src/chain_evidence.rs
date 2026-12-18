@@ -10,8 +10,10 @@
 //!
 //! [`acquire_header_chain`] is the acquisition half. One header read per block
 //! ([`AlloyProvider::get_block_lineage_at`] answers number + hash + parent hash
-//! in one round trip), bounded in flight, and the chain is refused unless every
-//! link validates. [`ProjectionRange`] is the unit those headers carry: the
+//! in one header read; a provider bound to its chain pins the chain id once,
+//! while an unbound provider re-reads `eth_chainId` per call so a range
+//! acquisition is 2N round trips), bounded in flight, and the chain is refused
+//! unless every link validates. [`ProjectionRange`] is the unit those headers carry: the
 //! range's headers plus the filtered logs, with every log required to agree with
 //! the header it claims to have been emitted in and the unit stated in the
 //! canonical `(block_number, log_index)` order.
@@ -523,7 +525,26 @@ pub async fn resolve_terminal_anchor(
         Some(number) => number,
         None => provider.get_block_number().await?,
     };
-    let served = resolve_anchor_at(provider, number).await?;
+    resolve_anchor_at_for_chain(provider, chain_id, number).await
+}
+
+/// Resolve one height to its exact [`ChainAnchor`] and verify the served header
+/// states `chain_id`. The chain agreement is owned by the checked constructor
+/// so a caller cannot receive an anchor from another chain without an error.
+///
+/// # Errors
+///
+/// [`ChainEvidenceError::Provider`] when the read fails,
+/// [`ChainEvidenceError::Header`] with [`HeaderRefusal::MissingHeader`] when the
+/// node holds no complete header at that height, and
+/// [`ChainEvidenceError::CrossChainTerminal`] when the served header names
+/// another chain.
+pub async fn resolve_anchor_at_for_chain(
+    provider: &AlloyProvider,
+    chain_id: u64,
+    number: u64,
+) -> Result<ChainAnchor, ChainEvidenceError> {
+    let served = read_anchor_at(provider, number).await?;
     if served.chain_id() != chain_id {
         return Err(ChainEvidenceError::CrossChainTerminal {
             number,
@@ -534,19 +555,44 @@ pub async fn resolve_terminal_anchor(
     Ok(served)
 }
 
-/// Resolve one height to its exact [`ChainAnchor`]: ONE header read.
-///
-/// The served block's chain is not judged here — a caller that needs chain
-/// agreement states it itself (see [`resolve_terminal_anchor`]) — so a
-/// height-addressed caller (a verification block, a recorded span's substrate
-/// block) reaches an exact read position without changing its own shape.
+/// Resolve one height to its exact [`ChainAnchor`], enforcing the chain the
+/// provider is BOUND to. A provider with no verified binding refuses: an
+/// anchor's chain is evidence only when the expected chain is known, so a
+/// caller either binds the provider (`bind_to_chain` / `for_chain`) or names
+/// the chain explicitly through [`resolve_anchor_at_for_chain`].
 ///
 /// # Errors
 ///
-/// [`ChainEvidenceError::Provider`] when the read fails and
-/// [`ChainEvidenceError::Header`] with [`HeaderRefusal::MissingHeader`] when the
-/// node holds no complete header at that height.
+/// [`ChainEvidenceError::Provider`] when the read fails or the provider carries
+/// no verified chain binding, [`ChainEvidenceError::Header`] with
+/// [`HeaderRefusal::MissingHeader`] when the node holds no complete header at
+/// that height, and [`ChainEvidenceError::CrossChainTerminal`] when the served
+/// header names another chain than the provider's binding.
 pub async fn resolve_anchor_at(
+    provider: &AlloyProvider,
+    number: u64,
+) -> Result<ChainAnchor, ChainEvidenceError> {
+    let Some(expected) = provider.verified_chain_id() else {
+        return Err(ProviderError::Other {
+            message: format!(
+                "provider is not bound to a chain; cannot accept block {number} without an expected chain"
+            ),
+        }
+        .into());
+    };
+    let served = read_anchor_at(provider, number).await?;
+    if served.chain_id() != expected {
+        return Err(ChainEvidenceError::CrossChainTerminal {
+            number,
+            expected,
+            served: served.chain_id(),
+        });
+    }
+    Ok(served)
+}
+
+/// The one header read both checked resolvers share: no chain judgment here.
+async fn read_anchor_at(
     provider: &AlloyProvider,
     number: u64,
 ) -> Result<ChainAnchor, ChainEvidenceError> {
@@ -1214,12 +1260,21 @@ mod tests {
                             message: message.clone().into(),
                             data: None,
                         }),
-                        None => success(Value::Null),
+                        None => ResponsePayload::Failure(ErrorPayload {
+                            code: -32_000,
+                            message: "unconfigured Multicall3 batch in EvidenceStub".into(),
+                            data: None,
+                        }),
                     });
                 }
                 match state.reads.get(req.method()) {
                     Some(result) => success(result.clone()),
-                    None => success(Value::Null),
+                    None => ResponsePayload::Failure(ErrorPayload {
+                        code: -32_000,
+                        message: format!("unconfigured {} read in EvidenceStub", req.method())
+                            .into(),
+                        data: None,
+                    }),
                 }
             }
             other => {
@@ -1974,6 +2029,35 @@ mod tests {
             ),
             "got {refusal:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_anchor_at_refuses_an_unbound_provider() {
+        let stub = EvidenceStub::new().header(100, 0xa1, 0xa0);
+        let provider = stub.raw_provider();
+
+        let refusal = resolve_anchor_at(&provider, 100)
+            .await
+            .expect_err("an unbound provider has no expected chain to compare against");
+        assert!(
+            matches!(
+                refusal,
+                ChainEvidenceError::Provider(ProviderError::Other { .. })
+            ),
+            "got {refusal:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_anchor_at_answers_on_the_chain_its_provider_is_bound_to() {
+        let stub = EvidenceStub::new().header(100, 0xa1, 0xa0);
+        let provider = stub.provider().await;
+
+        let resolved = resolve_anchor_at(&provider, 100)
+            .await
+            .expect("a bound provider resolves a header on its own chain");
+        assert_eq!(resolved, anchor(100, 0xa1, 0xa0));
+        assert_eq!(resolved.chain_id(), CHAIN);
     }
 
     // ── the hash-pinned batch (Multicall3 over one exact anchor) ─────────

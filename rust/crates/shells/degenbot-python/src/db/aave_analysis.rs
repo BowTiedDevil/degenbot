@@ -4,9 +4,8 @@
 //! Takes plain `dict` records (the exact shape [`PyDatabasePositionQuery`]
 //! returns) + a `dict[int, bool]` config map + an optional `dict[str, int]`
 //! price map, releases the GIL across the pure `U256` math, and returns a
-//! `#[pyclass]` `PyUserPositionSummary` exposing the same attribute names the
-//! Python `UserPositionSummary` dataclass defined, so the CLI and the parity
-//! test read attributes unchanged.
+//! `#[pyclass]` `PyUserPositionSummary` whose getters expose the summary
+//! fields to the CLI and the parity tests.
 //!
 //! The position collections (`collateral_positions` / `debt_positions`) are
 //! exposed as `#[pyclass]` wrappers (`PyCollateralPositionData` /
@@ -14,8 +13,7 @@
 //! (`collateral_pos.actual_balance`, `collateral_pos.asset_symbol`, …) on each
 //! position.
 //!
-//! No business logic (ADR-005 three-layer architecture): the Python
-//! `analyze_user_position` is a delegating shell over this seam.
+//! No business logic (ADR-005 three-layer architecture).
 //!
 //! [`PyDatabasePositionQuery`]: crate::db::aave::PyDatabasePositionQuery
 
@@ -33,10 +31,8 @@ use degenbot_aave::analysis::{
 };
 use degenbot_db::aave::{AaveCollateralPositionRecord, AaveDebtPositionRecord, AaveUserRecord};
 
-/// A user's Aave V3 position summary (health factor, LTV, position lists).
-///
-/// Rust-backed mirror of the Python `UserPositionSummary` dataclass: the CLI
-/// and the parity test read the same attribute names.
+/// A user's Aave V3 position summary (health factor, LTV, position lists)
+/// exposed to Python with the getter names the CLI and parity tests read.
 #[pyclass(name = "UserPositionSummary", frozen, module = "degenbot._ffi.db")]
 pub struct PyUserPositionSummary {
     inner: UserPositionSummary,
@@ -94,9 +90,8 @@ impl PyUserPositionSummary {
         Ok(out)
     }
 
-    /// Total collateral value (price-adjusted, oracle base currency). A
-    /// Python `int` (the `U256` sum) — matches the Python runtime where the
-    /// `float`-typed field holds an `int`.
+    /// Total collateral value (price-adjusted, oracle base currency) as a
+    /// Python `int` (the `U256` sum).
     #[getter]
     fn total_collateral_value<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         u256_to_py(py, &self.inner.total_collateral_value)
@@ -192,8 +187,8 @@ impl PyCollateralPositionData {
         self.inner.emode_category_id
     }
 
-    /// The oracle price (`None` when unavailable — the Rust core treats
-    /// `None` as price = 1).
+    /// The oracle price (`None` when unavailable); the core refuses an unpriced
+    /// leg with `UnpricedAsset` rather than pricing it at 1.
     #[getter]
     fn price<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         match self.inner.price {
@@ -229,11 +224,6 @@ impl PyDebtPositionData {
     #[getter]
     fn actual_balance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         u256_to_py(py, &self.inner.actual_balance)
-    }
-
-    #[getter]
-    fn stable_debt(&self) -> bool {
-        self.inner.stable_debt
     }
 
     #[getter]
@@ -495,7 +485,7 @@ pub(crate) fn analyze_aave_user_position(
     Py::new(py, PyUserPositionSummary { inner: summary })
 }
 
-#[cfg(all(test, feature = "auto-initialize"))]
+#[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
@@ -578,6 +568,20 @@ mod tests {
                 .extract::<Option<f64>>()
                 .unwrap();
             assert!(hf.is_some_and(|f| f > 1.0));
+        });
+    }
+
+    /// The debt position view carries no synthetic `stable_debt` flag: Aave V3
+    /// has only variable-rate debt, so exposing a constant `false` placeholder
+    /// would mislead a consumer branching on it.
+    #[test]
+    fn debt_position_view_has_no_placeholder_stable_debt_property() {
+        Python::attach(|py| {
+            let ty = py.get_type::<PyDebtPositionData>();
+            assert!(
+                ty.getattr("stable_debt").is_err(),
+                "the retired stable_debt placeholder is gone from the view"
+            );
         });
     }
 

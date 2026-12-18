@@ -14,7 +14,7 @@
 //! the general path; the V2 fast paths short-circuit to direct `mul_down`
 //! / `mul_up` (no `MAX_POW_RELATIVE_ERROR` correction).
 
-use alloy::primitives::{I256, U256, U512};
+use alloy::primitives::{I256, U256};
 
 use crate::balancer::constants::{PowVersion, FOUR, MAX_POW_RELATIVE_ERROR, ONE, TWO};
 use crate::balancer::log_exp_math;
@@ -26,15 +26,11 @@ pub const MAX_UINT256: U256 = U256::MAX;
 /// `Result` alias for the FixedPoint port.
 pub type Result<T> = std::result::Result<T, BalancerMathError>;
 
-/// Integer division that matches Solidity's truncation-toward-zero
-/// semantics.
+/// Unsigned floor division (`a / b`), kept as a named helper for the 1:1 port
+/// correspondence with Solidity's `truncated_div` call sites.
 ///
-/// Solidity's signed `/` truncates toward zero (matching native Rust
-/// signed division); a floor-dividing big-integer representation rounds the
-/// other way for negative dividends, which is the property the
-/// `_truncated_div` name pins down. In Rust, signed `Div` already truncates
-/// toward zero, so this is just `a / b`. Kept as a named helper for the 1:1
-/// port correspondence + as the single panic-on-overflow seam.
+/// `U256` is unsigned, so there is no sign to truncate; the only panic is
+/// division by zero (`b == 0`), and every caller guards the divisor.
 #[inline]
 pub(crate) fn truncated_div(a: U256, b: U256) -> U256 {
     // U256 is unsigned, so this is just plain floor division (no sign
@@ -55,24 +51,17 @@ pub fn sub(a: U256, b: U256) -> Result<U256> {
 
 /// `mul_down(a, b) = a * b / ONE`, rounding down.
 ///
-/// **Note on overflow semantics:** the deployed `FixedPoint.mulDown` detects
-/// uint256 wraparound with `_require(a == 0 || product / a == b,
-/// Errors.MUL_OVERFLOW)` — the multiply wraps first, so the division
-/// mismatches exactly when it overflowed. A wider intermediate cannot wrap,
-/// so that guard is unreachable here: the port uses `widening_mul` to compute
-/// the true product, divides by `ONE`, and returns the low 256 bits as a
-/// `U256` (truncation, mirroring Solidity's `uint256` return type when the
-/// true result exceeds 2^256 — unreachable in practice). The deployed
-/// contract would revert on `a * b > MAX_UINT256`; the divergence is
-/// observable only for adversarial overflow inputs (e.g. `2**128 * 2**128`)
-/// the bot never feeds in normal swap math.
+/// Matches the deployed `FixedPoint.mulDown` overflow guard: the product
+/// `a * b` must fit `uint256`, else `Errors.MUL_OVERFLOW` reverts. The
+/// checked multiply makes the refused class loud instead of truncating the
+/// widened quotient to its low four limbs.
+///
+/// # Errors
+///
+/// Returns [`BalancerMathError::MulOverflow`] when `a * b > MAX_UINT256`.
 pub fn mul_down(a: U256, b: U256) -> Result<U256> {
-    let product = a.widening_mul(b); // Uint<512, 8>
-    let quotient = product / U512::from(ONE);
-    let limbs = quotient.into_limbs();
-    // Low 4 limbs — high 4 limbs truncate (wraparound match to
-    // Solidity's `uint256` return type for over-large-but-rare inputs).
-    Ok(U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]]))
+    let product = a.checked_mul(b).ok_or(BalancerMathError::MulOverflow)?;
+    Ok(product / ONE)
 }
 
 /// `mul_up(a, b) = (a * b - 1) / ONE + 1`, rounding up.
@@ -115,6 +104,51 @@ pub fn div_up(a: U256, b: U256) -> Result<U256> {
     Ok((a_inflated - U256::from(1u64)) / b + U256::from(1u64))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rounding {
+    Down,
+    Up,
+}
+
+impl Rounding {
+    fn mul(self, a: U256, b: U256) -> Result<U256> {
+        match self {
+            Self::Down => mul_down(a, b),
+            Self::Up => mul_up(a, b),
+        }
+    }
+}
+
+/// The shared pow ladder: V2 fast paths, then the general LogExpMath result
+/// with the relative-error band applied in the requested rounding direction.
+fn pow_rounded(x: U256, y: U256, version: PowVersion, rounding: Rounding) -> Result<U256> {
+    if version == PowVersion::V2 {
+        if y == ONE {
+            return Ok(x);
+        }
+        if y == TWO {
+            return rounding.mul(x, x);
+        }
+        if y == FOUR {
+            let square = rounding.mul(x, x)?;
+            return rounding.mul(square, square);
+        }
+    }
+
+    let raw = log_exp_math::pow(x, I256::from_raw(y))?;
+    let max_error = add(mul_up(raw, MAX_POW_RELATIVE_ERROR)?, U256::from(1u64))?;
+    match rounding {
+        Rounding::Down => {
+            if raw < max_error {
+                Ok(U256::ZERO)
+            } else {
+                sub(raw, max_error)
+            }
+        }
+        Rounding::Up => add(raw, max_error),
+    }
+}
+
 /// `pow_down(x, y) = x^y`, rounding down (the result is guaranteed not
 /// to be above the true value).
 ///
@@ -125,25 +159,7 @@ pub fn div_up(a: U256, b: U256) -> Result<U256> {
 ///   `MAX_POW_RELATIVE_ERROR` correction. Used by newer `WeightedPool`
 ///   contracts.
 pub fn pow_down(x: U256, y: U256, version: PowVersion) -> Result<U256> {
-    if version == PowVersion::V2 {
-        if y == ONE {
-            return Ok(x);
-        }
-        if y == TWO {
-            return mul_down(x, x);
-        }
-        if y == FOUR {
-            let square = mul_down(x, x)?;
-            return mul_down(square, square);
-        }
-    }
-
-    let raw = log_exp_math::pow(x, I256::from_raw(y))?;
-    let max_error = add(mul_up(raw, MAX_POW_RELATIVE_ERROR)?, U256::from(1u64))?;
-    if raw < max_error {
-        return Ok(U256::ZERO);
-    }
-    sub(raw, max_error)
+    pow_rounded(x, y, version, Rounding::Down)
 }
 
 /// `pow_up(x, y) = x^y`, rounding up (the result is guaranteed not to be
@@ -151,22 +167,7 @@ pub fn pow_down(x: U256, y: U256, version: PowVersion) -> Result<U256> {
 ///
 /// See [`pow_down`] for the `version` fast-path semantics.
 pub fn pow_up(x: U256, y: U256, version: PowVersion) -> Result<U256> {
-    if version == PowVersion::V2 {
-        if y == ONE {
-            return Ok(x);
-        }
-        if y == TWO {
-            return mul_up(x, x);
-        }
-        if y == FOUR {
-            let square = mul_up(x, x)?;
-            return mul_up(square, square);
-        }
-    }
-
-    let raw = log_exp_math::pow(x, I256::from_raw(y))?;
-    let max_error = add(mul_up(raw, MAX_POW_RELATIVE_ERROR)?, U256::from(1u64))?;
-    add(raw, max_error)
+    pow_rounded(x, y, version, Rounding::Up)
 }
 
 /// `complement(x) = ONE - x` if `x < ONE`, else 0.
@@ -199,6 +200,26 @@ mod tests {
     fn sub_underflow_returns_err() {
         let r = sub(U256::ZERO, ONE);
         assert_eq!(r, Err(BalancerMathError::SubOverflow));
+    }
+
+    #[test]
+    fn mul_down_reverts_on_product_overflow_like_mul_up() {
+        let big = U256::from(1u128) << 128;
+        assert_eq!(
+            mul_down(big, big),
+            Err(BalancerMathError::MulOverflow),
+            "mul_down must refuse a product above uint256 instead of truncating the quotient"
+        );
+        assert_eq!(
+            pow_down(U256::MAX, TWO, PowVersion::V2),
+            Err(BalancerMathError::MulOverflow),
+            "pow_down must surface the mul_down overflow"
+        );
+        assert_eq!(
+            pow_up(U256::MAX, TWO, PowVersion::V2),
+            Err(BalancerMathError::MulOverflow),
+            "pow_up and pow_down must agree on the overflow class"
+        );
     }
 
     #[test]
@@ -242,10 +263,8 @@ mod tests {
     // Numerical-accuracy checks covering the branches the error-path/fast-path
     // corpus above does not: the V1 general path (via `log_exp_math::pow` +
     // `MAX_POW_RELATIVE_ERROR` correction), `pow_up`, fractional exponents, and
-    // `complement` mid-range values. They were carried over from the retired
-    // Python parity suite — those math modules are gone, and these rows are the
-    // surviving record. The V2 fast paths and error bounds are already covered
-    // above + transitively by `stable_math`/`weighted_math`.
+    // `complement` mid-range values. The V2 fast paths and error bounds are
+    // already covered above and transitively by `stable_math`/`weighted_math`.
 
     #[test]
     fn pow_down_v1_rounds_below_exact_square() {

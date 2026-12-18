@@ -103,34 +103,6 @@
 //! provider's answers, so a hub memo never holds an engine write; the EVM's
 //! per-candidate overlay owns those.
 //!
-//! # Migration from single reads
-//!
-//! A caller replacing a single read ([`AlloyAsyncDb::get_storage`](super::alloy_async_db),
-//! [`AlloyAsyncDb::get_account`](super::alloy_async_db), or a bare
-//! [`AlloyProvider::get_storage_at`] / [`AlloyProvider::get_account_at`]) moves in
-//! three steps:
-//!
-//! 1. own a [`ReadHubCache`] for the session and take `for_anchor(anchor)` where
-//!    the caller used to pin a block number — the anchor is the block the reads
-//!    are pinned to, never a lagging clock;
-//! 2. replace the read call with [`ReadHub::read_storage`] /
-//!    [`ReadHub::read_account`], keeping the returned future instead of awaiting
-//!    it inline;
-//! 3. await the futures after a [`ReadHub::drain_round`] settled their round —
-//!    the scheduler drains when no fiber can progress; a sequential caller
-//!    registers its reads, drains once, then awaits.
-//!
-//! The value shapes cross unchanged: `read_storage` answers the provider's
-//! `StorageValue` for the pinned index, and `read_account` answers the provider's
-//! [`AccountRead`] triple, so the all-empty → non-existent rule stays where it
-//! already lives (the DB adapter's `get_account`), not in the hub.
-//!
-//! The failure shape does change, and in the caller's favour: a single read
-//! surfaces one failure as its own, while a hub read surfaces its member's
-//! refusal as its own and leaves the round's other reads answered. A caller
-//! that used the flat [`AlloyProvider::get_storage_batch_at`] (which collapses a
-//! batch to its first failure) reads through the hub to keep the served slots.
-//!
 //! # Parent-linked carry-forward
 //!
 //! [`ReadHubCache::advance_bal`] is the opt-in state transition between
@@ -152,12 +124,6 @@
 //! block that changed it. Read omissions are safe: a slot no source mentions
 //! stays on the ordinary dynamic path.
 //!
-//! Carry-forward V1 is write-only: no read-only identities are prefetched at
-//! the child, unknown reads queue and settle through the ordinary batch path,
-//! and the carry takes no plan and no caps — its one filter is the relevance
-//! rule on new writes ([`ReadHubCache::advance_bal`]). Same-anchor calls are
-//! idempotent and repeat no BAL work.
-//!
 //! # What the snapshot holds, and what it costs
 //!
 //! The snapshot grows from two sources only: values candidates actually read
@@ -166,10 +132,10 @@
 //! update — relevance may add entries, never veto updates — and an irrelevant
 //! unknown write is left unknown so a later read falls back dynamically, so
 //! unrelated mainnet state does not accumulate. Growth is still UNBOUNDED over
-//! a long run within those two sources, and the clone cost grows with it;
+//! a long run within those two sources, and the clone cost grows with it; the
+//! snapshot grows without bound for the anchor's life, and
 //! [`ReadHub::snapshot_breakdown`] splits working-set entries from BAL-only
-//! retention so the growth stays visible. Retiring BAL-only entries (or
-//! bounding the snapshot) is a deliberate later decision, not a silent one.
+//! retention so the growth stays visible and callers can size it.
 //!
 //! # What this deliberately does not do
 //!
@@ -1101,11 +1067,11 @@ impl ReadHubCache {
     /// The hub for `anchor`: the installed one when the whole anchor (number AND
     /// hash) is unchanged, otherwise a fresh hub that becomes the installed one.
     ///
-    /// A replacement drops the retired hub's every value with it — the same
-    /// invalidation contract as
-    /// [`StorageMemoCache::for_anchor`](crate::sim::storage_memo::StorageMemoCache::for_anchor),
-    /// and for the same reason: a same-height reorg leaves the number alone and
-    /// changes only the hash.
+    /// A replacement retires the cache's slot, not outstanding handles: a caller
+    /// that keeps an earlier `Arc<ReadHub>` across an anchor move keeps reading
+    /// that retired hub's memo. Hold a hub only for the anchor it was minted
+    /// for; the retirement fires the same for a same-height reorg (number
+    /// unchanged, hash changed) as for a height move.
     pub fn for_anchor(&self, anchor: ReadAnchor) -> Arc<ReadHub> {
         let mut current = self.current.lock();
         if let Some((installed, hub)) = current.as_ref() {
@@ -1138,9 +1104,11 @@ impl ReadHubCache {
     /// memo clones the parent's SETTLED storage words, and final writes applied
     /// to that memo.
     ///
-    /// Carry-forward V1 is write-only — no read-only prefetch, no plan, no caps
-    /// — and unknown child reads queue and settle through the ordinary batch
-    /// path. Two CONCURRENT advances to the same child may duplicate the BAL
+    /// The carry is write-only: no read-only identity is prefetched at the
+    /// child, unknown reads queue and settle through the ordinary batch path,
+    /// and the carry takes no plan and no caps — its one filter is the relevance
+    /// rule on new writes. Same-anchor calls are idempotent and repeat no BAL
+    /// work. Two CONCURRENT advances to the same child may duplicate the BAL
     /// fetch: there is no single-flight here.
     pub async fn advance_bal(
         &self,

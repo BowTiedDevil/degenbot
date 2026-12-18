@@ -389,16 +389,15 @@ class TestShutdown:
             "shutdown() is a thin delegate — idempotence is the Rust contract"
         )
 
-    async def test_shutdown_swallows_engine_stop_exception(self) -> None:
-        # A partial-startup teardown (engine torn down mid-lifecycle) must not
-        # let engine.close() mask the original in-flight exception. shutdown()
-        # swallows + logs any error from stop().
+    async def test_shutdown_propagates_engine_stop_failure(self) -> None:
+        # A failed engine close must not report a completed teardown while the
+        # pump may still be running. Boot-failure unwinds close best-effort.
         engine_registry = FakeEngineRegistry()
         engine_registry.engine.stop_raises = RuntimeError("engine torn down")
         session = session_for_test(engine_registry=engine_registry)
 
-        # Must NOT raise — the whole point of the best-effort contract.
-        await session.shutdown()
+        with pytest.raises(RuntimeError, match="engine torn down"):
+            await session.shutdown()
 
         assert engine_registry.engine.stop_calls == 1, (
             "stop() was still invoked (the raise was after the call counted)"

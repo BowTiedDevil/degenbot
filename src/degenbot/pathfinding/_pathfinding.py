@@ -329,8 +329,6 @@ def _prepare_traversals(request: PathfindingRequest) -> list[_Traversal]:
         One `_Traversal` per `(start, end, direction)` plan entry.
 
     """
-    # @dev Liquidity pool lookups using a token ID are implicitly filtered for
-    # the chain ID, since token addresses are unique to the chain.
     allowed_token_ids: set[TokenId] | None = None
 
     if request.allowed_intermediate_tokens is not None:

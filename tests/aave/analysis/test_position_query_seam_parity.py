@@ -284,3 +284,86 @@ class TestEndToEndAnalysis:
             result.categorize(summary)
         result.sort_by_risk()
         assert result.total_users == len(users)
+
+
+class TestRiskRankingParity:
+    """The Python bucket sort matches the Rust risk order."""
+
+    UNIT_PRICE = 10**8
+    COLLATERAL_ASSET = "0x0000000000000000000000000000000000000001"
+    DEBT_ASSET = "0x0000000000000000000000000000000000000002"
+
+    def _summary(
+        self,
+        *,
+        collateral_enabled: bool,
+        collateral_balance: int,
+        debt_balance: int,
+    ) -> Any:
+        user = {
+            "id": 1,
+            "address": "0x0000000000000000000000000000000000000099",
+            "market_id": 1,
+            "e_mode": 0,
+            "is_isolation_mode": False,
+            "isolation_mode_debt": 0,
+            "isolation_debt_ceiling": None,
+        }
+        collateral = [
+            {
+                "asset_id": 1,
+                "balance": collateral_balance,
+                "underlying_address": self.COLLATERAL_ASSET,
+                "underlying_symbol": "WETH",
+                "liquidity_index": 10**27,
+                "e_mode_category_id": None,
+                "asset_lt": 8000,
+                "asset_ltv": 7500,
+                "emode_lt": None,
+                "emode_ltv": None,
+            }
+        ]
+        debt = (
+            [
+                {
+                    "asset_id": 2,
+                    "balance": debt_balance,
+                    "underlying_address": self.DEBT_ASSET,
+                    "underlying_symbol": "USDC",
+                    "borrow_index": 10**27,
+                    "e_mode_category_id": None,
+                }
+            ]
+            if debt_balance
+            else []
+        )
+        prices = {
+            self.COLLATERAL_ASSET: self.UNIT_PRICE,
+            self.DEBT_ASSET: self.UNIT_PRICE,
+        }
+        return analyze_aave_user_position(user, collateral, debt, {1: collateral_enabled}, prices)
+
+    def test_sort_by_risk_parity_with_rust_order(self) -> None:
+        """Same fixture and exact order as Rust `sort_by_risk_ranks_zero_first_and_absent_last`.
+
+        ``Some(0.0)`` (disabled collateral) ranks first, ``Some(1.0)`` next,
+        ``None`` (no debt) last.
+        """
+        from degenbot.aave.analysis.orchestrator import PositionAnalysisResult
+
+        zero = self._summary(collateral_enabled=False, collateral_balance=1000, debt_balance=500)
+        one = self._summary(collateral_enabled=True, collateral_balance=1000, debt_balance=800)
+        absent = self._summary(collateral_enabled=True, collateral_balance=1000, debt_balance=0)
+        assert [zero.health_factor, one.health_factor, absent.health_factor] == [
+            0.0,
+            1.0,
+            None,
+        ]
+
+        result = PositionAnalysisResult()
+        result.at_risk_users.extend([one, absent, zero])
+        result.liquidatable_users.extend([absent, one, zero])
+        result.sort_by_risk()
+
+        assert [s.health_factor for s in result.at_risk_users] == [0.0, 1.0, None]
+        assert [s.health_factor for s in result.liquidatable_users] == [0.0, 1.0, None]

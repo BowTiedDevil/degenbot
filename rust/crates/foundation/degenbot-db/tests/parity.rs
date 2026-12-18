@@ -160,7 +160,10 @@ fn fetch_pool_kind_v3_matches_shape() {
         .fetch_pool_by_address(parse_addr(&exp.v3_pool_address), exp.chain_id)
         .unwrap()
         .unwrap();
-    let kind = db.fetch_pool_kind(&pool.kind, pool.id).unwrap().unwrap();
+    let kind = db
+        .fetch_pool_kind(&pool.kind, degenbot_db::PoolRowId::Pools(pool.id))
+        .unwrap()
+        .unwrap();
     match kind {
         degenbot_db::PoolKindRow::V3(v3) => {
             assert_eq!(v3.tick_spacing, 60);

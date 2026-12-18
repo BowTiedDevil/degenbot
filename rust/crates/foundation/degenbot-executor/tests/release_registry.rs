@@ -266,7 +266,21 @@ fn primitive_emission_overflow_is_a_typed_encode_error() {
 fn a_stream_above_the_release_bound_is_a_per_candidate_decline() {
     let path = PathInfo::new(
         (1..=9)
-            .map(|index| v2_hop_at(alloy::primitives::Address::repeat_byte(index)))
+            .map(|index| {
+                let cycle = [
+                    alloy::primitives::Address::repeat_byte(0x22),
+                    alloy::primitives::Address::repeat_byte(0x33),
+                    alloy::primitives::Address::repeat_byte(0x44),
+                ];
+                let position = (index - 1) as usize;
+                degenbot_execution::HopInfo::V2(V2HopInfo {
+                    pool_address: alloy::primitives::Address::repeat_byte(index),
+                    token0_address: cycle[position % 3],
+                    token1_address: cycle[(position + 1) % 3],
+                    fee: 30,
+                    zfo: true,
+                })
+            })
             .collect(),
     );
     let request = EncodeRequest::new(

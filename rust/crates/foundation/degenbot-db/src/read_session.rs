@@ -328,8 +328,8 @@ impl DegenbotDb {
         P::Admitted: Admission<P>,
     {
         let participant = ParticipantGuard::acquire(scope.database())?;
-        let guard = self.conn.lock();
-        let transaction = guard.unchecked_transaction()?;
+        let mut guard = self.conn.lock();
+        let transaction = guard.transaction()?;
         let registry = RunRegistry::new(scope.database())?;
         let admitted = P::Admitted::admit(&registry, &transaction, scope, evidence, now_ms)?;
         let session = ReadSession {

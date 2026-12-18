@@ -308,6 +308,7 @@ def iter_zone_files(root: Path, zone: list[ZoneEntry]) -> list[tuple[str, str]]:
             if entry.recursive
             else [base]
         )
+        entry_sources = 0
         for path in paths:
             relative = path.relative_to(root)
             if SKIP_DIRS.intersection(relative.parts[:-1]):
@@ -316,6 +317,12 @@ def iter_zone_files(root: Path, zone: list[ZoneEntry]) -> list[tuple[str, str]]:
                 relative.as_posix(),
                 path.read_text(encoding="utf-8", errors="replace"),
             ))
+            entry_sources += 1
+        if entry_sources == 0:
+            raise SystemExit(
+                f"{ZONE_PATH}: zone entry {entry.path!r} names no source file under {root} -- a "
+                "renamed or moved module must not certify an empty slice of the zone"
+            )
     if not sources:
         message = "the zone enumerates no source file -- refusing to certify an empty population"
         raise SystemExit(message)

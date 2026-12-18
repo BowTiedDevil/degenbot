@@ -1,4 +1,4 @@
-//! ADR-031 D6 — the sole facts-driven Plan producer .
+//! ADR-031 D6 — the sole facts-driven Plan producer.
 //!
 //! The pipeline has three stages:
 //!
@@ -186,6 +186,24 @@ mod mechanics {
         recipient: Option<(u8, Option<Address>, bool)>,
         callback: Vec<PlanStep>,
     ) -> Option<PlanStep> {
+        let pool_idx = at.add(facts.pool_address).ok()?;
+        v3_flash_at(
+            facts, pool_idx, out_amount, in_amount, auto_repay, recipient, callback,
+        )
+    }
+
+    /// [`v3_flash`] for a lead pool already staged: the step never extends
+    /// the address table for its own pool, so a caller's pair staging order
+    /// cannot be overtaken by a hidden re-add.
+    pub fn v3_flash_at(
+        facts: &HopFacts,
+        pool_idx: u8,
+        out_amount: u128,
+        in_amount: u128,
+        auto_repay: bool,
+        recipient: Option<(u8, Option<Address>, bool)>,
+        callback: Vec<PlanStep>,
+    ) -> Option<PlanStep> {
         let (recipient_idx, recipient_pool_addr, recipient_pool_repays) = match recipient {
             Some(r) => r,
             None => match facts.out_dest {
@@ -195,7 +213,7 @@ mod mechanics {
             },
         };
         Some(PlanStep::FlashSwap {
-            pool_idx: at.add(facts.pool_address).ok()?,
+            pool_idx,
             pool_addr: facts.pool_address,
             protocol: Prot::V3,
             zfo: facts.zfo,
@@ -225,8 +243,29 @@ mod mechanics {
         recipient_pool_addr: Option<Address>,
         recipient_repays: bool,
     ) -> Option<PlanStep> {
-        Some(PlanStep::V2SwapCalc {
-            pool_idx: at.add(facts.pool_address).ok()?,
+        let pool_idx = at.add(facts.pool_address).ok()?;
+        Some(v2_swap_at(
+            facts,
+            pool_idx,
+            out_amount,
+            recipient_idx,
+            recipient_pool_addr,
+            recipient_repays,
+        ))
+    }
+
+    /// [`v2_swap`] for a pool already staged: no hidden table write can
+    /// precede the caller's pair staging.
+    pub const fn v2_swap_at(
+        facts: &HopFacts,
+        pool_idx: u8,
+        out_amount: u128,
+        recipient_idx: u8,
+        recipient_pool_addr: Option<Address>,
+        recipient_repays: bool,
+    ) -> PlanStep {
+        PlanStep::V2SwapCalc {
+            pool_idx,
             pool_addr: facts.pool_address,
             zfo: facts.zfo,
             recipient_idx,
@@ -235,7 +274,7 @@ mod mechanics {
             out_amount,
             recipient_pool_addr,
             recipient_repays,
-        })
+        }
     }
 
     /// The V2 flash-swap step — a `FlashSwap { protocol: Prot::V2 }`.
@@ -249,6 +288,28 @@ mod mechanics {
         callback: Vec<PlanStep>,
     ) -> Option<PlanStep> {
         let pool_idx = at.add(facts.pool_address).ok()?;
+        v2_flash_at(
+            at,
+            facts,
+            pool_idx,
+            out_amount,
+            in_currency,
+            in_amount,
+            callback,
+        )
+    }
+
+    /// [`v2_flash`] for a lead pool already staged; only an explicit repay
+    /// recipient may extend the table.
+    pub fn v2_flash_at(
+        at: &mut AddressTable,
+        facts: &HopFacts,
+        pool_idx: u8,
+        out_amount: u128,
+        in_currency: Address,
+        in_amount: u128,
+        callback: Vec<PlanStep>,
+    ) -> Option<PlanStep> {
         let (recipient_idx, recipient_pool_addr, recipient_pool_repays) = match facts.out_dest {
             OutDest::Executor => (SENTINEL_SELF, None, false),
             OutDest::PoolManager => (SENTINEL_PM, None, false),

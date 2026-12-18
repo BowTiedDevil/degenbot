@@ -260,7 +260,8 @@ class SolveResult:
     `PySolveResult` — the typed solve-result **view** passed to a Python
     compose callable (ADR-025 D4).
 
-    Carries the path id, hop count, the integer fixed-point amounts
+    Carries the path id (or `None` when the compose intake cannot state it),
+    hop count, the integer fixed-point amounts
     (`optimal_input` / `hop_outputs` / `consumed_inputs` / `net_profit`,
     all u256 integers — never floats), and the per-hop descriptors. Constructed
     by the Encode lift from the core seam's inputs; a Python callable reads it
@@ -270,8 +271,8 @@ class SolveResult:
     def consumed_inputs(self, /) -> Any:
         """
         Per-hop consumed input amounts (`consumed_inputs`, list of uint256
-        integers). The concentrated-liquidity-clamp swap-in matters: an over-fed concentrated liquidity hop is reduced
-        to `input_consumed − 1`.
+        integers) — the core `SolveResult::consumed_inputs` field carries the
+        clamp rule.
         """
     @property
     def hop_count(self, /) -> int:
@@ -301,9 +302,10 @@ class SolveResult:
         The flash input amount (`optimal_input`, uint256 integer).
         """
     @property
-    def path_id(self, /) -> int:
+    def path_id(self, /) -> int | None:
         """
-        The path id (`path_id`).
+        The path id (`path_id`), or `None` when the compose intake cannot
+        state it.
         """
 
 def abi_encode_call(signature: str, values: Any) -> bytes:

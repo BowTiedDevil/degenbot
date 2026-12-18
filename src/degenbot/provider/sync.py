@@ -158,7 +158,7 @@ class _AlloyQueryMixin(_AlloyBacked):
         addresses: list[str] | None = None,
         topics: list[list[str]] | None = None,
     ) -> list[LogData]:
-        """Fetch event logs with automatic retry and dynamic block sizing.
+        """Resolve a log filter and delegate the read to the Rust provider.
 
         Flexible API that accepts either a LogFilter object or individual
         filter parameters as keyword arguments. Each log is returned as a

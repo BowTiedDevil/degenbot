@@ -24,12 +24,91 @@ use degenbot_substrate::nonce::{HoldWindow, LanePolicy, NonceAuthority, NonceLan
 /// hold window under the strategy's own census label.
 ///
 /// The window is a per-lane parameter so an arm can price a held slot-minute
-/// for itself; the composition root currently gives every registered strategy
-/// the default, and the label comes from the closed `StrategyName` vocabulary
-/// rather than from the registered string, so the census value set stays
-/// compile-time.
+/// for itself; every registered strategy gets the default window, and the
+/// label comes from the closed `StrategyName` vocabulary rather than from the
+/// registered string, so the census value set stays compile-time.
 fn lane_policy(name: degenbot_strategy::StrategyName) -> LanePolicy {
     LanePolicy::new(HoldWindow::DEFAULT, name.as_str())
+}
+
+/// Test-only boot inputs scoped to the calling test thread: an engine boot
+/// reads these instead of the process environment or the process-wide config
+/// holder, so parallel tests in one process never share one config or DB path.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestBootInputs {
+    pub(crate) config: Arc<degenbot_config::schema::BotConfig>,
+    pub(crate) loaded: degenbot_config::LoadedConfig,
+    pub(crate) installed: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BOOT_INPUTS: std::cell::RefCell<Option<TestBootInputs>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestBootGuard(());
+
+#[cfg(test)]
+impl Drop for TestBootGuard {
+    fn drop(&mut self) {
+        TEST_BOOT_INPUTS.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn test_boot_inputs() -> Option<TestBootInputs> {
+    TEST_BOOT_INPUTS.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_boot_inputs(
+    config: Arc<degenbot_config::schema::BotConfig>,
+    loaded: degenbot_config::LoadedConfig,
+    installed: bool,
+) -> TestBootGuard {
+    TEST_BOOT_INPUTS.with(|slot| {
+        *slot.borrow_mut() = Some(TestBootInputs {
+            config,
+            loaded,
+            installed,
+        });
+    });
+    TestBootGuard(())
+}
+
+/// The config snapshot this boot uses: the thread's test input when present,
+/// else the process holder.
+pub(crate) fn boot_config_arc() -> Arc<degenbot_config::schema::BotConfig> {
+    #[cfg(test)]
+    if let Some(inputs) = test_boot_inputs() {
+        return inputs.config;
+    }
+    degenbot_config::holder::config_arc().clone()
+}
+
+/// The loaded layers this boot reads: the test input when present, else the
+/// process loader.
+#[cfg(feature = "submission")]
+fn boot_loaded_layers() -> Result<degenbot_config::LoadedConfig, degenbot_config::ConfigError> {
+    #[cfg(test)]
+    if let Some(inputs) = test_boot_inputs() {
+        return Ok(inputs.loaded);
+    }
+    degenbot_config::load_process_config()
+}
+
+/// Whether a real boot installed the process config (the state-root gate).
+fn boot_config_installed() -> bool {
+    #[cfg(test)]
+    if let Some(inputs) = test_boot_inputs() {
+        return inputs.installed;
+    }
+    degenbot_config::holder::installed()
 }
 
 #[cfg(feature = "submission")]
@@ -98,6 +177,9 @@ pub(crate) fn map_session_boot_error(error: SessionBootError) -> pyo3::PyErr {
             pyo3::exceptions::PyRuntimeError::new_err(format!("hosted sources miswired: {cause}"))
         }
         SessionBootError::Host(cause) => map_host_error(cause),
+        SessionBootError::DriverAssembly(cause) => {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("driver assembly failed: {cause}"))
+        }
     }
 }
 
@@ -151,32 +233,39 @@ pub(crate) fn session_phase_next(current: &str, operation: &str) -> PyResult<Opt
 #[cfg(feature = "submission")]
 fn backrun_boot_resources(
     config: Arc<degenbot_config::schema::BotConfig>,
-) -> degenbot_strategy::backrun_driver::BackrunBootResources {
+) -> PyResult<degenbot_strategy::backrun_driver::BackrunBootResources> {
     // The boot is ONE record scope in the driver's log bridge: every record it
     // emits is written before this call returns, so a boot that finishes (or
     // whose test finishes) can never land its log lines in a later capture. The
-    // bridge owns the mechanism; the boot owns the boundary (VTGI4B).
+    // bridge owns the mechanism; the boot owns the boundary.
     crate::python_log_layer::log_scope(|| backrun_boot_resolution(config))
+}
+
+/// The refusal for a configured-but-unreadable config layer: the loader only
+/// fails on a configured layer, so the boot refuses instead of shipping a
+/// disabled hosted lane that looks deliberately unconfigured.
+#[cfg(feature = "submission")]
+fn config_unresolved_error(error: &dyn std::fmt::Display) -> pyo3::PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(format!(
+        "operator config layers could not be loaded: {error}"
+    ))
 }
 
 /// Resolve the boot product for `backrun_boot_resources`'s record scope.
 #[cfg(feature = "submission")]
 fn backrun_boot_resolution(
     config: Arc<degenbot_config::schema::BotConfig>,
-) -> degenbot_strategy::backrun_driver::BackrunBootResources {
+) -> PyResult<degenbot_strategy::backrun_driver::BackrunBootResources> {
     // The four layers this process booted with, so the database path is the
     // same value the console and a pure-Rust consumer resolve (ADR-062 D7).
-    let loaded = match degenbot_config::load_process_config() {
+    let loaded = match boot_loaded_layers() {
         Ok(loaded) => loaded,
         Err(error) => {
-            tracing::debug!(
+            tracing::error!(
                 %error,
-                "config layers unresolved - hosted backrun boot shut"
+                "config layers unresolved - hosted backrun boot refused"
             );
-            return degenbot_strategy::backrun_driver::BackrunBootResources::unresolved(
-                config,
-                degenbot_strategy::backrun_driver::BackrunBootError::NodeJoin(error.to_string()),
-            );
+            return Err(config_unresolved_error(&error));
         }
     };
     let db_path = degenbot_config::resolve_database_path(&loaded, None).value;
@@ -191,19 +280,19 @@ fn backrun_boot_resolution(
         degenbot_strategy::backrun_driver::resolve_backrun_node_join(&loaded, None, capability),
     );
     match join {
-        Ok(join) => degenbot_core::runtime::get_runtime().block_on(
+        Ok(join) => Ok(degenbot_core::runtime::get_runtime().block_on(
             degenbot_strategy::backrun_driver::resolve_backrun_boot(
                 Arc::clone(&config),
                 db_path,
                 join,
             ),
-        ),
+        )),
         Err(error) => {
             tracing::debug!(
                 %error,
                 "backrun node join unresolved - hosted registry discovery shut"
             );
-            degenbot_strategy::backrun_driver::BackrunBootResources::unresolved(config, error)
+            Ok(degenbot_strategy::backrun_driver::BackrunBootResources::unresolved(config, error))
         }
     }
 }
@@ -260,7 +349,7 @@ fn facet_status(
 pub(crate) fn boot_session(
     bot: Arc<degenbot_bot::bot_core::Bot>,
     stages: Arc<degenbot_bot::arb_engine::EngineStages>,
-) -> Result<BootedEngine, SessionBootError> {
+) -> Result<BootedEngine, pyo3::PyErr> {
     // An engine construction IS the ambient runtime's first use:
     // the fleet boot stamps the process with a fleet, so the shared io
     // runtime must exist - the worker census reports at least the
@@ -270,10 +359,11 @@ pub(crate) fn boot_session(
     // binding also pins pyo3-async to the shared runtime BEFORE any async
     // seam runs, the second-runtime obligation.
     crate::ambient_runtime::ensure_async_runtime_bound();
-    let cfg = degenbot_config::holder::config();
+    let config_arc = boot_config_arc();
+    let cfg = config_arc.as_ref();
 
     #[cfg(feature = "submission")]
-    let backrun_resources = backrun_boot_resources(degenbot_config::holder::config_arc().clone());
+    let backrun_resources = backrun_boot_resources(Arc::clone(&config_arc))?;
     #[cfg(feature = "submission")]
     let registry = Arc::clone(backrun_resources.registry());
     #[cfg(not(feature = "submission"))]
@@ -330,7 +420,8 @@ pub(crate) fn boot_session(
         },
         facets,
         hosted,
-    )?;
+    )
+    .map_err(map_session_boot_error)?;
 
     #[cfg(feature = "submission")]
     return Ok(BootedEngine {
@@ -379,7 +470,7 @@ fn hosted_plane(
     // A hosted driver scopes its run-artifacts under the host state root; a
     // boot with no resolvable root leaves the namespace unset, so the driver
     // keeps its process-global path.
-    let state_root = if degenbot_config::holder::installed() {
+    let state_root = if boot_config_installed() {
         degenbot_submission::resolve_state_root()
     } else {
         None
@@ -748,40 +839,22 @@ mod tests {
     use degenbot_bot::strategy_host::{DriverPose, SpawnDecline};
     use degenbot_substrate::driver_spawn::DriverExit;
 
-    /// Point the boot's database layer at an absent path, so the engine boot
-    /// skips the operator's real connector roster. The boot loads the whole
-    /// roster from the ambient DB (~380 MB here) on every construction, and
-    /// nextest's process-per-test model pays that once per boot test — the
-    /// whole cost of these tests. The wiring these tests assert (facet table,
-    /// spawn factories, head lanes) is identical for the empty registry an
-    /// absent DB mints, so the roster scan buys them nothing.
-    ///
-    /// The single `Once` write keeps the env mutation to one event, issued
-    /// before any test boots an engine.
-    fn hermetic_db_layer() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let absent = std::env::temp_dir().join("degenbot-boot-test-absent.db");
-            let _ = std::fs::remove_file(&absent);
-            std::env::set_var(degenbot_config::DB_PATH_ENV, absent);
-        });
-    }
-
-    /// Install the one config this binary's tests boot over: an active
-    /// settlement facet, because the boot's facet table reads
-    /// `strategy.settlement.active` for every strategy and a defaulted
-    /// (inactive) holder would refuse the settlement enable like any other
-    /// facet. The install is first-wins, so one `Once` covers every test here.
-    fn settlement_active_config() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let mut cfg = degenbot_config::schema::BotConfig::default();
-            cfg.strategy.settlement.active = true;
-            assert!(
-                degenbot_config::holder::install(std::sync::Arc::new(cfg)),
-                "this suite owns the binary's holder install"
-            );
-        });
+    /// Build a thread-scoped hermetic boot input for one test: an absent DB
+    /// path (so the boot skips the operator's real connector roster) and the
+    /// requested settlement activity, with no process environment mutation and
+    /// no process-wide first-wins holder install.
+    fn hermetic_boot(settlement_active: bool) -> TestBootGuard {
+        let absent = std::env::temp_dir().join("degenbot-boot-test-absent.db");
+        let _ = std::fs::remove_file(&absent);
+        let mut config = degenbot_config::schema::BotConfig::default();
+        config.database.path = absent;
+        config.strategy.settlement.active = settlement_active;
+        let loaded = degenbot_config::LoadedConfig {
+            config: config.clone(),
+            provenance: std::collections::BTreeMap::new(),
+            entry_provenance: std::collections::BTreeMap::new(),
+        };
+        install_test_boot_inputs(Arc::new(config), loaded, settlement_active)
     }
 
     /// The engine's start flow boots a driver that registered a factory and
@@ -794,8 +867,7 @@ mod tests {
     /// own record.
     #[test]
     fn the_start_flow_boots_a_registered_factory_and_folds_its_exit() {
-        hermetic_db_layer();
-        settlement_active_config();
+        let _boot = hermetic_boot(true);
         Python::attach(|py| {
             let engine = PyArbEngine::new(py, None).expect("boot the engine");
             // A spawn factory is attached for a facet the boot HOSTS an arm
@@ -842,7 +914,9 @@ mod tests {
                 .expect("attach spawn");
             engine.enable_strategy(py, "probe_driver").expect("enable");
 
-            let started = engine.session.start_drivers().expect("start driving");
+            let started = degenbot_core::runtime::get_runtime()
+                .block_on(engine.session.start())
+                .expect("start driving");
             assert_eq!(started, 1, "the enabled driver with a factory starts");
             assert_eq!(
                 engine
@@ -857,20 +931,14 @@ mod tests {
                 .send(DriverExit::Halted("lane-local violation".to_string()))
                 .expect("send exit");
 
-            let record = degenbot_core::runtime::get_runtime().block_on(async {
-                for _ in 0..1_000 {
-                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-                    let record = engine.session.host().lock().record(&id);
-                    if record
-                        .as_ref()
-                        .is_some_and(|record| record.state() == DriverPose::Halted)
-                    {
-                        return record;
-                    }
-                }
-                None
-            });
-            let record = record.expect("the driver exit folds into the FSM");
+            degenbot_core::runtime::get_runtime()
+                .block_on(engine.session.supervisor().wait_settled());
+            let record = engine
+                .session
+                .host()
+                .lock()
+                .record(&id)
+                .expect("the driver exit folds into the FSM");
             assert_eq!(record.halt_detail(), Some("lane-local violation"));
             assert_eq!(
                 engine
@@ -898,8 +966,7 @@ mod tests {
     /// `Running` record.
     #[test]
     fn the_settlement_facet_starts_through_the_host_start_flow() {
-        hermetic_db_layer();
-        settlement_active_config();
+        let _boot = hermetic_boot(true);
         Python::attach(|py| {
             let engine = PyArbEngine::new(py, None).expect("boot the engine");
             let id = StrategyId::new("settlement");
@@ -908,26 +975,22 @@ mod tests {
                 "the boot attaches the pump-session loop as the settlement facet's factory"
             );
             engine.enable_strategy(py, "settlement").expect("enable");
-            let started = engine.session.start_drivers().expect("start driving");
+            let started = degenbot_core::runtime::get_runtime()
+                .block_on(engine.session.start())
+                .expect("start driving");
             assert_eq!(
                 started, 1,
                 "the settlement arm crosses the host's one driving edge"
             );
 
-            let record = degenbot_core::runtime::get_runtime().block_on(async {
-                for _ in 0..1_000 {
-                    let record = engine.session.host().lock().record(&id);
-                    if record
-                        .as_ref()
-                        .is_some_and(|record| record.state() == DriverPose::Halted)
-                    {
-                        return record;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-                }
-                None
-            });
-            let record = record.expect("the unarmed clock folds into a tombstone");
+            degenbot_core::runtime::get_runtime()
+                .block_on(engine.session.supervisor().wait_settled());
+            let record = engine
+                .session
+                .host()
+                .lock()
+                .record(&id)
+                .expect("the unarmed clock folds into a tombstone");
             assert!(
                 record
                     .halt_detail()
@@ -943,7 +1006,7 @@ mod tests {
     /// closed, so an idle boot pays no per-head work.
     #[test]
     fn the_boot_installs_head_lanes_and_starts_with_the_guard_closed() {
-        hermetic_db_layer();
+        let _boot = hermetic_boot(false);
         Python::attach(|py| {
             let engine = PyArbEngine::new(py, None).expect("boot the engine");
             // The settlement-only shape reports head liveness through the same
@@ -979,8 +1042,7 @@ mod tests {
     /// that can drift.
     #[test]
     fn the_settlement_lane_is_filed_under_the_host_lane_namespace() {
-        hermetic_db_layer();
-        settlement_active_config();
+        let _boot = hermetic_boot(true);
         Python::attach(|py| {
             let engine = PyArbEngine::new(py, None).expect("boot the engine");
             let id = StrategyId::new("settlement");
@@ -1000,8 +1062,7 @@ mod tests {
     /// resolves the filing it owns, and a stamp in one never reaches the other.
     #[test]
     fn two_engines_signing_distinct_accounts_keep_independent_authorities() {
-        hermetic_db_layer();
-        settlement_active_config();
+        let _boot = hermetic_boot(true);
         Python::attach(|py| {
             let first = PyArbEngine::new(py, None).expect("boot the first engine");
             let second = PyArbEngine::new(py, None).expect("boot the second engine");
@@ -1046,8 +1107,7 @@ mod tests {
     /// silently double-booking the account's nonces.
     #[test]
     fn two_engines_signing_one_account_refuse_a_second_authority() {
-        hermetic_db_layer();
-        settlement_active_config();
+        let _boot = hermetic_boot(true);
         Python::attach(|py| {
             let first = PyArbEngine::new(py, None).expect("boot the first engine");
             let second = PyArbEngine::new(py, None).expect("boot the second engine");
@@ -1073,8 +1133,7 @@ mod tests {
     /// peer test's live engine is a filing this test does not own.
     #[test]
     fn teardown_removes_the_hosts_own_registration() {
-        hermetic_db_layer();
-        settlement_active_config();
+        let _boot = hermetic_boot(true);
         Python::attach(|py| {
             let first = PyArbEngine::new(py, None).expect("boot the first engine");
             let second = PyArbEngine::new(py, None).expect("boot the second engine");
@@ -1108,7 +1167,7 @@ mod tests {
     /// independently in the same process.
     #[test]
     fn the_boot_hosts_both_backrun_facets_independently() {
-        hermetic_db_layer();
+        let _boot = hermetic_boot(false);
         Python::attach(|py| {
             let engine = PyArbEngine::new(py, None).expect("boot the engine");
             let names: Vec<String> = engine
@@ -1495,5 +1554,18 @@ mod tests {
                 );
             }
         });
+    }
+}
+
+#[cfg(all(test, feature = "submission"))]
+mod boot_config_tests {
+    use super::config_unresolved_error;
+
+    /// A broken config layer must refuse the boot with a message that names the
+    /// loader failure, never quietly disable the hosted lane.
+    #[test]
+    fn a_config_layer_failure_is_a_loud_boot_refusal() {
+        let error = config_unresolved_error(&"bad TOML at line 4");
+        assert!(error.to_string().contains("bad TOML at line 4"), "{error}");
     }
 }

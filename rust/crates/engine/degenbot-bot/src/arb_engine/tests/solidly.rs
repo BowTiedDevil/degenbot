@@ -1,14 +1,8 @@
 use super::*;
 use degenbot_core::fee::{fee_fraction, fee_ratio};
 
-// -----------------------------------------------------------------
-// HopType::SolidlyStable + ResolvedHop::SolidlyStable variant (Plan: Port
-// Solidly solve into the Rust engine).
-// -----------------------------------------------------------------
 #[test]
 fn solidly_hop_variant_is_not_v2_and_not_concentrated_liquidity() {
-    // The new variant must be excluded from the existing all-V2 and
-    // all-concentrated-liquidity dispatch branches — otherwise solve_path would mis-dispatch.
     assert!(!HopType::SolidlyStable.is_concentrated_liquidity());
 }
 #[test]
@@ -27,31 +21,18 @@ fn resolved_solidly_hop_round_trips_via_as_solidly_state() {
     let hop = ResolvedHop::SolidlyStable {
         state: state.clone(),
     };
-    // The new accessor returns the state.
     let got = hop
         .as_solidly_state()
         .expect("Solidly hop should yield its state");
     assert_eq!(got.reserves_0, state.reserves_0);
     assert_eq!(got.variant, DexVariant::AerodromeV2Stable);
     assert!(got.stable);
-    // hop_type() maps to the new variant.
     assert_eq!(hop.hop_type(), HopType::SolidlyStable);
     // The Solidly hop is excluded from the V2 + concentrated liquidity accessors — the
     // existing dispatch arms must not pick it up.
     assert!(hop.as_v2_state().is_none());
     assert!(hop.as_int_sequence().is_none());
 }
-// The per-family Solidly projection tests live in
-// `degenbot_substrate::resolve::solidly::tests` (they assert the
-// `MissingHopReason` variants directly against `project_solidly`). This module
-// keeps only the engine-level classifier test
-// (`solidly_hop_variant_is_not_v2_and_not_concentrated_liquidity`).
-// -----------------------------------------------------------------
-// solve_solidly_path_int — the two-stage Möbius precheck +
-// golden-section search. Tests cover all four AC cases: (1) all-Solidly
-// 2-hop, (2) V2+Solidly mixed, (3) unprofitable → None (precheck),
-// (4) Solidly+concentrated liquidity → None (scope rejection).
-// -----------------------------------------------------------------
 /// Brute-force grid scan over `[1, max_reserve]` in `grid_step` increments,
 /// returning the best profit `simulate_solidly_path(x) - x` finds. Shared by
 /// the solver-vs-grid parity tests (golden-section must not miss the grid
@@ -60,18 +41,20 @@ fn grid_scan_best(
     resolved: &::degenbot_pools::solve::ResolvedMixedPath,
     max_reserve: U256,
     grid_step: U256,
-) -> U256 {
+) -> (U256, usize) {
     let mut best = U256::ZERO;
+    let mut priced = 0usize;
     let mut x = U256::from(1u64);
     while x <= max_reserve {
         // A grid input the leaf itself rejects cannot be the peak: the scan
         // keeps the best PRICED input.
         if let Ok(out) = ::degenbot_pools::solve::simulate_solidly_path(x, &resolved.hops) {
+            priced += 1;
             best = best.max(out.saturating_sub(x));
         }
         x += grid_step;
     }
-    best
+    (best, priced)
 }
 
 fn solidly_arb_engine() -> (ArbitrageEngine, u64, u64) {
@@ -231,16 +214,13 @@ fn solve_solidly_2hop_all_solidly_matches_grid_scan() {
     // so this asserts where the peak is, not its exact height.
     let max_reserve = U256::from(1000u64) * U256::from(10u64).pow(U256::from(18u64));
     let grid_step = U256::from(10u64).pow(U256::from(18u64)); // 1 token
-    let grid_best_profit = grid_scan_best(&resolved, max_reserve, grid_step);
+    let (grid_best_profit, priced) = grid_scan_best(&resolved, max_reserve, grid_step);
+    assert!(priced > 0, "the grid scan must price at least one input");
+    // Unsigned addition form: `saturating_sub` would turn a below-step grid max
+    // into a vacuous `profit >= 0` check.
     assert!(
         result.profit + grid_step >= grid_best_profit,
         "solver profit {} should be within one grid step of grid max {}",
-        result.profit,
-        grid_best_profit
-    );
-    assert!(
-        result.profit >= grid_best_profit.saturating_sub(grid_step),
-        "solver profit {} must not fall more than one grid step below grid max {}",
         result.profit,
         grid_best_profit
     );
@@ -329,7 +309,8 @@ fn solve_solidly_mixed_v2_and_solidly_matches_grid_scan() {
     // uses IntHopState::swap).
     let max_reserve = tokens(1000).to::<U256>();
     let grid_step = tokens(1).to::<U256>();
-    let grid_best = grid_scan_best(&resolved, max_reserve, grid_step);
+    let (grid_best, priced) = grid_scan_best(&resolved, max_reserve, grid_step);
+    assert!(priced > 0, "the grid scan must price at least one input");
     assert!(
         result.profit + grid_step >= grid_best,
         "mixed-path profit {} within one grid step of grid max {}",

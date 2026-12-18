@@ -86,15 +86,29 @@ impl AdmissionSeam {
         }
     }
 
-    /// The seam a suppression the DELIVERY WINDOW enforces is counted at, given
-    /// the cycle's owning seam (`self`): `None` when the walk's inline gate owns
-    /// the count — the window's floor is the upstream decision re-derived, not a
-    /// second one — and the window itself otherwise.
-    pub(crate) const fn window_count(self) -> Option<Self> {
-        match self {
-            Self::InlineSim => None,
-            Self::DeliveryWindow => Some(Self::DeliveryWindow),
-        }
+    /// Whether an enforcement at `at` is the decision the counter owns, given
+    /// the cycle's owning seam (`self`): one candidate is one decision, so the
+    /// window's re-floor of an already-floored candidate never counts twice.
+    pub(crate) const fn owns_count_at(self, at: Self) -> bool {
+        matches!(
+            (self, at),
+            (Self::InlineSim, Self::InlineSim) | (Self::DeliveryWindow, Self::DeliveryWindow)
+        )
+    }
+
+    /// Enforce the floor at the DELIVERY WINDOW, counting only when this cycle's
+    /// owner makes the window the counting seam.
+    pub(crate) fn admit_at_delivery_window(
+        self,
+        path_id: u64,
+        result: &SolvePathResult,
+        min_profit: U256,
+        base_fee_per_gas: Option<u64>,
+    ) -> bool {
+        let counted_at = self
+            .owns_count_at(Self::DeliveryWindow)
+            .then_some(Self::DeliveryWindow);
+        adjudicate(counted_at, path_id, result, min_profit, base_fee_per_gas)
     }
 
     /// The closed label set of the suppression counter and debug line.
@@ -162,13 +176,13 @@ pub(crate) fn commit_measured_leg_gas(result: &mut SolvePathResult, plan: &Hooke
 /// and the term that floored it — never a silent drop) and counting the ones the
 /// GAS term excluded at the seam the counter owns.
 ///
-/// `counted_at` says whether THIS enforcement is the decision the counter owns:
-/// `Some(seam)` counts and labels the suppression, `None` re-derives a decision
-/// already counted upstream ([`AdmissionSeam::window_count`]) and stays silent —
-/// the gate still excludes, but one candidate is one decision.
+/// The internal counting decision is derived by the owner methods below, never
+/// named by a caller: `admit_inline` always owns its count (the walk runs only
+/// when armed), while `AdmissionSeam::admit_at_delivery_window` asks the cycle
+/// owner whether this window is the counting seam.
 ///
 /// The decision is strict: a margin exactly ON the floor is excluded.
-pub(crate) fn admit(
+fn adjudicate(
     counted_at: Option<AdmissionSeam>,
     path_id: u64,
     result: &SolvePathResult,
@@ -176,8 +190,14 @@ pub(crate) fn admit(
     base_fee_per_gas: Option<u64>,
 ) -> bool {
     let Some(base_fee) = base_fee_per_gas else {
-        // Not a gas-floor event: the block cannot price the term at all, so the
-        // refusal is named in its own row and counted nowhere.
+        // Not a gas-floor event: the block cannot price the term at all. The
+        // refusal is named in its own row AND counted at the owning seam, never
+        // silently publishing no candidates with no observable fact.
+        if let Some(seam) = counted_at {
+            crate::instruments::record(crate::instruments::CensusEvent::AdmissionUnpriced {
+                seam: seam.label(),
+            });
+        }
         op_debug!(
             domain = solver,
             path_id,
@@ -186,7 +206,7 @@ pub(crate) fn admit(
             min_profit = %min_profit,
             base_fee_per_gas = %BaseFeeField(None),
             floor_source = "unpriced",
-            counted = false,
+            counted = counted_at.is_some(),
             "admission: candidate refused — the block carries no base fee to price its gas at"
         );
         return false;
@@ -220,6 +240,23 @@ pub(crate) fn admit(
         "admission: candidate floored at or below the bar"
     );
     false
+}
+
+/// Enforce the floor at the INLINE-SIM seam: this gate runs only in an armed
+/// cycle, where it owns the count.
+pub(crate) fn admit_inline(
+    path_id: u64,
+    result: &SolvePathResult,
+    min_profit: U256,
+    base_fee_per_gas: Option<u64>,
+) -> bool {
+    adjudicate(
+        Some(AdmissionSeam::InlineSim),
+        path_id,
+        result,
+        min_profit,
+        base_fee_per_gas,
+    )
 }
 
 /// The floor of a candidate on a block that carries no base fee: the gas term
@@ -309,17 +346,11 @@ mod tests {
         result.profit = U256::MAX;
 
         assert!(
-            !admit(Some(AdmissionSeam::InlineSim), 1, &result, U256::ZERO, None),
+            !admit_inline(1, &result, U256::ZERO, None),
             "an unpriceable gas term refuses the candidate"
         );
         assert!(
-            admit(
-                Some(AdmissionSeam::InlineSim),
-                1,
-                &result,
-                U256::ZERO,
-                Some(BASE_FEE)
-            ),
+            admit_inline(1, &result, U256::ZERO, Some(BASE_FEE)),
             "the same candidate clears a floor that CAN be priced"
         );
     }
@@ -354,10 +385,39 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         let admitted = tracing::subscriber::with_default(subscriber, || {
-            admit(None, 7, result, min_profit, base_fee)
+            adjudicate(None, 7, result, min_profit, base_fee)
         });
         assert!(!admitted, "the fixture is floored");
         rendered.text()
+    }
+
+    /// A missing base fee is counted as an unpriced refusal at the owning seam
+    /// (not left uncounted), so a pipeline that cannot price anything alerts.
+    #[test]
+    fn a_missing_base_fee_is_counted_as_an_unpriced_refusal() {
+        let result = priced_result(0);
+        let rendered = Rendered::default();
+        let writer = rendered.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let admitted = tracing::subscriber::with_default(subscriber, || {
+            adjudicate(
+                Some(AdmissionSeam::InlineSim),
+                7,
+                &result,
+                U256::from(1u64),
+                None,
+            )
+        });
+        assert!(!admitted, "an unpriceable candidate is refused");
+        let text = rendered.text();
+        assert!(
+            text.contains("base_fee_per_gas=missing") && text.contains("counted=true"),
+            "the refusing row names the absence and counts the refusal: {text}"
+        );
     }
 
     /// A block whose header carried no base fee states `missing`, and a zero-wei
@@ -423,23 +483,20 @@ mod tests {
     fn the_boundary_is_strict() {
         let floor = two_v2_hop_floor(BASE_FEE);
         let on_the_floor = u64::try_from(floor).unwrap();
-        assert!(!admit(
-            Some(AdmissionSeam::InlineSim),
+        assert!(!admit_inline(
             1,
             &priced_result(on_the_floor),
             U256::ZERO,
             Some(BASE_FEE)
         ));
-        assert!(admit(
-            Some(AdmissionSeam::InlineSim),
+        assert!(admit_inline(
             1,
             &priced_result(on_the_floor + 1),
             U256::ZERO,
             Some(BASE_FEE)
         ));
         // Below the STATIC minimum alone: excluded, and not a gas-floor event.
-        assert!(!admit(
-            Some(AdmissionSeam::DeliveryWindow),
+        assert!(!AdmissionSeam::DeliveryWindow.admit_at_delivery_window(
             1,
             &priced_result(50),
             U256::from(100u64),
@@ -473,18 +530,12 @@ mod tests {
         // The count-once rule: an armed cycle's window suppression is the
         // inline decision re-derived, so the window records nothing; an unarmed
         // cycle's window is the only gate and records itself.
-        assert_eq!(
-            AdmissionSeam::of_cycle(InlineSimPosture::Armed).window_count(),
-            None
-        );
-        assert_eq!(
-            AdmissionSeam::of_cycle(InlineSimPosture::Off).window_count(),
-            Some(AdmissionSeam::DeliveryWindow)
-        );
-        assert_eq!(
-            AdmissionSeam::of_cycle(InlineSimPosture::StanceWithoutHook).window_count(),
-            Some(AdmissionSeam::DeliveryWindow)
-        );
+        assert!(!AdmissionSeam::of_cycle(InlineSimPosture::Armed)
+            .owns_count_at(AdmissionSeam::DeliveryWindow));
+        assert!(AdmissionSeam::of_cycle(InlineSimPosture::Off)
+            .owns_count_at(AdmissionSeam::DeliveryWindow));
+        assert!(AdmissionSeam::of_cycle(InlineSimPosture::StanceWithoutHook)
+            .owns_count_at(AdmissionSeam::DeliveryWindow));
     }
 
     // ── the hooked leg: the re-quote's MEASURED gas in the floor ─────────
@@ -628,7 +679,7 @@ mod tests {
         let margin = hookless_floor + U256::ONE;
         let mut result = hooked_result(margin);
         assert!(
-            admit(
+            adjudicate(
                 Some(AdmissionSeam::InlineSim),
                 11,
                 &result,
@@ -642,13 +693,7 @@ mod tests {
         let plan = hooked_plan(Some(&tier));
         commit_measured_leg_gas(&mut result, &plan);
         assert!(
-            !admit(
-                Some(AdmissionSeam::InlineSim),
-                11,
-                &result,
-                U256::ZERO,
-                Some(BASE_FEE)
-            ),
+            !admit_inline(11, &result, U256::ZERO, Some(BASE_FEE)),
             "the hook's own gas takes the candidate under the bar"
         );
         assert_eq!(
@@ -658,8 +703,7 @@ mod tests {
         );
         // The delivery window derives the same figure from the same result.
         assert!(
-            !admit(
-                AdmissionSeam::of_cycle(InlineSimPosture::Off).window_count(),
+            !AdmissionSeam::of_cycle(InlineSimPosture::Off).admit_at_delivery_window(
                 11,
                 &result,
                 U256::ZERO,
@@ -689,7 +733,7 @@ mod tests {
             hookless_floor
         );
         assert!(
-            admit(
+            adjudicate(
                 Some(AdmissionSeam::InlineSim),
                 12,
                 &result,
@@ -717,25 +761,13 @@ mod tests {
         let mut result = hooked_result(measured_floor + U256::ONE);
         commit_measured_leg_gas(&mut result, &plan);
         assert!(
-            admit(
-                Some(AdmissionSeam::InlineSim),
-                13,
-                &result,
-                U256::ZERO,
-                Some(BASE_FEE)
-            ),
+            admit_inline(13, &result, U256::ZERO, Some(BASE_FEE)),
             "a hooked candidate that covers its measured cost ships"
         );
         let mut on_the_floor = hooked_result(measured_floor);
         commit_measured_leg_gas(&mut on_the_floor, &plan);
         assert!(
-            !admit(
-                Some(AdmissionSeam::InlineSim),
-                13,
-                &on_the_floor,
-                U256::ZERO,
-                Some(BASE_FEE)
-            ),
+            !admit_inline(13, &on_the_floor, U256::ZERO, Some(BASE_FEE)),
             "ON the composed floor is still out (the strict boundary)"
         );
     }
@@ -766,14 +798,8 @@ mod tests {
         let result =
             priced_result(u64::try_from(two_v2_hop_floor(BASE_FEE) / U256::from(2u64)).unwrap());
         let owner = AdmissionSeam::of_cycle(InlineSimPosture::Armed);
-        let inline = admit(
-            Some(AdmissionSeam::InlineSim),
-            7,
-            &result,
-            U256::ZERO,
-            Some(BASE_FEE),
-        );
-        let delivery = admit(owner.window_count(), 7, &result, U256::ZERO, Some(BASE_FEE));
+        let inline = admit_inline(7, &result, U256::ZERO, Some(BASE_FEE));
+        let delivery = owner.admit_at_delivery_window(7, &result, U256::ZERO, Some(BASE_FEE));
         assert_eq!(inline, delivery, "one decision, enforced at two seams");
         assert!(!inline);
     }

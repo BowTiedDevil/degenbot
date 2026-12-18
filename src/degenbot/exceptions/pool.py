@@ -34,7 +34,7 @@ class EVMRevertError(DegenbotError):
 
 
 class InvalidUint256(EVMRevertError):
-    """InvalidUint256 class."""
+    """Raised when a value is not a valid uint256."""
 
     def __init__(self) -> None:
         """Initialize the instance."""
@@ -88,10 +88,10 @@ class LiquidityMapWordMissing(LiquidityPoolError):
 
 
 class BrokenPool(LiquidityPoolError):
-    """BrokenPool class."""
+    """Raised when a pool cannot or should not be built."""
 
     def __init__(self) -> None:
-        """Raise when a pool cannot or should not be built."""
+        """Initialize the instance."""
         super().__init__(message="This pool is known to be broken.")
 
 
@@ -154,10 +154,10 @@ class MissingLiquidityData(LiquidityPoolError):
 
 
 class InvalidSwapInputAmount(LiquidityPoolError):
-    """InvalidSwapInputAmount class."""
+    """Raised when a swap input amount is invalid."""
 
     def __init__(self) -> None:
-        """Raise if a swap input amount is invalid."""
+        """Initialize the instance."""
         super().__init__(message="The swap input is invalid.")
 
 

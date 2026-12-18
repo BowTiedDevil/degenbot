@@ -1,5 +1,5 @@
 #![expect(clippy::expect_used)]
-//! AERODROME V2 IDENTITY TRUTH (INV 676HC6).
+//! AERODROME V2 IDENTITY TRUTH.
 //!
 //! The substrate probe
 //! `pool_ingress::tests::probe_aerodrome_volatile_v2_admission_*` admits ONE

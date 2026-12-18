@@ -64,7 +64,7 @@ fn main() {
         }
     }
     let t_build = t.elapsed();
-    // 2. Per-block hot reclassify + top-K (gas-ordered hot-range walk, A33CRA).
+    // 2. Per-block hot reclassify + top-K (gas-ordered hot-range walk).
     let x = U256::from(80_000_000_000u64);
     let hot = idx.hot_len(x, K);
     let t = Instant::now();
@@ -131,7 +131,7 @@ fn main() {
     println!("single above-hull insert: {t_above:?}");
     println!("non-vertex update+remove (avg) : {t_update_remove:?}");
 
-    // 8. Multi-10M target (A33CRA engagement trigger): the per-block top_k line
+    // 8. Multi-10M target: the per-block top_k line
     //    at N=10M, where the former O(N log h) rescan stopped fitting budget.
     let big_pts = cands(N_TEN_M, 0xC2B2_AE3D_27D4_EB4F);
     let mut idx10 = EnvelopeIndex::<u64>::new();

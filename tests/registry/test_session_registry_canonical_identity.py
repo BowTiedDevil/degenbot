@@ -134,9 +134,9 @@ def test_one_address_two_families_are_two_identities() -> None:
     assert second is balancer_pool, "the second family is a distinct identity, keeps its companion"
     assert pools._session.counts() == (2, 0)
 
-    # The family-agnostic address view names the identity that claimed the
-    # address first, which is the whole contract of an address-only read.
-    assert pools.get(chain_id=CHAIN_ID, pool_address=POOL_A) is v3_pool
+    # The family-agnostic address view refuses an ambiguous address instead of
+    # choosing a family by registration order.
+    assert pools.get(chain_id=CHAIN_ID, pool_address=POOL_A) is None
     assert pool_family_of(balancer_pool) == "balancer-weighted"
 
 

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use alloy::primitives::Address;
 use degenbot_db::aave::AaveGhoAsset;
 use degenbot_db::{AaveUpdaterDb, DbError};
-use degenbot_rpc::chain_evidence::{resolve_anchor_at, BlockReads};
+use degenbot_rpc::chain_evidence::{resolve_anchor_at_for_chain, BlockReads};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
 use crate::aave_fetch::LogIdentityRefusal;
@@ -56,6 +56,7 @@ pub(super) async fn bootstrap_pool_contracts<W: ChunkPreparation>(
     db: &AaveUpdaterDb<'_>,
     writer: &mut W,
     market_id: i64,
+    chain: u64,
     provider: &AlloyProvider,
     fetcher: &LogFetcher,
     from_block: u64,
@@ -102,7 +103,7 @@ pub(super) async fn bootstrap_pool_contracts<W: ChunkPreparation>(
                 "ProxyCreated log missing block number".to_string(),
             )
         })?;
-        let anchor = resolve_anchor_at(provider, number).await?;
+        let anchor = resolve_anchor_at_for_chain(provider, chain, number).await?;
         if log.block_hash != Some(anchor.hash()) {
             return Err(RunError::LogIdentity(LogIdentityRefusal::AnchorMismatch {
                 block_number: number,
@@ -192,18 +193,21 @@ pub(super) fn build_fetch_spec(
     })?;
     let oracle_address = by_name.get("PRICE_ORACLE").map(|c| c.address);
 
-    let scaled_token_addresses: Vec<Address> = fetch_rows
-        .scaled_token_addresses()
-        .iter()
-        .filter_map(|s| s.parse::<Address>().ok())
-        .collect();
+    let scaled_token_addresses: Vec<Address> = fetch_rows.scaled_token_addresses().to_vec();
 
     // The GHO asset (chain-unique) + the stkAAVE address.
     let gho_asset = fetch_rows.gho_asset().cloned();
-    let stk_aave_address = gho_asset
+    let stk_aave_address = match gho_asset
         .as_ref()
         .and_then(|g| g.v_gho_discount_token.as_deref())
-        .and_then(|s| s.parse::<Address>().ok());
+    {
+        Some(stored) => Some(stored.parse::<Address>().map_err(|error| {
+            RunError::Db(DbError::Decode(format!(
+                "stored v_gho_discount_token {stored:?} is not an address: {error}"
+            )))
+        })?),
+        None => None,
+    };
 
     let spec = AaveFetchSpec {
         pool_address: pool.address,

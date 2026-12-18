@@ -301,7 +301,13 @@ pub async fn build_verify_provider(rpc_url: &str) -> Result<AlloyProvider, Provi
 fn claim_key(key: PoolLookup) -> PreBuildIdentity {
     match key {
         PoolLookup::Address(address) => PreBuildIdentity::Address(address),
-        PoolLookup::V4 { pool_id, .. } => PreBuildIdentity::V4(pool_id),
+        PoolLookup::V4 {
+            pool_manager,
+            pool_id,
+        } => PreBuildIdentity::V4 {
+            pool_manager,
+            pool_id,
+        },
     }
 }
 
@@ -826,9 +832,10 @@ mod tests {
             .ledger()
             .pool_verified(&PreBuildIdentity::Address(shared)));
         assert!(
-            !lifecycle
-                .ledger()
-                .pool_verified(&PreBuildIdentity::V4(sibling)),
+            !lifecycle.ledger().pool_verified(&PreBuildIdentity::V4 {
+                pool_manager: shared,
+                pool_id: sibling,
+            }),
             "a V3 fact is not a V4 fact at the same address"
         );
 
@@ -843,6 +850,50 @@ mod tests {
             .await
             .expect("V4 lifecycle");
         assert_eq!(lifecycle.ledger().verified_pool_count(), 2);
+    }
+
+    /// A V4 pool id is unique only within its PoolManager: verifying the same
+    /// id under one manager must not excuse the other manager's pool.
+    #[tokio::test]
+    async fn v4_pools_with_the_same_id_under_different_managers_verify_independently() {
+        let lifecycle = lifecycle();
+        let pool_id = [0x5au8; 32];
+        let manager_a = Address::from([0x21u8; 20]);
+        let manager_b = Address::from([0x22u8; 20]);
+        register_v4(&lifecycle.core, manager_a, pool_id);
+        register_v4(&lifecycle.core, manager_b, pool_id);
+        let key_a = PoolLookup::V4 {
+            pool_manager: manager_a,
+            pool_id,
+        };
+        let key_b = PoolLookup::V4 {
+            pool_manager: manager_b,
+            pool_id,
+        };
+
+        lifecycle
+            .run(key_a, Some(SNAPSHOT))
+            .await
+            .expect("manager A's lifecycle");
+        assert_eq!(lifecycle.ledger().verified_pool_count(), 1);
+        assert_eq!(
+            lifecycle.verify_duty(key_b, &claim_key(key_b)),
+            VerifyDuty::Owed,
+            "manager A's verified fact does not excuse manager B's pool"
+        );
+        lifecycle
+            .run(key_b, Some(SNAPSHOT))
+            .await
+            .expect("manager B's lifecycle");
+        assert_eq!(lifecycle.ledger().verified_pool_count(), 2);
+        assert_eq!(
+            lifecycle.verify_duty(key_a, &claim_key(key_a)),
+            VerifyDuty::AlreadyVerified
+        );
+        assert_eq!(
+            lifecycle.verify_duty(key_b, &claim_key(key_b)),
+            VerifyDuty::AlreadyVerified
+        );
     }
 
     /// The completed-lifecycle standing lands in the store injected at

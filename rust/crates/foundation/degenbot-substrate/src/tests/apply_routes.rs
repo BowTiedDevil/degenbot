@@ -3,6 +3,14 @@ use crate::concentrated_liquidity_route::{ApplyOutcome, BufferKind};
 use degenbot_core::fee::fee_fraction;
 use degenbot_pools::{BufferedPoolEvent, PoolLiquidityUpdate};
 
+/// Mark `block` complete through the pump's tombstone rule: the live pump
+/// advances the complete-block cutoff to `prev` on the first log of
+/// `prev + 1` (ADR-008 D1). One helper so buffered-drain tests share the rule.
+fn complete_pump_block(core: &mut BotState, block: u64) {
+    core.concentrated_liquidity_mut()
+        .advance_pump_complete_cutoff(block);
+}
+
 /// Staged-router contract (`concentrated_liquidity_route)`: `route_event` is THE decision
 /// point — a live-phase tick mutation for an unregistered pool must
 /// stage into the pump buffer (not drop), and the buffered event lands
@@ -397,16 +405,9 @@ fn backfill_live_in_range_pre_seed_does_not_adjust_scalar() {
     );
 }
 
-/// Regression: `v3_restore_before_block(B)` with `B` strictly past
-/// the journal's newest delta must leave the pool's current state
-/// UNTOUCHED. This is the per-pool path `dispatch_reorg_log` hits for a
-/// `removed: true` log on an unrelated pool — totally normal reorg traffic.
-///
-/// The journal returning the newest delta's own `scalar_priors` and
-/// `tick_priors` (the PRE-newest state) — which `v3_restore_before_block`
-/// would reverse-apply, silently rolling back the newest delta's swap and
-/// deleting its freshly-initialized ticks — is the corruption this pins;
-/// the engine would re-solve off the corrupted scalars + `tick_data`.
+/// `v3_restore_before_block(B)` with `B` strictly past the journal's newest
+/// delta leaves the pool's current state untouched (the per-pool path for a
+/// `removed: true` log on an unrelated pool).
 #[test]
 fn v3_restore_before_block_past_newest_leaves_state_untouched() {
     let mut core = BotState::new();
@@ -496,18 +497,10 @@ fn v3_restore_before_block_past_newest_leaves_state_untouched() {
     );
 }
 
-/// Regression (V3 backfill buffer): a Mint buffered during the
-/// backfill phase, then applied at registration via
-/// `apply_backfill_buffer_v3`, must (1) push a tick-only journal delta,
-/// (2) advance `state.update_block` to the event's block, and (3) be
-/// reversible by `restore_before_block` (roll the tick state back to the
-/// pre-buffer registration snapshot).
-///
-/// `apply_backfill_buffer_v3` stopping right after
-/// `apply_liquidity_to_tick_range` and `invalidate_tick_range_cache()` — no
-/// journal, no `update_block` bump — is the gap this pins: a reorg landing
-/// inside the buffered range couldn't reverse the buffered events, and
-/// `v3_snapshot`/diagnostics reported a stale last-update block.
+/// A Mint buffered during the backfill phase and applied at registration via
+/// `apply_backfill_buffer_v3` pushes a tick-only journal delta, advances
+/// `state.update_block` to the event's block, and is reversible by
+/// `restore_before_block` back to the pre-buffer registration snapshot.
 #[test]
 fn apply_backfill_buffer_v3_journals_and_advances_update_block() {
     let pool_addr = Address::from([0x88u8; 20]);
@@ -576,10 +569,9 @@ fn apply_backfill_buffer_v3_journals_and_advances_update_block() {
     );
 }
 
-/// Regression (V3 pump buffer): same invariants as the backfill
-/// path, but the event is buffered via the WS-pump path (`apply_v3_
-/// liquidity_update` while unregistered routes to the pump buffer) and
-/// applied via `apply_pump_buffer_v3`.
+/// A liquidity event buffered through the WS-pump path while unregistered and
+/// applied via `apply_pump_buffer_v3` has the same journal, clock-advance, and
+/// rollback invariants as the backfill path.
 #[test]
 fn apply_pump_buffer_v3_journals_and_advances_update_block() {
     let pool_addr = Address::from([0x99u8; 20]);
@@ -598,12 +590,7 @@ fn apply_pump_buffer_v3_journals_and_advances_update_block() {
 
     // 2. Register on the SAME core + 3. apply pump buffer.
     let pool_id = register_v3_on_core(&mut core, pool_addr, 0);
-    // the gated drain only yields fully-completed blocks. The
-    // live pump marks `block_b` complete at its ADR-008 D1 tombstone (the
-    // first log of block_b+1); mirror that here so the drain takes the
-    // buffered Mint instead of leaving it pinned behind the gate.
-    core.concentrated_liquidity_mut()
-        .advance_pump_complete_cutoff(block_b);
+    complete_pump_block(&mut core, block_b);
     PoolLookup::from_address(*pool_addr).pump(&mut core);
 
     {
@@ -647,10 +634,9 @@ fn apply_pump_buffer_v3_journals_and_advances_update_block() {
     );
 }
 
-/// Regression (V4 backfill buffer): mirror of the V3 backfill
-/// test for `apply_backfill_buffer_v4` — a `ModifyLiquidity` buffered
-/// during backfill must journal + advance `update_block` + be reversible
-/// via `v4_restore_before_block`.
+/// A `ModifyLiquidity` buffered during backfill and applied via
+/// `apply_backfill_buffer_v4` journals, advances `update_block`, and is
+/// reversible via `v4_restore_before_block`.
 #[test]
 fn apply_backfill_buffer_v4_journals_and_advances_update_block() {
     use crate::PoolTickCoverage;
@@ -756,15 +742,9 @@ fn apply_backfill_buffer_v4_journals_and_advances_update_block() {
     );
 }
 
-/// Regression: `PyLiquidityPool.apply_swap` routed V4 pools into
-/// the V3-only apply path, which matches `PoolEntry::V3` only and
-/// silently no-op'd on `PoolEntry::V4` — a Python-side V4 update path
-/// (snapshots, regression tests, manual `external_update`) dropped every
-/// update. The fix is a family-dispatching `apply_swap_by_pool_id` on
-/// `BotState` that `PyLiquidityPool.apply_swap` calls (the preferred
-/// "existing methods do family dispatch internally" option). This test
-/// pins both halves of the AC: V4 scalars actually change (not a no-op),
-/// and they match a direct `apply_swap_update` on the same scalar inputs.
+/// `apply_swap_by_pool_id` dispatches a V4 pool to the V4 apply path: the
+/// V4 scalars change, and they match a direct `apply_swap_update` on the same
+/// scalar inputs.
 #[test]
 fn apply_swap_by_pool_id_routes_to_v4_and_matches_apply_v4_swap() {
     use crate::PoolTickCoverage;
@@ -853,11 +833,9 @@ fn apply_swap_by_pool_id_routes_to_v4_and_matches_apply_v4_swap() {
     assert_eq!(s_b.journal.len(), s_a.journal.len());
 }
 
-/// Regression (V4 `apply_liquidity_update` half): the liquidity
-/// update previously routed V4 pools into `apply_v3_liquidity_update_by_pool
-/// _id` (V3-only, no-op on V4). The family dispatcher must apply a V4
-/// `ModifyLiquidity` to the tick range and journal it, matching
-/// `apply_liquidity_update` on the same inputs.
+/// `apply_liquidity_update_by_pool_id` dispatches a V4 `ModifyLiquidity` to
+/// the tick range and journals it, matching `apply_liquidity_update` on the
+/// same inputs.
 #[test]
 fn apply_liquidity_update_by_pool_id_routes_to_v4_and_applies_ticks() {
     use crate::PoolTickCoverage;
@@ -954,14 +932,8 @@ fn apply_liquidity_update_by_pool_id_routes_to_v4_and_applies_ticks() {
     assert_eq!(s_b.update_block, s_a.update_block);
 }
 
-/// Regression (scalar read half): `PyLiquidityPool.snapshot_v3`
-/// and the per-field scalar getters all routed through `get_v3_pool`,
-/// which returns `None` for `PoolEntry::V4` — silently dropping V4 reads
-/// (the read-side twin of the write-side bug). The fix is the
-/// family-dispatching `BotState::get_v3_or_v4_pool` accessor returning a
-/// `&dyn ConcentratedLiquidityPool`. This pins both halves of the AC: a V4 pool
-/// returns a non-`None` scalar view, and the scalars match a direct
-/// `apply_swap_update` on the same inputs.
+/// `get_v3_or_v4_pool` returns a scalar view for a V4 pool: the scalars are
+/// non-`None` and match a direct `apply_swap_update` on the same inputs.
 #[test]
 fn get_v3_or_v4_pool_reads_v4_scalars_matching_apply_v4_swap() {
     use crate::PoolTickCoverage;
@@ -1054,11 +1026,8 @@ fn get_v3_or_v4_pool_reads_v4_scalars_matching_apply_v4_swap() {
     assert_eq!(view_b.update_block(), view_a.update_block());
 }
 
-/// Regression (tick-data read half): `tick_data_snapshot` and
-/// `tick_bitmap_snapshot` routed through `get_v3_pool`, returning an
-/// empty dict for V4 pools. The family `get_v3_or_v4_pool` accessor's
-/// `tick_data()` must surface a V4 pool's tick map (post-Mint/Burn) — and
-/// it must match `apply_liquidity_update` on the same inputs.
+/// `get_v3_or_v4_pool(...).tick_data()` surfaces a V4 pool's tick map
+/// (post-Mint/Burn) and matches `apply_liquidity_update` on the same inputs.
 #[test]
 fn get_v3_or_v4_pool_reads_v4_tick_data_matching_apply_v4_liquidity_update() {
     use crate::PoolTickCoverage;
@@ -1145,25 +1114,9 @@ fn get_v3_or_v4_pool_reads_v4_tick_data_matching_apply_v4_liquidity_update() {
     assert_eq!(view_a.update_block(), view_b.update_block());
 }
 
-/// Regression: same-block multi-Swap reorg rollback.
-///
-/// `push_delta` collapsed same-block deltas ("same-block replacement"):
-/// the second Swap at block B replaced the first, so the recorded
-/// `scalar_priors` became post-first-Swap, not pre-block. On
-/// `restore_before_block(B)` the popped delta then returned post-first-Swap
-/// scalars, landing the pool on post-first-Swap instead of the true pre-B
-/// state. (Two same-block swaps on mainnet V3/V4 are common — multi-hop
-/// arb bots, MEV activity.)
-///
-/// This test pins the AC: register a V3 pool, push two Swap deltas at
-/// block B with different scalars, then `restore_before_block(B)` and
-/// assert the pool scalars match the pre-B (registration) state, not
-/// post-first-Swap.
-///
-/// Note: the AC text says `restore_before_block(B+1)`, but that is the
-/// no-op case (newest at B < B+1 returns current state = post-both-swaps,
-/// correct for "before B+1"). The bug manifests at `restore_before_block(B)`,
-/// which pops the block-B delta — the trigger exercised here.
+/// Same-block multi-Swap reorg rollback: register a V3 pool, push two Swap
+/// deltas at block B with different scalars, then `restore_before_block(B)`
+/// lands on the pre-B (registration) state, not post-first-Swap.
 #[test]
 fn v3_restore_before_block_after_same_block_multi_swap_lands_on_pre_block() {
     use crate::PoolTickCoverage;
@@ -1255,6 +1208,26 @@ fn v4_liquidity_delta_applies_at_the_int128_boundaries() {
 
     for delta in [i128::MAX, i128::MIN] {
         let mut core = BotState::new();
+        // Seed both boundary ticks with enough gross/net headroom that an
+        // int128-boundary delta is a valid on-chain state transition.
+        let mut tick_data = HashMap::new();
+        let boundary_gross = alloy::primitives::U128::from(1u128 << 127);
+        tick_data.insert(
+            60,
+            crate::TickInfo {
+                liquidity_gross: boundary_gross,
+                liquidity_net: 0,
+                block: 0,
+            },
+        );
+        tick_data.insert(
+            120,
+            crate::TickInfo {
+                liquidity_gross: boundary_gross,
+                liquidity_net: -1,
+                block: 0,
+            },
+        );
         let pool_id = core
             .register_v4_pool(&RegisterV4PoolParams {
                 pool_manager,
@@ -1271,7 +1244,7 @@ fn v4_liquidity_delta_applies_at_the_int128_boundaries() {
                 sqrt_price_x96: U256::from(1u128) << 96,
                 liquidity: 1_000_000,
                 tick: 0,
-                tick_data: HashMap::new(),
+                tick_data,
                 update_block: 0,
                 tick_data_block: None,
                 coverage: PoolTickCoverage::Sparse,

@@ -2,10 +2,10 @@
 //! worker-fleet.md §3.1).
 //!
 //! Mirrors `degenbot-bot`'s `stage_handlers::ALL_STAGES` idiom: a sized
-//! `const` table plus a u8 index used by the conformance stub. Adding a
-//! role variant without declaring its `ALL_ROLES` position is a compile
-//! error, and the conformance harness indexes roles by position, so any
-//! new role or re-ordering fails the harness loudly.
+//! `const` table plus a u8 index used by the conformance stub. Adding a role
+//! variant requires declaring both its `ALL_ROLES` position and its
+//! `index_in_all_roles` arm; the table and round-trip tests catch drift, and
+//! the conformance harness indexes roles by position.
 //!
 //! Design: docs/architecture/worker-fleet.md
 
@@ -189,16 +189,16 @@ impl WorkerRole {
 
     /// u8 index into [`ALL_ROLES`] (the conformance stub's script encoding).
     #[must_use]
-    pub const fn index_in_all_roles(self) -> Option<u8> {
+    pub const fn index_in_all_roles(self) -> u8 {
         match self {
-            Self::Solver => Some(0),
-            Self::SimDriver => Some(1),
-            Self::Resolve => Some(2),
-            Self::Merge => Some(3),
-            Self::PoolStateUpdater => Some(4),
-            Self::Registrar => Some(5),
-            Self::Verifier => Some(6),
-            Self::Submitter => Some(7),
+            Self::Solver => 0,
+            Self::SimDriver => 1,
+            Self::Resolve => 2,
+            Self::Merge => 3,
+            Self::PoolStateUpdater => 4,
+            Self::Registrar => 5,
+            Self::Verifier => 6,
+            Self::Submitter => 7,
         }
     }
 }
@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn u8_index_round_trips_through_the_table() {
         for (i, role) in ALL_ROLES.iter().enumerate() {
-            let idx = usize::from(role.index_in_all_roles().expect("all roles indexed"));
+            let idx = usize::from(role.index_in_all_roles());
             assert_eq!(idx, i, "index_in_all_roles must match ALL_ROLES position");
             assert_eq!(ALL_ROLES[idx], *role, "round trip");
         }
@@ -280,10 +280,13 @@ mod tests {
 
     #[test]
     fn only_solver_and_merge_are_pinnable() {
+        // Independent expectation table: the two steady-pin roles.
+        const EXPECTED_PINNABLE: [WorkerRole; 2] = [WorkerRole::Solver, WorkerRole::Merge];
         for role in ALL_ROLES {
             assert_eq!(
                 role.is_pinnable(),
-                matches!(role, WorkerRole::Solver | WorkerRole::Merge)
+                EXPECTED_PINNABLE.contains(&role),
+                "{role:?} pinnable expectation"
             );
         }
     }

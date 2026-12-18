@@ -18,11 +18,15 @@
 //! does not name keeps its `Standard`/`None` default, which is the same
 //! discriminant as an unmapped address.
 //!
-//! ## Provenance
+//! ## Provenance boundary
 //!
 //! Preserves the Python `PROVENANCE WARNING`: this transliterates the address-
 //! based dispatch without re-verifying each address against on-chain source,
 //! and an unlisted address falls through to the `STANDARD`/`NONE` defaults.
+//! No in-repo capture or golden pins per-address membership today; verifying
+//! the table requires an external on-chain/captured provenance sweep per pool,
+//! so this module keeps the transliterated table as the documented boundary
+//! rather than inventing mappings.
 
 use alloy::primitives::{address, Address};
 use degenbot_math::curve::{
@@ -191,12 +195,18 @@ pub fn resolve_yd_variant(addr: Address) -> YDVariant {
 // ---------------------------------------------------------------------------
 
 /// The four non-variant strategy axes for one address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Strategies {
     swap: SwapStyle,
     lending: LendingRateStyle,
     metapool_rate: MetapoolRateStyle,
     metapool_underlying: MetapoolUnderlyingStyle,
+}
+
+impl Default for Strategies {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 impl Strategies {
@@ -524,11 +534,62 @@ mod tests {
     #[test]
     fn audited_standard_rate_addresses_take_the_default_fallback() {
         for addr in AUDITED_STANDARD_RATE {
-            assert_eq!(
-                mapped_strategies(addr).unwrap_or(Strategies::DEFAULT),
-                Strategies::DEFAULT,
+            assert!(
+                mapped_strategies(addr).is_none(),
                 "{addr}: an audited all-default pool must not land in a strategy arm"
             );
+        }
+    }
+
+    /// Deterministic enforcement of the parallel-group partition: every
+    /// address appears in at most one strategy group, so first-match-wins can
+    /// never silently shadow a second group.
+    #[test]
+    fn strategy_address_groups_are_pairwise_disjoint() {
+        let groups: &[(&str, &[Address])] = &[
+            (
+                "METAPOOL_PRECISION_VP_UNDERLYING_PRECISION",
+                &super::METAPOOL_PRECISION_VP_UNDERLYING_PRECISION,
+            ),
+            (
+                "METAPOOL_REDEMPTION_VP_UNDERLYING_REDEMPTION",
+                &super::METAPOOL_REDEMPTION_VP_UNDERLYING_REDEMPTION,
+            ),
+            ("LIVE_ADMIN", &super::LIVE_ADMIN),
+            ("CRYPTO", &super::CRYPTO),
+            ("RATE_ADJUSTED", &super::RATE_ADJUSTED),
+            ("RAW_BALANCE", &super::RAW_BALANCE),
+            ("LIVE_ADMIN_ORACLE", &super::LIVE_ADMIN_ORACLE),
+            (
+                "RATE_ADJUSTED_NO_ONE_CTOKEN",
+                &super::RATE_ADJUSTED_NO_ONE_CTOKEN,
+            ),
+            ("RATE_ADJUSTED_NO_ONE", &super::RATE_ADJUSTED_NO_ONE),
+            ("CYTOKEN", &super::CYTOKEN),
+            ("RATE_ADJUSTED_YTOKEN", &super::RATE_ADJUSTED_YTOKEN),
+            (
+                "RATE_ADJUSTED_NO_ONE_YTOKEN",
+                &super::RATE_ADJUSTED_NO_ONE_YTOKEN,
+            ),
+            ("NO_ONE_FEE_RATE_AETH", &super::NO_ONE_FEE_RATE_AETH),
+            ("NO_ONE_FEE_RATE_RETH", &super::NO_ONE_FEE_RATE_RETH),
+            ("LIVE_ADMIN_DYNAMIC", &super::LIVE_ADMIN_DYNAMIC),
+            (
+                "LIVE_ADMIN_DYNAMIC_PRECISION",
+                &super::LIVE_ADMIN_DYNAMIC_PRECISION,
+            ),
+        ];
+        let mut owner: std::collections::BTreeMap<Address, &str> =
+            std::collections::BTreeMap::new();
+        for (name, addresses) in groups {
+            for addr in *addresses {
+                let previous = owner.insert(*addr, name);
+                assert!(
+                    previous.is_none(),
+                    "address {addr} appears in both {} and {name}; the strategy groups must partition the address space",
+                    previous.unwrap_or_default()
+                );
+            }
         }
     }
 

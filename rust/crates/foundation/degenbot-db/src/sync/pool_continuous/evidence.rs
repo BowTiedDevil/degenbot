@@ -194,9 +194,12 @@ pub enum PoolEvidenceError {
 pub type PoolStateSet = BTreeMap<PoolSubject, PoolStateSnapshot>;
 
 /// One frame's delta encoding: the pool's absolute post-state.
-#[must_use]
-pub fn encode_snapshot(snapshot: &PoolStateSnapshot) -> String {
-    serde_json::to_string(snapshot).unwrap_or_default()
+///
+/// # Errors
+///
+/// [`PoolEvidenceError::Decode`] when the snapshot cannot be serialized.
+pub fn encode_snapshot(snapshot: &PoolStateSnapshot) -> Result<String, PoolEvidenceError> {
+    Ok(serde_json::to_string(snapshot)?)
 }
 
 /// The delta a frame's row states.
@@ -218,9 +221,12 @@ pub fn decode_snapshot(
 }
 
 /// One checkpoint's payload: every pool of the exchange, in subject order.
-#[must_use]
-pub fn encode_checkpoint(state: &[PoolStateSnapshot]) -> String {
-    serde_json::to_string(state).unwrap_or_default()
+///
+/// # Errors
+///
+/// [`PoolEvidenceError::Decode`] when the checkpoint cannot be serialized.
+pub fn encode_checkpoint(state: &[PoolStateSnapshot]) -> Result<String, PoolEvidenceError> {
+    Ok(serde_json::to_string(state)?)
 }
 
 /// The state a checkpoint's row restores.
@@ -257,4 +263,29 @@ pub struct PoolCheckpointEncoding;
 impl PoolCheckpointEncoding {
     /// The version every checkpoint this binary writes states.
     pub const VERSION: &'static str = POOL_CHECKPOINT_ENCODING_VERSION;
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_and_checkpoint_encodings_report_their_result() {
+        let snapshot = PoolStateSnapshot::new(
+            PoolSubject::Pool { id: 7 },
+            Some(PoolStamp::new(100, Some(2))),
+            vec![PoolTickRow::new(-60, "5".to_string(), "5".to_string())],
+        );
+        let encoded = encode_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            decode_snapshot(POOL_DELTA_ENCODING_VERSION, &encoded).unwrap(),
+            snapshot
+        );
+        let checkpoint = encode_checkpoint(std::slice::from_ref(&snapshot)).unwrap();
+        assert_eq!(
+            decode_checkpoint(POOL_CHECKPOINT_ENCODING_VERSION, &checkpoint).unwrap(),
+            vec![snapshot]
+        );
+    }
 }

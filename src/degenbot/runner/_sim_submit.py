@@ -62,9 +62,10 @@ class ProbeCapital(Enum):
     core derives both halves from it: the stream's funding axis and the
     simulation override plan the deployment applies to its execution target.
 
-    The two probe modes are mutually exclusive by construction — they are
-    members of one enum, not two booleans — and the spellings are the same
-    vocabulary the operator wire and the FFI accept.
+    The modes are mutually exclusive by construction — they are members of one
+    enum, not independent booleans — and the spellings are the same vocabulary
+    the operator wire and the FFI accept. ``PRODUCTION`` is the default every
+    submitting construction uses.
     """
 
     #: The deployed contract's own capital: production encoding, and no

@@ -368,8 +368,6 @@ class AsyncAlloyProvider(
         burst: int | None = None,
         chain_id: int | None = None,
     ) -> AsyncAlloyProvider:
-        # The optional arguments are keyword-only: a positional sixth
-        # argument is a rate limit in one call and a chain in the next.
         """Create an ``AsyncAlloyProvider`` asynchronously.
 
         Args:

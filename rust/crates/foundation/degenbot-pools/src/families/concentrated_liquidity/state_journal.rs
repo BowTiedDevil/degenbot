@@ -59,7 +59,6 @@ pub(crate) fn restore_before_block<H: JournalHost>(
 ) -> Result<(), JournalError> {
     let result = host.journal_mut().restore_before_block(block)?;
 
-    // Sync scalar fields if the rolled-back range had scalar changes.
     // If scalar_priors is None (tick-only event(s) rolled back), the
     // current slot0 scalars were never changed by the rolled-back events
     // and are already correct — skip the write-back. See ADR-004.

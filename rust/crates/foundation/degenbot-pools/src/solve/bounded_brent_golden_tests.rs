@@ -117,8 +117,8 @@ fn convex_quadratic_converges_within_xatol() {
     let result = minimize_scalar_bounded(&mut objective, (-10.0, 10.0), 1e-8, 500);
     assert!(result.success);
     assert!(
-        (result.x - 3.0).abs() <= 1e-4,
-        "argmin off by {}",
+        (result.x - 3.0).abs() <= 1e-8,
+        "argmin off by {} (xatol was 1e-8)",
         (result.x - 3.0).abs()
     );
 }

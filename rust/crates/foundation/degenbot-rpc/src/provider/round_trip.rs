@@ -2,6 +2,7 @@
 //! counts it: the production twin of the cassette gates' round-trip counters.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use alloy::rpc::json_rpc::{RequestPacket, ResponsePacket};
 use alloy::transports::TransportFut;
@@ -35,14 +36,39 @@ pub fn rpc_round_trips() -> u64 {
 /// The counting tower layer: one increment per dispatched request packet.
 /// Attached in [`AlloyProvider::build_provider`] next to the `ThrottleLayer`
 /// arm (tower-shaped exactly like it — a `Layer` over the transport service).
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct RoundTripCountLayer;
+/// `None` counts into the process-global production counter; a private instance
+/// counter lets a test observe its own delta without any other test's traffic.
+#[derive(Debug, Clone, Default)]
+pub(super) struct RoundTripCountLayer {
+    counter: Option<Arc<AtomicU64>>,
+}
+
+impl RoundTripCountLayer {
+    /// A layer owning a private counter (tests observe this instance's delta
+    /// without attaching to the process-global counter).
+    #[cfg(test)]
+    fn instance() -> Self {
+        Self {
+            counter: Some(Arc::new(AtomicU64::new(0))),
+        }
+    }
+
+    #[cfg(test)]
+    fn count(&self) -> u64 {
+        self.counter
+            .as_ref()
+            .map_or_else(rpc_round_trips, |counter| counter.load(Ordering::Relaxed))
+    }
+}
 
 impl<S> tower::Layer<S> for RoundTripCountLayer {
     type Service = RoundTripCountService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        RoundTripCountService { inner }
+        RoundTripCountService {
+            inner,
+            counter: self.counter.clone(),
+        }
     }
 }
 
@@ -51,6 +77,7 @@ impl<S> tower::Layer<S> for RoundTripCountLayer {
 #[derive(Debug, Clone)]
 pub(super) struct RoundTripCountService<S> {
     inner: S,
+    counter: Option<Arc<AtomicU64>>,
 }
 
 impl<S> tower::Service<RequestPacket> for RoundTripCountService<S>
@@ -75,7 +102,14 @@ where
     }
 
     fn call(&mut self, req: RequestPacket) -> Self::Future {
-        HTTP_RPC_ROUND_TRIPS.fetch_add(1, Ordering::Relaxed);
+        match &self.counter {
+            Some(counter) => {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                HTTP_RPC_ROUND_TRIPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         Box::pin(self.inner.call(req))
     }
 }
@@ -121,11 +155,12 @@ mod round_trip_layer_tests {
         )
         .serialize()
         .expect("request serializes");
-        let mut service = RoundTripCountLayer.layer(PendingInner);
-        let before = rpc_round_trips();
+        let layer = RoundTripCountLayer::instance();
+        let mut service = layer.clone().layer(PendingInner);
+        let before = layer.count();
         let _future = service.call(RequestPacket::from(request));
         assert_eq!(
-            rpc_round_trips(),
+            layer.count(),
             before + 1,
             "one dispatched packet = one counted round trip"
         );

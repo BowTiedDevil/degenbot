@@ -9,11 +9,9 @@
 //! reads build [`AaveV3MarketRow`], [`AaveV3ContractRow`], and
 //! [`AaveV3UserRow`] from it.
 
-#![expect(dead_code)] // Only the user row has an in-crate decoder caller
-                      // (`fetch_aave_user_by_address`); every other `pub(crate)`
-                      // `from_row` here is uncalled — the market and contract reads
-                      // build their structs field-by-field. That gap is what this
-                      // expectation covers; the structs themselves stay public API.
+#![expect(dead_code)] // The row structs are public API; the in-crate caller uses
+                      // only the user-row decoder, while market and contract reads
+                      // build their structs field-by-field.
 
 use alloy::primitives::{Address, U256};
 use rusqlite::Row;

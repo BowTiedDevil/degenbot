@@ -230,7 +230,9 @@ impl AavePriceSource for NeverPricing {
 
 /// One market, one supplied-and-borrowed account, applied at `APPLIED_AT`.
 /// Written through the handle the database crate exposes, so the consumer path
-/// needs no dependency of its own beyond the umbrella.
+/// needs no dependency of its own beyond the umbrella. The user's collateral
+/// config row enables the seeded asset: absence is a refusal, not an implicit
+/// "enabled", so the market must state it to reach the unpriced analysis.
 fn seed_position(db: &FixtureDb) {
     let user = account().to_checksum(None);
     let conn = db.lock();
@@ -254,7 +256,9 @@ fn seed_position(db: &FixtureDb) {
          INSERT INTO aave_v3_collateral_positions (id, user_id, asset_id, balance) \
          VALUES (1, 1, 1, '1000000000000000000000'); \
          INSERT INTO aave_v3_debt_positions (id, user_id, asset_id, balance) \
-         VALUES (1, 1, 1, '1000000000000000000000');"
+         VALUES (1, 1, 1, '1000000000000000000000'); \
+         INSERT INTO aave_v3_user_collateral_configs (id, user_id, asset_id, enabled) \
+         VALUES (1, 1, 1, 1);"
     ))
     .expect("seed the Aave market and position rows");
     conn.execute(

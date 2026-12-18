@@ -210,7 +210,7 @@ fn policy_changes(old: &PosturePolicy, new: &PosturePolicy) -> String {
     }
     #[expect(
         clippy::float_cmp,
-        reason = "change DETECTOR over operator-supplied values, not computed floats: the                   patched value lands verbatim or it did not land"
+        reason = "change DETECTOR over operator-supplied values, not computed floats: the patched value lands verbatim or it did not land"
     )]
     if old.duty_percent != new.duty_percent {
         changed.push(format!(
@@ -289,7 +289,7 @@ pub fn set_posture_policy(patch: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
     let owner = degenbot_workers::posture::process_owner();
     let current = owner.policy();
     let effective = current.patched_with(patch);
-    owner.retune(effective);
+    owner.retune(effective, degenbot_bot::arb_engine::wake_hosts);
 
     // Loud, operator-visible policy decision — ONE warn line listing
     // old -> new per changed key. A retune that changes nothing (an
@@ -299,10 +299,6 @@ pub fn set_posture_policy(patch: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
         op_warn!(domain = solver, changed = %changed,
             "operator retune — cordon thresholds changed and are LIVE"
         );
-        // Retune wake gap: a live retune can change the
-        // admission guard with no message in flight. Wake every parked host
-        // so the fleet re-reads the owner now, not at the backstop bound.
-        degenbot_bot::arb_engine::wake_hosts();
     }
 
     effective_policy_dict(py, effective, owner.current())

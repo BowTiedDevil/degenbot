@@ -1,4 +1,4 @@
-"""EVM and Uniswap constants (MAX_UINT256, fee tiers, etc.)."""
+"""EVM integer bounds, the zero address, the EIP-1967 slot, and the wrapped-native token map."""
 
 from __future__ import annotations
 

@@ -51,6 +51,14 @@ GET_ASSET_PRICE_SELECTOR = "b3596f07"
 # (proves the fractional part is preserved, not truncated).
 CHAINLINK_ANSWER = 184_500_000_005
 CHAINLINK_DECIMALS = 8
+CHAINLINK_ROUND_ID = 1
+CHAINLINK_STARTED_AT = 17_000_000_000
+CHAINLINK_UPDATED_AT = 17_000_000_050
+CHAINLINK_ANSWERED_IN_ROUND = 1
+CHAINLINK_BLOCK_NUMBER = 21_000_000
+# The round is fresh at the queried block when its update timestamp equals the
+# block timestamp.
+CHAINLINK_BLOCK_TIMESTAMP = CHAINLINK_UPDATED_AT
 # A negative answer is malformed feed data (a live USD feed never produces one).
 CHAINLINK_NEGATIVE_ANSWER = -184_500_000_005
 # More decimals than `10**decimals` can hold — malformed `decimals()`.
@@ -85,6 +93,12 @@ class _MockRpcHandler(BaseHTTPRequestHandler):
 
     chainlink_answer = CHAINLINK_ANSWER
     chainlink_decimals = CHAINLINK_DECIMALS
+    chainlink_round_id = CHAINLINK_ROUND_ID
+    chainlink_started_at = CHAINLINK_STARTED_AT
+    chainlink_updated_at = CHAINLINK_UPDATED_AT
+    chainlink_answered_in_round = CHAINLINK_ANSWERED_IN_ROUND
+    block_number = CHAINLINK_BLOCK_NUMBER
+    block_timestamp = CHAINLINK_BLOCK_TIMESTAMP
     observed_selectors: list[str] | None = None
 
     def do_POST(self) -> None:
@@ -98,7 +112,35 @@ class _MockRpcHandler(BaseHTTPRequestHandler):
             result = "0x0"
         self._respond(req_id, result)
 
-    def _canned_result(self, method: str, req: dict) -> str | None:
+    def _block_json(self) -> dict:
+        """Minimal block body carrying the header timestamp and block number."""
+        zero32 = "0x" + "00" * 32
+        return {
+            "number": f"0x{self.block_number:x}",
+            "hash": zero32,
+            "parentHash": zero32,
+            "sha3Uncles": zero32,
+            "miner": "0x" + "00" * 20,
+            "stateRoot": zero32,
+            "transactionsRoot": zero32,
+            "receiptsRoot": zero32,
+            "logsBloom": "0x" + "00" * 256,
+            "difficulty": "0x0",
+            "extraData": "0x",
+            "gasLimit": "0x0",
+            "gasUsed": "0x0",
+            "timestamp": f"0x{self.block_timestamp:x}",
+            "mixHash": zero32,
+            "nonce": "0x0000000000000000",
+            "transactions": [],
+            "uncles": [],
+        }
+
+    def _canned_result(self, method: str, req: dict) -> str | dict | None:
+        if method == "eth_blockNumber":
+            return f"0x{self.block_number:x}"
+        if method == "eth_getBlockByNumber":
+            return self._block_json()
         if method != "eth_call":
             return None
         params = req.get("params", [])
@@ -116,11 +158,11 @@ class _MockRpcHandler(BaseHTTPRequestHandler):
             #  uint256 updatedAt, uint80 answeredInRound)
             return (
                 "0x"
-                + _u256_bytes(1).hex()
+                + _u256_bytes(self.chainlink_round_id).hex()
                 + _int256_bytes(self.chainlink_answer).hex()
-                + _u256_bytes(17_000_000_000).hex()
-                + _u256_bytes(17_000_000_050).hex()
-                + _u256_bytes(1).hex()
+                + _u256_bytes(self.chainlink_started_at).hex()
+                + _u256_bytes(self.chainlink_updated_at).hex()
+                + _u256_bytes(self.chainlink_answered_in_round).hex()
             )
         if selector == GET_ASSET_PRICE_SELECTOR:
             return "0x" + _u256_bytes(AAVE_ASSET_PRICE).hex()
@@ -143,11 +185,21 @@ def _mock_rpc_server(
     answer: int = CHAINLINK_ANSWER,
     decimals: int = CHAINLINK_DECIMALS,
     observed_selectors: list[str] | None = None,
+    round_id: int = CHAINLINK_ROUND_ID,
+    started_at: int = CHAINLINK_STARTED_AT,
+    updated_at: int = CHAINLINK_UPDATED_AT,
+    answered_in_round: int = CHAINLINK_ANSWERED_IN_ROUND,
+    block_timestamp: int = CHAINLINK_BLOCK_TIMESTAMP,
 ) -> Generator[str, None, None]:
     class _CaseHandler(_MockRpcHandler):
         chainlink_answer = answer
         chainlink_decimals = decimals
+        chainlink_round_id = round_id
+        chainlink_started_at = started_at
+        chainlink_updated_at = updated_at
+        chainlink_answered_in_round = answered_in_round
 
+    _CaseHandler.block_timestamp = block_timestamp
     _CaseHandler.observed_selectors = observed_selectors
     server = ThreadingHTTPServer(("127.0.0.1", 0), _CaseHandler)
     port = server.server_address[1]
@@ -279,6 +331,34 @@ def test_chainlink_shell_price_rejects_excessive_decimals() -> None:
     assert CHAINLINK_ETH_USD.lower() in message.lower(), message
     assert str(CHAINLINK_ANSWER) in message, message
     assert f"decimals {CHAINLINK_EXCESSIVE_DECIMALS}" in message, message
+
+
+def test_chainlink_shell_price_rejects_stale_round() -> None:
+    """A stale round is refused by the Rust reader and reaches the shell."""
+    with _mock_rpc_server(block_timestamp=CHAINLINK_UPDATED_AT + 7_200) as url:
+        contract = ChainlinkPriceContract(
+            CHAINLINK_ETH_USD, bot=FakeProviderBot(provider=AlloyProvider(url, 0))
+        )
+
+        with pytest.raises(ValueError, match="stale round") as excinfo:
+            _ = contract.price
+
+    message = str(excinfo.value)
+    assert CHAINLINK_ETH_USD.lower() in message.lower(), message
+
+
+def test_chainlink_shell_price_rejects_carried_over_round() -> None:
+    """A carried-over round is refused by the Rust reader and reaches the shell."""
+    with _mock_rpc_server(round_id=2, answered_in_round=1) as url:
+        contract = ChainlinkPriceContract(
+            CHAINLINK_ETH_USD, bot=FakeProviderBot(provider=AlloyProvider(url, 0))
+        )
+
+        with pytest.raises(ValueError, match="carried-over round") as excinfo:
+            _ = contract.price
+
+    message = str(excinfo.value)
+    assert CHAINLINK_ETH_USD.lower() in message.lower(), message
 
 
 def test_chainlink_py_price_rejects_negative_answer() -> None:

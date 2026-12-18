@@ -131,11 +131,15 @@ type HopCacheEntryMap = HashMap<(HopType, u64, bool), (CachedProjection, u64)>;
 struct HopShardState {
     map: HopCacheEntryMap,
     in_flight: HashMap<(HopType, u64, bool), ()>,
+    #[cfg(test)]
+    waiters: usize,
 }
 
 struct HopShard {
     state: parking_lot::Mutex<HopShardState>,
     cv: parking_lot::Condvar,
+    #[cfg(test)]
+    waiter_cv: parking_lot::Condvar,
 }
 
 pub struct HopProjectionCache {
@@ -157,6 +161,8 @@ impl HopProjectionCache {
             shards: std::array::from_fn(|_| HopShard {
                 state: parking_lot::Mutex::new(HopShardState::default()),
                 cv: parking_lot::Condvar::new(),
+                #[cfg(test)]
+                waiter_cv: parking_lot::Condvar::new(),
             }),
         }
     }
@@ -240,7 +246,28 @@ impl HopProjectionCache {
             // Another thread is walking this exact key: wait for its publish
             // and re-check (the hit path above handles the walker's publish;
             // a nonce mismatch loops back to acquire the flight).
+            #[cfg(test)]
+            {
+                state.waiters += 1;
+                self.shards[shard_idx].waiter_cv.notify_all();
+            }
             self.shards[shard_idx].cv.wait(&mut state);
+            #[cfg(test)]
+            {
+                state.waiters = state.waiters.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Block a test's flight owner until `count` waiters are parked on the
+    /// key's condvar, so the concurrency test no longer widens its window with
+    /// a wall-clock sleep.
+    #[cfg(test)]
+    fn wait_for_waiters(&self, key: (HopType, u64, bool), count: usize) {
+        let shard = &self.shards[Self::shard_of(key)];
+        let mut state = shard.state.lock();
+        while state.waiters < count {
+            shard.waiter_cv.wait(&mut state);
         }
     }
 
@@ -258,32 +285,8 @@ impl HopProjectionCache {
     }
 }
 
-/// Runtime gate for the fused hop-projection memo (winner promotion:
-/// the lab's S1 fused-epoch strategy, production-framed as whole-pool nonce
-/// invalidation + Arc-shared fused tables). Default-ON: env unset → enabled.
-/// `DEGENBOT_CONCENTRATED_LIQUIDITY_PROJECTION_CACHE=0` (or off/false/disabled) disables the
-/// memo so every path re-projects its hops fresh — the A/B cutover switch for
-/// the promotion; solver intake is byte-exact either way (parity tests).
-///
-/// Read once from the process env (mirrors `FailureMode::from_env`); the
-/// engine resolves it at construction, so toggling means a process restart.
-#[must_use]
-pub fn projection_memo_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| PROJECTION_MEMO_STANCE.get().copied().unwrap_or(true))
-}
-
-/// The parsed stance (T4: the engine installer parses
-/// `DEGENBOT_CONCENTRATED_LIQUIDITY_PROJECTION_CACHE` once at construction; default ON).
-pub fn install_projection_memo_stance(enabled: bool) {
-    let _ = PROJECTION_MEMO_STANCE.set(enabled);
-}
-
-static PROJECTION_MEMO_STANCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-/// Why a `project_<family>` hop could not be projected. Granular-but-grouped:
-/// each variant maps 1:1 to a failure mode the flat match today encodes as a
-/// bare `return`.
+/// Why a `project_<family>` hop could not be projected — the shared reason
+/// vocabulary across rows, rendered by `short_label` for JSONL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingHopReason {
     /// The pool's state entry was missing from `BotState`.
@@ -322,6 +325,9 @@ pub enum MissingHopReason {
     /// reverted in the hook or the manager), so no fee could make it a hop.
     /// Clearable: a later measurement supersedes the refusal.
     HookFeeRefused,
+    /// F2: the measured charge is a rebate (negative), which cannot be searched
+    /// at the white-box walk's fee-0 floor; never priced as zero.
+    HookFeeRebate,
 }
 
 /// One unprojectable hop inside a resolved path: the failing pool
@@ -337,6 +343,29 @@ pub struct HopDeficit {
     /// Why this hop could not be projected.
     pub reason: MissingHopReason,
 }
+
+/// Why [`resolve_hops`] refused the path itself before projection (an arity
+/// error, not a hop deficit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolveHopsError {
+    /// A path with fewer than two hops is not a solvable composition.
+    TooFewHops {
+        /// The number of hops supplied.
+        hops: usize,
+    },
+}
+
+impl std::fmt::Display for ResolveHopsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooFewHops { hops } => {
+                write!(f, "resolve_hops: path has {hops} hop(s), need at least 2")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ResolveHopsError {}
 impl std::fmt::Display for MissingHopReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
@@ -351,6 +380,7 @@ impl std::fmt::Display for MissingHopReason {
             Self::NotViable => "pool not viable in the swap direction",
             Self::HookFeeUnmeasured => "hook-carried charge never measured in this direction",
             Self::HookFeeRefused => "chain refuses this pool direction",
+            Self::HookFeeRebate => "hook rebate (negative charge) cannot be searched at fee 0",
             Self::Quarantined => "pool quarantined (tainted surface, ADR-040)",
         };
         f.write_str(s)
@@ -387,6 +417,7 @@ impl MissingHopReason {
             Self::NotViable => "not_viable",
             Self::HookFeeUnmeasured => "hook_fee_unmeasured",
             Self::HookFeeRefused => "hook_fee_refused",
+            Self::HookFeeRebate => "hook_fee_rebate",
             Self::Quarantined => "quarantined",
         }
     }
@@ -401,14 +432,13 @@ fn log_invalidation(pool_ref: &MixedPoolRef, hop_index: usize, reason: MissingHo
     );
 }
 
-/// The cross-family projection dispatcher — the body of the former flat
-/// `#[expect(too_many_lines)]` `resolve_path` loop. Callers log the returned
-/// reason at `debug` with the path context this signature deliberately does
-/// not receive. Owns the accumulators (`max_update_block`,
-/// `state_nonces`), the `valid` flag, and the stop-at-first-`Err`
-/// invalidation; returns the `MissingHopReason` of the first unprojectable
-/// hop (its hop-level detail also goes to `debug` via `log_invalidation`),
-/// or `None` when the whole path projected.
+/// The cross-family projection dispatcher. Callers log each returned deficit
+/// at `debug` with the path context this signature deliberately does not
+/// receive. Owns the accumulators (`max_update_block`, `state_nonces`) and
+/// the `valid` flag, which is true only when the deficit list is empty. Every
+/// failing hop is collected into the returned deficit vector and the walk
+/// continues, so the path state machine can clear each responsible pool
+/// independently.
 ///
 /// Projections are MEMOIZED in `cache` keyed by `(pool_type, pool_key,
 /// zero_for_one)` and validated against the pool's live `state_nonce`: a
@@ -420,6 +450,11 @@ fn log_invalidation(pool_ref: &MixedPoolRef, hop_index: usize, reason: MissingHo
 /// `projection_count` (optional probe) counts actual family projections —
 /// the cache-miss metric separating "N paths re-walked one dirty pool"
 /// from "one walk served N paths" (tests + solve-phase telemetry).
+/// # Errors
+///
+/// [`ResolveHopsError::TooFewHops`] when `pool_refs.len() < 2`: an arity
+/// refusal is not an empty deficit list, so callers can never mistake it for
+/// a fully-projected path.
 pub fn resolve_hops(
     core: &BotState,
     pool_refs: &[MixedPoolRef],
@@ -430,9 +465,9 @@ pub fn resolve_hops(
     // 'cache' were empty — never read a hit, never store an entry —
     // so the promoted S1 cache differs in build cost ONLY. The engine
     // resolves the default once at construction
-    // ('projection_memo_enabled').
+    // from its instance config.
     memo: bool,
-) -> Vec<HopDeficit> {
+) -> Result<Vec<HopDeficit>, ResolveHopsError> {
     resolved.hops.clear();
     resolved.valid = false;
     resolved.state_nonces.clear();
@@ -447,7 +482,9 @@ pub fn resolve_hops(
             hops = pool_refs.len(),
             "resolve_hops: path has <2 hops"
         );
-        return Vec::new();
+        return Err(ResolveHopsError::TooFewHops {
+            hops: pool_refs.len(),
+        });
     }
 
     resolved.hops.reserve(pool_refs.len());
@@ -558,7 +595,7 @@ pub fn resolve_hops(
     if deficits.is_empty() {
         resolved.valid = true;
     }
-    deficits
+    Ok(deficits)
 }
 
 #[cfg(test)]
@@ -577,6 +614,20 @@ mod tests {
     use alloy::primitives::{Address, U128, U256};
     use degenbot_pools::solve::{HopType, MixedPoolRef, ResolvedHop, ResolvedMixedPath};
     use degenbot_pools::{ConcentratedLiquidityWordProfile, IntTickRangeCrossing};
+
+    /// Test wrapper: every non-arity test path has >=2 hops, so unwrap the
+    /// arity Result and keep the existing deficit-vector assertions unchanged.
+    fn resolve_hops(
+        core: &BotState,
+        pool_refs: &[MixedPoolRef],
+        resolved: &mut ResolvedMixedPath,
+        cache: &HopProjectionCache,
+        projection_count: Option<&mut u64>,
+        memo: bool,
+    ) -> Vec<HopDeficit> {
+        super::resolve_hops(core, pool_refs, resolved, cache, projection_count, memo)
+            .expect("test path has at least two hops")
+    }
 
     fn ref_v3(pool_key: u64) -> MixedPoolRef {
         MixedPoolRef {
@@ -1210,7 +1261,7 @@ mod tests {
     /// Path arity is layered: a single-hop input projects nothing at
     /// resolution, so no shorter-than-two path ever reaches a solve surface
     /// through this intake — and the intake's unified contract refuses one
-    /// regardless (the retired all-concentrated-liquidity body used to solve single hops).
+    /// regardless.
     #[test]
     fn all_concentrated_liquidity_solve_refuses_a_single_hop_path() {
         let mut core = BotState::new();
@@ -1224,10 +1275,12 @@ mod tests {
         let mut r = ResolvedMixedPath::default();
         let mut pc = 0u64;
         assert_eq!(
-            resolve_hops(&core, &refs, &mut r, &cache, Some(&mut pc), true),
-            [] as [HopDeficit; 0]
+            super::resolve_hops(&core, &refs, &mut r, &cache, Some(&mut pc), true),
+            Err(ResolveHopsError::TooFewHops { hops: 1 }),
+            "a single hop is refused as arity error, not an empty deficit list"
         );
         assert_eq!(pc, 0, "a single hop is not a projectable path");
+        assert!(!r.valid, "arity refusal leaves the resolved path invalid");
         assert!(
             all_concentrated_liquidity_solve(&r).is_none(),
             "single-hop inputs never solve"
@@ -1302,9 +1355,11 @@ mod tests {
                     let (_, walked) =
                         cache_ref.get_or_project((HopType::V3, 0x0bad_c0de, true), 42, || {
                             walks_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            // Widen the miss window so slow/sparse schedulers
-                            // (CI) genuinely overlap the flight.
-                            std::thread::sleep(std::time::Duration::from_millis(25));
+                            // Deterministic overlap: hold the one flight owner
+                            // until every other requester is parked on the
+                            // key's condvar, instead of sleeping a fixed window.
+                            cache_ref
+                                .wait_for_waiters((HopType::V3, 0x0bad_c0de, true), THREADS - 1);
                             Ok((
                                 ResolvedHop::V2 {
                                     state: degenbot_math::v2::IntHopState::new(

@@ -426,6 +426,10 @@ mod tests {
                 // empty block → maximal decrease; the clamp must still hold.
                 let next = fee(bf, 0, gl, params(Some(min), 8, 2));
                 prop_assert!(next >= min, "next={next} < min={min}");
+                prop_assert!(
+                    next <= bf.max(min),
+                    "next={next} > max(bf={bf}, min={min}) on the decrease path"
+                );
             }
         });
     }
@@ -528,7 +532,7 @@ mod tests {
     }
 
     /// A zero gas target with non-zero usage has no divisor for the delta, so a
-    /// block that used gas is a typed refusal (the pre-cutover panic path).
+    /// block that used gas is a typed refusal.
     #[test]
     fn zero_gas_target_with_nonzero_usage_is_a_typed_refusal() {
         assert_eq!(

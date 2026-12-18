@@ -79,10 +79,12 @@ class TestBuildPoolRequest:
     """Tests for the generic construction knobs BuildPoolRequest declares."""
 
     def test_carries_the_construction_knobs(self):
-        """The generic request declares its optional knobs and route policy."""
-        declared = {f.name: f for f in fields(BuildPoolRequest)}
-        assert {"silent", "state_block", "construction_route"} <= set(declared)
-        assert declared["construction_route"].default is None
+        """The generic request carries only its consumed optional knobs."""
+        req = BuildPoolRequest(silent=True, state_block=42, construction_route=ConstructionRoute())
+        assert (req.silent, req.state_block) == (True, 42)
+        assert isinstance(req.construction_route, ConstructionRoute)
+        with pytest.raises(TypeError):
+            BuildPoolRequest(bpt_idx=1)  # type: ignore[call-arg]
 
     def test_construction_route_defaults_to_the_generic_only_route(self):
         """A bare route attempts the generic rung and no factory."""

@@ -4,9 +4,8 @@
 //!
 //! Both V3 and V4 use the same mathematical formulas with the same
 //! valid tick range `[-887272, 887272]` and the same sqrt-ratio range.
-//! The V3 naming is `get_sqrt_ratio_at_tick` / `get_tick_at_sqrt_ratio`;
-//! the V4 naming is `get_sqrt_price_at_tick` / `get_tick_at_sqrt_price`.
-//! Both names are provided as aliases here.
+//! This module exports `get_sqrt_ratio_at_tick_internal` and
+//! `get_tick_at_sqrt_ratio_internal`.
 //!
 //! See: <https://github.com/Uniswap/v3-core/blob/v1.0.0/contracts/libraries/TickMath.sol>
 //! See: <https://github.com/Uniswap/v4-core/blob/v4.0.0/src/libraries/TickMath.sol>
@@ -216,8 +215,8 @@ pub const fn min_usable_tick(tick_spacing: i32) -> i32 {
 
 /// Compress a tick by the spacing, rounding toward negative infinity.
 ///
-/// Matches Solidity's `tick / tick_spacing` with rounding toward zero,
-/// then adjusting for negative values.
+/// Uses Euclidean division (`tick.div_euclid(tick_spacing)`), which floors
+/// toward negative infinity rather than truncating toward zero.
 #[must_use]
 pub const fn compress(tick: i32, tick_spacing: i32) -> i32 {
     tick.div_euclid(tick_spacing)

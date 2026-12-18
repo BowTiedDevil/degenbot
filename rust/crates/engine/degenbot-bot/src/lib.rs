@@ -70,67 +70,36 @@ pub mod instruments {
     pub struct PipelineInstruments;
 
     impl PipelineInstruments {
-        /// no-op (ADR-041 epoch race)
         pub fn observe_header_to_publish(&self, _secs: f64) {}
-        /// no-op (header receipt → solve completion)
         pub fn observe_header_to_solved(&self, _secs: f64) {}
-        /// no-op (ADR-041 streaming stage wait)
         pub fn observe_streaming_age(&self, _secs: f64) {}
-        /// no-op (ADR-041 I3 stale drops)
         pub fn count_stale_drop(&self) {}
-        /// no-op
         pub fn observe_header_to_first_log(&self, _secs: f64) {}
-        /// no-op
         pub fn observe_log_burst(&self, _secs: f64) {}
-        /// no-op
         pub fn observe_settle_wait(&self, _secs: f64) {}
-        /// no-op
         pub fn observe_log_decode(&self, _secs: f64) {}
-        /// no-op
         pub fn observe_state_apply(&self, _secs: f64) {}
-        /// no-op
         pub fn count_block(&self) {}
-        /// no-op
         pub fn count_log_received(&self) {}
-        /// no-op
         pub fn count_log_applied(&self) {}
-        /// no-op
         pub fn count_log_apply_missed(&self) {}
-        /// no-op
         pub fn count_reorg_window(&self) {}
-        /// no-op
         pub fn count_reorg_unwound_pool(&self) {}
-        /// no-op
         pub fn observe_reorg_depth(&self, _blocks: u64) {}
-        /// no-op
         pub fn count_reorg_recovery_dropped(&self) {}
-        /// no-op (benign late-admit family)
         pub fn count_late_log_admitted(&self) {}
-        /// no-op
         pub fn observe_quiesce_window(&self, _ms: u64) {}
-        /// no-op
         pub fn count_ws_log_seen(&self) {}
-        /// no-op
         pub fn count_log_decoded(&self) {}
-        /// no-op
         pub fn count_log_undecoded(&self) {}
-        /// no-op
         pub fn count_solver_verify_block(&self) {}
-        /// no-op
         pub fn count_backfill(&self) {}
-        /// no-op
         pub fn observe_cgroup_throttled(&self, _events_delta: u64, _usecs_delta: u64) {}
-        /// no-op
         pub fn observe_state_lock_wait(&self, _site: &str, _mode: &str, _secs: f64) {}
-        /// no-op
         pub fn observe_state_lock_hold(&self, _site: &str, _mode: &str, _secs: f64) {}
-        /// no-op (ADR-040)
         pub fn set_quarantined_pools(&self, _count: usize) {}
-        /// no-op (ADR-040)
         pub fn count_sim_error_reason(&self, _reason: &str) {}
-        /// no-op
         pub fn set_process_rss_bytes(&self, _bytes: u64) {}
-        /// no-op
         pub fn observe_epoch_logs(
             &self,
             _seen: u64,
@@ -140,22 +109,14 @@ pub mod instruments {
             _closing_block: u64,
         ) {
         }
-        /// no-op
         pub fn observe_publish_cycle(&self, _secs: f64) {}
-        /// no-op
         pub fn count_rewind(&self) {}
-        /// no-op
         pub fn observe_rewind_duration(&self, _secs: f64) {}
-        /// no-op
         pub fn set_state_head_lag(&self, _head_minus_clock: i64) {}
-        /// no-op
         pub fn set_seconds_since_header(&self, _secs: f64) {}
-        /// no-op
         pub fn set_seconds_since_apply(&self, _secs: f64) {}
-        /// no-op (backrun frame-decision family)
         pub fn count_backrun_frame(&self, _decision: &str, _reason: &str) {}
 
-        /// no-op (pending-transaction feed sample, by source)
         #[expect(
             clippy::too_many_arguments,
             reason = "one flat sample of a closed 7-field status snapshot, by source"
@@ -172,23 +133,14 @@ pub mod instruments {
             _reconnects: u64,
         ) {
         }
-        /// no-op
         pub fn observe_mutex_hold_duration(&self, _secs: f64, _arm: &'static str) {}
-        /// no-op
         pub fn observe_solve_duration(&self, _secs: f64, _arm: &'static str) {}
-        /// no-op
         pub fn observe_per_path_solve_duration(&self, _secs: f64) {}
-        /// no-op
         pub fn observe_per_path_gate_duration(&self, _secs: f64) {}
-        /// no-op
         pub fn count_solves_executed(&self) {}
-        /// no-op
         pub fn set_registered_paths(&self, _count: u64) {}
-        /// no-op
         pub fn set_intake_backlog(&self, _role: &str, _depth: u64) {}
-        /// no-op
         pub fn count_candidates_found(&self, _arm: &'static str, _n: u64) {}
-        /// no-op (storage-prefetch lane report)
         pub fn add_storage_prefetch(
             &self,
             _derived: u64,
@@ -198,57 +150,31 @@ pub mod instruments {
             _skipped: Option<&'static str>,
         ) {
         }
-        /// no-op
         pub fn observe_simulate_duration(&self, _secs: f64) {}
-        /// no-op
         pub fn add_jit_lookups(&self, _hits: u64, _misses: u64) {}
-        /// no-op
         pub fn observe_jit_compilation(&self, _kind: &'static str, _success: bool, _secs: f64) {}
-        /// no-op
         pub fn set_jit_resident_programs(&self, _count: u64) {}
-        /// no-op
         pub fn set_jit_code_bytes(&self, _bytes: u64) {}
-        /// no-op
         pub fn count_simulate_verdict(&self, _verdict: &str) {}
-        /// no-op
         pub fn observe_dispatch_profits(&self, _gross_wei: f64, _net_wei: f64) {}
-        /// no-op
         pub fn observe_dispatch_gas(&self, _gas: u64) {}
-        /// no-op
         pub fn count_submit_outcome(&self, _outcome: &str) {}
-        /// no-op (registration-skip family)
         pub fn count_registration_skip(&self, _reason: &str) {}
-        /// no-op
         pub fn observe_submit_latency(&self, _secs: f64) {}
-        /// no-op
         pub fn add_profit_realized(&self, _wei: f64) {}
-        /// no-op
         pub fn add_profit_missed(&self, _wei: f64) {}
-        /// no-op
         pub fn count_monitor_outcome(&self, _outcome: &str) {}
-        /// no-op
         pub fn count_clamp(&self) {}
-        /// no-op
         pub fn count_error(&self, _kind: &'static str) {}
-        /// no-op
         pub fn count_solver_state_check(&self) {}
-        /// no-op
         pub fn set_detached_in_flight(&self, _count: u64) {}
-        /// no-op
         pub fn count_detached_stale_dropped(&self) {}
-        /// no-op
         pub fn count_detached_applied(&self) {}
-        /// no-op (cold-start trace: degraded-cycle counter)
         pub fn count_detached_degraded_cycle(&self) {}
-        /// no-op
         pub fn count_detached_send_failed(&self) {}
-        /// no-op
         pub fn count_detached_merge_panic(&self) {}
-        /// no-op (admission-shed cycles)
         pub fn count_detached_shed(&self) {}
-        /// no-op (retained admission keys expired by the retention window)
         pub fn count_detached_leads_expired(&self, _n: u64) {}
-        /// no-op (per-epoch `WalkMemo` stats tap — five scalar observations)
         pub fn add_walk_memo_epoch(
             &self,
             _probes: u64,
@@ -267,14 +193,12 @@ pub mod instruments {
         None
     }
 
-    /// no-op (the fleet profile metric is otel-gated)
     pub fn note_fleet_profile(_summary: &crate::arb_engine::FleetProfileSummary) {}
 
     /// The census vocabulary, shared with the otel build (data-only here;
     /// the default build compiles zero metrics code).
     pub use crate::census::CensusEvent;
 
-    /// no-op census door: metrics are compiled out of this build. The
     /// event still type-checks the emit sites so both builds share one
     /// call surface.
     pub fn record(_event: CensusEvent) {
@@ -317,8 +241,8 @@ pub mod crawl {
         AdmissionSettings, CrawlAbort, DiscoveredHop, RegistrationAdmission,
     };
     pub use crate::arb_engine::crawl::controller::{
-        CrawlConfig, CrawlConfigError, CrawlController, CrawlRequestError, RunOutcome, SeatHold,
-        SnapshotArm,
+        CrawlConfig, CrawlConfigError, CrawlController, CrawlRequestError, DiscoveryTrigger,
+        RunOutcome, SeatHold, SnapshotArm,
     };
     pub use crate::arb_engine::crawl::discovery::DiscoveredPath;
     pub use crate::arb_engine::crawl::flights::{
@@ -327,7 +251,7 @@ pub mod crawl {
     };
     pub use crate::arb_engine::crawl::policy::{
         touched_tokens, BatchPolicyOracle, CrawlPathPolicy, DenyWhy, DuplicatePoolPolicy,
-        HopBounds, HopComposition, LiquidityFloor, LiquidityProxy, OracleError,
+        HopBounds, HopComposition, LiquidityFloor, LiquidityProxy, LiquidityReading, OracleError,
         PathCompositionView, PathPolicyVerdict, PolicyCandidate, PolicyRefusal, PoolIdentityTag,
         TokenFilter,
     };
@@ -347,11 +271,3 @@ pub mod otel;
 pub mod profiling;
 pub mod strategy_host;
 pub mod telemetry;
-
-// Hard cutover: the process-global rayon pool (`configure_rayon_
-// solver_pool`) is retired with the rayon dispatch arms it served — every
-// solve bin rides the fleet-hosted executor or the dedicated private tokio
-// runtime, and the resolve fan-out runs on scoped std threads. The
-// two-runtime contract stands: the ambient I/O runtime keeps the headroom
-// cores; the solve-executor bins are sized from `solve_worker_count()` and
-// its leftover, never from raw `available_parallelism`.

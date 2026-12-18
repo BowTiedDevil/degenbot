@@ -6,11 +6,70 @@ use alloy::eips::BlockId;
 use alloy::primitives::{Address, Bytes, StorageValue, B256, U256, U64};
 use alloy::providers::ParamsWithBlock;
 use alloy::rpc::client::BatchRequest;
+use alloy::rpc::json_rpc::{RpcRecv, RpcSend};
 
 use degenbot_core::errors::ProviderResult;
 
 use super::AlloyProvider;
 use crate::error_class::IntoProviderError;
+
+/// One member of a JSON-RPC batch before dispatch. The inner waiter is private
+/// so a caller cannot read it before the batch has been sent.
+struct BatchMember<T> {
+    waiter: alloy::rpc::client::Waiter<T>,
+}
+
+/// The sent round trip. Waiting members are only settleable through this
+/// value, which exists only after `BatchRound::dispatch` awaited the send;
+/// the dispatch-before-settle order is therefore carried by the types rather
+/// than repeated as a comment at each call site.
+struct DispatchedBatch {
+    context: &'static str,
+}
+
+impl DispatchedBatch {
+    async fn settle<T: RpcRecv>(&self, member: BatchMember<T>) -> ProviderResult<T> {
+        member
+            .waiter
+            .await
+            .map_err(|e| e.into_provider_error(self.context))
+    }
+}
+
+/// A JSON-RPC batch under construction. Members are added through `Self::add`
+/// and can only be settled after `Self::dispatch` consumes the builder.
+struct BatchRound<'a> {
+    batch: BatchRequest<'a>,
+    context: &'static str,
+}
+
+impl<'a> BatchRound<'a> {
+    fn new(batch: BatchRequest<'a>, context: &'static str) -> Self {
+        Self { batch, context }
+    }
+
+    fn add<T: RpcRecv, P: RpcSend>(
+        &mut self,
+        method: &'static str,
+        params: &P,
+    ) -> ProviderResult<BatchMember<T>> {
+        let waiter = self
+            .batch
+            .add_call::<_, T>(method, params)
+            .map_err(|e| e.into_provider_error(self.context))?;
+        Ok(BatchMember { waiter })
+    }
+
+    async fn dispatch(self) -> ProviderResult<DispatchedBatch> {
+        self.batch
+            .send()
+            .await
+            .map_err(|e| e.into_provider_error(self.context))?;
+        Ok(DispatchedBatch {
+            context: self.context,
+        })
+    }
+}
 
 /// The failure context of the batched account read ([`AlloyProvider::get_account_at`]):
 /// one context for the whole batch, since one round trip has one failure.
@@ -160,7 +219,8 @@ impl AlloyProvider {
             return Ok(Vec::new());
         }
         self.retry_with_backoff(|| async {
-            let mut batch = BatchRequest::new(self.inner.client());
+            let mut round =
+                BatchRound::new(BatchRequest::new(self.inner.client()), GET_STORAGE_CONTEXT);
             let mut waiters = Vec::with_capacity(slots.len());
             for (address, position) in slots {
                 // One `ParamsWithBlock` shape per member: the block tag
@@ -169,27 +229,14 @@ impl AlloyProvider {
                 // height quantity and EIP-1898 pin alike, since `block` IS the
                 // serial read's own `BlockId`.
                 let params = ParamsWithBlock::new((*address, *position), block);
-                let waiter = batch
-                    .add_call::<_, StorageValue>("eth_getStorageAt", &params)
-                    .map_err(|e| e.into_provider_error(GET_STORAGE_CONTEXT))?;
-                waiters.push(waiter);
+                waiters.push(round.add::<StorageValue, _>("eth_getStorageAt", &params)?);
             }
-            // Awaiting the batch is what dispatches it (see `get_account_at`:
-            // the waiters are dropped rather than read on a transport failure,
-            // so one classified error never becomes N unclassifiable ones).
-            batch
-                .send()
-                .await
-                .map_err(|e| e.into_provider_error(GET_STORAGE_CONTEXT))?;
+            let dispatched = round.dispatch().await?;
             let mut outcomes = Vec::with_capacity(waiters.len());
             for waiter in waiters {
                 // One slot's member settles here and its failure stops here: a
                 // refused member is THIS slot's answer, never the round's.
-                outcomes.push(
-                    waiter
-                        .await
-                        .map_err(|e| e.into_provider_error(GET_STORAGE_CONTEXT)),
-                );
+                outcomes.push(dispatched.settle(waiter).await);
             }
             Ok(outcomes)
         })
@@ -316,33 +363,15 @@ impl AlloyProvider {
             // differ across the three reads by construction, and it is the
             // serial reads' own `BlockId`.
             let params = ParamsWithBlock::new(address, block);
-            let mut batch = BatchRequest::new(self.inner.client());
-            let balance = batch
-                .add_call::<_, U256>("eth_getBalance", &params)
-                .map_err(|e| e.into_provider_error(GET_ACCOUNT_CONTEXT))?;
-            let nonce = batch
-                .add_call::<_, U64>("eth_getTransactionCount", &params)
-                .map_err(|e| e.into_provider_error(GET_ACCOUNT_CONTEXT))?;
-            let code = batch
-                .add_call::<_, Bytes>("eth_getCode", &params)
-                .map_err(|e| e.into_provider_error(GET_ACCOUNT_CONTEXT))?;
-            // Awaiting the batch is what dispatches it. Its own failure is
-            // reported here, and the waiters are dropped rather than read:
-            // a dropped response channel would turn one classified transport
-            // error into an unclassifiable oneshot error per member.
-            batch
-                .send()
-                .await
-                .map_err(|e| e.into_provider_error(GET_ACCOUNT_CONTEXT))?;
-            let balance = balance
-                .await
-                .map_err(|e| e.into_provider_error(GET_ACCOUNT_CONTEXT))?;
-            let nonce = nonce
-                .await
-                .map_err(|e| e.into_provider_error(GET_ACCOUNT_CONTEXT))?;
-            let code = code
-                .await
-                .map_err(|e| e.into_provider_error(GET_ACCOUNT_CONTEXT))?;
+            let mut round =
+                BatchRound::new(BatchRequest::new(self.inner.client()), GET_ACCOUNT_CONTEXT);
+            let balance = round.add::<U256, _>("eth_getBalance", &params)?;
+            let nonce = round.add::<U64, _>("eth_getTransactionCount", &params)?;
+            let code = round.add::<Bytes, _>("eth_getCode", &params)?;
+            let dispatched = round.dispatch().await?;
+            let balance = dispatched.settle(balance).await?;
+            let nonce = dispatched.settle(nonce).await?;
+            let code = dispatched.settle(code).await?;
             Ok(AccountRead {
                 balance,
                 nonce: nonce.to::<u64>(),
@@ -390,45 +419,28 @@ impl AlloyProvider {
             return Ok(Vec::new());
         }
         self.retry_with_backoff(|| async {
-            let mut batch = BatchRequest::new(self.inner.client());
+            let mut round =
+                BatchRound::new(BatchRequest::new(self.inner.client()), GET_ACCOUNTS_CONTEXT);
             let mut waiters = Vec::with_capacity(addresses.len());
             for address in addresses {
                 // One `ParamsWithBlock` per address: every member pins the same
                 // block tag, and each address's three reads share one pair.
                 let params = ParamsWithBlock::new(*address, block);
-                let balance = batch
-                    .add_call::<_, U256>("eth_getBalance", &params)
-                    .map_err(|e| e.into_provider_error(GET_ACCOUNTS_CONTEXT))?;
-                let nonce = batch
-                    .add_call::<_, U64>("eth_getTransactionCount", &params)
-                    .map_err(|e| e.into_provider_error(GET_ACCOUNTS_CONTEXT))?;
-                let code = batch
-                    .add_call::<_, Bytes>("eth_getCode", &params)
-                    .map_err(|e| e.into_provider_error(GET_ACCOUNTS_CONTEXT))?;
+                let balance = round.add::<U256, _>("eth_getBalance", &params)?;
+                let nonce = round.add::<U64, _>("eth_getTransactionCount", &params)?;
+                let code = round.add::<Bytes, _>("eth_getCode", &params)?;
                 waiters.push((balance, nonce, code));
             }
-            // Awaiting the batch is what dispatches it (see `get_account_at`:
-            // the waiters are dropped rather than read on a transport failure,
-            // so one classified error never becomes N unclassifiable ones).
-            batch
-                .send()
-                .await
-                .map_err(|e| e.into_provider_error(GET_ACCOUNTS_CONTEXT))?;
+            let dispatched = round.dispatch().await?;
             let mut reads = Vec::with_capacity(waiters.len());
             for (balance, nonce, code) in waiters {
                 // One address's three members settle here and their failures
                 // stop here: a refused member is THIS address's answer, never
                 // the round's.
                 let read: ProviderResult<AccountRead> = async {
-                    let balance = balance
-                        .await
-                        .map_err(|e| e.into_provider_error(GET_ACCOUNTS_CONTEXT))?;
-                    let nonce = nonce
-                        .await
-                        .map_err(|e| e.into_provider_error(GET_ACCOUNTS_CONTEXT))?;
-                    let code = code
-                        .await
-                        .map_err(|e| e.into_provider_error(GET_ACCOUNTS_CONTEXT))?;
+                    let balance = dispatched.settle(balance).await?;
+                    let nonce = dispatched.settle(nonce).await?;
+                    let code = dispatched.settle(code).await?;
                     Ok(AccountRead {
                         balance,
                         nonce: nonce.to::<u64>(),

@@ -613,46 +613,36 @@ fn the_projection_without_a_state_owner_transports_a_stale_row() {
     assert_eq!(projected_reasons(&gated), vec![EarlyDropReason::Stale]);
 }
 
-// -- the poisoned-registry recovery ----------------------------------------
+// -- the poisoned-registry refusal ------------------------------------------
 
-/// The projection READS a poisoned registry (the caller's frame keeps
-/// simulating) rather than treating it as "nothing flagged". The authoritative
-/// passes keep their loud failure on the same state — their panic unit tests
-/// live beside the passes.
+/// The projection REFUSES a poisoned registry loudly, the same loud contract
+/// finalization has, instead of reading torn policy state.
 #[test]
-fn the_projection_recovers_poisoned_registries() {
+#[should_panic(expected = "pool_divergence mutex poisoned")]
+fn the_projection_refuses_poisoned_registries_like_finalization() {
     let ledger = registries();
-    ledger
-        .divergence
-        .lock()
-        .expect("divergence memo")
-        .record_divergence(PoolDivergenceKey::V2(POOL_A), 100);
-    {
-        let mut registry = ledger.fee_on_transfer.lock().expect("fot registry");
-        registry.record_suspicion(WETH, PoolDivergenceKey::V2(POOL_A), 100);
-        registry.record_suspicion(WETH, PoolDivergenceKey::V2(POOL_B), 100);
-    }
     poison_under_guard(&ledger.divergence);
     poison_under_guard(&ledger.fee_on_transfer);
-
-    let projection = project(
+    project(
         &ledger,
         100,
         0,
         50,
-        vec![
-            projected_candidate(1, POOL_A, OTHER, 100_000),
-            projected_candidate(2, POOL_B, WETH, 100_000),
-            projected_candidate(3, POOL_B, OTHER, 100_000),
-        ],
+        vec![projected_candidate(1, POOL_A, OTHER, 100_000)],
     );
-    assert_eq!(
-        projected_reasons(&projection),
-        vec![
-            EarlyDropReason::DivergentPool,
-            EarlyDropReason::FeeOnTransfer
-        ],
-        "the poisoned memos are still READ, not treated as empty"
+}
+
+/// The fee-on-transfer lock takes the same loud poison contract.
+#[test]
+#[should_panic(expected = "fot_registry mutex poisoned")]
+fn the_projection_refuses_a_poisoned_fee_on_transfer_registry() {
+    let ledger = registries();
+    poison_under_guard(&ledger.fee_on_transfer);
+    project(
+        &ledger,
+        100,
+        0,
+        50,
+        vec![projected_candidate(1, POOL_A, OTHER, 100_000)],
     );
-    assert_eq!(projected_ids(&projection), vec![3]);
 }

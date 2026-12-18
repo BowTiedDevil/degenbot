@@ -36,6 +36,7 @@ use crate::projection::{
 };
 use crate::updater::run::apply::apply_canonical_deltas;
 use crate::updater::run::substrate::ChunkSubstrate;
+use crate::updater::run::test_support::relational_state as state;
 use crate::updater::test_chain::ScriptedChain;
 
 const CHAIN: u64 = 1;
@@ -201,38 +202,6 @@ fn commit_block(
         outcome.committed().is_some(),
         "block {number} commits inside the evidence policy"
     );
-}
-
-const TABLES: [&str; 6] = [
-    "aave_v3_assets",
-    "aave_v3_users",
-    "aave_v3_collateral_positions",
-    "aave_v3_asset_configs",
-    "aave_v3_contracts",
-    "erc20_tokens",
-];
-
-fn dump(conn: &Connection, table: &str) -> Vec<String> {
-    let mut statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
-    let columns = statement.column_count();
-    let mut rows = statement.query([]).unwrap();
-    let mut out = Vec::new();
-    while let Some(row) = rows.next().unwrap() {
-        let mut cells = Vec::with_capacity(columns);
-        for index in 0..columns {
-            cells.push(format!("{:?}", row.get_ref(index).unwrap()));
-        }
-        out.push(cells.join("|"));
-    }
-    out.sort();
-    out
-}
-
-fn state(conn: &Connection) -> Vec<(String, Vec<String>)> {
-    TABLES
-        .iter()
-        .map(|table| ((*table).to_string(), dump(conn, table)))
-        .collect()
 }
 
 fn pending_creations(path: &std::path::Path) -> i64 {
@@ -588,6 +557,58 @@ fn baseline_writer(
         )
         .unwrap();
     (handle, writer)
+}
+
+/// Recovery has no separate preparation window, so its substrate seeds the
+/// restored market families through the recovery apply transaction itself
+/// before any retained delta replays.
+#[test]
+fn a_recovery_apply_seeds_the_restored_market_assets_for_recreation_replay() {
+    let dir = TempDir::new().unwrap();
+    let path = seed(&dir.path().join("recovery-seed.db"));
+    let ancestor = BASE;
+    let observation = observed(BASE + 2);
+    let (_handle, mut writer) = baseline_writer(&path, observation);
+
+    commit_block(&mut writer, BASE + 1, &[], observation);
+    writer
+        .advance(
+            ObservationRound::Canonical(
+                CanonicalRound::new(observation, i64::try_from(BASE + 1).unwrap()).unwrap(),
+            ),
+            NOW_MS,
+        )
+        .unwrap();
+    let segment = CanonicalSegment::new(vec![replacement_anchor(BASE + 1, hash_at(BASE))]).unwrap();
+    let input = RecoveryInput::new(observation, segment, writer.branch()).unwrap();
+    writer
+        .advance(ObservationRound::Noncanonical, NOW_MS)
+        .unwrap();
+
+    let outcome = writer
+        .recover(
+            &input,
+            |recovery| {
+                recovery.restore()?;
+                let chain = i64::try_from(recovery.chain_id()).unwrap();
+                let mut substrate = ChunkSubstrate::lazy(chain);
+                substrate.load_market_families(&**recovery, recovery.market_id(), chain)?;
+                let assets = substrate.asset_ids();
+                let row = substrate
+                    .lookup_asset_row("underlying", "0x0000000000000000000000000000000000000001")
+                    .map_err(|error| DbError::Decode(error.to_string()))?;
+                assert!(row.is_some(), "the restored asset row is seeded");
+                Ok::<Vec<i64>, RecoveryApplyError>(assets)
+            },
+            NOW_MS,
+        )
+        .unwrap_or_else(|error| panic!("the recovery commits: {error}"));
+    assert_eq!(outcome.branch().height(), ancestor);
+    let assets = outcome.output();
+    assert!(
+        assets.contains(&1),
+        "the recovery substrate seed holds the restored market asset: {assets:?}"
+    );
 }
 
 /// The LPRXIO production shape: a checkpoint that predates a chunk which creates

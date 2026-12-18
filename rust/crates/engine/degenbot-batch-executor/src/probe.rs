@@ -13,8 +13,7 @@
 //! well-formed-looking batch and then finds its own record among whatever the
 //! lane happened to drain next. Two concurrent callers can then take one
 //! another's answers, and a cancelled caller leaves an outcome queued for its
-//! successor (the temporary session-side lock and reap exist only to paper over
-//! that).
+//! successor.
 //!
 //! [`ProbeExecutor`] removes the correlation problem instead of managing it:
 //!
@@ -50,9 +49,7 @@
 //!
 //! 1. build ONE [`ProbeExecutor`] per capital posture with
 //!    [`ProbeConfig::from_verdict`] over the session's sim-side handles
-//!    (`SimRuntime` — no signer, no nonce lane, no relay URLs are needed, so the
-//!    retired "build a submission-capable executor and refuse at the entry"
-//!    dance has no replacement);
+//!    (`SimRuntime` — no signer, no nonce lane, no relay URLs are needed);
 //! 2. hand it a [`BatchWork`] carrying the caller's one raw row (path id, fixed
 //!    input, its hop outputs / consumed inputs, the block facts) and no payload
 //!    rows;
@@ -60,12 +57,6 @@
 //!    report: `records` carry the assembly + simulate verdicts (profitable /
 //!    gas-unprofitable / typed revert failure / exception) and the receipt, and
 //!    `encoded` carries the planning evidence (calldata, native value, target).
-//!
-//! Because the call owns its outcome, the session lock and the abandoned-probe
-//! reaping are unnecessary rather than merely correct: concurrent probes are
-//! not serialized, nothing is shielded against cancellation for correctness,
-//! and the ordered lane has no probe entry to refuse (`enqueue_probe`,
-//! `ProbeRefusal`, and the shared-drain drain are gone).
 
 use std::sync::Arc;
 
@@ -453,11 +444,12 @@ mod tests {
     /// future holding it is DROPPED. For a future that can never resolve, that is
     /// the only way the stage ends — so a signal here is proof of the abort, not
     /// of the work finishing.
-    struct DropProof(Arc<Mutex<Vec<u64>>>, u64);
+    struct DropProof(Arc<Mutex<Vec<u64>>>, u64, Arc<tokio::sync::Notify>);
 
     impl Drop for DropProof {
         fn drop(&mut self) {
             self.0.lock().unwrap().push(self.1);
+            self.2.notify_one();
         }
     }
 
@@ -469,6 +461,8 @@ mod tests {
         wedged: Vec<u64>,
         entered: Arc<Mutex<Vec<u64>>>,
         dropped: Arc<Mutex<Vec<u64>>>,
+        entered_now: tokio::sync::mpsc::UnboundedSender<u64>,
+        dropped_now: Arc<tokio::sync::Notify>,
     }
 
     impl SimLeaf<BatchWork, SimStageOutput> for WedgeStage {
@@ -477,10 +471,13 @@ mod tests {
             let wedge = self.wedged.contains(&block);
             let entered = Arc::clone(&self.entered);
             let dropped = Arc::clone(&self.dropped);
+            let entered_now = self.entered_now.clone();
+            let dropped_now = Arc::clone(&self.dropped_now);
             Box::pin(async move {
                 entered.lock().unwrap().push(block);
+                let _ = entered_now.send(block);
                 if wedge {
-                    let _proof = DropProof(dropped, block);
+                    let _proof = DropProof(dropped, block, dropped_now);
                     std::future::pending::<()>().await;
                 }
                 Ok(Some(SimStageOutput {
@@ -489,20 +486,6 @@ mod tests {
                 }))
             })
         }
-    }
-
-    /// Poll `condition` until it holds, failing the test on a deadline: the
-    /// runtime performs an abort on its own schedule, so an abort's effects land
-    /// on a later poll rather than inside `Drop::drop`.
-    async fn await_until(mut condition: impl FnMut() -> bool, what: &str) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while tokio::time::Instant::now() < deadline {
-            if condition() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        panic!("timed out waiting for {what}");
     }
 
     fn record(block: u64) -> BatchOutcome {
@@ -601,20 +584,31 @@ mod tests {
     async fn a_dropped_probe_aborts_its_stage_future_instead_of_detaching_it() {
         let entered = Arc::new(Mutex::new(Vec::new()));
         let dropped = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dropped_now = Arc::new(tokio::sync::Notify::new());
         let executor = ProbeExecutor::from_stage(Arc::new(WedgeStage {
             wedged: vec![100],
             entered: Arc::clone(&entered),
             dropped: Arc::clone(&dropped),
+            entered_now: entered_tx,
+            dropped_now: Arc::clone(&dropped_now),
         }));
 
-        // Start the wedged call, then drop its future mid-flight (`select!`
-        // drops the losing future) — the cancellation a caller's timeout
-        // performs.
-        tokio::select! {
-            outcome = executor.probe(batch_work(100)) => {
-                panic!("the wedged stage cannot settle: {outcome:?}")
+        // Poll the wedged call until the stage signals it genuinely entered,
+        // then drop the call future mid-flight — the cancellation a caller's
+        // timeout performs. Both gates are observable events, not sleeps.
+        let dropped_signal = dropped_now.notified();
+        {
+            let probe = executor.probe(batch_work(100));
+            tokio::pin!(probe);
+            tokio::select! {
+                outcome = &mut probe => {
+                    panic!("the wedged stage cannot settle: {outcome:?}")
+                }
+                entered_block = entered_rx.recv() => {
+                    assert_eq!(entered_block, Some(100), "the wedged stage entered");
+                }
             }
-            () = tokio::time::sleep(Duration::from_millis(5)) => {}
         }
         assert_eq!(
             *entered.lock().unwrap(),
@@ -622,13 +616,11 @@ mod tests {
             "the stage really started, so the abort below cancels live work"
         );
 
-        // The call dropped; the task it owns is aborted, and the runtime drops
-        // the stage future at that cancellation point.
-        await_until(
-            || !dropped.lock().unwrap().is_empty(),
-            "the dropped call's stage future to be dropped",
-        )
-        .await;
+        // The call future is dropped here; the task it owns is aborted, and the
+        // runtime drops the stage future at that cancellation point.
+        tokio::time::timeout(Duration::from_secs(10), dropped_signal)
+            .await
+            .expect("the dropped call's stage future is dropped");
         assert_eq!(
             *dropped.lock().unwrap(),
             vec![100],
@@ -691,11 +683,21 @@ mod tests {
         }
         let executor = ProbeExecutor::from_stage(Arc::new(PanickingStage));
         // Silence the default hook: this unwind is the assertion's subject, not
-        // a test failure in the log.
-        let hook = std::panic::take_hook();
+        // a test failure in the log. Restore it on drop so an assertion failure
+        // inside the window cannot leave the process hook silenced.
+        struct HookRestore(
+            Option<Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>>,
+        );
+        impl Drop for HookRestore {
+            fn drop(&mut self) {
+                if let Some(hook) = self.0.take() {
+                    std::panic::set_hook(hook);
+                }
+            }
+        }
+        let _restore = HookRestore(Some(std::panic::take_hook()));
         std::panic::set_hook(Box::new(|_| {}));
         let outcome = executor.probe(batch_work(100)).await;
-        std::panic::set_hook(hook);
         assert_eq!(
             outcome.expect_err("no outcome survives the stage's death"),
             ProbeError::Abandoned

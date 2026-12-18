@@ -1,6 +1,6 @@
 # ADR-043: The observability standard — four channels, a level rubric, one target taxonomy
 
-**Status: accepted** (2026-09-12, ergo epic `RAYW7I`; migration phases `N57KBH` -> `Y6TP27` -> `A44VW4` -> `ISESRO` -> `2PDJAL`).
+**Status: accepted** (2026-09-12, ergo epic `RAYW7I`; migration phases `N57KBH` -> `Y6TP27` -> `A44VW4` -> `ISESRO` -> `2PDJAL`; §11 records span-name ownership and diagnostic-instrument history).
 Settled in the project-wide logging/tracing/telemetry audit and reviewed by two
 peer sessions (kimi-k3, glm-5.3-flash) across two passes. The review caught
 three over-designs — a numeric verbosity ladder, a `degenbot::diag` marker
@@ -315,6 +315,22 @@ span attribute / span event that preserves the tripwire, or carry an explicit
 metric series and span events, not only console text, so a demotion that
 silently blinds a detector is a visible diff. This is the difference between a
 logging refactor and an observability regression.
+
+### 11. Span-name ownership and diagnostic-instrument history
+
+The span name `degenbot.bundle.simulate` belongs to simulation work only (the worker
+seam and the FFI seam in `degenbot-arbitrage/simulator.rs`). A retired merge-site
+marker under the same name collided with the real EVM-sim spans and flooded every
+block trace with 90–300 microsecond lookalikes.
+
+The GIL-acquire-latency probe (`degenbot-python/src/diagnostics/gil_probe.rs`) was
+built to observe a rolling-start GIL-contention deadlock. The two known culprits were
+a synchronous `#[pyfunction]` / `#[pymethod]` doing heavy work without `py.detach`, and
+the asyncio main thread parked in `_asyncio.so`'s `futex_wait` while awaiting a pyo3
+`future_into_py` future whose completion needs the GIL. The probe samples
+`PyGILState_Ensure` latency from a dedicated std thread and pairs a heartbeat
+(`mark_progress`) with its own last sample to distinguish a real deadlock from a busy
+main loop.
 
 ## Migration
 

@@ -1,8 +1,7 @@
 //! GIL-acquire-latency probe + main-loop stuck-watchdog.
 //!
-//! Purpose: measure and observe the rolling-start GIL-contention deadlock.
-//! The probe runs on a dedicated **`std::thread`** (NOT a `tokio`
-//! worker, NOT needing the GIL to make progress), so it can keep sampling
+//! Samples GIL-acquire latency from a dedicated **`std::thread`** (NOT a
+//! `tokio` worker, NOT needing the GIL to make progress), so it keeps sampling
 //! even when the main `asyncio` thread is parked holding the GIL and every
 //! `tokio` worker is blocked on `PyGILState_Ensure`.
 //!
@@ -17,26 +16,24 @@
 //! - **~µs** in the steady state — the GIL is free between Python
 //!   bytecode ticks (`CPython` releases it every `sys.getswitchinterval()`).
 //! - **> `threshold_ms`** (default 100 ms) — a single OS thread is holding
-//!   the GIL without yielding. The two known culprits:
-//!   1. A synchronous `#[pyfunction]` / `#[pymethod]` on the `build_paths`
-//!      path that does heavy work WITHOUT `py.detach` — holds the
-//!      GIL for the whole call body.
-//!   2. The asyncio main thread parked in `_asyncio.so`'s `futex_wait`
-//!      while awaiting a pyo3 `future_into_py` future whose completion
-//!      needs the GIL — the permanent-deadlock signature.
+//!   the GIL without yielding, e.g. a synchronous `#[pyfunction]` /
+//!   `#[pymethod]` that does heavy work without `py.detach`, or the asyncio
+//!   main thread parked in `_asyncio.so`'s `futex_wait` while awaiting a pyo3
+//!   `future_into_py` future whose completion needs the GIL.
 //!
-//! When `elapsed > threshold_ms`, the probe emits `[gil-probe] GIL held`
-//! with the acquire duration — a live marker of WHO was holding the GIL
-//! (correlate with the surrounding log lines).
+//! When `elapsed >= threshold_ms`, the probe emits `GIL held` with the acquire
+//! duration; correlate it with the surrounding log lines.
 //!
 //! ## Stuck-watchdog
 //!
 //! A second thread tracks "last forward progress" via an atomic timestamp
-//! updated from Python (the example's pump-dispatch loop calls
-//! `mark_progress()` after each block). If no progress for `stuck_ms`
-//! (default 30 s), it emits `[gil-probe] *** MAIN LOOP STUCK` repeatedly
-//! and dumps the probe's last sample — confirming permanent deadlock
-//! independently of the GIL (this thread never acquires the GIL).
+//! updated from Python (`mark_progress()` after each block the pump delivers
+//! and dispatches). If no progress for `stuck_ms` (default 30 s), it emits
+//! `GIL DEADLOCK confirmed` when the probe's own last sample is also stale, or
+//! `main loop idle: no progress — busy, not a GIL deadlock` when sampling stays
+//! fresh, and dumps the thread registry + futex table
+//! (`diagnostics::thread_registry::dump_to_file`). This thread never acquires
+//! the GIL, so the watchdog runs during a hard deadlock.
 
 use degenbot_core::diag;
 use degenbot_core::{op_error, op_info, op_warn};
@@ -86,7 +83,8 @@ fn failure_action(kind: &str, reason: Option<&str>) -> &'static str {
 /// block the pump delivers + dispatches). The stuck-watchdog reads this.
 ///
 /// Cheap: one relaxed atomic store. Safe to call from any thread holding
-/// the GIL (the example's main loop) — no allocation, no I/O.
+/// the GIL (the runner's outcome-drain loop in `runner/_consume.py` and the
+/// example pump-dispatch loop call it) — no allocation, no I/O.
 #[pyfunction]
 fn mark_progress() {
     LAST_PROGRESS_MS.store(now_ms(), Ordering::Relaxed);
@@ -100,10 +98,11 @@ fn mark_progress() {
 ///
 /// # Arguments
 /// * `interval_ms` — sampling period (default 50 ms).
-/// * `threshold_ms` — log `[gil-probe] GIL held` when an acquire exceeds
-///   this (default 100 ms).
-/// * `stuck_ms` — log `[gil-probe] *** MAIN LOOP STUCK` when no
-///   `mark_progress()` call for this long (default 30 000 ms).
+/// * `threshold_ms` — log `GIL held` when an acquire reaches this
+///   (default 100 ms).
+/// * `stuck_ms` — log `GIL DEADLOCK confirmed` / `main loop idle: no progress
+///   — busy, not a GIL deadlock` when no `mark_progress()` call for this long
+///   (default 30 000 ms).
 ///
 /// # Errors
 /// Returns `PyErr` only if thread spawning fails (extremely rare).
@@ -156,7 +155,8 @@ fn start_gil_probe(interval_ms: u64, threshold_ms: u64, stuck_ms: u64) -> PyResu
                 if elapsed >= threshold {
                     op_warn!(domain = pump, acquire_ms = %elapsed.as_millis(),
                         gap,
-                        "GIL held: acquire took ms — main thread holding GIL"
+                        "GIL held: acquire took {}ms",
+                        elapsed.as_millis()
                     );
                 } else {
                     diag!(domain = pump, acquire_ms = %elapsed.as_millis(),

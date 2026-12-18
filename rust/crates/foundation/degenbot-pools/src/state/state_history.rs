@@ -386,10 +386,9 @@ pub struct V3RestoreResult {
 /// a tuple to Python) reads the struct's current fields after restore rather
 /// than receiving a typed return.
 ///
-/// Balance-vector family: the three impls (Curve + Balancer weighted + stable)
-/// are byte-identical; V2/Aerodrome (reserve-pair) and V3/V4 (concentrated liquidity) adopt the
-/// trait in follow-on slices (V3 keeps `V3RestoreResult` *internally* — it
-/// never escapes the impl).
+/// Every family implements the trait (V2/Aerodrome reserve pairs, V3/V4
+/// concentrated liquidity, Curve + Balancer weighted/stable balance vectors);
+/// V3 keeps `V3RestoreResult` *internally* — it never escapes the impl.
 pub trait ReorgPoolState {
     /// Restore own mutable fields to the landed-at state strictly before
     /// `block`. Pops deltas at/after `block`; the surviving newest delta's
@@ -423,6 +422,36 @@ pub trait ReorgPoolState {
     /// before the reorg target (idempotent no-op). See ADR-016.
     #[must_use]
     fn newest_block(&self) -> Option<u64>;
+
+    /// Whether the journal carries a registration-time genesis anchor
+    /// (V2, Curve, Balancer, Aerodrome). Anchorless concentrated-liquidity
+    /// journals (V3/V4) answer `false`.
+    #[must_use]
+    fn has_genesis_anchor(&self) -> bool {
+        false
+    }
+
+    /// Block number of the earliest delta, when the journal is non-empty.
+    /// Meaningful for genesis-anchored families; anchorless families may
+    /// leave this `None`.
+    #[must_use]
+    fn earliest_block(&self) -> Option<u64> {
+        None
+    }
+
+    /// Does this journal hold state at or before `block`? The one family-aware
+    /// predicate: a genesis-anchored journal refuses a target at/before its
+    /// earliest (genesis) delta, while an anchorless journal refuses only an
+    /// empty journal.
+    #[must_use]
+    fn has_state_prior_to(&self, block: u64) -> bool {
+        if self.has_genesis_anchor() {
+            self.earliest_block()
+                .is_some_and(|earliest| earliest < block)
+        } else {
+            self.journal_len() > 0
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -751,17 +780,17 @@ impl ReorgJournal<V3BlockDelta> {
             oldest_popped_block = Some(popped.block);
         }
 
-        // SAFETY: newest >= block (we skipped the early return), so at least
-        // one delta was popped.
+        // newest >= block (we skipped the early return), so at least one delta
+        // was popped.
         let Some(oldest_block) = oldest_popped_block else {
             unreachable!("newest >= block guarantees at least one pop");
         };
 
         // accumulated_priors holds the tick-level "before" state across all
-        // rolled-back deltas. Preserve pop-order (newest→oldest, oldest wins)
-        // by reverse-iterating the accumulated map in insertion-overwrite
-        // order — HashMap has no stable order, so return them grouped; the
-        // caller applies each (`liquidity_gross_before: None` → remove tick).
+        // rolled-back deltas; the last insert per tick wins. It is a HashMap,
+        // so `tick_priors` below is emitted in arbitrary iteration order; the
+        // caller applies each entry independently (`liquidity_gross_before:
+        // None` → remove tick), so no order is guaranteed or relied on.
         let tick_priors = accumulated_priors.into_iter().collect::<Vec<_>>();
 
         Ok(V3RestoreResult {

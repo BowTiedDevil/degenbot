@@ -338,8 +338,6 @@ mod tests {
     use degenbot_rpc::verifier_support::{
         aggregate_return, call_key, tick_calldata, v4_nested_slot, v4_state_base_slot,
     };
-    use std::sync::Arc;
-
     /// A pool whose map is empty and whose active tick sits in bitmap word 0,
     /// so the live verify reads the ±2 word window around it and nothing else.
     struct ActiveWindowPool {
@@ -365,6 +363,14 @@ mod tests {
 
         fn tick_data(&self) -> &HashMap<i32, TickInfo> {
             &self.ticks
+        }
+
+        fn dbg_update_block(&self) -> u64 {
+            0
+        }
+
+        fn dbg_journal_len(&self) -> usize {
+            0
         }
     }
 
@@ -590,32 +596,10 @@ mod tests {
         .unwrap();
     }
 
-    #[derive(Clone, Default)]
-    struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for LogCapture {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for LogCapture {
-        type Writer = Self;
-
-        fn make_writer(&'writer self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    /// A live mismatch logs every typed fact the divergence set carries — one
-    /// diagnostic shape for every key, because the key only names the target.
+    /// A live mismatch reports every typed fact the divergence set carries —
+    /// one diagnostic shape for every key, because the key only names the target.
     #[tokio::test]
-    async fn live_map_mismatch_logs_every_typed_fact() {
+    async fn live_map_mismatch_reports_every_typed_fact() {
         let mut ticks = HashMap::new();
         for tick in 0..=1 {
             ticks.insert(
@@ -652,12 +636,27 @@ mod tests {
         let json = serde_json::json!({ call_key(MULTICALL3_ADDRESS, &batch): response });
         let provider = offline_provider(&json);
 
-        let capture = LogCapture::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(capture.clone())
-            .with_ansi(false)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let map = map_from_ticks(&pool.ticks, pool.tick_spacing(), Some(pool.active_tick()));
+        let facts =
+            verify_liquidity_map(&provider, LiquidityMapTarget::V3(address), &map, Some(42))
+                .await
+                .expect("the fixture reads cleanly");
+        assert_eq!(
+            facts,
+            vec![
+                LiquidityMapDivergence::TickGross {
+                    tick: 0,
+                    expected: alloy::primitives::U128::from(1),
+                    actual: alloy::primitives::U128::from(2),
+                },
+                LiquidityMapDivergence::TickGross {
+                    tick: 1,
+                    expected: alloy::primitives::U128::from(1),
+                    actual: alloy::primitives::U128::from(3),
+                },
+            ],
+            "every typed fact the divergence set carries is reported"
+        );
 
         let result = verify_live_map(
             &provider,
@@ -674,10 +673,5 @@ mod tests {
                 ..
             })
         ));
-
-        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-        assert!(logs.contains("TICK-MAP DESYNC"));
-        assert!(logs.contains("divergence_count=2"));
-        assert!(logs.contains("TickGross"));
     }
 }

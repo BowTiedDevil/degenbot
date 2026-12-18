@@ -1,9 +1,6 @@
 //! Fleet-hosted inline-sim executor (ADR-042 F4): `SimDriver`-role hosting of
-//! the pipelined inline sims — the fleet becomes the sole executor of sim
-//! units under the `fleet.stance=Fleet` migration stance. The incumbent
-//! per-path `arb-sim-{pid}` detached-thread spawn (a burst of ~85–105
-//! mostly-parked threads per cycle) retires onto a warm pooled seat set;
-//! the legacy stance keeps the incumbent runtime byte-for-byte.
+//! the pipelined inline sims — the fleet is the sole executor of sim units,
+//! on a warm pooled seat set.
 //!
 //! The seat pool is the budget's `SimDriver` slot cap (worker-fleet.md §5 —
 //! today's `SimSlots` cap, `fleet.sim_slot_cap` terminal override), and the
@@ -394,8 +391,9 @@ mod fleet_sim_stance_tests {
     use crate::arb_engine::executor_ab_probe::load_corpus_fixture;
     use crate::arb_engine::inline_sim::PipelinedSims;
     use crate::arb_engine::inline_sim::{
-        AccessListRow, CapturedSwapRow, InlineSimFailure, InlineSimRequest, InlineSimulator,
-        InlineSwapFamily, SimReceipt, SimulatedPathResult,
+        AccessListRow, CapturedSwapRow, CapturedSwapScalars, CapturedSwapState, InlineSimFailure,
+        InlineSimRefusal, InlineSimRequest, InlineSimulator, InlineSwapFamily, SimReceipt,
+        SimulatedPathResult,
     };
     use crate::arb_engine::solve_cycle::SolveCycleShared;
     use crate::arb_engine::BlockMetadata;
@@ -418,14 +416,17 @@ mod fleet_sim_stance_tests {
         }
     }
     impl InlineSimulator for CorpusSim {
-        fn simulate_path(&self, request: InlineSimRequest) -> Option<SimulatedPathResult> {
+        fn simulate_path(
+            &self,
+            request: InlineSimRequest,
+        ) -> Result<SimulatedPathResult, InlineSimRefusal> {
             self.thread_names
                 .lock()
                 .push(std::thread::current().name().map_or_default(str::to_owned));
             let hop0 = (request.optimal_input % U256::from(u64::MAX)).to::<u64>();
             if request.path_id % 11 == 5 {
                 // Exercise the failure-payload contract through both arms.
-                return Some(SimulatedPathResult {
+                return Ok(SimulatedPathResult {
                     path_id: request.path_id,
                     gross_profit: U256::ZERO,
                     net_profit: U256::ZERO,
@@ -451,7 +452,7 @@ mod fleet_sim_stance_tests {
                     }),
                 });
             }
-            Some(SimulatedPathResult {
+            Ok(SimulatedPathResult {
                 path_id: request.path_id,
                 gross_profit: U256::from(hop0 % 1_000_000 + 7),
                 net_profit: U256::from(hop0 % 1_000_000 + 3),
@@ -481,9 +482,15 @@ mod fleet_sim_stance_tests {
                         .unwrap_or(I256::ZERO),
                     amount1: I256::try_from(i128::from(hop0 % 4_900_000_000u64))
                         .unwrap_or(I256::ZERO),
-                    sqrt_price_x96: U256::from(1u128) << 96,
-                    liquidity: U256::from(1_000_000u64),
-                    tick: 0,
+                    state: if request.hops.len() > 2 {
+                        CapturedSwapState::Concentrated(CapturedSwapScalars {
+                            sqrt_price_x96: U256::from(1u128) << 96,
+                            liquidity: U256::from(1_000_000u64),
+                            tick: 0,
+                        })
+                    } else {
+                        CapturedSwapState::AmountsOnly
+                    },
                 }],
                 hop_count: request.hops.len(),
                 failure: None,
@@ -572,7 +579,8 @@ mod fleet_sim_stance_tests {
             slot.install(crate::arb_engine::boot_stamp::BootStamp::of(
                 degenbot_workers::dispatcher::FleetBoot::from_config(
                     degenbot_substrate::stance::config(),
-                ),
+                )
+                .expect("quota detection in the fleet test fixture"),
             ))
             .expect("the fixture's boot rides this process's own fleet boot");
         }

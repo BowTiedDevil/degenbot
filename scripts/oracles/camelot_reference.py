@@ -7,8 +7,9 @@ Solidly/Aerodrome versions.
 The get_y solver is also Camelot-specific (different convergence check).
 """
 
-from evm_shim import raise_if_invalid_uint256
+from evm_shim import EVMRevertError
 from solidly_stable_reference import calc_d as solidly_calc_d
+from solidly_stable_reference import calc_k as solidly_calc_k
 
 
 def f_camelot(x0: int, y: int) -> int:
@@ -35,27 +36,22 @@ def k_camelot(
 ) -> int:
     """Calculate the Camelot k invariant for unnormalized reserves.
 
-    Same mathematical form as Solidly calc_k but exposed as a separate function
-    because Camelot codebases import it by name.
+    Camelot codebases import this name; the invariant is the shared Solidly
+    `calc_k` implementation.
 
     Returns:
         The computed integer value.
 
     """
-    x = balance_0 * 10**18 // decimals_0
-    y = balance_1 * 10**18 // decimals_1
-    a = (x * y) // 10**18
-    b = (x * x) // 10**18 + (y * y) // 10**18
-    raise_if_invalid_uint256(a * b)
-    return a * b // 10**18
+    return solidly_calc_k(balance_0, balance_1, decimals_0, decimals_1)
 
 
 def get_y_camelot(
     x_0: int,
     xy: int,
     y: int,
-    decimals0: int | None = None,  # noqa: ARG001  # unused — see below
-    decimals1: int | None = None,  # noqa: ARG001  # unused — see below
+    decimals0: int | None = None,  # ruff: ignore[unused-function-argument] — see below
+    decimals1: int | None = None,  # ruff: ignore[unused-function-argument] — see below
 ) -> int:
     """Solve for y in the Camelot invariant using Newton's method.
 
@@ -88,4 +84,4 @@ def get_y_camelot(
                 return y
         elif y_prev - y <= 1:
             return y
-    return y
+    raise EVMRevertError(error="Failed to converge on a value for y")

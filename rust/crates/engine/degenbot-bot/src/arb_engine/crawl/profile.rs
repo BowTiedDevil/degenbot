@@ -14,9 +14,7 @@
 //! the profile, and renders the counters and the block.
 
 use crate::arb_engine::crawl::receipt::{CrawlReceipt, StageSplit, UnitStage};
-use crate::bot_core::registration_ledger::{
-    PipelineReport, RegistrationOutcome, RegistrationUnitOutcome,
-};
+use crate::bot_core::registration_ledger::{PipelineReport, RegistrationUnitOutcome};
 
 /// The line tag the profile and counters blocks carry.
 ///
@@ -260,9 +258,6 @@ pub struct CrawlSummary {
     pub report: PipelineReport,
     /// The unit-stage wall-time aggregate.
     pub profile: StageProfile,
-    /// Breakdown labels in first-seen order: `Counter.most_common`'s tie-break,
-    /// which a sorted map alone cannot reproduce.
-    first_seen: Vec<String>,
 }
 
 impl CrawlSummary {
@@ -274,36 +269,21 @@ impl CrawlSummary {
     pub fn absorb(&mut self, receipt: &CrawlReceipt) {
         self.report.absorb(&receipt.outcome);
         self.profile.absorb(receipt);
-        if let Some(label) = folded_label(&receipt.outcome) {
-            if !self.first_seen.iter().any(|seen| seen == label) {
-                self.first_seen.push(label.to_owned());
-            }
-        }
     }
 
     /// The `n` most frequent skip reasons, count first and first-seen order for
     /// ties — `Counter.most_common(n)`'s order.
     ///
-    /// A label the counters hold but this fold never recorded (foreign counter
-    /// mutation) is ranked after the recorded ones rather than dropped from the
-    /// line.
+    /// The counter map itself carries first-seen order (an insertion-ordered
+    /// `IndexMap`), so the order cannot drift from the counts.
     #[must_use]
     pub fn top_reasons(&self, n: usize) -> Vec<(&str, usize)> {
         let mut ranked: Vec<(&str, usize)> = self
-            .first_seen
+            .report
+            .skip_reasons
             .iter()
-            .filter_map(|label| {
-                self.report
-                    .skip_reasons
-                    .get(label)
-                    .map(|count| (label.as_str(), *count))
-            })
+            .map(|(label, count)| (label.as_str(), *count))
             .collect();
-        for (label, count) in &self.report.skip_reasons {
-            if !self.first_seen.iter().any(|seen| seen == label) {
-                ranked.push((label.as_str(), *count));
-            }
-        }
         // The sort is stable: equal counts keep their first-seen order.
         ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         ranked.truncate(n);
@@ -337,26 +317,6 @@ impl CrawlSummary {
     #[must_use]
     pub fn stage_profile_lines(&self) -> Vec<String> {
         self.profile.summary_lines()
-    }
-}
-
-/// The breakdown label one fold records, if it records one.
-///
-/// The core fold inserts at most one label per receipt: a skip's own label, the
-/// cap stop's tag, a register failure's tag, or the duplicate tag for a
-/// deduplicated registration. A rejection and a created registration insert
-/// nothing (their counts carry them).
-fn folded_label(outcome: &RegistrationUnitOutcome) -> Option<&str> {
-    match outcome {
-        RegistrationUnitOutcome::Skip { label, .. } => Some(label.as_label()),
-        RegistrationUnitOutcome::Cap => Some(RegistrationOutcome::PathCap.as_str()),
-        RegistrationUnitOutcome::RegisterFailed { .. } => {
-            Some(RegistrationOutcome::RegisterFailed.as_str())
-        }
-        RegistrationUnitOutcome::Registered { created: false, .. } => {
-            Some(RegistrationOutcome::Dup.as_str())
-        }
-        RegistrationUnitOutcome::Reject { .. } | RegistrationUnitOutcome::Registered { .. } => None,
     }
 }
 
@@ -417,7 +377,7 @@ fn group_digits(integer: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::bot_core::registration_ledger::OutcomeLabel;
+    use crate::bot_core::registration_ledger::{OutcomeLabel, RegistrationOutcome};
 
     use super::*;
 
@@ -794,19 +754,46 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 ("build-v3-refused", 3),
-                ("build-v3:ConnectionError", 1),
-                ("dup", 1),
-                ("path-cap", 1),
                 ("path-rejected-memo", 3),
+                ("path-cap", 1),
                 ("register-fail", 1),
+                ("dup", 1),
                 ("v4-hook-rejected", 1),
+                ("build-v3:ConnectionError", 1),
             ],
-            "the counters are the core fold's; only the render orders them"
+            "the counter map carries insertion order; the render ranks by count"
         );
         assert_eq!(
             summary.progress_line(),
             "[build_paths] Progress: 1 paths registered, 8 skipped, 0 token-filtered, 1 engine-rejected, 1 register-fail, 1 cap-skipped, 1 duplicates {skip_reasons: build-v3-refused=3, path-rejected-memo=3, path-cap=1, register-fail=1, dup=1, v4-hook-rejected=1, build-v3:ConnectionError=1}"
         );
+    }
+
+    #[test]
+    fn skip_reasons_map_carries_insertion_order_without_a_side_index() {
+        let mut summary = CrawlSummary::default();
+        for (seq, outcome) in [
+            skip(RegistrationOutcome::BuildV3Refused, true),
+            skip(RegistrationOutcome::BuildV2Refused, true),
+            skip(RegistrationOutcome::BuildV3Refused, true),
+            skip(RegistrationOutcome::BuildV2Refused, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            summary.absorb(&receipt(seq as u64, outcome, StageSplit::truncated(&[1])));
+        }
+        let map_order: Vec<_> = summary
+            .report
+            .skip_reasons
+            .iter()
+            .map(|(label, count)| (label.as_str(), *count))
+            .collect();
+        assert_eq!(
+            map_order,
+            [("build-v3-refused", 2), ("build-v2-refused", 2)]
+        );
+        assert_eq!(summary.top_reasons(8), map_order);
     }
 
     #[test]

@@ -44,9 +44,6 @@ pub(crate) fn decode_i128_net(s: &str) -> Result<i128, DbError> {
 /// # Errors
 ///
 /// Returns [`DbError::Decode`] if the non-null value is not a valid `U256`.
-// Deliberately reference-free: the aave row decoders inline their own optional
-// decode (see `RowGet for Option<U256>` in rows/aave.rs) so this helper stays
-// unreferenced and its `expect` below stays fulfilled.
 #[expect(dead_code)]
 pub(crate) fn decode_opt_u256(s: Option<&str>) -> Result<Option<U256>, DbError> {
     s.map(decode_u256).transpose()

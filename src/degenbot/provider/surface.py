@@ -1,13 +1,14 @@
-"""The provider surface — the ONE home of the sync/async trees' shared contract logic (ADR-086).
+"""The provider surface — the ONE home of the get-logs filter normalization (ADR-086).
 
 The two provider trees are two call-convention adapters over the Rust pyclass
 pair; their agreement is pinned by :mod:`tests.provider.test_sync_async_parity`,
 never maintained by hand. The logic that is *not* a one-line delegation lives
 here, once, so the trees shrink to delegation: the ``get_logs`` filter
-normalization and validation, and the typed payload coercions both trees call.
+normalization and validation. Typed payloads are returned as ``cast`` of the
+Rust value, not coerced here.
 
 The block-tag resolution precedent (:mod:`degenbot.provider.block_helpers`)
-stays block-only; this module carries the get-logs + payload coercions.
+stays block-only; this module carries the get-logs normalization.
 """
 
 from __future__ import annotations

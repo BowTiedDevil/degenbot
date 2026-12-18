@@ -43,7 +43,7 @@ pub fn extend_account(material: &mut Vec<u8>, read: &AccountRead) {
 pub struct LegFacts {
     pub label: &'static str,
     pub wall: Duration,
-    /// Round trips paid: one per drained hub round, one per serial read.
+    /// Round trips paid: one per drained hub round.
     pub rounds: u64,
     pub storage_fetches: u64,
     pub account_fetches: u64,

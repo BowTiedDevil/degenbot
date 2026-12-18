@@ -337,6 +337,9 @@ fn runtime_for(
         token1_id: weth_id,
         address: v2,
         fees: v2_fee_pair(),
+        variant: degenbot_pools::DexVariant::UniswapV2,
+        factory: alloy::primitives::Address::ZERO,
+        stable_swap: false,
     });
     market_context(
         Some(Arc::new(degenbot_substrate::RouteRegistry::new(index))),
@@ -491,6 +494,9 @@ async fn sequence_deficit_pools_capture_inject_reproduce() {
                     address: v2,
                     token0: token,
                     token1: WETH,
+                    variant: degenbot_pools::DexVariant::UniswapV2,
+                    factory: alloy::primitives::Address::ZERO,
+                    stable_swap: false,
                 },
                 state: V2State {
                     reserve0: 100_000_000_000u128,
@@ -546,6 +552,9 @@ async fn sequence_deficit_pools_capture_inject_reproduce() {
                     address: v2,
                     token0: token,
                     token1: WETH,
+                    variant: degenbot_pools::DexVariant::UniswapV2,
+                    factory: alloy::primitives::Address::ZERO,
+                    stable_swap: false,
                 },
                 state: V2State {
                     reserve0: 100_000_000_000u128,

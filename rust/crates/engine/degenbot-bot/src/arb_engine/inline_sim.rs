@@ -1,4 +1,4 @@
-//! The inline-sim hook seam ).
+//! The inline-sim hook seam.
 //!
 //! ADR-019 D7 keeps the engine free of strategy-simulation types — so the
 //! inline simulation (run the per-path EVM sim inside the Rust
@@ -61,16 +61,11 @@ use crate::arb_engine::ArbitrageEngine;
 use crate::arb_engine::BlockMetadata;
 use alloy::primitives::{Address, B256, I256, U256};
 use degenbot_pools::solve::{MixedPoolRef, SolvePathResult};
-// the pipelined sim scheduler moved here beside `PendingSim` /
+// the pipelined sim scheduler lives here beside `PendingSim` /
 // `SimulatedPathResult`; it takes the cycle context from `solve_cycle` and
-// owns the once-per-process boot-refusal latch ).
+// owns the boot-refusal log latch.
 use super::solve_cycle::SolveCycleShared;
 use degenbot_core::op_error;
-// one loud line for the sticky sim-fleet boot refusal — the
-// materializer surfaces the typed Err on EVERY dispatch; the log rides a
-// once-flag so a refused boot cannot spam the per-block cadence.
-static SIM_BOOT_REFUSAL_LOGGED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 /// The cycle's inline-sim posture: the ONE value the walk's clamp/sim gates, the
 /// admission floor's counting seam, and the delivery window's seam read.
 ///
@@ -133,7 +128,7 @@ pub struct InlineSimRequest {
     /// The clamp-committed per-hop consumed inputs (wei), path order.
     pub consumed_inputs: Vec<U256>,
     /// The solver's per-hop outputs (wei), path order — the step outputs the
-    /// encoder must feed forward (T4: the sim's `SolveStep` rows).
+    /// encoder must feed forward.
     pub hop_outputs: Vec<U256>,
     /// The per-hop solve-time state nonces.
     pub state_nonces: Vec<u64>,
@@ -187,17 +182,50 @@ impl InlineSwapFamily {
         self.registered_family().tag()
     }
 }
+/// The post-swap concentrated-liquidity state a V3/V4 `Swap` event carries,
+/// mirrored field-for-field from the sim's capture type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapturedSwapScalars {
+    /// Post-swap `sqrtPriceX96`.
+    pub sqrt_price_x96: U256,
+    /// Post-swap active liquidity.
+    pub liquidity: U256,
+    /// Post-swap tick.
+    pub tick: i32,
+}
+
+/// The post-swap state a family's `Swap` event states — the family tag that
+/// keeps a V2 row from being read as carrying a price, liquidity, or tick it
+/// never had. Mirrors `degenbot_simulation::PostSwapState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturedSwapState {
+    /// The family's event states amounts only — no post-swap price, liquidity,
+    /// or tick exists in the row.
+    AmountsOnly,
+    /// The family's event states the post-swap concentrated-liquidity state.
+    Concentrated(CapturedSwapScalars),
+}
+
+impl CapturedSwapState {
+    /// The post-swap scalars, or `None` when the family's event states none.
+    #[must_use]
+    pub const fn scalars(self) -> Option<CapturedSwapScalars> {
+        match self {
+            Self::AmountsOnly => None,
+            Self::Concentrated(scalars) => Some(scalars),
+        }
+    }
+}
+
 /// Primitive mirror of `degenbot_simulation::CapturedSwap` — the swap events
 /// the sim inspector decoded.
 ///
 /// The two types cannot be merged (this crate must not depend on
 /// `degenbot-simulation`), so the tie is MECHANICAL rather than a doc claim:
 /// `degenbot-arbitrage/tests/captured_swap_mirror_parity.rs` builds one row of
-/// each from one table and asserts field parity, including the one place the
-/// spellings differ — the capture states its post-swap state as the
-/// family-tagged `PostSwapState` (absence for V2), while this row is flat and
-/// carries the projection's zero words. A field added, renamed, or re-typed on
-/// either side fails there.
+/// each from one table and asserts field parity, including the family-tagged
+/// post-swap state (`AmountsOnly` for V2, `Concentrated` for V3/V4). A field
+/// added, renamed, or re-typed on either side fails there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CapturedSwapRow {
     /// The pool/PoolManager contract that emitted the event.
@@ -213,16 +241,9 @@ pub struct CapturedSwapRow {
     /// Amount of token1/currency1, signed in the emitting family's own
     /// perspective (see `amount0`).
     pub amount1: I256,
-    /// Post-swap `sqrtPriceX96` (V3/V4) or the flat stand-in `U256::ZERO` for
-    /// a family that states none (V2). The capture holds ABSENCE instead
-    /// (`PostSwapState::AmountsOnly`); this row's zero is the projection, and
-    /// no reader may treat it as a measured price.
-    pub sqrt_price_x96: U256,
-    /// Post-swap active liquidity (V3/V4) or the V2 stand-in (see
-    /// `sqrt_price_x96`).
-    pub liquidity: U256,
-    /// Post-swap tick (V3/V4) or the V2 stand-in (see `sqrt_price_x96`).
-    pub tick: i32,
+    /// The post-swap state the family's event states — absence is
+    /// `CapturedSwapState::AmountsOnly`, never a minted zero measurement.
+    pub state: CapturedSwapState,
 }
 /// Primitive mirror of `degenbot_arbitrage::RevertingFrame` — the failing
 /// frame the engine attributed, carried across this seam field for field.
@@ -252,9 +273,9 @@ pub struct InlineRevertingFrame {
     /// Gas spent by the failing frame.
     pub gas_used: u64,
 }
-/// A failed inline simulation, rendered for the `[sim-fail]` rows (T3's
-/// render contract). `fail_index` is `Some(call idx)` when one specific
-/// simulated call reverted; `revert_data` is the raw revert payload.
+/// A failed inline simulation, rendered for the `[sim-fail]` rows.
+/// `fail_index` is `Some(call idx)` when one specific simulated call
+/// reverted; `revert_data` is the raw revert payload.
 // Not `Eq`: the reverted-frame swap rows carry signed amounts (`CapturedSwapRow`
 // is `PartialEq` only), the same standing as the capture mirrors beside it.
 #[derive(Clone, Debug, PartialEq)]
@@ -318,14 +339,12 @@ pub struct SimulatedPathResult {
     /// The hop count (the caller's `path_info` reshape input).
     pub hop_count: usize,
     /// `Some` = the path failed simulation (`[sim-fail]` render through the
-    /// payload; T3). A failed payload carries no useful profit/gas values.
+    /// payload). A failed payload carries no useful profit/gas values.
     pub failure: Option<InlineSimFailure>,
 }
-/// A scheduled-but-maybe-unfinished inline sim ). The solve
-/// worker schedules the eager EVM simulation and keeps walking paths; the
-/// receipt is polled non-blockingly (delivery as soon as each sim lands)
-/// and joined at bin end. The in-flight slot (budget-derived pacing cap)
-/// moves into the driver thread and releases when the sim finishes.
+/// A scheduled-but-maybe-unfinished inline sim. The solve worker schedules
+/// the eager EVM simulation and keeps walking paths; the receipt is polled
+/// non-blockingly (delivery as soon as each sim lands) and joined at bin end.
 #[must_use]
 pub struct PendingSim {
     rx: std::sync::mpsc::Receiver<Option<SimulatedPathResult>>,
@@ -387,16 +406,53 @@ impl PendingSim {
         }
     }
 }
+/// Why the inline-sim hook refused a composed path without producing a
+/// payload. The trait returns this typed refusal, so the degrade reason is
+/// the hook's actual cause rather than one collapsed constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineSimRefusal {
+    /// A hop's pool was unregistered between solve and dispatch.
+    UnregisteredPool,
+    /// A solved amount did not fit the seam's u128 projection.
+    ProjectionOverflow,
+    /// The target `PoolManager` did not match the registered pool's manager.
+    PoolManagerMismatch,
+    /// Any other hook refusal (including an unencodable hop family).
+    HookRefused,
+}
+
+impl InlineSimRefusal {
+    /// The stable `simulate.error_reason` tag for this refusal cause.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::UnregisteredPool => "pool_not_registered",
+            Self::ProjectionOverflow => "projection_overflow",
+            Self::PoolManagerMismatch => "pool_manager_mismatch",
+            Self::HookRefused => "hook_refused",
+        }
+    }
+}
+
+impl std::fmt::Display for InlineSimRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
 /// The hook the outer driver installs (ADR-019 D7 dependency inversion).
 /// `Send + Sync + 'static` so the engine can hold it as
 /// `Arc<dyn InlineSimulator>` and call it from any solve/merge context.
 pub trait InlineSimulator: Send + Sync + 'static {
-    /// Simulate ONE clamp-admitted path. `None` = failed without a payload
-    /// (the entry's batch payload slot stays empty — T3's map decides the
-    /// legacy FFI sim path per entry).
-    fn simulate_path(&self, request: InlineSimRequest) -> Option<SimulatedPathResult>;
+    /// Simulate ONE clamp-admitted path. `Err` = refused without a payload
+    /// (the entry's batch payload slot stays empty and the dispatch leaf falls
+    /// back to the FFI sim path for that entry); the error names the cause.
+    fn simulate_path(
+        &self,
+        request: InlineSimRequest,
+    ) -> Result<SimulatedPathResult, InlineSimRefusal>;
     /// Eagerly START the sim for ONE clamp-admitted path and return a
-    /// receipt the worker polls/joins later ). The
+    /// receipt the worker polls/joins later. The
     /// default runs the synchronous [`InlineSimulator::simulate_path`]
     /// immediately and hands the finished value back through the receipt
     /// (stubs and sync-only hooks stay correct without threads); the
@@ -407,18 +463,13 @@ pub trait InlineSimulator: Send + Sync + 'static {
         request: InlineSimRequest,
     ) -> std::sync::mpsc::Receiver<Option<SimulatedPathResult>> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let _ = tx.send(self.simulate_path(request));
+        let _ = tx.send(self.simulate_path(request).ok());
         rx
     }
 }
-/// C3: the ONE inline-sim assembly (request + span + verdict record), shared by
-/// the production pipelined body and the otel-span tests. The former
-/// `lane_walk::inline_sim_payload` test twin — a byte-for-byte mirror the
-/// contracts pinned instead of THIS body — is retired into it (SIMSPANDUP /
-/// ADR-043 verdict discipline unchanged: the seam's `SimSpanVerdict` Drop owns
-/// the failure classification; the assembly only stamps the profitable arm).
-/// [`schedule_one`]'s span stayed open until the sim completed; that lifetime
-/// is preserved by entering the span inside this function.
+/// Build the primitive request one clamp-admitted path hands the installed
+/// inline sim: the path's hops, the clamp-committed amounts and nonces from
+/// `result`, and the cycle's block metadata.
 pub(crate) fn build_inline_sim_request(
     ctx: &crate::arb_engine::solve_cycle::SolveCycleShared,
     idx: usize,
@@ -445,23 +496,15 @@ pub(crate) fn build_inline_sim_request(
 /// degraded trace is distinguishable without arithmetic between two counters.
 const DEGRADED_VERDICT: &str = "degraded";
 
-/// The `simulate.error_reason` a degraded sim records: the hook produced no
-/// payload for a composed route. Uncomposable routes never reach this seam, so
-/// the bounded outcome class is the hook's own refusal, whose dynamic causes
-/// include an unregistered pool between solve and dispatch, the u128 projection
-/// overflow, a target `PoolManager` mismatch, and any other genuine hook refusal
-/// (ADR-107 D8).
-const DEGRADED_REASON: &str = "hook_refused";
-
 /// Run one clamp-admitted path's sim under the ONE worker-inline span
 /// (`degenbot.bundle.simulate`, explicitly parented — TLS re-entry
 /// alone forked orphan roots on worker threads). The verdict records live here
 /// (SIMSPANDUP): failure classification arrives via the seam's
 /// `SimSpanVerdict` Drop; this function stamps the successful arm plus
-/// `expected_profit`, and — since a `None` payload would otherwise leave BOTH
-/// verdict fields empty — the degrade arm with [`DEGRADED_VERDICT`] and
-/// [`DEGRADED_REASON`], counted once at the census door. `None` = hook
-/// failure with no payload.
+/// `expected_profit`, and — since a refusal would otherwise leave BOTH
+/// verdict fields empty — the degrade arm with [`DEGRADED_VERDICT`] and the
+/// refusal's own [`InlineSimRefusal::reason`], counted once at the census
+/// door. `None` = hook refusal with no payload.
 pub(crate) fn run_inline_sim(
     sim: &std::sync::Arc<dyn InlineSimulator>,
     request: InlineSimRequest,
@@ -487,17 +530,17 @@ pub(crate) fn run_inline_sim(
         n: 1,
         arm: "inline",
     });
-    let payload = sim.simulate_path(request);
-    match &payload {
-        Some(p) if p.failure.is_none() => {
+    let outcome = sim.simulate_path(request);
+    match &outcome {
+        Ok(p) if p.failure.is_none() => {
             span.record("simulate.verdict", "profitable");
         }
         // A failed payload is a sim that RAN: its classification rides the
         // payload into the batch record's `SimulateVerdict`.
-        Some(_) => {}
-        None => {
+        Ok(_) => {}
+        Err(refusal) => {
             span.record("simulate.verdict", DEGRADED_VERDICT);
-            span.record("simulate.error_reason", DEGRADED_REASON);
+            span.record("simulate.error_reason", refusal.reason());
             crate::instruments::record(crate::instruments::CensusEvent::InlineSimDegraded);
         }
     }
@@ -505,7 +548,7 @@ pub(crate) fn run_inline_sim(
         "simulate.expected_profit",
         tracing::field::display(expected_profit),
     );
-    payload
+    outcome.ok()
 }
 
 /// One scheduled sim: the parked obligation whose record the sim concludes, plus
@@ -550,15 +593,7 @@ impl PipelinedSims {
         // walk flushes the item with no payload and the window floors it again
         // for the batch (one decision, counted here; see
         // `arb_engine::admission_floor`).
-        //
-        // The suppression runs BEFORE the slot acquisition below, so a floored
-        // candidate never draws a SimDriver seat — and an ADMITTED candidate's
-        // pacing is untouched (the seat pool, the lane-2 dispatch precedence,
-        // and the receipt contract are all downstream of this early return).
-        if !crate::arb_engine::admission_floor::admit(
-            // The walk's gate is the FLOOR'S OWNER whenever it runs: this
-            // suppression is the one the counter counts.
-            Some(crate::arb_engine::admission_floor::AdmissionSeam::InlineSim),
+        if !crate::arb_engine::admission_floor::admit_inline(
             pid,
             result,
             ctx.min_profit,
@@ -566,30 +601,18 @@ impl PipelinedSims {
         ) {
             return false;
         }
-        // EXPLICIT parent at creation (TLS re-entry alone forked
-        // orphan roots on worker threads). The span is created and entered
-        // ON THE DRIVER THREAD (std thread context = no inherited span),
-        // mirroring the legacy `inline_sim_payload` worker span byte for
-        // byte so Jaeger nesting and the verdict records are unchanged:
-        // the span stays open until the sim completes instead of closing
-        // when the bin's synchronous call returns.
-        // C3: request assembly lives in ONE place; the legacy body mirrored it
-        // byte-for-byte.
+        // The request is assembled here on the driver thread; the worker's sim
+        // span is explicitly parented to the caller's span so nesting survives
+        // the thread hop, and stays open until the sim completes.
         let request =
             crate::arb_engine::inline_sim::build_inline_sim_request(ctx, idx, pid, result);
         let sim = std::sync::Arc::clone(sim);
         let parent = parent_span.clone();
         let expected_profit = result.profit;
-        // Two-runtime pacing : the slot is acquired INSIDE the
-        // driver thread, so a saturated sim pipeline parks queued sims at
-        // zero CPU cost instead of stalling the bins mid-walk (T5 window:
-        // schedule-time blocking starved the walks). Concurrent EXECUTING
-        // sims stay bounded by the budget-derived cap - the explicit
         // The sim EXECUTION body is stance-invariant: one span
         // (`degenbot.bundle.simulate`, explicitly parented under the
-        // caller's span ), one `simulate_path` call, the
-        // SIMSPANDUP verdict records, and the receipt send. The arms differ
-        // ONLY in the machinery that runs it.
+        // caller's span), one `simulate_path` call, the SIMSPANDUP verdict
+        // records, and the receipt send.
         let (tx, rx) = std::sync::mpsc::channel();
         let run_sim_body = move || {
             let payload = crate::arb_engine::inline_sim::run_inline_sim(
@@ -623,9 +646,12 @@ impl PipelinedSims {
         match crate::arb_engine::executor::global_sim_executor() {
             Ok(intake) => intake.spawn(Box::new(run_sim_body)),
             Err(err) => {
-                if !SIM_BOOT_REFUSAL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                if !ctx
+                    .sim_boot_refusal_logged
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
                     op_error!(domain = solver, error = %err,
-                        "sim dispatch skipped — the fleet boot was refused (typed, FF-T1); the item flushes un-simulated (None payload)"
+                        "sim dispatch skipped — the fleet boot was refused (typed); the item flushes un-simulated (None payload)"
                     );
                 }
                 return false;
@@ -689,11 +715,14 @@ mod inline_sim_tests {
         payload: SimulatedPathResult,
     }
     impl InlineSimulator for RecordingSim {
-        fn simulate_path(&self, request: InlineSimRequest) -> Option<SimulatedPathResult> {
+        fn simulate_path(
+            &self,
+            request: InlineSimRequest,
+        ) -> Result<SimulatedPathResult, InlineSimRefusal> {
             self.requests.lock().push(request);
             let mut payload = self.payload.clone();
             payload.path_id = 42; // echo the engine's identity on return
-            Some(payload)
+            Ok(payload)
         }
     }
     #[expect(clippy::unwrap_used)]
@@ -715,9 +744,7 @@ mod inline_sim_tests {
                 family: InlineSwapFamily::V2,
                 amount0: I256::try_from(-5_000_000_000i64).unwrap(),
                 amount1: I256::try_from(4_900_000_000i64).unwrap(),
-                sqrt_price_x96: U256::ZERO,
-                liquidity: U256::ZERO,
-                tick: 0,
+                state: CapturedSwapState::AmountsOnly,
             }],
             hop_count: 2,
             failure: None,
@@ -884,14 +911,16 @@ mod inline_sim_tests {
     )]
     fn install_sim_boot() {
         let slot = crate::arb_engine::fleet_boot::FleetBootRegistry::process().sim();
-        if !slot.boot_installed() {
-            slot.install(crate::arb_engine::boot_stamp::BootStamp::of(
-                degenbot_workers::dispatcher::FleetBoot::from_config(
-                    degenbot_substrate::stance::config(),
-                ),
-            ))
-            .expect("the fixture's boot rides this process's own fleet boot");
-        }
+        // Always validate/install this fixture's boot: an earlier sibling test
+        // installing the SAME config rides it, while a divergent installed boot
+        // fails the fixture loudly instead of leaving its assertions vacuous.
+        slot.install(crate::arb_engine::boot_stamp::BootStamp::of(
+            degenbot_workers::dispatcher::FleetBoot::from_config(
+                degenbot_substrate::stance::config(),
+            )
+            .expect("quota detection in the sim test fixture"),
+        ))
+        .expect("the fixture's boot rides this process's own fleet boot");
     }
 
     /// The seam's cycle context: four registered paths of `hops` hops each, the
@@ -1007,9 +1036,8 @@ mod inline_sim_tests {
             AdmissionSeam::DeliveryWindow,
             "the window is the only gate that runs"
         );
-        assert_eq!(
-            seam.window_count(),
-            Some(AdmissionSeam::DeliveryWindow),
+        assert!(
+            seam.owns_count_at(AdmissionSeam::DeliveryWindow),
             "and it counts its own suppression"
         );
         let mut pending = PipelinedSims::default();
@@ -1459,9 +1487,51 @@ mod inline_sim_tests {
     struct DegradingSim;
 
     impl InlineSimulator for DegradingSim {
-        fn simulate_path(&self, _request: InlineSimRequest) -> Option<SimulatedPathResult> {
-            None
+        fn simulate_path(
+            &self,
+            _request: InlineSimRequest,
+        ) -> Result<SimulatedPathResult, InlineSimRefusal> {
+            Err(InlineSimRefusal::HookRefused)
         }
+    }
+
+    /// A refusing hook whose refusal names a specific cause.
+    struct TypedRefusingSim(InlineSimRefusal);
+
+    impl InlineSimulator for TypedRefusingSim {
+        fn simulate_path(
+            &self,
+            _request: InlineSimRequest,
+        ) -> Result<SimulatedPathResult, InlineSimRefusal> {
+            Err(self.0)
+        }
+    }
+
+    #[test]
+    fn a_typed_sim_refusal_carries_its_own_reason() {
+        let reasons = [
+            (InlineSimRefusal::UnregisteredPool, "pool_not_registered"),
+            (InlineSimRefusal::ProjectionOverflow, "projection_overflow"),
+            (
+                InlineSimRefusal::PoolManagerMismatch,
+                "pool_manager_mismatch",
+            ),
+            (InlineSimRefusal::HookRefused, "hook_refused"),
+        ];
+        let all: std::collections::HashSet<_> = reasons.iter().map(|(r, _)| r.reason()).collect();
+        assert_eq!(all.len(), reasons.len(), "each cause has a distinct tag");
+        for (refusal, expected) in reasons {
+            assert_eq!(refusal.reason(), expected);
+        }
+        let sim: Arc<dyn InlineSimulator> =
+            Arc::new(TypedRefusingSim(InlineSimRefusal::ProjectionOverflow));
+        let payload = run_inline_sim(
+            &sim,
+            request_over(vec![mixed_hop(HopType::V2), mixed_hop(HopType::V4)]),
+            U256::from(1_000u64),
+            tracing::Span::none(),
+        );
+        assert!(payload.is_none());
     }
 
     fn mixed_hop(hop_type: HopType) -> MixedPoolRef {

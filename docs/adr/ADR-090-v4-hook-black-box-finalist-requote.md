@@ -35,6 +35,16 @@ event-maintained the way pool state is. The tier's answer: cache the learned
 slot *set* per hook, but read the slot *values* fresh from the node at the
 solve's anchor on every quote — values are never cached across anchors.
 
+**F2 search-tier hook charges (census).** The hook-fee census that motivated the
+recorded per-direction charge: for hook-carried (dynamic or amount-modifying)
+pools a naive fee-0 search overestimated by 1.0–1.5% for 44.7% of the
+population and 0–42% across the long tail, against arb edges of a few bps; 44%
+of the census's pool-direction walks refused outright; the biggest hook
+family's pools recorded 149.22 bps across all ten sampled pools; and 330 pools
+in the census database were genuine hookless zero-fee pools, where fee 0 is
+the truth. The durable contract is that an unmeasured hook-carried charge is
+`HookFeeUnmeasured`, never fee 0.
+
 ## Decision
 
 **The hybrid (Option C): approximate search, exact finalist re-quote.**

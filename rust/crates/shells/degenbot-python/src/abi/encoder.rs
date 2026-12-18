@@ -17,9 +17,9 @@ use pyo3::types::{PyBytes, PyList};
 /// Map an `AbiDecodeError` from the encode path to the appropriate Python
 /// exception.
 ///
-/// Fixed-point types map to `NotImplementedError` so the Python adapter can
-/// fall back to `eth_abi` (mirroring the decoder's `map_decode_error`); all other
-/// encode errors map to `ValueError`.
+/// Fixed-point types map to `NotImplementedError` (the Python wrapper
+/// re-raises it as `AbiEncodeError`); all other encode errors map to
+/// `ValueError`.
 fn map_encode_error(e: &AbiDecodeError) -> PyErr {
     if matches!(e, AbiDecodeError::FixedPointNotImplemented) {
         PyNotImplementedError::new_err(e.to_string())

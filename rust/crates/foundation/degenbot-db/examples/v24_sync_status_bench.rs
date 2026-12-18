@@ -1,4 +1,4 @@
-//! Q3DRQE v24 sync-status / migration / index-shape benchmark harness.
+//! v24 sync-status / migration / index-shape benchmark harness.
 //!
 //! Frozen procedure: benches/v24_sync_status_procedure.md
 //! Mandatory arm SQL snapshot: benches/v24_mandatory_arm.sql

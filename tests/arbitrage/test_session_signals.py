@@ -70,6 +70,22 @@ def test_handle_without_bound_still_raises_keyboard_interrupt() -> None:
     assert guard.bound is None
 
 
+def test_getsignal_refusal_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An off-main-thread getsignal refusal must not silently disable the guard."""
+
+    def _refuse(_signum: int) -> object:
+        msg = "signal only works in main thread of the main interpreter"
+        raise ValueError(msg)
+
+    monkeypatch.setattr("degenbot.runner._session_signals.signal.getsignal", _refuse)
+    guard = SignalGuard()
+
+    with pytest.raises(ValueError, match="main thread"):
+        guard.install(lambda: None)
+
+    assert guard.bound is None
+
+
 def test_a_failed_bind_leaves_the_guard_unbound(monkeypatch: pytest.MonkeyPatch) -> None:
     def _refuse(_signum: int, _handler: object) -> None:
         msg = "signal only works in main thread of the main interpreter"

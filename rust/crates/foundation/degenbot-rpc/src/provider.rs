@@ -37,15 +37,14 @@ use crate::retry_policy::{configured_retry_budget, is_idempotent_rpc_method};
 /// read timeout, but WS/IPC have no default — a half-open socket hangs the
 /// retry loop indefinitely. This bounds every attempt so a stuck transport
 /// retries (or fails) within a known wall-clock. 30s is generous for any
-/// single RPC call; `eth_simulate_v1` / very large `eth_getLogs` ranges may
-/// need a longer value via the builder/constructor arg.
+/// single RPC call; `sim_bounded()` lowers it for simulations. No public
+/// constructor raises it.
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Default maximum total attempts for provider operations (1 initial + 2
-/// retries). This is the actual production default the bot hotpath
-/// (`degenbot-bot` pump) uses — previously `10` but every `new()` call site
-/// passed `3`, making the constant misleading. Now the constant matches the
-/// hotpath default; non-hotpath updaters (Aave/pool-updater) pass their own
-/// `RPC_MAX_RETRIES` constant as an intentional override.
+/// Default maximum RETRIES for provider operations (3 retries, i.e. 4 total
+/// attempts: one initial plus three retries). This is the production default
+/// the bot hotpath (`degenbot-bot` pump) uses; non-hotpath updaters
+/// (Aave/pool-updater) pass their own `RPC_MAX_RETRIES` constant as an
+/// intentional override.
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 /// Helper macro that wraps a simple Alloy RPC call with retry logic and
 /// error classification. Reduces per-method boilerplate from 9 lines to 1.
@@ -71,8 +70,8 @@ pub struct AlloyProvider {
     /// is wrapped in `tokio::time::timeout(call_timeout, ...)`; a stuck
     /// transport (especially WS/IPC mid-read) classifies as
     /// `ProviderError::Timeout` and feeds the existing `is_retryable()`.
-    /// Default `DEFAULT_CALL_TIMEOUT` (30s); raise via the constructor for
-    /// `eth_simulate_v1` / large `eth_getLogs` ranges.
+    /// Default `DEFAULT_CALL_TIMEOUT` (30s); `sim_bounded()` lowers it for
+    /// simulations. No public constructor raises it.
     call_timeout: Duration,
     /// Cumulative wall-clock budget ONE call may spend retrying, snapshotted
     /// from `nodes.retry_budget_ms` at construction
@@ -91,6 +90,10 @@ pub struct AlloyProvider {
     /// about the handle: every clone reads the one verified value, and no
     /// hot-path call re-reads `eth_chainId`.
     verified_chain_id: Arc<OnceLock<u64>>,
+    /// The endpoint's `eth_chainId` answer, cached on first read even for an
+    /// unbound provider so repeated lineage reads pay no repeated round trip.
+    /// Separate from `verified_chain_id`, which records a successful bind.
+    chain_id_cache: Arc<OnceLock<u64>>,
     /// Whether this endpoint is already KNOWN not to serve
     /// `debug_getRawBlockAccessList` — the sticky half of the BAL transport
     /// negotiation ([`Self::get_block_access_list`]).
@@ -103,8 +106,6 @@ pub struct AlloyProvider {
     bal_raw_unsupported: Arc<AtomicBool>,
 }
 
-// Manual Clone impl makes Arc::clone sharing semantics explicit
-// (vs deriving Clone, which would produce the same code).
 impl Clone for AlloyProvider {
     fn clone(&self) -> Self {
         Self {
@@ -114,6 +115,7 @@ impl Clone for AlloyProvider {
             call_timeout: self.call_timeout,
             retry_budget: self.retry_budget,
             verified_chain_id: Arc::clone(&self.verified_chain_id),
+            chain_id_cache: Arc::clone(&self.chain_id_cache),
             bal_raw_unsupported: Arc::clone(&self.bal_raw_unsupported),
         }
     }
@@ -202,8 +204,23 @@ impl AlloyProvider {
             call_timeout: DEFAULT_CALL_TIMEOUT,
             retry_budget: configured_retry_budget(),
             verified_chain_id: Arc::new(OnceLock::new()),
+            chain_id_cache: Arc::new(OnceLock::new()),
             bal_raw_unsupported: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Wraps a pre-built provider over a transport whose chain identity is
+    /// already recorded (an offline recording or replay cassette), pinning
+    /// that chain as the provider's verified binding.
+    #[must_use]
+    pub(crate) fn from_provider_pinned_chain(
+        inner: Arc<dyn Provider<Ethereum>>,
+        chain_id: u64,
+    ) -> Self {
+        let provider = Self::from_provider(inner);
+        let _ = provider.verified_chain_id.set(chain_id);
+        let _ = provider.chain_id_cache.set(chain_id);
+        provider
     }
 }
 

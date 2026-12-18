@@ -1,81 +1,83 @@
-use super::{Operation, OperationType, ScaledTokenEventType, TransactionOperationsParser};
+use super::{
+    Operation, OperationType, ParseError, ScaledTokenEventType, TransactionOperationsParser,
+};
+
+/// The count of debt events on one operation: the single predicate the
+/// borrow/repay validators read.
+fn debt_event_count(op: &Operation<'_>) -> usize {
+    op.scaled_events
+        .iter()
+        .filter(|e| e.event_type.is_debt())
+        .count()
+}
+
+/// The count of collateral events on one operation.
+fn collateral_event_count(op: &Operation<'_>) -> usize {
+    op.scaled_events
+        .iter()
+        .filter(|e| e.event_type.is_collateral())
+        .count()
+}
+
+/// The count of collateral burns on one operation.
+fn collateral_burn_count(op: &Operation<'_>) -> usize {
+    op.scaled_events
+        .iter()
+        .filter(|e| e.event_type.is_collateral() && e.event_type.is_burn())
+        .count()
+}
 
 impl TransactionOperationsParser<'_, '_> {
     // ── the validators ───────────────────────────────────────────────────────
 
-    /// Validate one operation: a dispatch-style match over `OperationType` —
-    /// one arm per variant, mutating `op.validation_errors` on miss.
-    /// Kept as a single fn (rather than per-op validator helpers) because each
-    /// arm is 2–8 lines of predicate checks; splitting would fragment the
-    /// validation logic across ~10 helpers without improving clarity.
+    /// Validate one operation: match over `OperationType`, mutating
+    /// `op.validation_errors` on a miss-pattern. Validated variants are
+    /// Supply/Withdraw/Borrow/Repay and the other non-liquidation operation
+    /// types; liquidation, GHO-liquidation, GHO-flash-loan and unknown
+    /// operations fall through unvalidated. Kept as a single fn because each
+    /// arm is a few predicate checks.
     #[expect(clippy::too_many_lines)]
-    pub(super) fn validate_operation(op: &mut Operation<'_>) {
-        // The validators are minimal — they fill `validation_errors` with
-        // descriptive messages on miss-pattern.
+    pub(super) fn validate_operation(op: &mut Operation<'_>) -> Result<(), ParseError> {
+        // Collect miss-pattern messages; a non-empty result refuses the parse
+        // rather than leaving an unread Vec on a returned operation.
         match op.operation_type {
             OperationType::Supply => {
-                if op
-                    .scaled_events
-                    .iter()
-                    .filter(|e| e.event_type.is_collateral())
-                    .count()
-                    != 1
-                {
-                    op.validation_errors
-                        .push("SUPPLY expects 1 collateral event".into());
+                let collaterals = collateral_event_count(op);
+                if collaterals != 1 {
+                    op.validation_errors.push(format!(
+                        "SUPPLY expects 1 collateral event, got {collaterals}"
+                    ));
                 }
             }
             OperationType::Withdraw => {
-                let burns: usize = op
-                    .scaled_events
-                    .iter()
-                    .filter(|e| e.event_type.is_collateral() && e.event_type.is_burn())
-                    .count();
+                let burns = collateral_burn_count(op);
                 if burns > 1 {
                     op.validation_errors
                         .push(format!("WITHDRAW expects ≤1 collateral burn, got {burns}"));
                 }
             }
             OperationType::Borrow | OperationType::GhoBorrow => {
-                if op
-                    .scaled_events
-                    .iter()
-                    .filter(|e| e.event_type.is_debt())
-                    .count()
-                    != 1
-                {
+                let debt = debt_event_count(op);
+                if debt != 1 {
                     op.validation_errors
-                        .push("BORROW expects 1 debt event".into());
+                        .push(format!("BORROW expects 1 debt event, got {debt}"));
                 }
             }
             OperationType::Repay | OperationType::GhoRepay => {
-                if op
-                    .scaled_events
-                    .iter()
-                    .filter(|e| e.event_type.is_debt())
-                    .count()
-                    != 1
-                {
+                let debt = debt_event_count(op);
+                if debt != 1 {
                     op.validation_errors
-                        .push("REPAY expects 1 debt event".into());
+                        .push(format!("REPAY expects 1 debt event, got {debt}"));
                 }
             }
             OperationType::RepayWithAtokens => {
-                let debt = op
-                    .scaled_events
-                    .iter()
-                    .filter(|e| e.event_type.is_debt())
-                    .count();
+                let debt = debt_event_count(op);
                 if debt != 1 {
                     op.validation_errors.push(format!(
                         "REPAY_WITH_ATOKENS expects 1 debt event, got {debt}"
                     ));
                 }
-                let burns = op
-                    .scaled_events
-                    .iter()
-                    .filter(|e| e.event_type.is_collateral() && e.event_type.is_burn())
-                    .count();
+                let burns = collateral_burn_count(op);
                 if burns > 1 {
                     op.validation_errors.push(format!(
                         "REPAY_WITH_ATOKENS expects ≤1 collateral burn, got {burns}"
@@ -119,10 +121,24 @@ impl TransactionOperationsParser<'_, '_> {
                 op.validation_errors
                     .push("STKAAVE_TRANSFER expects 1 DiscountTransfer".into());
             }
-            // Liquidation / GhoLiquidation / GhoFlashLoan / Unknown get
-            // minimal validation — the LiquidationCall builder owns its
-            // validators.
-            _ => {}
+            OperationType::StkAaveTransfer => {}
+            // These variants carry no standalone validator here: the
+            // LiquidationCall builder owns the liquidation validators, and
+            // GHO flash-loan / Unknown operations are validated by their own
+            // producers. Each variant is named so a new OperationType cannot
+            // join a catch-all silently.
+            OperationType::Liquidation
+            | OperationType::GhoLiquidation
+            | OperationType::GhoFlashLoan
+            | OperationType::Unknown => {}
         }
+        if op.validation_errors.is_empty() {
+            return Ok(());
+        }
+        Err(ParseError::Validation {
+            operation_id: op.operation_id,
+            operation: format!("{:?}", op.operation_type),
+            errors: op.validation_errors.join("; "),
+        })
     }
 }

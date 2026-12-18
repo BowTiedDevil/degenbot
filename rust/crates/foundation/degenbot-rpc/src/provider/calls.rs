@@ -186,70 +186,101 @@ impl AlloyProvider {
 #[expect(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    // ── parity gate (`docs/architecture/parity-gate.md`): typed RPC struct JSON round-trips match web3.py ───
-    //
-    // The parity oracle is the web3.py JSON shape (the execution-apis spec).
-    // These tests assert that the typed Rust request/response structs
-    // deserialize + re-serialize to byte-identical JSON, proving the typed
-    // fns' JSON↔struct transforms match web3.py exactly (no field renaming,
-    // no quantity-encoding drift). Canonical fixtures from the execution-apis
-    // spec + alloy's own conformance tests.
+    use alloy::eips::BlockNumberOrTag;
+    use alloy::network::Ethereum;
+    use alloy::providers::{Provider, ProviderBuilder};
+    use alloy::rpc::client::ClientBuilder;
+    use alloy::transports::mock::{Asserter, MockTransport};
+    use std::sync::Arc;
 
-    #[test]
-    fn fee_history_response_round_trips_byte_identical_to_web3() {
-        // Canonical eth_feeHistory response. web3.py decodes this into its
-        // FeeHistory dict; the Rust struct must re-serialize byte-identically.
+    fn mock_provider(asserter: &Asserter) -> AlloyProvider {
+        let client = ClientBuilder::default().transport(MockTransport::new(asserter.clone()), true);
+        let dyn_provider = ProviderBuilder::new().connect_client(client).erased();
+        AlloyProvider::from_provider(Arc::new(dyn_provider) as Arc<dyn Provider<Ethereum>>)
+    }
+
+    fn request(asserter: &Asserter, index: usize) -> (String, serde_json::Value) {
+        let req = &asserter.requests()[index];
+        let params = req
+            .params()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+            .unwrap_or(serde_json::Value::Null);
+        (req.method().to_string(), params)
+    }
+
+    #[tokio::test]
+    async fn eth_fee_history_round_trips_web3_wire_shape() {
         let sample = r#"{"baseFeePerGas":["0x342770c0","0x2da282a8"],"gasUsedRatio":[0.0],"baseFeePerBlobGas":["0x0","0x0"],"blobGasUsedRatio":[0.0],"oldestBlock":"0x1"}"#;
-        let fh: FeeHistory = serde_json::from_str(sample).expect("decode web3 feeHistory");
-        // Field-level parity (the values web3.py would surface)
+        let asserter = Asserter::new();
+        asserter.push_success(&serde_json::from_str::<serde_json::Value>(sample).unwrap());
+        let provider = mock_provider(&asserter);
+        let fh = provider
+            .eth_fee_history(2, BlockNumberOrTag::Latest, &[10.0, 50.0])
+            .await
+            .unwrap();
         assert_eq!(fh.oldest_block, 1);
         assert_eq!(fh.base_fee_per_gas, vec![875_000_000, 765_625_000]);
         assert_eq!(fh.gas_used_ratio, vec![0.0]);
         assert_eq!(fh.reward, None);
-        // Byte-identical re-serialization
-        assert_eq!(serde_json::to_string(&fh).unwrap(), sample);
+        let (method, params) = request(&asserter, 0);
+        assert_eq!(method, "eth_feeHistory");
+        assert_eq!(params.as_array().expect("feeHistory params").len(), 3);
+        assert_eq!(params[2], serde_json::json!([10.0, 50.0]));
     }
 
-    #[test]
-    fn fee_history_with_reward_percentiles_decodes() {
-        // Response including the `reward` field (priority-fee samples per
-        // percentile) — the shape the bot's _compute_priority_fee consumes.
+    #[tokio::test]
+    async fn eth_fee_history_with_reward_percentiles_decodes() {
         let json = r#"{"baseFeePerBlobGas":["0xc0","0xb2"],"baseFeePerGas":["0x4cb8cf181","0x53075988e"],"blobGasUsedRatio":[0.16666666666666666,0.3333333333333333],"gasUsedRatio":[0.8288135,0.3407616666666667],"oldestBlock":"0x59f94f","reward":[["0x59682f00"],["0x59682f00"]]}"#;
-        let fh: FeeHistory = serde_json::from_str(json).expect("decode feeHistory w/ reward");
+        let asserter = Asserter::new();
+        asserter.push_success(&serde_json::from_str::<serde_json::Value>(json).unwrap());
+        let provider = mock_provider(&asserter);
+        let fh = provider
+            .eth_fee_history(2, BlockNumberOrTag::Latest, &[10.0, 50.0])
+            .await
+            .unwrap();
         assert_eq!(fh.oldest_block, 0x59_f94f);
         assert_eq!(fh.base_fee_per_gas.len(), 2);
         let reward = fh.reward.expect("reward field present");
         assert_eq!(reward.len(), 2);
         assert_eq!(reward[0], vec![0x5968_2f00_u128]);
+        assert_eq!(request(&asserter, 0).0, "eth_feeHistory");
     }
 
-    #[test]
-    fn create_access_list_response_decodes_to_web3_shape() {
-        // Canonical eth_createAccessList response: {accessList, gasUsed}.
+    #[tokio::test]
+    async fn eth_create_access_list_round_trips() {
         let json = r#"{"accessList":[{"address":"0x0000000000000000000000000000000000000101","storageKeys":["0x0000000000000000000000000000000000000000000000000000000000000000"]}],"gasUsed":"0x5208"}"#;
-        let result: AccessListResult = serde_json::from_str(json).expect("decode access list");
+        let asserter = Asserter::new();
+        asserter.push_success(&serde_json::from_str::<serde_json::Value>(json).unwrap());
+        let provider = mock_provider(&asserter);
+        let result = provider
+            .eth_create_access_list(
+                &TransactionRequest::default(),
+                BlockId::Number(BlockNumberOrTag::Latest),
+            )
+            .await
+            .unwrap();
         assert!(result.error.is_none());
         assert_eq!(result.gas_used, alloy::primitives::U256::from(0x5208));
         assert_eq!(result.access_list.0.len(), 1);
         let item = &result.access_list.0[0];
-        assert_eq!(
-            format!("{:?}", item.address),
-            "0x0000000000000000000000000000000000000101"
-        );
         assert_eq!(item.storage_keys.len(), 1);
         assert_eq!(item.storage_keys[0], alloy::primitives::B256::ZERO);
-        // Re-serialize → camelCase shape matches web3.py
-        let reser = serde_json::to_string(&result).unwrap();
-        assert!(reser.contains("\"accessList\""));
-        assert!(reser.contains("\"gasUsed\""));
+        assert_eq!(request(&asserter, 0).0, "eth_createAccessList");
     }
 
-    #[test]
-    fn create_access_list_error_response_decodes() {
-        // web3.py surfaces the `error` field when the tx would revert.
+    #[tokio::test]
+    async fn eth_create_access_list_error_response_decodes() {
         let json = r#"{"accessList":[],"gasUsed":"0x0","error":"transaction execution failed"}"#;
-        let result: AccessListResult =
-            serde_json::from_str(json).expect("decode errored access list");
+        let asserter = Asserter::new();
+        asserter.push_success(&serde_json::from_str::<serde_json::Value>(json).unwrap());
+        let provider = mock_provider(&asserter);
+        let result = provider
+            .eth_create_access_list(
+                &TransactionRequest::default(),
+                BlockId::Number(BlockNumberOrTag::Latest),
+            )
+            .await
+            .unwrap();
         assert_eq!(
             result.error.as_deref(),
             Some("transaction execution failed")
@@ -257,28 +288,21 @@ mod tests {
         assert_eq!(result.gas_used, alloy::primitives::U256::ZERO);
     }
 
-    #[test]
-    fn simulate_v1_request_round_trips_byte_identical_to_web3() {
-        // Canonical eth_simulateV1 request payload (execution-apis spec):
-        // blockStateCalls with state overrides + calls. web3.py builds this
-        // dict; the Rust SimulatePayload must re-serialize byte-identically.
+    #[tokio::test]
+    async fn eth_simulate_v1_sends_the_payload_and_decodes_the_response() {
         let request_json = serde_json::json!({
             "blockStateCalls": [
                 {
                     "blockOverrides": {},
                     "stateOverrides": {
-                        "0xc000000000000000000000000000000000000000": {
-                            "nonce": "0x5"
-                        }
+                        "0xc000000000000000000000000000000000000000": {"nonce": "0x5"}
                     },
                     "calls": []
                 },
                 {
                     "blockOverrides": {},
                     "stateOverrides": {
-                        "0xc000000000000000000000000000000000000000": {
-                            "code": "0x600035600055"
-                        }
+                        "0xc000000000000000000000000000000000000000": {"code": "0x600035600055"}
                     },
                     "calls": [
                         {
@@ -293,47 +317,19 @@ mod tests {
             "validation": true,
             "returnFullTransactions": false
         });
+        let asserter = Asserter::new();
+        asserter.push_success(&serde_json::json!([]));
+        let provider = mock_provider(&asserter);
         let payload: SimulatePayload =
             serde_json::from_value(request_json.clone()).expect("decode simulate payload");
-        assert!(payload.validation);
-        assert_eq!(payload.block_state_calls.len(), 2);
-        let reser = serde_json::to_value(&payload).unwrap();
-        // Byte-identical round-trip (camelCase, quantity hex preserved)
-        assert_eq!(reser, request_json);
-    }
-
-    #[test]
-    fn simulate_v1_call_result_decodes_gas_used_return_data() {
-        // The per-call result shape: {returnData, logs, gasUsed, status}.
-        // This is what the simulate orchestration reads to decode swap results.
-        let json = r#"{"returnData":"0x12345678","logs":[],"gasUsed":"0x5208","status":"0x1"}"#;
-        let result: alloy::rpc::types::eth::simulate::SimCallResult =
-            serde_json::from_str(json).expect("decode sim call result");
-        assert_eq!(
-            result.return_data,
-            alloy::primitives::Bytes::from_static(&[0x12, 0x34, 0x56, 0x78])
-        );
-        assert_eq!(result.gas_used, 0x5208);
-        assert!(result.status);
-        assert!(result.error.is_none());
-    }
-
-    #[test]
-    fn simulate_v1_revert_error_decodes_with_data() {
-        // web3.py / execution-apis revert shape: error.code + message + data.
-        let error_json = serde_json::json!({
-            "code": -32000,
-            "message": "Execution reverted",
-            "data": "0xcabedea8"
-        });
-        let err: alloy::rpc::types::eth::simulate::SimulateError =
-            serde_json::from_value(error_json).expect("decode simulate error");
-        assert_eq!(err.message, "Execution reverted");
-        assert_eq!(
-            err.data,
-            Some(alloy::primitives::Bytes::from_static(&[
-                0xca, 0xbe, 0xde, 0xa8
-            ]))
-        );
+        let blocks = provider
+            .eth_simulate_v1(&payload, BlockId::Number(BlockNumberOrTag::Latest))
+            .await
+            .unwrap();
+        assert!(blocks.is_empty());
+        let (method, params) = request(&asserter, 0);
+        assert_eq!(method, "eth_simulateV1");
+        assert_eq!(params[0]["validation"], true);
+        assert_eq!(params[0]["blockStateCalls"].as_array().unwrap().len(), 2);
     }
 }

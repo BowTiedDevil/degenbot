@@ -89,9 +89,8 @@ pub struct PyExchangeActivationSeed {
 }
 
 impl PyExchangeActivationSeed {
-    /// The carried seed in the core's borrowing shape — the seam holds the
-    /// owned fields so the core struct stays the one place the field list is
-    /// declared.
+    /// Construct the core's borrowing seed from the owned pyclass fields;
+    /// field names are checked against the core struct at compile time.
     fn to_core(&self) -> degenbot_db::ExchangeActivationSeed<'_> {
         degenbot_db::ExchangeActivationSeed {
             chain_id: self.chain_id,

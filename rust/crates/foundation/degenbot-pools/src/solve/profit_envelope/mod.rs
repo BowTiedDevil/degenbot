@@ -21,12 +21,11 @@
 //! - Every derived coefficient is computed exactly (I512); evaluation applies
 //!   CEIL division so each line can only round UP, never under-cut the curve.
 //!
-//! The derivations and the measured evaluations behind these bounds — the
-//! Solidly/Balancer-stable concavity proofs, the Curve non-concavity
-//! counterexamples, and the rejected simulation-free `t`-search — were recorded
-//! in `docs/architecture/stableswap-gate-bounds-and-solve-method-evaluation.md`,
-//! removed in the stale-docs cleanup `9e8db621e` (recoverable from git history);
-//! ADR-108 scopes the bound-certified search.
+//! Solidly/Aerodrome/Camelot stable, Balancer V2 stable, and concentrated
+//! liquidity hops are concave, so their entry tangent dominates globally.
+//! Curve stableswap is measured non-concave against its real leaf, so it keeps
+//! only the sound reserve-cap bound (no entry tangent). ADR-108 scopes the
+//! bound-certified search.
 //!
 //! **Not** a valid bound: extending the FIRST piece's Möbius map beyond its
 //! validity window (deeper later ranges can beat it). Only the entry-slope

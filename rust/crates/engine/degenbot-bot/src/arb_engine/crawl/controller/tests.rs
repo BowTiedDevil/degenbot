@@ -20,11 +20,16 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use alloy::dyn_abi::DynSolValue;
-use alloy::primitives::{address, Address, Bytes, U256};
+use alloy::primitives::{address, Address, Bytes, U128, U256};
 use async_trait::async_trait;
 use degenbot_core::errors::ProviderError;
 use degenbot_db::{DbError, GraphEdition, PathGraphData};
 use degenbot_pathfinding::PoolKind;
+use degenbot_pools::{
+    PoolTickCoverage, RegisterV3PoolParams, RegistrationLifecycle, TickInfo, V3PoolState,
+};
+use degenbot_substrate::state_lock::{LockSite, StateLock};
+use degenbot_substrate::BotState;
 use hashbrown::{HashMap, HashSet};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, Notify};
@@ -32,8 +37,9 @@ use tokio::sync::{mpsc, Notify};
 use super::{
     sweep_halt, transition, CrawlAbort, CrawlConfig, CrawlConfigError, CrawlController, CrawlEvent,
     CrawlHandle, CrawlHost, CrawlRequestError, CrawlState, CrawlStateError, CrawlUnitFuture,
-    CrawlUnitSeat, OutcomeMissing, RunFacts, RunFactsWrite, RunOutcome, SeatHold, SnapshotArm,
-    SweepEnd, SweepHalt, WaitClocks, WaitEdge, WaitExpiry, WaitFailure, WindowWait, HOLD_RECHECK,
+    CrawlUnitSeat, DiscoveryTrigger, OutcomeMissing, RunFacts, RunFactsWrite, RunOutcome, SeatHold,
+    SnapshotArm, SweepEnd, SweepHalt, WaitClocks, WaitEdge, WaitExpiry, WaitFailure, WindowWait,
+    HOLD_RECHECK,
 };
 use crate::arb_engine::crawl::admission::{DiscoveredHop, RegistrationAdmission};
 use crate::arb_engine::crawl::discovery::{
@@ -141,13 +147,15 @@ impl DiscoverySource for FixtureSource {
         Ok(Vec::new())
     }
 
-    fn candidate_tokens(&self, _kinds: &[PoolKind]) -> Result<HashSet<u64>, CrawlDiscoveryError> {
-        Ok(self.candidates.clone())
-    }
-
-    fn graph_data(&self, _kinds: &[PoolKind]) -> Result<PathGraphData, CrawlDiscoveryError> {
+    fn candidate_graph(
+        &self,
+        _kinds: &[PoolKind],
+    ) -> Result<crate::arb_engine::crawl::discovery::DiscoveryGraph, CrawlDiscoveryError> {
         self.graph_reads.fetch_add(1, Ordering::SeqCst);
-        Ok(self.data.clone())
+        Ok(crate::arb_engine::crawl::discovery::DiscoveryGraph {
+            candidates: self.candidates.clone(),
+            data: self.data.clone(),
+        })
     }
 }
 
@@ -164,7 +172,7 @@ fn skip_graph(parallel: u64) -> PathGraphData {
         let graph_id = V4_OFFSET + slot;
         data.edges.push((TOKEN_A, TOKEN_B, graph_id, PoolKind::V4));
         data.v4_lookups
-            .insert(graph_id, (V4_PM, "0xnot-a-pool-hash".to_owned()));
+            .insert(graph_id, (V4_PM, format!("0x{}", "ab".repeat(32))));
     }
     data
 }
@@ -467,6 +475,49 @@ fn config(window: usize, batch: usize) -> CrawlConfig {
         snapshot_block: None,
         state_block: Some(BLOCK),
     }
+}
+
+/// Register a Tracked V3 pool in the shared core: its default lifecycle is
+/// `Quarantined` until a registration path (or the clean-run orphan sweep)
+/// promotes it.
+fn register_quarantined_v3(state: &Arc<StateLock<BotState>>, address: Address) -> u64 {
+    let mut tick_data = HashMap::new();
+    tick_data.insert(
+        60,
+        TickInfo {
+            liquidity_gross: U128::from(100),
+            liquidity_net: 100i128,
+            block: 0,
+        },
+    );
+    state
+        .write_at(LockSite::Registration)
+        .register_v3_pool(&RegisterV3PoolParams {
+            address,
+            token0: Address::ZERO,
+            token1: Address::from([1u8; 20]),
+            fee: 3000,
+            tick_spacing: 60,
+            factory: Address::ZERO,
+            sqrt_price_x96: U256::from(1u128) << 96,
+            liquidity: 1_000_000,
+            tick: 0,
+            tick_data,
+            update_block: 0,
+            tick_data_block: None,
+            coverage: PoolTickCoverage::Tracked,
+            fetcher: None,
+            ..RegisterV3PoolParams::default()
+        })
+        .expect("test setup: V3 registration")
+}
+
+fn v3_lifecycle(state: &StateLock<BotState>, pool_id: u64) -> RegistrationLifecycle {
+    state
+        .read_at(LockSite::Registration)
+        .pool_slice::<V3PoolState>(pool_id)
+        .expect("registered V3 pool")
+        .registration_lifecycle
 }
 
 #[test]
@@ -998,7 +1049,10 @@ async fn a_natural_run_latches_the_edition_and_the_same_edition_costs_nothing() 
     assert_eq!(sweeps_after_run, 1);
 
     // The unchanged structure can only re-yield what this pipeline processed.
-    assert_eq!(fixture.controller.trigger_discovery(None).await.unwrap(), 0);
+    assert_eq!(
+        fixture.controller.trigger_discovery(None).await.unwrap(),
+        DiscoveryTrigger::AlreadyCovered
+    );
     assert_eq!(
         fixture.source.sweeps(),
         sweeps_after_run,
@@ -1014,7 +1068,13 @@ async fn a_natural_run_latches_the_edition_and_the_same_edition_costs_nothing() 
         ..latched
     };
     fixture.source.set_edition(Some(changed));
-    assert!(fixture.controller.trigger_discovery(None).await.unwrap() > 0);
+    assert!(matches!(
+        fixture.controller.trigger_discovery(None).await.unwrap(),
+        DiscoveryTrigger::Swept {
+            submitted,
+            latched: true,
+        } if submitted > 0
+    ));
     assert_eq!(fixture.source.sweeps(), sweeps_after_run + 1);
     assert_eq!(fixture.controller.last_complete(), Some(changed));
 }
@@ -1031,8 +1091,11 @@ async fn a_standalone_sweep_latches_its_edition_without_a_run() {
     );
     assert_eq!(
         fixture.controller.trigger_discovery(None).await.unwrap(),
-        6,
-        "three parallel pools admit six ordered cycles"
+        DiscoveryTrigger::Swept {
+            submitted: 6,
+            latched: true,
+        },
+        "three parallel pools admit six ordered cycles and latch"
     );
     let edition = (*fixture.source.edition.lock()).unwrap();
     assert_eq!(
@@ -1046,7 +1109,10 @@ async fn a_standalone_sweep_latches_its_edition_without_a_run() {
 
     // The unchanged structure admits no second sweep.
     let sweeps = fixture.source.sweeps();
-    assert_eq!(fixture.controller.trigger_discovery(None).await.unwrap(), 0);
+    assert_eq!(
+        fixture.controller.trigger_discovery(None).await.unwrap(),
+        DiscoveryTrigger::AlreadyCovered
+    );
     assert_eq!(fixture.source.sweeps(), sweeps);
     assert_eq!(fixture.controller.last_complete(), Some(edition));
 }
@@ -1061,7 +1127,10 @@ async fn a_bound_truncated_sweep_does_not_latch() {
     );
     assert_eq!(
         fixture.controller.trigger_discovery(Some(2)).await.unwrap(),
-        2
+        DiscoveryTrigger::Swept {
+            submitted: 2,
+            latched: false,
+        }
     );
     assert_eq!(
         fixture.controller.last_complete(),
@@ -1090,8 +1159,11 @@ async fn a_bound_equal_to_the_candidates_left_is_a_truncation() {
     );
     assert_eq!(
         fixture.controller.trigger_discovery(Some(6)).await.unwrap(),
-        6,
-        "three parallel pools admit six ordered cycles"
+        DiscoveryTrigger::Swept {
+            submitted: 6,
+            latched: false,
+        },
+        "a spent bound truncates and never latches"
     );
     assert_eq!(
         fixture.controller.last_complete(),
@@ -1109,11 +1181,58 @@ async fn a_failing_edition_probe_never_latches() {
         TokioSeat::new(Duration::ZERO, None),
     );
     fixture.source.fail_probe();
-    assert!(fixture.controller.trigger_discovery(None).await.unwrap() > 0);
+    assert!(matches!(
+        fixture.controller.trigger_discovery(None).await.unwrap(),
+        DiscoveryTrigger::Swept {
+            submitted,
+            latched: false,
+        } if submitted > 0
+    ));
     assert_eq!(
         fixture.controller.last_complete(),
         None,
         "an unreadable probe never latches — the next trigger sweeps"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_trigger_distinguishes_covered_empty_and_unlatched_sweeps() {
+    let fixture = fixture(
+        FakeRpc::new(),
+        skip_graph(0),
+        config(4, 4),
+        TokioSeat::new(Duration::ZERO, None),
+    );
+    // A readable empty graph: a sweep ran, processed nothing, and latched.
+    assert_eq!(
+        fixture.controller.trigger_discovery(None).await.unwrap(),
+        DiscoveryTrigger::Swept {
+            submitted: 0,
+            latched: true,
+        }
+    );
+    // The same edition again is the covered no-op, not an empty sweep.
+    assert_eq!(
+        fixture.controller.trigger_discovery(None).await.unwrap(),
+        DiscoveryTrigger::AlreadyCovered
+    );
+    // A changed edition with a failed probe: the sweep runs, but no latch lands.
+    let edition = fixture
+        .controller
+        .last_complete()
+        .expect("the empty sweep latched its edition");
+    fixture.source.set_edition(Some(GraphEdition {
+        v4_count: 9,
+        v4_max_id: 9,
+        ..edition
+    }));
+    fixture.source.fail_probe();
+    assert_eq!(
+        fixture.controller.trigger_discovery(None).await.unwrap(),
+        DiscoveryTrigger::Swept {
+            submitted: 0,
+            latched: false,
+        }
     );
 }
 
@@ -1239,7 +1358,10 @@ async fn a_pre_existing_cap_admits_the_operator_sweep_and_latches_nothing() {
 
     assert_eq!(
         fixture.controller.trigger_discovery(None).await.unwrap(),
-        6,
+        DiscoveryTrigger::Swept {
+            submitted: 6,
+            latched: false,
+        },
         "a sweep that began post-cap folds every cap skip instead of halting"
     );
     assert_eq!(fixture.controller.state(), CrawlState::Capped);
@@ -1269,7 +1391,13 @@ async fn a_refused_sweep_latch_is_counted_and_leaves_the_capped_pose_unadvanced(
     assert_eq!(fixture.controller.state(), CrawlState::Capped);
 
     // The sweep runs to its natural end and asks for the latch on the way out.
-    assert_eq!(fixture.controller.trigger_discovery(None).await.unwrap(), 6);
+    assert_eq!(
+        fixture.controller.trigger_discovery(None).await.unwrap(),
+        DiscoveryTrigger::Swept {
+            submitted: 6,
+            latched: false,
+        }
+    );
 
     assert_eq!(
         fixture.controller.state(),
@@ -1482,10 +1610,6 @@ async fn a_fatal_unit_ends_the_sweep_at_the_loop_head() {
 // ── the window's completion clause ──────────────────────────────────
 
 /// A seat that accepts a unit and drops its future unpolled.
-///
-/// The S2 intake fault's exact shape: a lane death drains the held work, which
-/// runs ZERO times, so the unit's future is dropped without ever sending its
-/// outcome. Any seat thread that dies between accept and run looks the same.
 struct DroppedSeat;
 
 impl CrawlUnitSeat for DroppedSeat {
@@ -1791,7 +1915,13 @@ async fn operator_only_run_accepts_paths_until_stop() {
     );
     let runner = Arc::clone(&fixture.controller);
     let run = tokio::spawn(async move { runner.run_with_discovery(false).await });
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fixture.controller.run_facts().is_live() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the operator-only run arms before any enqueue");
 
     let error = fixture
         .controller
@@ -2201,7 +2331,13 @@ async fn the_snapshot_handle_is_acquired_per_unit_and_dropped_when_the_run_ends(
     }));
     let sweeps = source.sweeps();
     let asked_before = arm.asks.load(Ordering::SeqCst);
-    let bound = controller.trigger_discovery(Some(4)).await.unwrap();
+    let DiscoveryTrigger::Swept {
+        submitted: bound,
+        latched: _,
+    } = controller.trigger_discovery(Some(4)).await.unwrap()
+    else {
+        panic!("a changed edition must sweep");
+    };
     assert!(bound > 0, "the post-close sweep still submits units");
     assert_eq!(source.sweeps(), sweeps + 1);
     assert!(
@@ -2548,4 +2684,65 @@ async fn a_continuous_hold_is_announced_once_however_many_rechecks_it_takes() {
     assert_eq!(receipts(&mut rx).len(), 2);
     assert_eq!(resolved(&controller), RunOutcome::Completed);
     assert!(controller.receipts_ended());
+}
+
+/// A clean crawl resolution releases every pool still `Quarantined`: a pool
+/// built during the crawl but never reached by a per-path registration would
+/// otherwise defer its live events forever. The owner is the run's resolution
+/// edge, not a Python caller remembering a post-build sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_crawl_completion_releases_orphaned_quarantined_pools() {
+    let seat = TokioSeat::new(Duration::ZERO, None);
+    let (controller, _source, _rx) = harness(
+        FakeRpc::new(),
+        skip_graph(2),
+        config(2, 1),
+        seat as Arc<dyn CrawlUnitSeat>,
+    );
+    let state = controller.host.admission.bot_state();
+    let orphan = Address::from([0x77u8; 20]);
+    let pool_id = register_quarantined_v3(&state, orphan);
+    assert_eq!(
+        v3_lifecycle(&state, pool_id),
+        RegistrationLifecycle::Quarantined,
+        "a Tracked pool starts Quarantined"
+    );
+
+    controller
+        .run()
+        .await
+        .expect("the scripted crawl completes cleanly");
+
+    assert_eq!(
+        v3_lifecycle(&state, pool_id),
+        RegistrationLifecycle::Live,
+        "clean crawl resolution must sweep the orphaned quarantined pool to Live"
+    );
+}
+
+/// A failed run must NOT sweep: an unverified pool stays `Quarantined` (the
+/// verify tripwire), never promoted to Live by the orphan sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_crawl_keeps_unverified_pools_quarantined() {
+    let seat = Arc::new(ParkingSeat::default());
+    let (controller, _source, _rx) = harness(
+        FakeRpc::new(),
+        skip_graph(5),
+        config(2, 1),
+        seat as Arc<dyn CrawlUnitSeat>,
+    );
+    controller.set_unit_idle_deadline_for_test(Duration::from_millis(50));
+    let state = controller.host.admission.bot_state();
+    let unverified = Address::from([0x78u8; 20]);
+    let pool_id = register_quarantined_v3(&state, unverified);
+
+    let run = tokio::time::timeout(Duration::from_secs(5), controller.run())
+        .await
+        .expect("the parked window resolves at its deadline");
+    assert!(run.is_err(), "the stalled window fails the run");
+    assert_eq!(
+        v3_lifecycle(&state, pool_id),
+        RegistrationLifecycle::Quarantined,
+        "a failed crawl must leave unverified pools Quarantined"
+    );
 }

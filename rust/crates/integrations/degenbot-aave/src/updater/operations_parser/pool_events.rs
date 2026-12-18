@@ -62,14 +62,24 @@ impl<'a> TransactionOperationsParser<'a, '_> {
 }
 
 /// Extract this market's pool events from a `&[&Log]` slice. Sorted by logIndex.
-pub(super) fn extract_pool_events<'a>(events: &[&'a Log], pool: Address) -> Vec<&'a Log> {
-    let mut pool_events: Vec<&Log> = events
+///
+/// # Errors
+///
+/// [`ParseError::MissingLogIndex`] when a pool-event log carries no index.
+pub(super) fn extract_pool_events<'a>(
+    events: &[&'a Log],
+    pool: Address,
+) -> Result<Vec<&'a Log>, ParseError> {
+    let mut pool_events: Vec<(&Log, u64)> = Vec::new();
+    for log in events
         .iter()
         .copied()
         .filter(|l| is_pool_event_log(l, pool))
-        .collect();
-    pool_events.sort_by_key(|l| log_idx_value(l));
-    pool_events
+    {
+        pool_events.push((log, log_idx_value(log)?));
+    }
+    pool_events.sort_by_key(|(_, index)| *index);
+    Ok(pool_events.into_iter().map(|(log, _)| log).collect())
 }
 
 /// `true` if `log` is one of the 6 pool-event anchors (Supply/Withdraw/Borrow/

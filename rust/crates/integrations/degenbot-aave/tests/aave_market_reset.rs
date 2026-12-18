@@ -168,7 +168,8 @@ fn populated() -> (FixtureDatabase, i64) {
         // The GHO token's updater-populated columns.
         conn.execute(
             "UPDATE aave_gho_tokens SET v_token_id = ?1, \
-             v_gho_discount_rate_strategy = '0xstrategy', v_gho_discount_token = '0xstkaave'",
+             v_gho_discount_rate_strategy = '0x4c38EC4D1D2068540DfC11DFa4de41F733DDF812', \
+             v_gho_discount_token = '0x4da27a545c0c5B758a6BA100e3a049001de870f5'",
             params![v_token],
         )
         .unwrap();

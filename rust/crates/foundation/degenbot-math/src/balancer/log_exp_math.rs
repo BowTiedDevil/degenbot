@@ -165,8 +165,9 @@ const ONE_18_SIGNED: I256 = ONE_18_I;
 ///
 /// # Panics
 ///
-/// Panics on `MIN / -1` (would overflow `I256::MAX`) — matching the
-/// Solidity revert. Unreachable for the bounded log/exp inputs.
+/// In debug builds, `MIN / -1` panics via Alloy's `I256::Div` overflow
+/// assertion; in release builds it returns `MIN` rather than reverting as
+/// Solidity would. Unreachable for the bounded log/exp inputs.
 #[inline]
 pub(crate) fn truncated_div(a: I256, b: I256) -> I256 {
     a / b
@@ -204,11 +205,10 @@ pub fn pow(x: U256, y: I256) -> Result<U256> {
     }
     let x_int256 = I256::from_raw(x);
 
-    // `y` must fit in "mild" range to prevent `y * ln(x)` overflow AND
-    // guarantee `y` fits in signed range. The check is asymmetric
-    // (Python: `if y >= MILD_EXPONENT_BOUND` — only rejects large
-    // POSITIVE y; very-negative y is rejected later via the
-    // MIN_NATURAL_EXPONENT bound on `logx_times_y`). Compare as I256 —
+    // `y` must fit in the "mild" range to prevent `y * ln(x)` overflow AND
+    // guarantee `y` fits in signed range. The check is asymmetric: it rejects
+    // only large POSITIVE y; very-negative y is rejected later via the
+    // MIN_NATURAL_EXPONENT bound on `logx_times_y`. Compare as I256 —
     // `into_raw()` would reinterpret negative y as a huge unsigned and
     // spuriously raise.
     let mild_signed = I256::from_raw(MILD_EXPONENT_BOUND);
@@ -223,11 +223,17 @@ pub fn pow(x: U256, y: I256) -> Result<U256> {
     let logx_times_y = if LN_36_LOWER_BOUND < x && x < LN_36_UPPER_BOUND {
         let ln_36_x = ln_36(x_int256);
         // ln_36_x has 36 decimals; the Solidity splits the mult into two
-        // 18-decimal mults to avoid 256-bit overflow. Python uses arbitrary
-        // precision to multiply directly. Rust's I256 has the headroom.
-        truncated_div(ln_36_x * y_int256, ONE_18_SIGNED)
+        // 18-decimal mults to avoid 256-bit overflow. Check the direct
+        // product so an overflow is a typed refusal, never a debug panic or a
+        // wrapped release value.
+        let product = ln_36_x
+            .checked_mul(y_int256)
+            .ok_or(BalancerMathError::ProductOutOfBounds)?;
+        truncated_div(product, ONE_18_SIGNED)
     } else {
-        ln_internal(x_int256) * y_int256
+        ln_internal(x_int256)
+            .checked_mul(y_int256)
+            .ok_or(BalancerMathError::ProductOutOfBounds)?
     };
     let logx_times_y = truncated_div(logx_times_y, ONE_18_SIGNED);
 
@@ -378,13 +384,12 @@ fn exp_internal(x: I256) -> Result<I256> {
 
     // x10, x11 are unnecessary — 20-decimal precision is already enough.
 
-    // Taylor series: e^x = 1 + x + x^2/2! + x^3/3! + ... + x^12/12!.
-    // 12 terms suffice for 18-decimal precision. Each recurrence divides
-    // by ONE_20 first (the fp mult), then by n (the factorial) — two
-    // integer divisions, matching the Python's `((term * x) // ONE_20) // n`
-    // order (chained truncation toward zero; for the all-non-negative exp
-    // path this equals `term * x / (ONE_20 * n)` but we keep the order for
-    // port fidelity).
+    // Taylor series: e^x = 1 + x + x^2/2! + ... + x^12/12!. Twelve terms
+    // suffice for 18-decimal precision. Each recurrence divides by ONE_20
+    // first (the fp mult), then by n (the factorial): two truncating integer
+    // divisions. For this all-non-negative exp path the result equals
+    // `term * x / (ONE_20 * n)`; the chained order pins the intermediate
+    // rounding.
     let mut series_sum = ONE_20;
     let mut term = x; // First term: x itself.
     series_sum += term;
@@ -572,6 +577,16 @@ mod tests {
         // y >= MILD_EXPONENT_BOUND reverts.
         let r = pow(ONE_18, I256::from_raw(MILD_EXPONENT_BOUND));
         assert_eq!(r, Err(BalancerMathError::YOutOfBounds));
+    }
+
+    /// Regression (SP-4): the ln_36 intermediate multiply refuses overflow
+    /// instead of panicking in debug or wrapping in release.
+    #[test]
+    fn pow_ln36_intermediate_overflow_is_product_out_of_bounds() {
+        let x = U256::from(1_000_000_000_000_000_000u128) + U256::from(100_000_000_000_000_000u128)
+            - U256::from(1u64);
+        let y = I256::from_raw(MILD_EXPONENT_BOUND - U256::from(1u64));
+        assert_eq!(pow(x, y), Err(BalancerMathError::ProductOutOfBounds));
     }
 
     #[test]

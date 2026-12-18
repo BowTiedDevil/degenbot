@@ -32,8 +32,8 @@
 //! # Non-goals
 //!
 //! - The `PyO3` seam and the Python driver bindings (the binding crate).
-//! - Reading the oracle address from the DB (the Aave rehydrate path,
-//!   ) — this crate **consumes** a resolved `Address`.
+//! - Reading the oracle address from the DB — this crate **consumes** a
+//!   resolved `Address`.
 //! - Valuation/ranking orchestration using the prices (stays-Python).
 //!
 //! [`degenbot_rpc::contract::Contract::call_typed`]: ../degenbot_rpc/contract/struct.Contract.html#method.call_typed
@@ -47,4 +47,4 @@ pub mod error;
 
 pub use aave::AavePriceOracle;
 pub use chainlink::{ChainlinkPriceFeed, RoundData};
-pub use error::{FeedDataReason, PriceError, PriceResult};
+pub use error::{FeedDataReason, FreshnessReason, PriceError, PriceResult};

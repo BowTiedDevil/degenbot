@@ -121,62 +121,24 @@ impl PoolEntry {
     /// The entry's only decision is the identity, never the family: the family
     /// projection is the [`crate::state::capability::FAMILY_ROWS`] row's, so a
     /// keeper that moves a variant between families has one table to edit.
-    const fn family_key(&self) -> crate::state::capability::FamilyKey {
-        use crate::sim::pool::{
-            BalanceVectorVariant, ConcentratedLiquidityVariant, ReservePairVariant,
-        };
-        use crate::state::capability::FamilyKey;
-
-        match self {
-            Self::V2(..) => FamilyKey::ReservePair(ReservePairVariant::UniswapV2),
-            Self::AerodromeV2(pair) => FamilyKey::ReservePair(ReservePairVariant::AerodromeV2 {
-                stable: pair.0.stable,
-            }),
-            Self::V3(..) => {
-                FamilyKey::ConcentratedLiquidity(ConcentratedLiquidityVariant::UniswapV3)
-            }
-            Self::V4(..) => {
-                FamilyKey::ConcentratedLiquidity(ConcentratedLiquidityVariant::UniswapV4)
-            }
-            Self::Curve(..) => FamilyKey::BalanceVector(BalanceVectorVariant::Curve),
-            Self::BalancerWeighted(..) => {
-                FamilyKey::BalanceVector(BalanceVectorVariant::BalancerWeighted)
-            }
-            Self::BalancerStable(..) => {
-                FamilyKey::BalanceVector(BalanceVectorVariant::BalancerStable)
-            }
-        }
-    }
 
     /// Project the entry onto its registration family tag (ADR-059 D1). Total
     /// over the variants; the address-keyed reader consults it and rejects
     /// [`RegisteredPoolFamily::V4`] because an address query cannot name a
     /// V4 pool.
     ///
-    /// The family itself is the identity-layer table's answer for the entry's
-    /// identity variant (`Self::family_key`) — the same table
-    /// [`degenbot_pools::Family::from_identity`](crate::Family::from_identity)
-    /// reads, so the registry and capability vocabularies cannot disagree about
-    /// which family an identity belongs to.
-    ///
-    /// # Panics
-    ///
-    /// Never in practice: the one table row whose registry column is empty is
-    /// the roadmap-only binned identity (LFJ), and no `PoolEntry` variant holds
-    /// a binned pool — `Self::family_key` cannot name it, so the miss arm is
-    /// unreachable by construction.
+    /// Exhaustive over `PoolEntry`: adding a new variant fails this match at
+    /// compile time instead of silently reaching a panic arm.
     #[must_use]
-    #[expect(
-        clippy::panic,
-        reason = "no PoolEntry variant holds the one identity the table leaves unnamed; the match is the proof"
-    )]
     pub const fn registered_family(&self) -> RegisteredPoolFamily {
-        match self.family_key().registered_family() {
-            Some(family) => family,
-            // Every `PoolEntry` variant is an admitted identity, so its row
-            // names a registry family; the one row that does not is the
-            // roadmap-only binned identity, which has no `PoolEntry` variant.
-            None => panic!("a PoolEntry variant has no identity-layer family row"),
+        match self {
+            Self::V2(..) => RegisteredPoolFamily::V2,
+            Self::AerodromeV2(..) => RegisteredPoolFamily::AerodromeV2,
+            Self::V3(..) => RegisteredPoolFamily::V3,
+            Self::V4(..) => RegisteredPoolFamily::V4,
+            Self::Curve(..) => RegisteredPoolFamily::Curve,
+            Self::BalancerWeighted(..) => RegisteredPoolFamily::BalancerWeighted,
+            Self::BalancerStable(..) => RegisteredPoolFamily::BalancerStable,
         }
     }
 
@@ -542,7 +504,7 @@ impl PoolEntry {
                 p.1.fetcher.clone()?,
             )),
             Self::V4(p) => Some(TickWordReader::new(
-                TickWordKey::from(&p.0),
+                TickWordKey::try_from(&p.0).ok()?,
                 p.1.fetcher.clone()?,
             )),
             Self::V2(..)
@@ -572,11 +534,8 @@ impl PoolEntry {
         }
     }
 
-    /// The pool's per-mutation state nonce. Bumped on every state
-    /// change (`apply_swap`, `apply_liquidity_update`, `replace_tick_data`,
-    /// `merge_tick_word`, `apply_sync`, `apply_balance_update`,
-    /// `restore_before_block`). The solver snapshots this per-hop at resolve
-    /// time so the dispatch seam can detect staleness: if a pool's current
+    /// The pool's per-mutation state nonce, snapshot per hop at resolve so the
+    /// dispatch seam can detect staleness: if a pool's current
     /// nonce has advanced past the snapshot, the solver computed its result
     /// against state that has since been superseded → skip the stale
     /// candidate (the block-N solve used pool@N-1 while on-chain@N has pool@N
@@ -817,9 +776,9 @@ impl TickWordMergeTarget for PoolEntry {
     }
 }
 
-/// `PoolEntry::as_concentrated_liquidity_mut` helper — one match over V3 | V4. Free-standing so
-/// `PoolEntry::as_concentrated_liquidity_mut` stays a one-liner (matches the `as_reorg_state`
-/// shape). Returns `None` for the five non-concentrated-liquidity families.
+/// `PoolEntry::as_concentrated_liquidity_mut` helper — one match over V3 | V4.
+/// Free-standing so the inherent method stays a thin delegation. Returns `None`
+/// for the five non-concentrated-liquidity families.
 fn some_concentrated_liquidity_mut(
     entry: &mut PoolEntry,
 ) -> Option<&mut dyn ConcentratedLiquidityPoolMut> {
@@ -846,15 +805,7 @@ fn some_concentrated_liquidity_mut(
 /// families without cloning — the reader twin of the apply dispatchers.
 ///
 /// V2 is intentionally excluded (different state shape — reserves, not
-/// scalars); a V2 `pool_id` yields `None` from the accessor, matching the
-/// prior V3-only contract.
-/// Mutable-reader trait for V3/V4 concentrated-liquidity pools.
-///
-/// Projects only mutable runtime scalars (`sqrt_price_x96`/`liquidity`/`tick`/
-/// `update_block`/`tick_data`) — the values a swap calc consumes. Immutable
-/// config (`fee`/`tick_spacing`) lives on `V3PoolIdentity`/`V4PoolIdentity`;
-/// read it via `BotState::pool_slice`.
-/// The dyn-dispatch surface is a `&VxPoolState` borrowed from the registry.
+/// scalars); a V2 `pool_id` yields `None` from the accessor.
 pub trait ConcentratedLiquidityPool {
     fn sqrt_price_x96(&self) -> U256;
     fn liquidity(&self) -> u128;

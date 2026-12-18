@@ -1,11 +1,10 @@
 //! `pump_session` — the pump session's lifecycle, as one machine.
 //!
-//! The phase is not an ordering, because the session is not a ladder:
-//! `subscribe` is legal from `Detached` **or** from a phase that already loaded
-//! a snapshot, because the snapshot may be loaded before or after the WS
-//! subscribe. A comparison cannot say that. So the states are named, and
-//! [`transition`] is the whole legality table: one total function over (pose,
-//! event) that answers every pair. Anything not allowed is a typed
+//! The phases are named states, not a monotonic ladder: a session can return
+//! to `Detached` and a resume can be abandoned. [`transition`] is the whole
+//! legality table: one total function over (pose, event) that answers every
+//! pair, allowing only the edges it names (`subscribe` from `Detached`,
+//! `resume` from `Subscribed`). Anything not allowed is a typed
 //! [`PumpDecline`], never a silent no-op.
 //!
 //! # The pose carries its own data (ADR-093 D2)

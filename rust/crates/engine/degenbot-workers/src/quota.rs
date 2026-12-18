@@ -13,6 +13,22 @@
 
 use std::path::{Path, PathBuf};
 
+/// Why fractional CPU-quota detection could not answer: the kernel proc body
+/// it must read was unavailable. This is a typed "undetected", never an empty
+/// body that silently falls back to the affinity count and over-sizes the fleet.
+#[derive(Debug, thiserror::Error)]
+pub enum QuotaDetectionError {
+    /// A `/proc/self/*` body could not be read.
+    #[error("could not read {path}: {source}")]
+    ProcRead {
+        /// The proc path that failed.
+        path: String,
+        /// The underlying I/O refusal.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
 /// Fractional (pre-ceil) cgroup v2 quota in `dir`: the exact
 /// `quota / period` ratio, or `None` when unbounded (`max`) or the file is
 /// missing/unreadable.
@@ -191,16 +207,46 @@ fn fractional_budget_from(
 /// cgroup ratio from the real `/proc/self/{cgroup,mounts}`, min'd with the
 /// affinity count, floored at 1.0. This is what [`crate::budget`]
 /// floor-allocation sums against (ADR-042 §5).
-#[must_use]
-pub fn fractional_cpu_budget() -> f64 {
-    let cgroup_text = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let mounts_text = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+///
+/// # Errors
+///
+/// [`QuotaDetectionError::ProcRead`] when a proc body cannot be read: the
+/// caller decides (refuse or use an explicit conservative value), never a
+/// silent fallback to the larger affinity count.
+pub fn fractional_cpu_budget() -> Result<f64, QuotaDetectionError> {
     #[expect(
         clippy::cast_precision_loss,
         reason = "affinity is a small platform CPU count; f64 is exact here"
     )]
     let affinity = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
-    fractional_budget_from(&cgroup_text, &mounts_text, affinity, None)
+    fractional_cpu_budget_from_paths(
+        Path::new("/proc/self/cgroup"),
+        Path::new("/proc/self/mounts"),
+        affinity,
+    )
+}
+
+fn fractional_cpu_budget_from_paths(
+    cgroup_path: &Path,
+    mounts_path: &Path,
+    affinity: f64,
+) -> Result<f64, QuotaDetectionError> {
+    let cgroup_text =
+        std::fs::read_to_string(cgroup_path).map_err(|source| QuotaDetectionError::ProcRead {
+            path: cgroup_path.display().to_string(),
+            source,
+        })?;
+    let mounts_text =
+        std::fs::read_to_string(mounts_path).map_err(|source| QuotaDetectionError::ProcRead {
+            path: mounts_path.display().to_string(),
+            source,
+        })?;
+    Ok(fractional_budget_from(
+        &cgroup_text,
+        &mounts_text,
+        affinity,
+        None,
+    ))
 }
 
 #[cfg(all(test, unix))]
@@ -292,6 +338,19 @@ mod tests {
         assert!(
             (q - 16.0).abs() < 1e-9,
             "no cgroup limit -> affinity, got {q}"
+        );
+    }
+
+    /// A proc read failure is a typed undetected error, never an empty body
+    /// that silently falls back to the affinity count.
+    #[test]
+    fn an_unreadable_proc_body_is_a_typed_refusal_not_affinity() {
+        let missing = PathBuf::from("/definitely/not/a/proc/body");
+        let error = fractional_cpu_budget_from_paths(&missing, &missing, 24.0)
+            .expect_err("an unreadable proc body refuses detection");
+        assert!(
+            matches!(&error, QuotaDetectionError::ProcRead { path, .. } if path.contains("not/a/proc/body")),
+            "the error names the proc path that failed: {error}"
         );
     }
 }

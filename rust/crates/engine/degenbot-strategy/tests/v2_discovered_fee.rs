@@ -135,6 +135,9 @@ fn discovered_non_default_v2_fee_reaches_executor_bytes_with_settlement_parity()
                     address: POOL_Q,
                     token0: TOKEN0,
                     token1: TOKEN1,
+                    variant: degenbot_pools::DexVariant::UniswapV2,
+                    factory: alloy::primitives::Address::ZERO,
+                    stable_swap: false,
                 },
                 state: V2State {
                     reserve0: 200_000,

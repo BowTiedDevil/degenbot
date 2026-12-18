@@ -67,6 +67,10 @@ const MISSING_TRACER_MARKERS: [&str; 3] =
 pub struct ReceiptTransaction {
     tx: TxRef,
     logs: Vec<Log>,
+    /// The validated block-wide position of each log in `logs`, in the same
+    /// order, carried as a `LogRef` so a position is never re-derived from the
+    /// optional `logIndex` field.
+    log_refs: Vec<LogRef>,
 }
 
 impl ReceiptTransaction {
@@ -81,6 +85,7 @@ impl ReceiptTransaction {
     pub fn new(tx: TxRef, logs: Vec<Log>) -> Result<Self, ReceiptRefusal> {
         let anchor = tx.anchor();
         let mut previous_index: Option<u64> = None;
+        let mut log_refs = Vec::with_capacity(logs.len());
         for log in &logs {
             let Some(number) = log.block_number else {
                 return Err(ReceiptRefusal::LogWithoutBlockNumber);
@@ -139,8 +144,9 @@ impl ReceiptTransaction {
                 }
             }
             previous_index = Some(index);
+            log_refs.push(LogRef::new(tx, index));
         }
-        Ok(Self { tx, logs })
+        Ok(Self { tx, logs, log_refs })
     }
 
     /// The complete receipt of the transaction `receipt` names, at `anchor`.
@@ -207,10 +213,12 @@ impl ReceiptTransaction {
 
     /// The exact position of each log of the receipt, in order.
     pub fn log_refs(&self) -> impl Iterator<Item = LogRef> + '_ {
-        self.logs
-            .iter()
-            .filter_map(|log| log.log_index)
-            .map(|index| LogRef::new(self.tx, index))
+        self.log_refs.iter().copied()
+    }
+
+    /// The validated position of the log at `position` in this receipt.
+    fn log_ref_at(&self, position: usize) -> LogRef {
+        self.log_refs[position]
     }
 
     /// The log at `log_ref`'s exact position, when the receipt carries it.
@@ -219,9 +227,10 @@ impl ReceiptTransaction {
         if log_ref.tx() != &self.tx {
             return None;
         }
-        self.logs
+        self.log_refs
             .iter()
-            .find(|log| log.log_index == Some(log_ref.index()))
+            .position(|carried| *carried == log_ref)
+            .map(|position| &self.logs[position])
     }
 
     /// Whether `candidate` is one of the receipt's logs: the SAME block-wide index,
@@ -804,7 +813,7 @@ pub fn join_receipt_trace(
         .into_iter()
         .map(|(frame, position)| {
             let log = receipt.logs()[position].clone();
-            let log_ref = LogRef::new(*receipt.tx(), log.log_index.unwrap_or_default());
+            let log_ref = receipt.log_ref_at(position);
             JoinedLog {
                 log,
                 log_ref,

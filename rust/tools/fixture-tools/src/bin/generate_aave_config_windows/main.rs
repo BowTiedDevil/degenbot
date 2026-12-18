@@ -328,16 +328,21 @@ fn record_window(node_uri: &str, window: &Window) -> WindowArtifacts {
     let runtime = degenbot_core::runtime::get_runtime();
     let substrate_block = window.substrate_at.unwrap_or(window.cursor);
     let (substrate, cursor_anchor) = runtime.block_on(async {
-        let side = AlloyProvider::new(node_uri, 3)
+        let chain = u64::try_from(CHAIN_ID).expect("chain id fits u64");
+        let side = AlloyProvider::for_chain(node_uri, chain, 3)
             .await
             .expect("side-channel provider");
-        let cursor = degenbot_rpc::chain_evidence::resolve_anchor_at(&side, window.cursor)
-            .await
-            .expect("the cursor block resolves to an exact anchor");
-        let substrate_anchor =
-            degenbot_rpc::chain_evidence::resolve_anchor_at(&side, substrate_block)
+        let cursor =
+            degenbot_rpc::chain_evidence::resolve_anchor_at_for_chain(&side, chain, window.cursor)
                 .await
-                .expect("the substrate block resolves to an exact anchor");
+                .expect("the cursor block resolves to an exact anchor");
+        let substrate_anchor = degenbot_rpc::chain_evidence::resolve_anchor_at_for_chain(
+            &side,
+            chain,
+            substrate_block,
+        )
+        .await
+        .expect("the substrate block resolves to an exact anchor");
         let substrate = resolve_aave_substrate(
             &degenbot_rpc::chain_evidence::BlockReads::at(&side, substrate_anchor),
             ap,

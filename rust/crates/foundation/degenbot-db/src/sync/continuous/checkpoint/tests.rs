@@ -139,6 +139,26 @@ fn capture(conn: &Connection, market_id: i64, height: u64) -> CheckpointRecord {
     capture_market_checkpoint(conn, &metadata(market_id, height, hash(height))).unwrap()
 }
 
+/// Seed one child row in every relation for the empty checkpoint market.
+fn seed_empty_market_children(conn: &Connection) {
+    conn.execute_batch(
+        "INSERT INTO aave_v3_assets (id, market_id, underlying_asset_id, a_token_id, a_token_revision, v_token_id, v_token_revision, e_mode_category_id, price_source, last_update_block, liquidity_index, liquidity_rate, borrow_index, borrow_rate) VALUES \
+           (20, 3, 2, 2, 1, 2, 1, NULL, NULL, NULL, '1', '1', '1', '1'); \
+         INSERT INTO aave_v3_asset_configs (id, asset_id, ltv, liquidation_threshold, liquidation_bonus, e_mode_category_id, borrowing_enabled, stable_borrowing_enabled, flash_loan_enabled, isolation_mode, borrowable_in_isolation, debt_ceiling) VALUES \
+           (20, 20, 1, 1, 1, NULL, 0, 0, 0, 0, 0, NULL); \
+         INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, stk_aave_balance, isolation_mode_collateral_asset_id, isolation_mode_debt) VALUES \
+           (20, 3, '0x00000000000000000000000000000000000000c1', 0, 0, NULL, NULL, '0'); \
+         INSERT INTO aave_v3_contracts (id, market_id, name, address, revision) VALUES \
+           (20, 3, 'Pool', '0x0000000000000000000000000000000000000c20', 1); \
+         INSERT INTO aave_v3_collateral_positions (id, user_id, asset_id, balance, last_index) VALUES (20, 20, 20, '1', NULL); \
+         INSERT INTO aave_v3_emode_categories (id, market_id, category_id, label, ltv, liquidation_threshold, liquidation_bonus, price_source) VALUES \
+           (20, 3, 1, NULL, 1, 1, 1, NULL); \
+         INSERT INTO aave_v3_user_collateral_configs (id, user_id, asset_id, enabled) VALUES (20, 20, 20, 1); \
+         INSERT INTO aave_gho_tokens (id, token_id, v_token_id, v_gho_discount_rate_strategy, v_gho_discount_token) VALUES (20, 2, NULL, NULL, NULL);",
+    )
+    .unwrap();
+}
+
 /// Leave the checkpoint market divergent in every direction a restore must
 /// overwrite: identity, asset values, a renamed contract, a removed and an added
 /// position and collateral configuration, an extra asset, an extra GHO row, a
@@ -245,6 +265,10 @@ fn dump(conn: &Connection) -> String {
         out.push_str("-- ");
         out.push_str(table.name());
         out.push('\n');
+        // Markets carries mutable cursor/eligibility columns the codec
+        // deliberately does not restore (the same filter as
+        // `MUTABLE_MARKET_COLUMNS` in `checkpoint.rs`), so only its declared
+        // projection participates in the restore comparison.
         out.push_str(&match table {
             CheckpointTable::Markets => dump_columns(conn, table, table.columns(), ""),
             _ => dump_table(conn, table),
@@ -352,6 +376,16 @@ fn table_entry(document: &JsonValue, table: CheckpointTable) -> &JsonValue {
     tables(document)
         .iter()
         .find(|entry| entry["table"].as_str() == Some(table.name()))
+        .unwrap()
+}
+
+fn table_entry_mut(document: &mut JsonValue, table: CheckpointTable) -> &mut JsonValue {
+    let name = table.name();
+    document["tables"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["table"].as_str() == Some(name))
         .unwrap()
 }
 
@@ -548,6 +582,13 @@ fn capture_requires_the_markets_exact_anchor() {
         capture_market_checkpoint(&conn, &foreign),
         Err(CheckpointError::Version { .. })
     ));
+}
+
+#[test]
+fn capture_uses_a_forward_markets_numeric_mirror_as_its_anchor() {
+    let db = open();
+    let conn = db.lock();
+    seed(&conn);
 
     conn.execute_batch("DELETE FROM aave_v3_continuous_cursor WHERE market_id = 2")
         .unwrap();
@@ -557,8 +598,17 @@ fn capture_requires_the_markets_exact_anchor() {
         [OTHER_MARKET],
         "a forward market's numeric mirror is its anchor"
     );
+}
+
+#[test]
+fn capture_refuses_a_numeric_mirror_that_is_null() {
+    let db = open();
+    let conn = db.lock();
+    seed(&conn);
+
     conn.execute_batch(
-        "UPDATE aave_v3_markets SET last_update_block = NULL, last_update_block_hash = NULL \
+        "DELETE FROM aave_v3_continuous_cursor WHERE market_id = 2; \
+         UPDATE aave_v3_markets SET last_update_block = NULL, last_update_block_hash = NULL \
          WHERE id = 2",
     )
     .unwrap();
@@ -566,12 +616,36 @@ fn capture_requires_the_markets_exact_anchor() {
         capture_market_checkpoint(&conn, &metadata(OTHER_MARKET, 500, hash(500))),
         Err(CheckpointError::Anchor { .. })
     ));
+}
+
+#[test]
+fn capture_accepts_an_empty_market_at_its_branch_block() {
+    let db = open();
+    let conn = db.lock();
+    seed(&conn);
+
     assert!(capture_market_checkpoint(&conn, &metadata(EMPTY_MARKET, 700, hash(700))).is_ok());
 }
 
 /// The market's stored branch position.
 fn branch(height: u64) -> BranchCursor {
     BranchCursor::new(MARKET, height, hash(height)).unwrap()
+}
+
+fn set_cursor(conn: &Connection, market: i64, height: u64) {
+    conn.execute_batch(&format!(
+        "UPDATE aave_v3_continuous_cursor SET block_number = {height}, block_hash = '{}' WHERE market_id = {market}",
+        rendered(hash(height)),
+    ))
+    .unwrap();
+}
+
+fn set_market_mirror(conn: &Connection, market: i64, height: u64) {
+    conn.execute_batch(&format!(
+        "UPDATE aave_v3_markets SET last_update_block = {height}, last_update_block_hash = '{}' WHERE id = {market}",
+        rendered(hash(height)),
+    ))
+    .unwrap();
 }
 
 /// Capture over `parent`, recording the checkpoint at the block above it.
@@ -635,12 +709,7 @@ fn capture_over_proves_the_branch_half_of_the_parent_anchor() {
         Err(CheckpointError::Anchor { .. })
     ));
 
-    conn.execute_batch(&format!(
-        "UPDATE aave_v3_continuous_cursor SET block_number = {}, block_hash = '{}'          WHERE market_id = {MARKET}",
-        HEIGHT + 5,
-        rendered(hash(HEIGHT + 5)),
-    ))
-    .unwrap();
+    set_cursor(&conn, MARKET, HEIGHT + 5);
     assert!(
         matches!(
             capture_over(&conn, HEIGHT),
@@ -665,12 +734,7 @@ fn capture_over_proves_the_numeric_half_of_the_parent_anchor() {
     let conn = db.lock();
     seed(&conn);
 
-    conn.execute_batch(&format!(
-        "UPDATE aave_v3_markets SET last_update_block = {}, last_update_block_hash = '{}'          WHERE id = {MARKET}",
-        HEIGHT + 5,
-        rendered(hash(HEIGHT + 5)),
-    ))
-    .unwrap();
+    set_market_mirror(&conn, MARKET, HEIGHT + 5);
     assert!(
         matches!(
             capture_over(&conn, HEIGHT),
@@ -826,55 +890,57 @@ fn restore_replaces_only_the_checkpoint_markets_children() {
 /// Every row the checkpoint market does not own: the other markets' children and
 /// the GHO rows they share with it.
 fn unrelated_rows(conn: &Connection) -> String {
+    let not_market = format!("id <> {MARKET}");
+    let other_market = format!("market_id <> {MARKET}");
+    let other_assets =
+        format!("asset_id IN (SELECT id FROM aave_v3_assets WHERE market_id <> {MARKET})");
+    let other_users =
+        format!("user_id IN (SELECT id FROM aave_v3_users WHERE market_id <> {MARKET})");
     let mut out = String::new();
     out.push_str(&dump_columns(
         conn,
         CheckpointTable::Markets,
         CheckpointTable::Markets.columns(),
-        "id <> 1",
+        &not_market,
     ));
     out.push_str(&dump_columns(
         conn,
         CheckpointTable::Assets,
         CheckpointTable::Assets.columns(),
-        "market_id <> 1",
+        &other_market,
     ));
     out.push_str(&dump_columns(
         conn,
         CheckpointTable::AssetConfigs,
         CheckpointTable::AssetConfigs.columns(),
-        "asset_id IN (SELECT id FROM aave_v3_assets WHERE market_id <> 1)",
+        &other_assets,
     ));
     out.push_str(&dump_columns(
         conn,
         CheckpointTable::Contracts,
         CheckpointTable::Contracts.columns(),
-        "market_id <> 1",
+        &other_market,
     ));
     out.push_str(&dump_columns(
         conn,
         CheckpointTable::EmodeCategories,
         CheckpointTable::EmodeCategories.columns(),
-        "market_id <> 1",
+        &other_market,
     ));
     out.push_str(&dump_columns(
         conn,
         CheckpointTable::Users,
         CheckpointTable::Users.columns(),
-        "market_id <> 1",
+        &other_market,
     ));
     for table in [
         CheckpointTable::CollateralPositions,
         CheckpointTable::DebtPositions,
         CheckpointTable::UserCollateralConfigs,
     ] {
-        out.push_str(&dump_columns(
-            conn,
-            table,
-            table.columns(),
-            "user_id IN (SELECT id FROM aave_v3_users WHERE market_id <> 1)",
-        ));
+        out.push_str(&dump_columns(conn, table, table.columns(), &other_users));
     }
+    // GHO rows 10..=12 belong to the other markets in this fixture.
     out.push_str(&dump_columns(
         conn,
         CheckpointTable::GhoTokens,
@@ -905,22 +971,7 @@ fn empty_market_snapshot_round_trips() {
         }
     }
 
-    conn.execute_batch(
-        "INSERT INTO aave_v3_assets (id, market_id, underlying_asset_id, a_token_id, a_token_revision, v_token_id, v_token_revision, e_mode_category_id, price_source, last_update_block, liquidity_index, liquidity_rate, borrow_index, borrow_rate) VALUES \
-           (20, 3, 2, 2, 1, 2, 1, NULL, NULL, NULL, '1', '1', '1', '1'); \
-         INSERT INTO aave_v3_asset_configs (id, asset_id, ltv, liquidation_threshold, liquidation_bonus, e_mode_category_id, borrowing_enabled, stable_borrowing_enabled, flash_loan_enabled, isolation_mode, borrowable_in_isolation, debt_ceiling) VALUES \
-           (20, 20, 1, 1, 1, NULL, 0, 0, 0, 0, 0, NULL); \
-         INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, stk_aave_balance, isolation_mode_collateral_asset_id, isolation_mode_debt) VALUES \
-           (20, 3, '0x00000000000000000000000000000000000000c1', 0, 0, NULL, NULL, '0'); \
-         INSERT INTO aave_v3_contracts (id, market_id, name, address, revision) VALUES \
-           (20, 3, 'Pool', '0x0000000000000000000000000000000000000c20', 1); \
-         INSERT INTO aave_v3_collateral_positions (id, user_id, asset_id, balance, last_index) VALUES (20, 20, 20, '1', NULL); \
-         INSERT INTO aave_v3_emode_categories (id, market_id, category_id, label, ltv, liquidation_threshold, liquidation_bonus, price_source) VALUES \
-           (20, 3, 1, NULL, 1, 1, 1, NULL); \
-         INSERT INTO aave_v3_user_collateral_configs (id, user_id, asset_id, enabled) VALUES (20, 20, 20, 1); \
-         INSERT INTO aave_gho_tokens (id, token_id, v_token_id, v_gho_discount_rate_strategy, v_gho_discount_token) VALUES (20, 2, NULL, NULL, NULL);",
-    )
-    .unwrap();
+    seed_empty_market_children(&conn);
     assert_ne!(dump(&conn), original);
 
     let snapshot = MarketCheckpointSnapshot::decode(record.payload()).unwrap();
@@ -972,9 +1023,8 @@ fn restore_requires_the_checkpoint_markets_row() {
     let record = capture(&conn, MARKET, HEIGHT);
     let snapshot = MarketCheckpointSnapshot::decode(record.payload()).unwrap();
 
-    let (other, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let other = open();
     let other_conn = other.lock();
-    other_conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     other_conn
         .execute_batch(
             "INSERT INTO aave_v3_markets (id, chain_id, name, active) \
@@ -1034,14 +1084,15 @@ fn decode_refuses_a_payload_outside_the_codec() {
     ));
 
     let mut unknown_table = document.clone();
-    unknown_table["tables"][0]["table"] = json!("aave_v3_pool_cursors");
+    table_entry_mut(&mut unknown_table, CheckpointTable::GhoTokens)["table"] =
+        json!("aave_v3_pool_cursors");
     assert!(matches!(
         refused(&reencoded(&unknown_table)),
         CheckpointError::UnknownTable { .. }
     ));
 
     let mut duplicate_table = document.clone();
-    let first_table = duplicate_table["tables"][0].clone();
+    let first_table = table_entry(&duplicate_table, CheckpointTable::GhoTokens).clone();
     duplicate_table["tables"]
         .as_array_mut()
         .unwrap()
@@ -1052,14 +1103,14 @@ fn decode_refuses_a_payload_outside_the_codec() {
     ));
 
     let mut foreign_column = document.clone();
-    foreign_column["tables"][2]["columns"][1] = json!("pool_id");
+    table_entry_mut(&mut foreign_column, CheckpointTable::Assets)["columns"][1] = json!("pool_id");
     assert!(matches!(
         refused(&reencoded(&foreign_column)),
         CheckpointError::Columns { table, .. } if table == "aave_v3_assets"
     ));
 
     let mut short_row = document.clone();
-    short_row["tables"][2]["rows"][0]
+    table_entry_mut(&mut short_row, CheckpointTable::Assets)["rows"][0]
         .as_array_mut()
         .unwrap()
         .pop();
@@ -1069,22 +1120,22 @@ fn decode_refuses_a_payload_outside_the_codec() {
     ));
 
     let mut real_cell = document.clone();
-    real_cell["tables"][2]["rows"][0][1] = json!(1.5);
+    table_entry_mut(&mut real_cell, CheckpointTable::Assets)["rows"][0][1] = json!(1.5);
     assert!(matches!(
         refused(&reencoded(&real_cell)),
         CheckpointError::Value { .. }
     ));
 
     let mut boolean_cell = document.clone();
-    boolean_cell["tables"][2]["rows"][0][1] = json!(true);
+    table_entry_mut(&mut boolean_cell, CheckpointTable::Assets)["rows"][0][1] = json!(true);
     assert!(matches!(
         refused(&reencoded(&boolean_cell)),
         CheckpointError::Value { .. }
     ));
 
     let mut duplicate_row = document.clone();
-    let first_row = duplicate_row["tables"][2]["rows"][0].clone();
-    duplicate_row["tables"][2]["rows"]
+    let first_row = table_entry(&duplicate_row, CheckpointTable::Assets)["rows"][0].clone();
+    table_entry_mut(&mut duplicate_row, CheckpointTable::Assets)["rows"]
         .as_array_mut()
         .unwrap()
         .push(first_row);
@@ -1110,23 +1161,25 @@ fn decode_refuses_rows_outside_the_checkpoint_markets_scope() {
     let document = document(&record);
 
     let mut foreign_asset = document.clone();
-    foreign_asset["tables"][2]["rows"][0][1] = json!(OTHER_MARKET);
+    table_entry_mut(&mut foreign_asset, CheckpointTable::Assets)["rows"][0][1] =
+        json!(OTHER_MARKET);
     assert!(matches!(
         refused(&reencoded(&foreign_asset)),
         CheckpointError::Scope { .. }
     ));
 
     let mut foreign_market_row = document.clone();
-    foreign_market_row["tables"][7]["rows"][0][0] = json!(OTHER_MARKET);
+    table_entry_mut(&mut foreign_market_row, CheckpointTable::Markets)["rows"][0][0] =
+        json!(OTHER_MARKET);
     assert!(matches!(
         refused(&reencoded(&foreign_market_row)),
         CheckpointError::Scope { .. }
     ));
 
     let mut two_market_rows = document.clone();
-    let mut other_row = two_market_rows["tables"][7]["rows"][0].clone();
+    let mut other_row = table_entry(&two_market_rows, CheckpointTable::Markets)["rows"][0].clone();
     other_row[0] = json!(OTHER_MARKET);
-    two_market_rows["tables"][7]["rows"]
+    table_entry_mut(&mut two_market_rows, CheckpointTable::Markets)["rows"]
         .as_array_mut()
         .unwrap()
         .push(other_row);
@@ -1136,21 +1189,22 @@ fn decode_refuses_rows_outside_the_checkpoint_markets_scope() {
     ));
 
     let mut dangling_user = document.clone();
-    dangling_user["tables"][3]["rows"][0][1] = json!(999);
+    table_entry_mut(&mut dangling_user, CheckpointTable::CollateralPositions)["rows"][0][1] =
+        json!(999);
     assert!(matches!(
         refused(&reencoded(&dangling_user)),
         CheckpointError::Scope { .. }
     ));
 
     let mut dangling_asset = document.clone();
-    dangling_asset["tables"][1]["rows"][0][1] = json!(999);
+    table_entry_mut(&mut dangling_asset, CheckpointTable::AssetConfigs)["rows"][0][1] = json!(999);
     assert!(matches!(
         refused(&reencoded(&dangling_asset)),
         CheckpointError::Scope { .. }
     ));
 
     let mut dangling_category = document.clone();
-    dangling_category["tables"][2]["rows"][0][7] = json!(999);
+    table_entry_mut(&mut dangling_category, CheckpointTable::Assets)["rows"][0][7] = json!(999);
     assert!(matches!(
         refused(&reencoded(&dangling_category)),
         CheckpointError::Scope { .. }
@@ -1170,7 +1224,8 @@ fn decode_refuses_gho_and_asset_config_rows_outside_the_markets_scope() {
     );
 
     let mut unrelated_gho = document.clone();
-    unrelated_gho["tables"][0]["rows"][0] = json!([1, 7, null, null, null]);
+    table_entry_mut(&mut unrelated_gho, CheckpointTable::GhoTokens)["rows"][0] =
+        json!([1, 7, null, null, null]);
     assert!(
         matches!(
             refused(&reencoded(&unrelated_gho)),
@@ -1180,14 +1235,16 @@ fn decode_refuses_gho_and_asset_config_rows_outside_the_markets_scope() {
     );
 
     let mut variable_only = document.clone();
-    variable_only["tables"][0]["rows"][0] = json!([1, 999, 6, null, null]);
+    table_entry_mut(&mut variable_only, CheckpointTable::GhoTokens)["rows"][0] =
+        json!([1, 999, 6, null, null]);
     assert!(
         MarketCheckpointSnapshot::decode(&reencoded(&variable_only)).is_ok(),
         "a GHO row related through its variable-debt token alone is inside the scope"
     );
 
     let mut dangling_config_category = document.clone();
-    dangling_config_category["tables"][1]["rows"][0][5] = json!(999);
+    table_entry_mut(&mut dangling_config_category, CheckpointTable::AssetConfigs)["rows"][0][5] =
+        json!(999);
     assert!(
         matches!(
             refused(&reencoded(&dangling_config_category)),
@@ -1197,7 +1254,8 @@ fn decode_refuses_gho_and_asset_config_rows_outside_the_markets_scope() {
     );
 
     let mut carried_config_category = document.clone();
-    carried_config_category["tables"][1]["rows"][0][5] = json!(2);
+    table_entry_mut(&mut carried_config_category, CheckpointTable::AssetConfigs)["rows"][0][5] =
+        json!(2);
     assert!(
         MarketCheckpointSnapshot::decode(&reencoded(&carried_config_category)).is_ok(),
         "an asset configuration naming a carried e-mode category stays inside the scope"

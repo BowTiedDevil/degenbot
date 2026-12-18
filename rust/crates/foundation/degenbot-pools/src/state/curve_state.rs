@@ -22,11 +22,10 @@
 //! - An **amplification coefficient** `A` with on-chain ramping.
 //! - **Variant strategy enums** (`d_variant`/`y_variant`/`yd_variant`,
 //!   `swap_style`, `lending_rate_style`) — resolved by the builder from the
-//!   pool address; carried immutably on the state so the (future) Rust `get_dy`
-//!   can dispatch.
-//! - A `CurveDataProvider` 13-method seam for per-block on-chain data (D,
-//!   gamma, `virtual_price`, lending rates, etc.) — NOT ported in this
-//!   sub-slice; stays Python-side at calculation time.
+//!   pool address and carried immutably on the state for the swap math's
+//!   dispatch.
+//! - A `CurveDataProvider` seam for per-block on-chain data (D, gamma,
+//!   `virtual_price`, lending rates, etc.); plain pools need no provider.
 //!
 //! The mutable slot is just `balances` + `update_block` — the only fields a
 //! Curve `external_update` (new balances from an `Exchange` event) mutates.
@@ -380,6 +379,14 @@ impl ReorgPoolState for CurvePoolState {
 
     fn newest_block(&self) -> Option<u64> {
         self.journal.newest_block()
+    }
+
+    fn has_genesis_anchor(&self) -> bool {
+        true
+    }
+
+    fn earliest_block(&self) -> Option<u64> {
+        self.journal.earliest_block()
     }
 }
 

@@ -405,6 +405,55 @@ def test_the_cli_emits_a_nextest_package_filter(
     assert capsys.readouterr().out == "package(=backend) or package(=codegen)\n"
 
 
+def test_a_global_input_selects_a_member_outside_the_repo_root() -> None:
+    selected = rap.affected_packages(_METADATA, _modified("rust/Cargo.toml"), pathlib.Path("/repo"))
+    assert selected == ["degenbot-pools", "degenbot-solver-lab", "outside"]
+
+
+def test_nextest_filter_gate_parses_toml_not_regex(tmp_path: pathlib.Path) -> None:
+    gate = load_script(
+        "nextest_filter_resolution",
+        _ROOT / "scripts" / "hooks" / "nextest_filter_resolution.py",
+    )
+    config = tmp_path / "nextest.toml"
+    config.write_text(
+        "[profile.ci]\n"
+        'slow-timeout = { period = "10s", terminate-after = 2 }\n'
+        "\n"
+        "[[profile.ci.overrides]]\n"
+        "filter = '''test(alpha)'''\n"
+        "slow-timeout = {\n"
+        '  period = "10s",\n'
+        "  terminate-after = 1,\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert [name for _, name in gate.selectors(config)] == ["alpha"]
+    default, overrides = gate.budgets(config)
+    assert default == 20_000
+    assert [total for _, total in overrides] == [10_000]
+
+
+def test_nextest_gate_only_counts_test_functions(tmp_path: pathlib.Path) -> None:
+    gate = load_script(
+        "nextest_filter_resolution",
+        _ROOT / "scripts" / "hooks" / "nextest_filter_resolution.py",
+    )
+    source = tmp_path / "crate" / "src"
+    source.mkdir(parents=True)
+    (source / "lib.rs").write_text(
+        "#[test]\n"
+        "fn real_test() {}\n"
+        "fn helper() {}\n"
+        "#[cfg(test)]\n"
+        "fn cfg_helper() {}\n"
+        "#[tokio::test]\n"
+        "async fn tokio_test() {}\n",
+        encoding="utf-8",
+    )
+    assert gate.defined_tests(tmp_path / "crate") == {"real_test", "tokio_test"}
+
+
 def test_a_metadata_field_reads_top_level_values() -> None:
     payload = {"target_directory": "/repo/rust/target", "workspace_root": None}
     assert cmf.field_value(payload, "target_directory") == "/repo/rust/target"

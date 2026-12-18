@@ -40,7 +40,7 @@ pub(crate) fn configured_retry_budget() -> Option<Duration> {
 /// duplicate per-module tuning.
 pub(crate) const INITIAL_RETRY_DELAY_MS: u64 = 100;
 pub(crate) const MAX_RETRY_DELAY_MS: u64 = 30_000; // 30 seconds
-const MAX_JITTER_MS: u64 = 100; // Add up to 100ms of jitter
+const MAX_JITTER_MS: u64 = 100;
 
 /// The first step a `RateLimited` refusal's backoff starts from — the
 /// seconds-scale twin of [`INITIAL_RETRY_DELAY_MS`]. A quota refusal is a
@@ -189,25 +189,10 @@ pub(crate) async fn broadcast_retry_step(
 /// which formats `{context}: {self}`), so the emitted `{error}` carries the
 /// context verbatim.
 ///
-/// Adoption verdict (spike, 2026-09,): alloy 2.4.2's
-/// `transports::layers::RetryBackoffLayer` was evaluated as the
-/// transport-idiomatic replacement for this loop and rejected: it only
-/// `trace!`s retries (no leveled records, no provider `{context}`
-/// labels), has no per-attempt deadline knob, its
-/// `initial_backoff` is a fixed base that is explicitly "not an exponential
-/// base", and exhaustion collapses typed errors into a `custom_str`. It is
-/// also replay-unsafe for the non-idempotent `eth_sendRawTransaction` path
-/// (see the broadcast comment further down). Do not re-litigate without
-/// alloy API changes (per-attempt observer hooks, policy flexibility,
-/// error-preserving exhaustion).
-///
-/// Adoption verdict (`backoff` crate,): NOT adopted. It is not a
-/// workspace dependency today, its error wrapper would collapse typed
-/// `ProviderError`s, its jitter is a multiplicative `randomization_factor`
-/// rather than the additive tenacity-style jitter the verification policy
-/// uses (adopting it would CHANGE the curves), and it cannot wrap the
-/// per-call `tokio::time::timeout`. The loop stays centralized here
-/// and consumes the shared [`RetryPolicy`] curve.
+/// The loop stays centralized here and consumes the shared [`RetryPolicy`]
+/// curve. Adoption verdicts for the rejected `RetryBackoffLayer` and
+/// `backoff` crate alternatives live in
+/// `docs/adr/ADR-121-runtime-measurements-and-rejected-staleness-gates.md`.
 ///
 /// Emission policy:
 /// - First retry (attempt 1): `log::debug!` — transient, often benign.
@@ -218,11 +203,9 @@ pub(crate) async fn broadcast_retry_step(
 /// [`retry_budget_exhausted`]); `None` keeps the attempt count as the only
 /// bound.
 ///
-/// Extracted from `AlloyProvider::retry_with_backoff` (which delegates, passing
-/// `self.max_attempts` + `self.call_timeout` + `self.retry_budget`) so the loop
-/// is unit-testable without constructing a live provider, and so a test can
-/// drive `max_attempts = 2` for a fast, deterministic assertion that the
-/// expected structured fields are emitted.
+/// The loop is generic over the operation and parameterized by
+/// `max_attempts`, `call_timeout`, and `retry_budget`; the provider's retry
+/// path supplies those from the provider's own fields.
 pub(crate) async fn retry_with_backoff_loop<F, Fut, T>(
     max_attempts: u32,
     call_timeout: Duration,
@@ -309,9 +292,8 @@ where
 ///
 /// Broadcast is NOT idempotent: a `Timeout` / `ConnectionFailed` after the
 /// body was sent may have delivered the tx to the mempool, so blindly
-/// re-sending the identical signed payload (the previous behavior — routing
-/// through `retry_with_backoff`) risks double-inclusion on rebroadcast. This
-/// loop reconciles the outcome before rebroadcasting.
+/// re-sending the identical signed payload risks double-inclusion on
+/// rebroadcast. This loop reconciles the outcome before rebroadcasting.
 ///
 /// Outcome branches:
 /// - `Ok(hash)` → return the hash (success).
@@ -326,10 +308,9 @@ where
 ///   "nonce too low", "replacement underpriced"); retrying the identical
 ///   payload won't change the outcome.
 ///
-/// Extracted from `AlloyProvider::eth_send_raw_transaction` (delegating
-/// `self.call_timeout`, `self.max_attempts`, `tx_hash`, the broadcast op, and
-/// the receipt-reconcile op) so the decision logic is unit-testable without
-/// a live provider — the tests inject closures simulating each branch.
+/// The decision logic is generic over the broadcast and receipt-reconcile
+/// closures, so tests inject each branch without a live provider; the
+/// provider's transactions path supplies `max_attempts` and `retry_budget`.
 pub(crate) async fn send_raw_transaction_with_reconciliation<F, Fut, G, FutR>(
     tx_hash: B256,
     broadcast: F,
@@ -433,9 +414,9 @@ where
 
 /// The idempotent-RPC-method allowlist. `make_request` is a raw
 /// escape hatch that can issue ANY method — including non-idempotent
-/// `debug_*` / `trace_*` / state-mutating methods. Retrying those blindly (the
-/// previous behavior) is unsafe: a partial timeout on a mutating call re-sends
-/// the payload. `make_request` retries ONLY methods in this allowlist (read-only
+/// `debug_*` / `trace_*` / state-mutating methods. Retrying those blindly is
+/// unsafe: a partial timeout on a mutating call re-sends the payload.
+/// `make_request` retries ONLY methods in this allowlist (read-only
 /// eth_* calls that are safe to repeat); all other methods get a single
 /// attempt. Callers who know their custom method is idempotent should route
 /// through the typed methods (`get_block`, `eth_call`, etc.) instead.
@@ -477,7 +458,7 @@ pub(crate) fn is_idempotent_rpc_method(method: &str) -> bool {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::test_config_holder::{govern_nodes, CONFIG_LOCK};
+    use crate::test_config_holder::govern_config;
     // ── Retry backoff logic ─────────────────────────────────────────────
 
     #[test]
@@ -531,6 +512,21 @@ mod tests {
         );
     }
 
+    /// The rpc loop's default ceiling: eleven attempts over THIS crate's
+    /// 100ms-base/30s-cap curve sleep 81.1s in backoff alone. Pinned as
+    /// arithmetic so a curve change that quietly lengthens the worst case has
+    /// to face this number.
+    #[test]
+    fn eleven_attempt_curve_costs_81_seconds_of_backoff() {
+        let policy = rpc_retry_policy(11);
+        assert_eq!(
+            policy.cumulative_backoff(10),
+            Duration::from_millis(81_100),
+            "10 retries: 0.1+0.2+0.4+0.8+1.6+3.2+6.4+12.8+25.6+30.0s"
+        );
+        assert_eq!(policy.cumulative_backoff(0), Duration::ZERO);
+    }
+
     #[test]
     fn test_backoff_progression() {
         // Verify the exponential backoff sequence up to the cap via the shared
@@ -550,23 +546,22 @@ mod tests {
     /// The declared key is what a provider constructor snapshots.
     #[test]
     fn configured_retry_budget_reads_the_declared_key() {
-        let _guard = CONFIG_LOCK.lock().unwrap();
-        govern_nodes(None, None);
-        assert_eq!(
-            configured_retry_budget(),
-            None,
-            "unset is production's unbounded schedule"
-        );
+        {
+            let _default = govern_config(::degenbot_config::BotConfig::default());
+            assert_eq!(
+                configured_retry_budget(),
+                None,
+                "unset is production's unbounded schedule"
+            );
+        }
 
         let mut cfg = ::degenbot_config::BotConfig::default();
         cfg.nodes.retry_budget_ms = Some(2_500);
-        let _ = ::degenbot_config::holder::reinstall_for_tests(std::sync::Arc::new(cfg));
+        let _governed = govern_config(cfg);
         assert_eq!(
             configured_retry_budget(),
             Some(Duration::from_millis(2_500))
         );
-
-        govern_nodes(None, None);
     }
 
     #[test]

@@ -3,8 +3,7 @@
 //!
 //! The steady-state cold cost is a *serial* chain: each storage slot a
 //! settlement frame touches is a separate `eth_getStorageAt` round trip, and the
-//! frame cannot proceed to the next slot until the previous answer arrives
-//! (`cold_miss_fanout_probe`, legs 1/7/8).
+//! frame cannot proceed to the next slot until the previous answer arrives.
 //!
 //! But a candidate's PATH names its pools before the simulation starts
 //! (`PathInfo` → pool addresses + family, token identities, the V4 pool id), and
@@ -106,9 +105,11 @@ use super::state_override::SettlementWarmup;
 use super::storage_memo::{ReadAnchor, StorageMemo};
 
 /// The most slots one prefetch batch may carry. A batch is ONE round trip, so
-/// this is a transport-payload bound, not a latency bound: the widest fan-out
-/// (`MAX_SIMULATE_CONCURRENT` candidates × a few hops × three slots) sits well
-/// under it, and a path set beyond it simply leaves the tail to the fallback.
+/// this is a transport-payload bound, not a latency bound. A
+/// `MAX_SIMULATE_CONCURRENT` fan-out over a few hops × three slots can consume
+/// most of the bound (50 three-hop candidates derive 450), and the
+/// capture-learned complement plus hook sets truncate at the cap; slots past
+/// the cap are dropped from the batch and read through the per-slot fallback.
 pub const MAX_PREFETCH_SLOTS: usize = 512;
 
 /// A V2 (or V2-fork) pair's storage indices, as the pair contract declares
@@ -193,10 +194,11 @@ impl PrefetchFacts {
         let Some(settlement) = self.settlement else {
             return Vec::new();
         };
-        let mut slots = vec![(settlement.weth_address, settlement.slots.weth_balance)];
-        if let Some(pool_manager) = settlement.pool_manager_address {
-            slots.push((pool_manager, settlement.slots.erc6909_weth));
-            slots.push((pool_manager, settlement.slots.erc6909_native));
+        let warmup_slots = settlement.slots();
+        let mut slots = vec![(settlement.weth_address(), warmup_slots.weth_balance)];
+        if let Some(pool_manager) = settlement.pool_manager_address() {
+            slots.push((pool_manager, warmup_slots.erc6909_weth));
+            slots.push((pool_manager, warmup_slots.erc6909_native));
         }
         slots
     }
@@ -226,6 +228,9 @@ pub enum PrefetchSkip {
     /// The batch read failed; the memo keeps whatever it already held and the
     /// frame forwards slot by slot.
     RpcFailed,
+    /// The memo belongs to a different read anchor than the prefetch: seeding
+    /// it would put one block's values into another block's memo scope.
+    AnchorMismatch,
 }
 
 /// What one prefetch did.
@@ -264,6 +269,7 @@ impl PrefetchSkip {
         match self {
             Self::NoRuntime => "no_runtime",
             Self::RpcFailed => "rpc_failed",
+            Self::AnchorMismatch => "anchor_mismatch",
         }
     }
 }
@@ -345,7 +351,7 @@ pub fn path_prefetch_slots<'a>(
 /// [`PrefetchFacts::weth_balance_slot`]). `None` when the pair holds no WETH, or
 /// when the deployment declares no WETH identity at all.
 fn holds_weth(tokens: &[Address], facts: &PrefetchFacts) -> Option<Address> {
-    let weth = facts.settlement?.weth_address;
+    let weth = facts.settlement?.weth_address();
     tokens.contains(&weth).then_some(weth)
 }
 
@@ -403,8 +409,8 @@ pub fn path_prefetch_addresses<'a>(
         }
     }
     if let Some(settlement) = facts.settlement {
-        push_address(&mut addresses, &mut seen, settlement.weth_address);
-        if let Some(pool_manager) = settlement.pool_manager_address {
+        push_address(&mut addresses, &mut seen, settlement.weth_address());
+        if let Some(pool_manager) = settlement.pool_manager_address() {
             push_address(&mut addresses, &mut seen, pool_manager);
         }
     }
@@ -636,6 +642,12 @@ pub fn prefetch_into_memo(
     slots: &[(Address, U256)],
     memo: &StorageMemo,
 ) -> PrefetchReport {
+    if memo.anchor() != anchor {
+        return PrefetchReport {
+            skipped: Some(PrefetchSkip::AnchorMismatch),
+            ..PrefetchReport::default()
+        };
+    }
     let mut wanted: Vec<(Address, U256)> = Vec::with_capacity(slots.len());
     let mut seen: std::collections::HashSet<(Address, U256)> = std::collections::HashSet::new();
     for &entry in slots {
@@ -729,7 +741,7 @@ mod tests {
     use alloy::rpc::json_rpc::{Response, ResponsePacket, ResponsePayload, SerializedRequest};
     use alloy::transports::{TransportError, TransportErrorKind, TransportFut};
     use degenbot_execution::{V2HopInfo, V3HopInfo, V4HopInfo};
-    use degenbot_executor::{compute_simulation_warmup_slots, mapping_slot};
+    use degenbot_executor::mapping_slot;
     use degenbot_substrate::NO_SIM_ANCHOR;
     use std::convert::Infallible;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -764,11 +776,7 @@ mod tests {
 
     fn executor_facts() -> PrefetchFacts {
         PrefetchFacts {
-            settlement: Some(SettlementWarmup {
-                weth_address: WETH,
-                pool_manager_address: Some(POOL_MANAGER),
-                slots: compute_simulation_warmup_slots(EXECUTOR, WETH),
-            }),
+            settlement: Some(SettlementWarmup::new(WETH, Some(POOL_MANAGER), EXECUTOR)),
         }
     }
 
@@ -1284,7 +1292,7 @@ mod tests {
     async fn a_failed_prefetch_degrades_to_the_forwarding_path() {
         let stub = ChainStub::failing();
         let provider = stub.provider();
-        let memo = std::sync::Arc::new(StorageMemo::new());
+        let memo = std::sync::Arc::new(StorageMemo::new(at(7)));
         let paths = [path(vec![v2_hop(POOL_1)])];
         let facts = executor_facts();
 
@@ -1322,12 +1330,29 @@ mod tests {
     fn no_ambient_runtime_skips_the_lane() {
         let stub = ChainStub::new();
         let provider = stub.provider();
-        let memo = StorageMemo::new();
+        let memo = StorageMemo::new(at(7));
         let report = prefetch_into_memo(&provider, at(7), &[(POOL_1, U256::from(8u64))], &memo);
         assert_eq!(report.skipped, Some(PrefetchSkip::NoRuntime));
         assert_eq!(report.seeded, 0);
         assert_eq!(memo.stats(), (0, 0));
         assert!(stub.packets().is_empty(), "no runtime, no dispatch");
+    }
+
+    /// A prefetch at one anchor cannot seed a memo minted for another anchor:
+    /// the lane refuses with the typed skip before any dispatch.
+    #[test]
+    fn a_prefetch_at_another_anchor_refuses_to_seed_the_memo() {
+        let stub = ChainStub::new();
+        let provider = stub.provider();
+        let memo = StorageMemo::new(at(7));
+        let report = prefetch_into_memo(&provider, at(8), &[(POOL_1, U256::from(8u64))], &memo);
+        assert_eq!(report.skipped, Some(PrefetchSkip::AnchorMismatch));
+        assert_eq!(report.seeded, 0);
+        assert_eq!(memo.stats(), (0, 0), "the refused prefetch seeds nothing");
+        assert!(
+            stub.packets().is_empty(),
+            "no dispatch on an anchor mismatch"
+        );
     }
 
     /// The identified anchor's ONE batch pins every member by hash:

@@ -22,19 +22,14 @@ interface for operators; it holds no registration *state*.
 
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING
 
-from degenbot import Bot, UniswapV2Pool
+from degenbot import Bot, UniswapV2Pool, UniswapV3Pool
 from degenbot.aerodrome.pools import AerodromeV2Pool
 from degenbot.arbitrage import ArbitrageEngine, RegistrationLifecycle
+from degenbot.exceptions import DegenbotTypeError
 from degenbot.logging import logger as bot_logger
-
-# The `load_*_from_py` ingestion surface + `_v3_snapshot_to_py_dict`
-# / `_v4_snapshot_to_py_dict` converters are retired (the in-memory
-# SnapshotStore is gone). Per-pool tick data is read via the Db arm (held tx) or
-# the Chain arm (RPC) at registration; the snapshot seed block `S` is recorded
-# on the shared `BotState` by `Bot.load_snapshot_from_db` at construction, and
-# `start()` reads it back for the per-pool verify seed.
 from degenbot.uniswap.v4_liquidity_pool import UniswapV4Pool
 from degenbot.utils.bytes import to_0x_hex
 
@@ -42,9 +37,6 @@ from .policy import NoOpPathPredicate, PathCompositionPredicate
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from typing import Any
-
-    from degenbot.uniswap.v3_liquidity_pool import UniswapV3Pool
 
 __all__ = ["EngineRegistry"]
 
@@ -254,7 +246,7 @@ class EngineRegistry:
             The registered pool's engine ``pool_id``.
 
         """
-        await self.run_registration_lifecycle(
+        await self.run_registration_lifecycle_async(
             RegistrationLifecycle(
                 family="v3",
                 mode="async",
@@ -294,7 +286,7 @@ class EngineRegistry:
             The registered pool's engine ``pool_id``.
 
         """
-        await self.run_registration_lifecycle(
+        await self.run_registration_lifecycle_async(
             RegistrationLifecycle(
                 family="v4",
                 mode="async",
@@ -319,6 +311,8 @@ class EngineRegistry:
         Raises:
             ValueError: If no pool with that identity is registered in the
                 shared ``BotState``.
+            DegenbotTypeError: If the object is not one of the supported pool
+                families.
 
         """
         if isinstance(pool, UniswapV4Pool):
@@ -330,8 +324,11 @@ class EngineRegistry:
             key = self.engine.pool_id_for_pool(_AERODROME_FAMILY, pool.address)
         elif isinstance(pool, UniswapV2Pool):
             key = self.engine.pool_id_for_pool(_V2_FAMILY, pool.address)
-        else:  # V3
+        elif isinstance(pool, UniswapV3Pool):
             key = self.engine.pool_id_for_pool(_V3_FAMILY, pool.address)
+        else:
+            msg = f"Unsupported pool family: {type(pool).__name__}"
+            raise DegenbotTypeError(message=msg)
         if key is None:
             msg = f"Pool not registered: {pool}"
             raise ValueError(msg)
@@ -361,25 +358,58 @@ class EngineRegistry:
         """
         return self._verify_snapshot_block
 
-    def run_registration_lifecycle(
+    async def run_registration_lifecycle_async(
         self,
         lifecycle: RegistrationLifecycle,
-    ) -> Any:  # ruff:ignore[any-type] - the seam answers an awaitable or None
-        """Run one pool's core-owned registration verify-lifecycle.
+    ) -> None:
+        """Run one async-mode pool registration verify-lifecycle.
 
-        The :class:`RegistrationLifecycle` value states the family, the target,
-        the snapshot seed, the mode, and (for ``mode="blocking_with_retry"``)
-        the retry policy. The retry classification (transient RPC/provider vs
-        fatal mismatch) and the backoff dance are the core's, and a transient
-        failure releases the lifecycle claim, so a retry re-runs the whole
-        choreography.
+        The method, not runtime data, states that the caller must await: a
+        blocking-mode value is refused here before the seam is touched, and a
+        seam that answers a non-awaitable is refused instead of silently
+        dropped.
 
-        Returns:
-            What the seam answers — the awaitable for ``mode="async"``, ``None``
-            for the blocking modes.
+        Raises:
+            ValueError: If ``lifecycle.mode`` is not ``"async"``.
+            RuntimeError: If the seam does not return an awaitable.
 
         """
-        return self.engine.run_registration_lifecycle(lifecycle)
+        if lifecycle.mode != "async":
+            msg = (
+                "run_registration_lifecycle_async requires mode='async', got "
+                f"mode={lifecycle.mode!r}; use run_registration_lifecycle_blocking"
+            )
+            raise ValueError(msg)
+        result = self.engine.run_registration_lifecycle(lifecycle)
+        if not inspect.isawaitable(result):
+            msg = "the async registration lifecycle seam did not return an awaitable"
+            raise RuntimeError(msg)
+        await result
+
+    def run_registration_lifecycle_blocking(
+        self,
+        lifecycle: RegistrationLifecycle,
+    ) -> None:
+        """Run one blocking-mode pool registration verify-lifecycle.
+
+        The blocking modes run to completion and answer None; an async value
+        is refused here so it can never be handed to this synchronous door.
+
+        Raises:
+            ValueError: If ``lifecycle.mode`` is ``"async"``.
+            RuntimeError: If the seam unexpectedly returns an awaitable.
+
+        """
+        if lifecycle.mode == "async":
+            msg = (
+                "run_registration_lifecycle_blocking refuses mode='async'; "
+                "await run_registration_lifecycle_async instead"
+            )
+            raise ValueError(msg)
+        result = self.engine.run_registration_lifecycle(lifecycle)
+        if inspect.isawaitable(result):
+            msg = "the blocking registration lifecycle seam returned an awaitable"
+            raise RuntimeError(msg)
 
     def register_path(
         self,

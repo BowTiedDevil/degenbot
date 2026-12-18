@@ -144,14 +144,10 @@ pub(crate) fn solve_walkable_path_int(
 
     crate::solve::SolveArmOutcome {
         result: out.result.map(|solution| {
-            // consumed_inputs[0] = optimal_input (first hop consumes full input).
-            // consumed_inputs[i>0] = hop_outputs[i-1] (previous hop's output
-            // becomes this hop's input).
-            let mut consumed_inputs = Vec::with_capacity(solution.hop_outputs.len());
-            consumed_inputs.push(solution.optimal_input);
-            for i in 1..solution.hop_outputs.len() {
-                consumed_inputs.push(solution.hop_outputs[i - 1]);
-            }
+            let consumed_inputs = crate::solve::mixed::consumed_inputs_from_hop_outputs(
+                solution.optimal_input,
+                &solution.hop_outputs,
+            );
             // The gas floor's input rides the result: each hop's family row
             // paired with the census the winning evaluation produced. A V2 hop
             // has no tick map to count; a hop the walk could not census (a
@@ -176,6 +172,8 @@ pub(crate) fn solve_walkable_path_int(
                 profit: solution.profit,
                 hop_outputs: solution.hop_outputs,
                 consumed_inputs,
+                state_nonces: resolved.state_nonces.clone(),
+                caveats: resolved.caveats,
                 gas_hops,
                 ..Default::default()
             }
@@ -273,7 +271,7 @@ fn concentrated_liquidity_keep_selection(
     let mut sel: Vec<usize> = Vec::with_capacity(max_tangent_lines + 1);
     let early = n_keeps > max_tangent_lines;
     if early && mass {
-        // Loop-20 mass-weighted sampling: rank keep-indices by their range's
+        // Mass-weighted sampling: rank keep-indices by their range's
         // input capacity (max gross in range) instead of even index spacing,
         // keeping the heaviest shelves plus the first and last (which anchor
         // the envelope at both domain endpoints). The concentrated liquidity tangents sit on the
@@ -823,6 +821,39 @@ mod tests {
         assert_eq!(
             stats.concentrated_liquidity_fan_misses, 1,
             "nothing was cached by the reject"
+        );
+    }
+
+    #[test]
+    fn walk_solution_copies_path_caveats_from_resolved_path() {
+        let first = degenbot_math::v2::IntHopState::new(
+            U256::from(1_000_000u64),
+            U256::from(1_000_000u64),
+            997_000,
+            1_000_000,
+        );
+        let second = degenbot_math::v2::IntHopState::new(
+            U256::from(1_000_000u64),
+            U256::from(1_010_000u64),
+            997_000,
+            1_000_000,
+        );
+        let resolved = crate::solve::ResolvedMixedPath {
+            hops: vec![
+                crate::solve::ResolvedHop::V2 { state: first },
+                crate::solve::ResolvedHop::V2 { state: second },
+            ],
+            valid: true,
+            state_nonces: vec![1, 2],
+            max_update_block: 0,
+            caveats: crate::Caveats::SPARSE_COVERAGE,
+        };
+        let out =
+            solve_walkable_path_int(&resolved, &crate::solve::gate::GateDeps::offline(), None);
+        assert_eq!(
+            out.result.map(|result| result.caveats),
+            Some(crate::Caveats::SPARSE_COVERAGE),
+            "the walked result must carry the resolved path's trust flags"
         );
     }
 }
