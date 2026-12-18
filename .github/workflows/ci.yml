@@ -208,7 +208,7 @@ jobs:
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c4894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
 
@@ -831,6 +831,9 @@ jobs:
     # and the pinned fleet profile; the 3.15 ceiling leg runs the test suite
     # only. One abi3-py3.12 wheel covers the intermediate Python versions, so
     # 3.13/3.14 repeated no distinct FFI/runtime behavior and were dropped.
+    # The ceiling leg pins the exact 3.15.2 patch: ADR-118 keys the executor
+    # build on the exact Python version, and the designated build was recorded
+    # under CPython 3.15.2.
     name: Python ${{ matrix.python-version }} (fleet ${{ matrix.fleet-profile }})
     # `python-wheel` produces the artifact every leg installs. Without this edge
     # the legs race the build and fail on `Artifact not found`; both jobs carry
@@ -852,7 +855,7 @@ jobs:
         # all others stay auto.
         python-version:
           - "3.12"
-          - "3.15"
+          - "3.15.2"
         fleet-profile:
           - auto
         include:
@@ -863,6 +866,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref || github.sha }}
+          # The release-ratchet probe resolves its base from origin/main, so a
+          # shallow detached checkout cannot run it.
+          fetch-depth: 0
 
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -912,11 +918,11 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y ripgrep
 
       # Foundry provides `forge` for the executor contract lane and `anvil` for
-      # the standalone-anvil (T1) tier, both on the floor leg (no RPC secret is
-      # ever plumbed: the offline lane takes no node and standalone-anvil runs
-      # against a seeded local chain). The other legs skip both.
+      # the standalone-anvil (T1) tier, both on the floor and designated-toolchain
+      # legs (no RPC secret is ever plumbed: the offline lane takes no node and
+      # standalone-anvil runs against a seeded local chain). The other legs skip both.
       - name: Install Foundry (forge + anvil)
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12' || matrix.python-version == '3.15.2'
         uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
 
       # Former python-lint job (same pinned 3.12 uv environment as this leg).
@@ -934,11 +940,11 @@ jobs:
       # the gitignored `tier3-oracle/lib` checkout (the same reference contracts
       # the Tier-3 harnesses use), so provision them on the leg that runs it.
       - name: Fetch canonical reference contracts (executor lane)
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.15.2'
         run: tier3-oracle/bootstrap-libs.sh
 
       - name: Run executor contract tests (offline Forge lane)
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.15.2'
         run: just test-executor-offline
 
       # ADR-053: stubtest compares the generated stubs against the extension's

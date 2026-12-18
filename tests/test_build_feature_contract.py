@@ -72,7 +72,7 @@ def test_only_the_wheel_job_provisions_llvm_and_python_matrix_is_trimmed() -> No
     assert ci.count("- uses: ./.github/actions/llvm23") == 1
     assert '          - "3.13"' not in ci
     assert '          - "3.14"' not in ci
-    assert '          - "3.15"' in ci
+    assert '          - "3.15.2"' in ci
 
 
 def test_development_features_have_one_canonical_alias() -> None:
