@@ -35,8 +35,8 @@ futures-util = { version = "^0.3", default-features = false, features = ["async-
 # no-ops in default builds (hotpath's `lib_off.rs`); they turn real when any
 # crate in the graph enables `hotpath/hotpath` — the engine's feature, or the
 # console's `--features hotpath`.
-hotpath = { version = "^0.33.3", default-features = false }
-rusqlite = { version = "^0.43" }
+hotpath = { version = "^0.34.0", default-features = false }
+rusqlite = { version = "^0.44" }
 # The `test-harness` scripted chain's wire codec and transport service: opt-in
 # beside the module they serve, never in a shipped build.
 serde_json = { version = "^1", optional = true }

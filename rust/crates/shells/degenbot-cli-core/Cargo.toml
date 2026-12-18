@@ -61,7 +61,7 @@ futures-util = "^0.3"
 # test build never needs a system SQLite. The `sql-ledger` feature carries the
 # probe suites' `degenbot-db::fixture::FixtureDb` capability.
 degenbot-db = { workspace = true, features = ["sql-ledger"] }
-rusqlite = { version = "^0.43", features = ["bundled"] }
+rusqlite = { version = "^0.44", features = ["bundled"] }
 tempfile = { version = "^3.27" }
 
 [[test]]
