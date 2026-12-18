@@ -400,9 +400,10 @@ impl std::fmt::Debug for BalHeadPipeline {
 ///   `parent-hash-mismatch`), which is what separates "the session's first head"
 ///   from "the pump skipped a block" from "a reorg rewind" in a live capture;
 /// - `bal` names the exact [`BalSkip`](crate::sim::evm2::bal_prefetch::BalSkip)
-///   (`no-anchor-hash`, `unsupported`, `transport`, `decode`), which separates an
-///   endpoint that serves neither official method from a request of a served
-///   method that failed, and both from a malformed list;
+///   (`no-anchor-hash`, `unsupported`, `transport`, `decode`, `hash-mismatch`),
+///   which separates an endpoint that serves neither official method from a
+///   request of a served method that failed, from a malformed list, and from a
+///   list that disagrees with the header's `blockAccessListHash`;
 /// - `prepare_us` is the head's BAL fetch and full decode (`DeltaReport::bal_latency`),
 ///   and `apply_us` is the apply transition's own wall (`DeltaReport::link_time`:
 ///   the parent seal, the link and the write pass, compaction excluded). Together
@@ -632,9 +633,16 @@ mod tests {
                 BalSkip::Unsupported("neither method".into()).label(),
                 BalSkip::Rpc("connection reset".into()).label(),
                 BalSkip::Decode("short".into()).label(),
+                BalSkip::HashMismatch("computed=0x1, expected=0x2".into()).label(),
             ],
-            ["no-anchor-hash", "unsupported", "transport", "decode"],
-            "an absent method, a failed request and a malformed list are three facts"
+            [
+                "no-anchor-hash",
+                "unsupported",
+                "transport",
+                "decode",
+                "hash-mismatch"
+            ],
+            "an absent method, a failed request, a malformed list, and a header-hash disagreement are distinct facts"
         );
         let row = head_row(
             head(),

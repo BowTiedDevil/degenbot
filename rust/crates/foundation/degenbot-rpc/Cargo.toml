@@ -15,6 +15,9 @@ workspace = true
 
 [dependencies]
 alloy = { version = "^2.9", features = ["full", "transport-throttle", "json-rpc"] }
+# The EIP-7928 BAL model the JSON acquisition decodes into at the provider
+# boundary, so a malformed list is refused before any downstream planner sees it.
+alloy-eip7928 = { version = "0.4.14", features = ["rlp", "serde"] }
 # Tick-bootstrap structs for degenbot-pools now carry hashbrown maps.
 hashbrown.workspace = true
 dashmap = { version = "^6.2" }
@@ -67,6 +70,8 @@ tempfile = { version = "^3.27" }
 # >2s response without a real 2s sleep (`#[tokio::test(start_paused = true)]`).
 tokio = { version = "^1.54", features = ["test-util"] }
 tracing-subscriber = { version = "^0.3", default-features = false, features = ["std", "registry"] }
+# Shared tracing capture subscriber for the feed-pump diagnostic redaction pin.
+degenbot-core = { workspace = true, features = ["test-support"] }
 
 [features]
 default = []

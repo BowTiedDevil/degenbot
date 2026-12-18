@@ -18,8 +18,9 @@
 )]
 
 use alloy::primitives::{Address, B256, U256};
+use alloy_eip7928::bal::Bal;
 use degenbot_simulation::sim::evm2::bal_prefetch::{
-    decode_bal_seed, decode_bal_seed_json, BalPlan, BalSeed,
+    decode_bal_seed, decode_bal_seed_from_bal, decode_bal_seed_json, BalPlan, BalSeed,
 };
 use serde_json::json;
 
@@ -57,8 +58,7 @@ async fn live_raw_and_json_block_access_lists_of_one_hash_decode_to_identical_se
         .expect("the node serves the official JSON list");
 
     let raw_seed = decode_bal_seed(&raw, &BalPlan::default()).expect("the raw list decodes");
-    let json_seed =
-        decode_bal_seed_json(&json, &BalPlan::default()).expect("the JSON list decodes");
+    let json_seed = decode_bal_seed_from_bal(&json, &BalPlan::default());
     assert!(
         !raw_seed.writes.is_empty(),
         "the pinned block writes storage: {raw_seed:?}"
@@ -76,11 +76,10 @@ async fn live_raw_and_json_block_access_lists_of_one_hash_decode_to_identical_se
     let acquired_seed = match acquired {
         BlockAccessListResponse::Raw(bytes) => {
             assert_eq!(bytes, raw, "the same raw bytes");
-            decode_bal_seed(&bytes, &BalPlan::default())
+            decode_bal_seed(&bytes, &BalPlan::default()).expect("the acquired raw list decodes")
         }
-        BlockAccessListResponse::Json(value) => decode_bal_seed_json(&value, &BalPlan::default()),
-    }
-    .expect("the acquired list decodes");
+        BlockAccessListResponse::Json(bal) => decode_bal_seed_from_bal(&bal, &BalPlan::default()),
+    };
     assert_eq!(
         acquired_seed, raw_seed,
         "the acquisition answers the same list"
@@ -172,6 +171,47 @@ fn worked_seed() -> BalSeed {
         reads: vec![(A, U256::from(3u64)), (A, U256::from(4u64))],
         filtered_entries: 0,
         capped_entries: 0,
+    }
+}
+
+/// The serialized official JSON emits the EIP-7928 `bytes32` fields padded to
+/// 32 bytes — `key`, `value`, and `storageReads` — as execution-apis
+/// specifies, even though the deserializer also accepts compact quantities.
+#[test]
+fn serialized_bal_json_emits_padded_bytes32_key_value_and_storage_reads() {
+    fn padded(value: u64) -> String {
+        format!("0x{value:064x}")
+    }
+
+    let bal: Bal = serde_json::from_value(worked_json_official()).expect("the worked list decodes");
+    let serialized = serde_json::to_value(&bal).expect("the list serializes");
+    let account = &serialized[0];
+    let changes = account["storageChanges"]
+        .as_array()
+        .expect("storageChanges is an array");
+
+    assert_eq!(changes[0]["key"], json!(padded(1)));
+    assert_eq!(changes[0]["changes"][0]["value"], json!(padded(7)));
+    assert_eq!(changes[0]["changes"][1]["value"], json!(padded(0x2a)));
+    assert_eq!(changes[1]["key"], json!(padded(2)));
+    assert_eq!(changes[1]["changes"][0]["value"], json!(padded(0x3e8)));
+    assert_eq!(changes[1]["changes"][1]["value"], json!(padded(0)));
+
+    let reads = account["storageReads"]
+        .as_array()
+        .expect("storageReads is an array");
+    assert_eq!(reads, &vec![json!(padded(3)), json!(padded(4))]);
+
+    for value in [
+        &changes[0]["key"],
+        &changes[0]["changes"][0]["value"],
+        &changes[1]["key"],
+        &reads[0],
+        &reads[1],
+    ] {
+        let text = value.as_str().expect("the bytes32 field is a hex string");
+        assert_eq!(text.len(), 66, "32 bytes is 0x plus 64 hex digits: {text}");
+        assert!(text.starts_with("0x"), "{text}");
     }
 }
 

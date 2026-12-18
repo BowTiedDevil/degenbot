@@ -75,7 +75,9 @@ use crate::backrun::{gate_mined_target, BackrunConfig, ObserveReason};
 use crate::backrun_engine::BackrunSolver;
 use crate::backrun_engine::PathReject;
 use crate::backrun_strategy::SolveStats;
+use alloy::eips::{BlockId, BlockNumberOrTag};
 use alloy::primitives::{Address, Bytes, B256, U256};
+use alloy::rpc::types::eth::{TransactionInput, TransactionRequest};
 use degenbot_core::errors::ProviderError;
 use degenbot_eventhub::PendingTx;
 use degenbot_execution::{CandidateId, DeploymentId};
@@ -91,7 +93,7 @@ use degenbot_simulation::sim::journal_pools::{
 use degenbot_simulation::sim::ReadAnchor;
 use degenbot_simulation::{RunVerdict, SimulationOverrideParams};
 use degenbot_submission::dispatcher::Dispatcher;
-use degenbot_submission::monitor::ReceiptProbe;
+use degenbot_submission::monitor::{ReceiptInclusion, ReceiptProbe};
 use degenbot_submission::signer::TxSigner;
 use degenbot_submission::submission_ledger::SubmissionLedger;
 use degenbot_submission::submit::{
@@ -963,19 +965,24 @@ impl BundleSimShape {
         Self::PROBE_ORDER.get(index + 1).copied()
     }
 
-    /// The JSON-RPC `params` for this envelope. The bundle object and the state
-    /// context come from the submission crate's bundle-sim builder — the one
-    /// authority for both wire facts — so the list shape only re-wraps the
-    /// object it already built.
-    fn params(self, transactions: &[serde_json::Value], state_block: &str) -> serde_json::Value {
-        let mut params =
-            degenbot_submission::bundle::eth_call_many_bundle_sim_params(transactions, state_block);
-        if self == Self::MevGethList {
-            if let Some(bundle) = params.get_mut(0) {
-                *bundle = serde_json::Value::Array(vec![bundle.clone()]);
-            }
+    /// The JSON-RPC `params` for this envelope, built by the submission
+    /// crate's typed bundle-sim builders — the one authority for both wire
+    /// facts (alloy `Bundle<TransactionRequest>` + `StateContext`).
+    fn params(
+        self,
+        transactions: &[TransactionRequest],
+        state_block: BlockId,
+    ) -> serde_json::Value {
+        match self {
+            Self::DocObject => degenbot_submission::bundle::eth_call_many_bundle_sim_params(
+                transactions,
+                state_block,
+            ),
+            Self::MevGethList => degenbot_submission::bundle::eth_call_many_bundle_sim_list_params(
+                transactions,
+                state_block,
+            ),
         }
-        params
     }
 }
 
@@ -1196,7 +1203,7 @@ impl EndpointShape {
         &self,
         provider: &AlloyProvider,
         shape: BundleSimShape,
-        transactions: &[serde_json::Value],
+        transactions: &[TransactionRequest],
         scope: AttemptScope,
     ) -> BundleSimAnswer {
         let answer = send_bundle_sim(provider, shape, transactions, scope).await;
@@ -1245,18 +1252,21 @@ fn sim_transactions(
     owner: Address,
     cd: &Bytes,
     base_fee_next: u128,
-) -> Vec<serde_json::Value> {
-    let mut target_call = serde_json::json!({
-        "from": format!("0x{}", alloy::hex::encode(ev.from)),
-        "data": format!("0x{}", alloy::hex::encode(&ev.data)),
-        "value": format!("0x{:x}", ev.value),
-        "gas": format!("0x{:x}", ev.gas.max(120_000)),
-        "gasPrice": format!("0x{:x}", ev.max_fee_per_gas.max(1)),
-    });
+) -> Vec<TransactionRequest> {
+    let mut target_call = TransactionRequest::default()
+        .from(ev.from)
+        .input(TransactionInput {
+            input: None,
+            data: Some(ev.data.clone()),
+        })
+        .value(ev.value)
+        .gas_limit(ev.gas.max(120_000))
+        .gas_price(ev.max_fee_per_gas.max(1));
     // The target leg asks the FRAME's question, so a targetless frame is a
-    // contract creation — a call object spells that by omitting `to`.
+    // contract creation — a call request spells that by omitting `to` (the
+    // default `to: None`).
     if let Some(to) = ev.to {
-        target_call["to"] = serde_json::json!(format!("0x{}", alloy::hex::encode(to)));
+        target_call = target_call.to(to);
     }
     let backrun_call =
         degenbot_submission::bundle::backrun_sim_call(owner, exec, cd, 900_000, base_fee_next);
@@ -1267,11 +1277,14 @@ fn sim_transactions(
 async fn send_bundle_sim(
     provider: &AlloyProvider,
     shape: BundleSimShape,
-    transactions: &[serde_json::Value],
+    transactions: &[TransactionRequest],
     scope: AttemptScope,
 ) -> BundleSimAnswer {
     match provider
-        .make_request("eth_callMany", shape.params(transactions, "latest"))
+        .make_request(
+            "eth_callMany",
+            shape.params(transactions, BlockId::Number(BlockNumberOrTag::Latest)),
+        )
         .await
     {
         Ok(result) => classify_result(&result),
@@ -1286,7 +1299,7 @@ async fn send_bundle_sim(
 async fn negotiate_envelope(
     endpoint: &EndpointShape,
     provider: &AlloyProvider,
-    transactions: &[serde_json::Value],
+    transactions: &[TransactionRequest],
 ) -> bool {
     let _flight = endpoint.probe.lock().await;
     loop {
@@ -1389,13 +1402,14 @@ struct FrameProbe {
 }
 
 impl ReceiptProbe for FrameProbe {
-    fn receipt_found(
+    fn receipt_inclusion(
         &self,
         tx_hash: B256,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<Output = degenbot_submission::SubmissionResult<bool>>
-                + Send
+            dyn std::future::Future<
+                    Output = degenbot_submission::SubmissionResult<Option<ReceiptInclusion>>,
+                > + Send
                 + '_,
         >,
     > {
@@ -1405,7 +1419,32 @@ impl ReceiptProbe for FrameProbe {
                 .get_transaction_receipt(&tx_hash.to_string())
                 .await
                 .map_err(|e| degenbot_submission::SubmissionError::MonitorProbe(format!("{e}")))?;
-            Ok(rec.is_some())
+            let Some(rec) = rec else {
+                return Ok(None);
+            };
+            let (Some(block_number), Some(block_hash)) = (rec.block_number, rec.block_hash) else {
+                return Ok(None);
+            };
+            Ok(Some(ReceiptInclusion::new(block_number, block_hash)))
+        })
+    }
+
+    fn canonical_block_hash(
+        &self,
+        block_number: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = degenbot_submission::SubmissionResult<Option<B256>>>
+                + Send
+                + '_,
+        >,
+    > {
+        let provider = Arc::clone(&self.provider);
+        Box::pin(async move {
+            provider
+                .get_block_hash_at(block_number)
+                .await
+                .map_err(|e| degenbot_submission::SubmissionError::MonitorProbe(format!("{e}")))
         })
     }
 }
@@ -2845,7 +2884,7 @@ mod tests {
     }
 
     /// The sim's target leg asks the frame's own question: a targetless frame is
-    /// a CONTRACT CREATION, which a call object spells by omitting `to`.
+    /// a CONTRACT CREATION, which a call request spells by omitting `to`.
     #[test]
     fn the_sim_target_leg_omits_to_for_a_contract_creation() {
         let leg_target = |ev: &super::PendingTx| {
@@ -2856,15 +2895,12 @@ mod tests {
                 &Bytes::from(vec![0x01, 0x02]),
                 1,
             )[0]
-            .get("to")
-            .cloned()
+            .to
         };
         let mut ev = sim_frame();
         assert_eq!(
             leg_target(&ev),
-            Some(serde_json::json!(
-                "0x2222222222222222222222222222222222222222"
-            )),
+            Some(alloy::primitives::TxKind::Call(Address::repeat_byte(0x22))),
             "a frame with a target asks for that target"
         );
         ev.to = None;
@@ -3164,6 +3200,7 @@ mod tests {
     use std::sync::Arc;
 
     use alloy::primitives::{Address, Bytes, B256, U256};
+    use alloy::rpc::types::eth::TransactionRequest;
     use degenbot_eventhub::PendingTx;
     use degenbot_rpc::provider::{AlloyProvider, DEFAULT_MAX_RETRIES};
 
@@ -3543,10 +3580,11 @@ mod tests {
     /// crate's one bundle-sim params authority.
     #[test]
     fn each_envelope_carries_its_documented_shape() {
-        let txs = vec![serde_json::json!({"from": "0x0000000000000000000000000000000000000001"})];
+        let txs = vec![TransactionRequest::default().from(Address::repeat_byte(0x01))];
+        let block = alloy::eips::BlockId::Number(alloy::eips::BlockNumberOrTag::Latest);
 
-        let doc = BundleSimShape::DocObject.params(&txs, "latest");
-        let list = BundleSimShape::MevGethList.params(&txs, "latest");
+        let doc = BundleSimShape::DocObject.params(&txs, block);
+        let list = BundleSimShape::MevGethList.params(&txs, block);
 
         assert!(
             is_doc_shape(&doc),
@@ -3588,16 +3626,10 @@ mod tests {
             &Bytes::from(vec![0x01, 0x02]),
             priced.base_fee_next,
         );
-        let leg_price = transactions[1]["gasPrice"].as_str().and_then(|price| {
-            degenbot_core::hex_utils::strip_hex_prefix(price)
-                .ok()
-                .and_then(|body| u128::from_str_radix(body, 16).ok())
-        });
         assert_eq!(
-            leg_price,
+            transactions[1].gas_price,
             Some(30_000_000_000),
-            "the replay pays the proven legacy base fee, never zero: {:?}",
-            transactions[1]["gasPrice"]
+            "the replay pays the proven legacy base fee, never zero"
         );
     }
 
@@ -3616,21 +3648,14 @@ mod tests {
             77_000_000_000,
         );
 
-        let leg_price = transactions[1]["gasPrice"].as_str().and_then(|price| {
-            degenbot_core::hex_utils::strip_hex_prefix(price)
-                .ok()
-                .and_then(|body| u128::from_str_radix(body, 16).ok())
-        });
         assert_eq!(
-            leg_price,
+            transactions[1].gas_price,
             Some(77_000_000_000),
-            "the simulated leg prices at the proven base fee: {:?}",
-            transactions[1]["gasPrice"]
+            "the simulated leg prices at the proven base fee"
         );
-        let target_price = format!("0x{:x}", ev.max_fee_per_gas.max(1));
         assert_eq!(
-            transactions[0]["gasPrice"].as_str(),
-            Some(target_price.as_str()),
+            transactions[0].gas_price,
+            Some(ev.max_fee_per_gas.max(1)),
             "the target leg keeps the frame's own fee, untouched"
         );
     }

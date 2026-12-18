@@ -26,9 +26,11 @@
     reason = "the assertions fail loudly on a broken fixture"
 )]
 
-use alloy::primitives::{B256, U256};
+use alloy::primitives::{Bytes, B256, U256};
+use alloy_eip7928::bal::{Bal, DecodedBal};
 use degenbot_core::canonical_head::{CanonicalHeadSink, ChainAnchor};
 use degenbot_simulation::sim::evm2::bal_heads::{ambient_spawn, BalHeadPipeline, NoRelevance};
+use degenbot_simulation::sim::evm2::bal_prefetch::BalSkip;
 use degenbot_simulation::sim::evm2::delta_snapshot::{
     BalHeadDriver, DeltaReport, HeadCold, HeadCompletion, HeadOutcome, HeadReadiness,
 };
@@ -791,6 +793,70 @@ async fn a_released_spawned_phase_still_leaves_its_head_appliable_out_of_band() 
         Some(anchor),
         "the out-of-band list installed the generation it applied"
     );
+}
+
+/// A delivered head's optional EIP-7928 `blockAccessListHash` rides through
+/// `ChainAnchor` into the prepared BAL: a mismatched list settles cold with
+/// `hash-mismatch`, while a matching one seeds and reaches ready.
+#[tokio::test]
+async fn a_head_header_block_access_list_hash_binds_the_prepared_list() {
+    let slot = U256::from(1u64);
+    let base = B256::new([0xc0; 32]);
+    let child = B256::new([0xc1; 32]);
+    let child_list = bal_bytes(&[(address(0x11), slot, U256::from(5u64))]);
+    let expected = DecodedBal::from_rlp_bytes_as::<Bal>(Bytes::copy_from_slice(&child_list))
+        .expect("the fixture list is one complete list")
+        .hash();
+    let wrong = B256::new([0xee; 32]);
+
+    for (bal_hash, binds) in [(wrong, false), (expected, true)] {
+        let stub = ChainStub::serving_unscripted();
+        let provider = stub.provider();
+        stub.serve_bal_at(base, bal_bytes(&[]));
+        stub.serve_bal_at(child, child_list.clone());
+        stub.serve_at(HEIGHT + 1, address(0x11), slot, 5);
+        let driver = Arc::new(BalHeadDriver::new(&provider));
+        let queue = SpawnQueue::new();
+        let pipeline = armed_pipeline(&driver, &queue);
+
+        let base_head = head(HEIGHT, base, genesis());
+        pipeline.on_canonical_head(base_head);
+        assert!(queue.run_one().await);
+        assert_eq!(
+            driver.installed(),
+            Some(stub.exact(HEIGHT, base)),
+            "the session has its parent generation"
+        );
+
+        let child_head = head(HEIGHT + 1, child, base).with_block_access_list_hash(bal_hash);
+        pipeline.on_canonical_head(child_head);
+        assert!(queue.run_one().await);
+        let report = settled(&driver, child_head);
+        if binds {
+            assert!(
+                !matches!(
+                    report.outcome,
+                    CarryOutcome::Cold {
+                        bal: Some(BalSkip::HashMismatch(_)),
+                        ..
+                    }
+                ),
+                "the matching header hash binds and the list applies: {report:?}"
+            );
+            assert_eq!(readiness(&driver, child_head), HeadReadiness::Ready);
+        } else {
+            assert!(
+                matches!(
+                    report.outcome,
+                    CarryOutcome::Cold {
+                        lineage: None,
+                        bal: Some(BalSkip::HashMismatch(_)),
+                    }
+                ),
+                "a mismatched header hash settles cold with its own skip: {report:?}"
+            );
+        }
+    }
 }
 
 /// The PRODUCTION spawner settles a delivered head with nothing draining it and

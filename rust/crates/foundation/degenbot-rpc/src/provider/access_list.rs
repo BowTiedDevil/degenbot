@@ -1,42 +1,33 @@
 //! EIP-7928 block access lists: the raw RLP and official JSON acquisitions,
-//! the sticky representation the endpoint's capability selects, and the
-//! undecoded answer the BAL consumers plan and seed from.
+//! the sticky representation the endpoint's capability selects, and the typed
+//! answer the BAL consumers plan and seed from. The official JSON answer is
+//! decoded into the EIP-7928 `Bal` here, at the provider boundary, so a
+//! malformed list is refused before any downstream planner allocates from it.
 
 use alloy::primitives::{Bytes, B256};
+use alloy_eip7928::bal::Bal;
 use std::sync::atomic::Ordering;
 
 use degenbot_core::errors::{ProviderError, ProviderResult};
 
 use super::method_absence::is_unsupported_method;
 use super::AlloyProvider;
+use crate::error_class::IntoProviderError;
 
 /// The BAL a node served, in whichever representation its endpoint supports.
 /// The two official EIP-7928 JSON-RPC methods answer ONE list in different
-/// shapes: `debug_getRawBlockAccessList` returns its RLP-encoded bytes,
-/// `eth_getBlockAccessList` the official JSON array of account changes. This is
-/// the acquisition seam's answer — still UNDECODED, because the codec that turns
-/// either shape into one semantic model belongs with the consumers that plan and
-/// seed it.
+/// shapes: `debug_getRawBlockAccessList` returns its RLP-encoded bytes (the
+/// consumer decodes them with the raw codec so the header hash can be checked
+/// against the served bytes), and `eth_getBlockAccessList` the official JSON
+/// array of account changes — already decoded into the one semantic
+/// [`Bal`] model at this provider boundary.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BlockAccessListResponse {
     /// The RLP-encoded list from `debug_getRawBlockAccessList`.
     Raw(Bytes),
-    /// The official JSON list from `eth_getBlockAccessList`: one JSON object per
-    /// touched account, in the method's own field names.
-    Json(serde_json::Value),
-}
-
-/// The JSON kind of a value, for an error message that must not print a whole
-/// block access list.
-fn json_kind(value: &serde_json::Value) -> &'static str {
-    match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "a boolean",
-        serde_json::Value::Number(_) => "a number",
-        serde_json::Value::String(_) => "a string",
-        serde_json::Value::Array(_) => "an array",
-        serde_json::Value::Object(_) => "an object",
-    }
+    /// The official JSON list from `eth_getBlockAccessList`, decoded into the
+    /// EIP-7928 model at the provider boundary.
+    Json(Bal),
 }
 
 impl AlloyProvider {
@@ -130,7 +121,9 @@ impl AlloyProvider {
     ///
     /// The [`ProviderError`] classified from the failing request (see
     /// [`Self::make_request`]); the JSON request additionally reports
-    /// [`ProviderError::InvalidResponse`] for a `null` or non-array answer.
+    /// [`ProviderError::InvalidResponse`] for a `null` answer and
+    /// [`ProviderError::DecodingError`] for a body that is not one EIP-7928
+    /// list.
     pub async fn get_block_access_list(
         &self,
         block_hash: B256,
@@ -160,28 +153,36 @@ impl AlloyProvider {
     ///
     /// Best-effort by contract at the BAL consumers' level: a refusal, a `null`
     /// answer (no list at that hash), or a transport failure is a classified
-    /// error the caller reports as a skip. The answer is returned UNDECODED; the
-    /// account-change codec lives with the consumers that plan and seed it.
+    /// error the caller reports as a skip. The body is deserialized directly
+    /// into the EIP-7928 [`Bal`] here, so an ill-typed or malformed JSON list
+    /// never reaches a downstream planner as a generic JSON tree.
     ///
     /// # Errors
     ///
     /// The [`ProviderError`] classified from the request's own failure (see
-    /// [`Self::make_request`]), or [`ProviderError::InvalidResponse`] when the
-    /// node answers `null` or something that is not a JSON array.
-    pub async fn get_block_access_list_json(
-        &self,
-        block_hash: B256,
-    ) -> ProviderResult<serde_json::Value> {
-        let result = self
-            .make_request("eth_getBlockAccessList", serde_json::json!([block_hash]))
-            .await?;
-        if result.is_array() {
-            return Ok(result);
-        }
-        Err(ProviderError::InvalidResponse {
+    /// [`Self::make_request`]), [`ProviderError::InvalidResponse`] when the
+    /// node answers `null`, or [`ProviderError::DecodingError`] when the body
+    /// is not one EIP-7928 block access list.
+    pub async fn get_block_access_list_json(&self, block_hash: B256) -> ProviderResult<Bal> {
+        let result: Option<Bal> = self
+            .inner
+            .client()
+            .request("eth_getBlockAccessList", (block_hash,))
+            .await
+            .map_err(|error| {
+                if error.is_deser_error() {
+                    ProviderError::DecodingError {
+                        message: format!(
+                            "eth_getBlockAccessList returned a malformed block access list for {block_hash}, expected a JSON array of account changes: {error}"
+                        ),
+                    }
+                } else {
+                    error.into_provider_error("Failed to get block access list")
+                }
+            })?;
+        result.ok_or_else(|| ProviderError::InvalidResponse {
             message: format!(
-                "eth_getBlockAccessList returned {} for {block_hash}, expected a JSON array of account changes",
-                json_kind(&result)
+                "eth_getBlockAccessList returned no block access list for {block_hash}"
             ),
         })
     }
@@ -236,6 +237,11 @@ mod tests {
         }])
     }
 
+    /// The typed answer the provider decodes that official JSON list into.
+    fn served_bal() -> Bal {
+        serde_json::from_value(served_json()).unwrap()
+    }
+
     /// What ONE representation answers.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Served {
@@ -266,6 +272,9 @@ mod tests {
         Null,
         /// A payload that is not this representation's list shape.
         NotAList,
+        /// A JSON array whose account entries are malformed (missing the
+        /// official fields): the provider boundary must refuse it.
+        MalformedList,
     }
 
     /// A node serving one answer per representation and recording every request
@@ -404,6 +413,14 @@ mod tests {
                         json!("0xnothex")
                     } else {
                         json!({"not": "a list"})
+                    };
+                    ResponsePayload::Success(to_raw_value(&result).unwrap())
+                }
+                Served::MalformedList => {
+                    let result = if req.method() == RAW {
+                        json!("0xnothex")
+                    } else {
+                        json!([{"address": "0x1111111111111111111111111111111111111111"}])
                     };
                     ResponsePayload::Success(to_raw_value(&result).unwrap())
                 }
@@ -546,14 +563,14 @@ mod tests {
     }
 
     /// An eth-only node: the raw method's refusal falls through to the official
-    /// JSON request, by the same exact hash, and its answer is returned still
-    /// undecoded.
+    /// JSON request, by the same exact hash, and its answer is decoded into the
+    /// EIP-7928 model at the provider boundary.
     #[tokio::test]
     async fn an_eth_only_node_answers_through_the_official_json_method() {
         let stub = BalStub::eth_only();
         let provider = stub.provider();
         let acquired = provider.get_block_access_list(block_hash()).await.unwrap();
-        assert_eq!(acquired, BlockAccessListResponse::Json(served_json()));
+        assert_eq!(acquired, BlockAccessListResponse::Json(served_bal()));
         assert_eq!(
             stub.methods(),
             vec![RAW.to_string(), JSON.to_string()],
@@ -760,16 +777,40 @@ mod tests {
         );
     }
 
-    /// An answer that is not a JSON array is an invalid response: the official
-    /// method lists accounts.
+    /// An answer that is not a JSON array is refused at the provider boundary
+    /// as a decoding error: the official method lists accounts.
     #[tokio::test]
-    async fn a_non_array_json_answer_is_an_invalid_response() {
+    async fn a_non_array_json_answer_is_rejected_at_the_provider_boundary() {
         let stub = BalStub::eth_only().with_json(Served::NotAList);
         let provider = stub.provider();
         let result = provider.get_block_access_list(block_hash()).await;
         assert!(
-            matches!(result, Err(ProviderError::InvalidResponse { .. })),
-            "a non-array answer is an invalid response, got {result:?}"
+            matches!(result, Err(ProviderError::DecodingError { .. })),
+            "a non-array answer is a decoding error, got {result:?}"
+        );
+    }
+
+    /// A JSON array whose entries do not decode as EIP-7928 account changes is
+    /// rejected at the provider boundary, before any downstream planner sees
+    /// it.
+    #[tokio::test]
+    async fn a_malformed_json_list_is_rejected_at_the_provider_boundary() {
+        let stub = BalStub::eth_only().with_json(Served::MalformedList);
+        let provider = stub.provider();
+        let result = provider.get_block_access_list(block_hash()).await;
+        match result {
+            Err(ProviderError::DecodingError { message }) => {
+                assert!(
+                    message.contains("malformed block access list"),
+                    "the boundary names the malformed list: {message}"
+                );
+            }
+            other => panic!("a malformed JSON list is a decoding error, got {other:?}"),
+        }
+        let result = provider.get_block_access_list_json(block_hash()).await;
+        assert!(
+            matches!(result, Err(ProviderError::DecodingError { .. })),
+            "the explicit JSON accessor refuses it too, got {result:?}"
         );
     }
 
@@ -796,7 +837,7 @@ mod tests {
             .get_block_access_list_json(block_hash())
             .await
             .unwrap();
-        assert_eq!(json, served_json());
+        assert_eq!(json, served_bal());
         let packets = stub.packets();
         assert_eq!(packets.len(), 1, "one request: {packets:?}");
         assert_eq!(packets[0].0, JSON);

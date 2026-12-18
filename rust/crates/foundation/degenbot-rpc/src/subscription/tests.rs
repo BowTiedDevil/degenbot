@@ -7,20 +7,26 @@
 //! covers real reth subscription behaviour.
 
 #![expect(clippy::unwrap_used, reason = "test assertions fail loudly")]
+#![expect(clippy::expect_used, reason = "test assertions fail loudly")]
 #![expect(clippy::panic, reason = "test assertions fail loudly")]
 
 use super::{
-    buffer_item, drive_items, pump_header_stream, DrainNotice, LifecycleDecline, LifecycleEvent,
-    RawSubItem, ReadInProgress, ReadOutcome, StartupResult, SubscriptionHandle,
-    SubscriptionLifecycle, SubscriptionPhase, TerminalNotice,
+    buffer_item, drive_items, pump_blocks_with_watchdog, pump_header_stream, DrainNotice,
+    LifecycleDecline, LifecycleEvent, RawSubItem, ReadInProgress, ReadOutcome, StartupResult,
+    SubscriptionHandle, SubscriptionLifecycle, SubscriptionPhase, TerminalNotice,
 };
-use futures_util::stream;
+use crate::provider::AlloyProvider;
+use alloy::providers::{Provider as _, ProviderBuilder};
+use alloy::transports::ws::WsConnect;
+use futures_util::{stream, SinkExt, StreamExt};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::time::timeout;
+use tokio_tungstenite::accept_async;
+use tokio_tungstenite::tungstenite::Message;
 
 /// A handle with no pump attached: the lifecycle starts at
 /// [`SubscriptionPhase::Starting`].
@@ -899,4 +905,396 @@ fn drain_raw_on_a_quiet_subscription_reports_no_notice() {
     let drain = handle.drain_raw();
     assert!(drain.items.is_empty());
     assert!(drain.notice.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Scripted WS node: subscribe/unsubscribe frame assertions
+// ---------------------------------------------------------------------------
+
+/// A scripted WebSocket node that answers `eth_subscribe` with incrementing
+/// server ids, records every JSON-RPC frame, and sends one header notification
+/// for the second subscription so the reconnect path can be observed end to
+/// end.
+struct ScriptedWsNode {
+    url: String,
+    frames: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+}
+
+impl ScriptedWsNode {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted ws node");
+        let addr = listener.local_addr().expect("scripted node address");
+        let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&frames);
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = accept_async(stream).await else {
+                return;
+            };
+            let mut subscriptions = 0_u32;
+            while let Some(message) = ws.next().await {
+                let Ok(Message::Text(text)) = message else {
+                    continue;
+                };
+                let request: serde_json::Value =
+                    serde_json::from_str(&text).expect("scripted node parses client frame");
+                seen.lock().expect("frames lock").push(request.clone());
+                let id = request
+                    .get("id")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                match request.get("method").and_then(serde_json::Value::as_str) {
+                    Some("eth_subscribe") => {
+                        subscriptions += 1;
+                        let server_id = format!("0x{subscriptions:x}");
+                        let response = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": server_id
+                        });
+                        if ws
+                            .send(Message::Text(response.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if subscriptions == 2 {
+                            let header_value: alloy::rpc::types::Header =
+                                alloy::rpc::types::Header::default();
+                            let header = serde_json::to_value(header_value)
+                                .expect("default header serializes");
+                            let notification = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": "eth_subscription",
+                                "params": {
+                                    "subscription": server_id,
+                                    "result": header
+                                }
+                            });
+                            if ws
+                                .send(Message::Text(notification.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Some("eth_unsubscribe") => {
+                        let response = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": true
+                        });
+                        if ws
+                            .send(Message::Text(response.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Self {
+            url: format!("ws://127.0.0.1:{}", addr.port()),
+            frames,
+        }
+    }
+
+    fn frames(&self) -> Vec<serde_json::Value> {
+        self.frames.lock().expect("frames lock").clone()
+    }
+
+    async fn wait_for<F>(&self, predicate: F) -> Vec<serde_json::Value>
+    where
+        F: Fn(&[serde_json::Value]) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let frames = self.frames();
+            if predicate(&frames) {
+                return frames;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for scripted frames: {frames:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsubscribe_sends_eth_unsubscribe_for_the_alloy_local_id() {
+    let node = ScriptedWsNode::start().await;
+    let provider = AlloyProvider::new(&node.url, 1)
+        .await
+        .expect("connect to scripted ws node");
+    let handle = provider.subscribe_blocks();
+    assert_eq!(
+        timeout(Duration::from_secs(5), handle.await_startup())
+            .await
+            .expect("startup resolves"),
+        StartupResult::Started
+    );
+
+    node.wait_for(|frames| {
+        frames
+            .iter()
+            .any(|frame| frame["method"] == "eth_subscribe")
+    })
+    .await;
+
+    handle.unsubscribe();
+
+    let frames = node
+        .wait_for(|frames| {
+            frames
+                .iter()
+                .any(|frame| frame["method"] == "eth_unsubscribe")
+        })
+        .await;
+    let unsubscribe = frames
+        .iter()
+        .find(|frame| frame["method"] == "eth_unsubscribe")
+        .expect("handle.unsubscribe emits eth_unsubscribe");
+    assert_eq!(
+        unsubscribe["params"],
+        serde_json::json!(["0x1"]),
+        "the old node-side subscription id is released"
+    );
+    assert_eq!(handle.phase(), SubscriptionPhase::Unsubscribed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scripted two-connection node proves rejection then recovery"
+)]
+async fn a_rejected_resubscription_on_a_live_service_recovers() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind scripted ws node");
+    let addr = listener.local_addr().expect("scripted node address");
+    let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&frames);
+    tokio::spawn(async move {
+        for connection in 0..2_u32 {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = accept_async(stream).await else {
+                return;
+            };
+            let mut accepted_on_connection = 0_u32;
+            while let Some(message) = ws.next().await {
+                let Ok(Message::Text(text)) = message else {
+                    continue;
+                };
+                let mut request: serde_json::Value =
+                    serde_json::from_str(&text).expect("scripted node parses client frame");
+                request["__connection"] = serde_json::json!(connection);
+                seen.lock().expect("frames lock").push(request.clone());
+                let id = request
+                    .get("id")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                match request.get("method").and_then(serde_json::Value::as_str) {
+                    Some("eth_subscribe") if connection == 0 => {
+                        let response = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": "0x1"
+                        });
+                        let _ = ws.send(Message::Text(response.to_string().into())).await;
+                        break;
+                    }
+                    Some("eth_subscribe") => {
+                        accepted_on_connection += 1;
+                        if accepted_on_connection == 1 {
+                            let response = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "resubscription rejected"
+                                }
+                            });
+                            if ws
+                                .send(Message::Text(response.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        } else {
+                            let response = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": "0x2"
+                            });
+                            if ws
+                                .send(Message::Text(response.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            let header_value: alloy::rpc::types::Header =
+                                alloy::rpc::types::Header::default();
+                            let header = serde_json::to_value(header_value)
+                                .expect("default header serializes");
+                            let notification = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": "eth_subscription",
+                                "params": {
+                                    "subscription": "0x2",
+                                    "result": header
+                                }
+                            });
+                            if ws
+                                .send(Message::Text(notification.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Some("eth_unsubscribe") => {
+                        let response = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": true
+                        });
+                        let _ = ws.send(Message::Text(response.to_string().into())).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let ws = WsConnect::new(format!("ws://127.0.0.1:{}", addr.port()))
+        .with_retry_interval(Duration::from_millis(50));
+    let provider = AlloyProvider::from_provider(Arc::new(
+        ProviderBuilder::default()
+            .connect_ws(ws)
+            .await
+            .expect("connect to scripted ws node")
+            .erased(),
+    ));
+    let handle = Arc::new(SubscriptionHandle::new());
+    let task = tokio::spawn(pump_blocks_with_watchdog(
+        provider.provider_arc(),
+        Arc::clone(&handle),
+        Duration::from_secs(30),
+    ));
+    *handle.task.lock() = Some(task);
+    assert_eq!(
+        timeout(Duration::from_secs(5), handle.await_startup())
+            .await
+            .expect("startup resolves"),
+        StartupResult::Started
+    );
+
+    let outcome = timeout(Duration::from_secs(5), handle.read_next())
+        .await
+        .expect("the recovered subscription delivers a header");
+    assert!(
+        matches!(outcome, ReadOutcome::Item(RawSubItem::Header(_))),
+        "the live-service stream end reconnected and routed a header: {outcome:?}"
+    );
+    assert_eq!(handle.phase(), SubscriptionPhase::Streaming);
+
+    let recorded = frames.lock().expect("frames lock").clone();
+    let rejected = recorded
+        .iter()
+        .filter(|frame| frame["__connection"] == 1 && frame["method"] == "eth_subscribe")
+        .count();
+    assert_eq!(
+        rejected, 2,
+        "the rejected internal resubscription is followed by our explicit resubscribe: {recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|frame| frame["method"] == "eth_unsubscribe"),
+        "a rejected resubscription has no server id to unsubscribe: {recorded:?}"
+    );
+
+    handle.unsubscribe();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watchdog_reconnect_releases_the_old_id_and_replaces_it() {
+    let node = ScriptedWsNode::start().await;
+    let provider = AlloyProvider::new(&node.url, 1)
+        .await
+        .expect("connect to scripted ws node");
+    let handle = Arc::new(SubscriptionHandle::new());
+    let task = tokio::spawn(pump_blocks_with_watchdog(
+        provider.provider_arc(),
+        Arc::clone(&handle),
+        Duration::from_millis(80),
+    ));
+    *handle.task.lock() = Some(task);
+    assert_eq!(
+        timeout(Duration::from_secs(5), handle.await_startup())
+            .await
+            .expect("startup resolves"),
+        StartupResult::Started
+    );
+
+    let frames = node
+        .wait_for(|frames| {
+            frames
+                .iter()
+                .filter(|frame| frame["method"] == "eth_subscribe")
+                .count()
+                >= 2
+        })
+        .await;
+    let unsubscribe_at = frames
+        .iter()
+        .position(|frame| {
+            frame["method"] == "eth_unsubscribe" && frame["params"] == serde_json::json!(["0x1"])
+        })
+        .expect("reconnect releases the old node-side subscription id");
+    let replacement_at = frames
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| frame["method"] == "eth_subscribe")
+        .nth(1)
+        .map(|(index, _)| index)
+        .expect("reconnect issues a replacement subscribe");
+    assert!(
+        unsubscribe_at < replacement_at,
+        "old id is released before the replacement subscribe: {frames:?}"
+    );
+
+    let outcome = timeout(Duration::from_secs(5), handle.read_next())
+        .await
+        .expect("the replacement subscription delivers a header");
+    assert!(
+        matches!(outcome, ReadOutcome::Item(RawSubItem::Header(_))),
+        "the replacement subscription routes notifications from the new id: {outcome:?}"
+    );
+    assert_eq!(handle.phase(), SubscriptionPhase::Streaming);
+
+    handle.unsubscribe();
+    node.wait_for(|frames| {
+        frames.iter().any(|frame| {
+            frame["method"] == "eth_unsubscribe" && frame["params"] == serde_json::json!(["0x2"])
+        })
+    })
+    .await;
 }

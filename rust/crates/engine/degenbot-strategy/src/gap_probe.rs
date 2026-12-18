@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use alloy::eips::{BlockId, BlockNumberOrTag};
 use alloy::primitives::Address;
 use degenbot_rpc::provider::AlloyProvider;
 
@@ -63,44 +64,30 @@ impl GapProbe {
     pub async fn probe_gap(&self, sender: Address, claimed: u64) -> GapProbeOutcome {
         let _ = claimed;
         let t = Instant::now();
-        let latest = self.nonce_of(sender, "latest").await;
+        let latest = self.nonce_of(sender, BlockNumberOrTag::Latest).await;
         let latest_ms = elapsed_ms(&t);
         let latest_nonce = latest.unwrap_or(u64::MAX);
 
         let t = Instant::now();
-        let pending = self.nonce_of(sender, "pending").await;
+        let pending = self.nonce_of(sender, BlockNumberOrTag::Pending).await;
         let pending_ms = elapsed_ms(&t);
         let pending_nonce = pending.unwrap_or(u64::MAX);
 
         let t = Instant::now();
         let expected = latest_nonce;
-        let nonce_hex = format!("0x{expected:x}");
         let first = self
             .provider
-            .make_request(
-                "eth_getTransactionBySenderAndNonce",
-                serde_json::json!([sender, nonce_hex]),
-            )
+            .get_transaction_by_sender_nonce(sender, expected)
             .await;
         let gap_first_ms = elapsed_ms(&t);
-        let gap_first_present = first.as_ref().is_ok_and(|v| !v.is_null());
+        let gap_first_present = first.as_ref().is_ok_and(Option::is_some);
 
         let t = Instant::now();
-        let entry = self
-            .provider
-            .make_request("txpool_contentFrom", serde_json::json!([sender]))
-            .await;
+        let entry = self.provider.txpool_content_from(sender).await;
         let pool_entry_ms = elapsed_ms(&t);
-        let pool_entry_present = entry.as_ref().is_ok_and(|v| {
-            v.as_object().is_some_and(|m| {
-                m.get("pending")
-                    .and_then(serde_json::Value::as_object)
-                    .is_some_and(|p| !p.is_empty())
-                    || m.get("queued")
-                        .and_then(serde_json::Value::as_object)
-                        .is_some_and(|q| !q.is_empty())
-            })
-        });
+        let pool_entry_present = entry
+            .as_ref()
+            .is_ok_and(|content| !content.pending.is_empty() || !content.queued.is_empty());
 
         GapProbeOutcome {
             latest_count: LaneResult {
@@ -129,16 +116,11 @@ impl GapProbe {
     /// `eth_getTransactionCount` at `block` (a tag: `latest` or `pending`).
     /// `None` is an unanswered or unparsable lane, which the outcome reports
     /// as the `u64::MAX` sentinel rather than a nonce.
-    async fn nonce_of(&self, sender: Address, block: &str) -> Option<u64> {
-        let value = self
-            .provider
-            .make_request(
-                "eth_getTransactionCount",
-                serde_json::json!([sender, block]),
-            )
+    async fn nonce_of(&self, sender: Address, block: BlockNumberOrTag) -> Option<u64> {
+        self.provider
+            .get_transaction_count(&sender, Some(BlockId::Number(block)))
             .await
-            .ok()?;
-        quantity_u64(&value)
+            .ok()
     }
 }
 
@@ -182,5 +164,149 @@ mod tests {
         }
         assert_eq!(quantity_u64(&serde_json::json!("latest")), None);
         assert_eq!(quantity_u64(&serde_json::json!(31)), None);
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
+mod typed_probe_tests {
+    use super::*;
+    use crate::test_support::recording_ipc_node;
+    use std::sync::Mutex;
+
+    fn transcript() -> Arc<Mutex<Vec<(String, serde_json::Value)>>> {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+
+    /// Every probe lane travels through its typed wrapper with exactly the raw
+    /// wire params: `[sender, "latest"]`, `[sender, "pending"]`,
+    /// `[sender, "0x<nonce>"]`, and `[sender]`.
+    #[tokio::test]
+    async fn probe_gap_sends_the_exact_wire_params_and_reports_presence() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sender = Address::from([0x11; 20]);
+        let transcript = transcript();
+        let reply_transcript = Arc::clone(&transcript);
+        let (path, logged_params) = recording_ipc_node(dir.path(), move |method, params| {
+            reply_transcript
+                .lock()
+                .expect("transcript lock")
+                .push((method.to_string(), params.clone()));
+            match method {
+                "eth_getTransactionCount" => {
+                    match params.get(1).and_then(serde_json::Value::as_str) {
+                        Some("latest") => Ok(serde_json::json!("0x1e")),
+                        Some("pending") => Ok(serde_json::json!("0x20")),
+                        other => Err((-32_602, format!("unexpected tag: {other:?}"))),
+                    }
+                }
+                "eth_getTransactionBySenderAndNonce" => {
+                    Ok(serde_json::json!({"hash": "0x00", "nonce": "0x1e"}))
+                }
+                "txpool_contentFrom" => Ok(serde_json::json!({
+                    "pending": {"0x1e": {"hash": "0xdead"}},
+                    "queued": {},
+                })),
+                other => Err((-32_601, format!("unexpected method: {other}"))),
+            }
+        });
+        let provider = Arc::new(
+            AlloyProvider::new(&format!("ipc://{}", path.display()), 0)
+                .await
+                .expect("provider builds over the scripted IPC node"),
+        );
+
+        let outcome = GapProbe::new(provider).probe_gap(sender, 0x1e).await;
+
+        assert_eq!(outcome.latest_nonce, 0x1e);
+        assert_eq!(outcome.pending_nonce, 0x20);
+        assert!(outcome.latest_count.valid && outcome.pending_count.valid);
+        assert!(outcome.gap_first.valid && outcome.gap_first_present);
+        assert!(outcome.pool_entry.valid && outcome.pool_entry_present);
+
+        let transcript = transcript.lock().expect("transcript lock").clone();
+        let methods: Vec<&str> = transcript
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "eth_getTransactionCount",
+                "eth_getTransactionCount",
+                "eth_getTransactionBySenderAndNonce",
+                "txpool_contentFrom",
+            ]
+        );
+        let sender_wire = format!("0x{}", alloy::hex::encode(sender.as_slice()));
+        assert_eq!(
+            transcript[0].1,
+            serde_json::json!([sender_wire.clone(), "latest"])
+        );
+        assert_eq!(
+            transcript[1].1,
+            serde_json::json!([sender_wire.clone(), "pending"])
+        );
+        assert_eq!(
+            transcript[2].1,
+            serde_json::json!([sender_wire.clone(), "0x1e"])
+        );
+        assert_eq!(transcript[3].1, serde_json::json!([sender_wire]));
+        assert_eq!(logged_params.lock().expect("log lock").len(), 4);
+    }
+
+    /// A null predecessor and an empty pool are answered lanes with no
+    /// presence, never lane failures; the pending nonce is still decoded.
+    #[tokio::test]
+    async fn probe_gap_reports_absent_predecessor_and_empty_pool_without_lane_failure() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sender = Address::from([0x22; 20]);
+        let transcript = transcript();
+        let reply_transcript = Arc::clone(&transcript);
+        let (path, _) = recording_ipc_node(dir.path(), move |method, params| {
+            reply_transcript
+                .lock()
+                .expect("transcript lock")
+                .push((method.to_string(), params.clone()));
+            match method {
+                "eth_getTransactionCount" => {
+                    match params.get(1).and_then(serde_json::Value::as_str) {
+                        Some("latest") => Ok(serde_json::json!("0x5")),
+                        Some("pending") => Ok(serde_json::json!("0x6")),
+                        other => Err((-32_602, format!("unexpected tag: {other:?}"))),
+                    }
+                }
+                "eth_getTransactionBySenderAndNonce" => Ok(serde_json::Value::Null),
+                "txpool_contentFrom" => Ok(serde_json::json!({"pending": {}, "queued": {}})),
+                other => Err((-32_601, format!("unexpected method: {other}"))),
+            }
+        });
+        let provider = Arc::new(
+            AlloyProvider::new(&format!("ipc://{}", path.display()), 0)
+                .await
+                .expect("provider builds over the scripted IPC node"),
+        );
+
+        let outcome = GapProbe::new(provider).probe_gap(sender, 0x5).await;
+
+        assert_eq!(outcome.latest_nonce, 5);
+        assert_eq!(outcome.pending_nonce, 6);
+        assert!(outcome.latest_count.valid && outcome.pending_count.valid);
+        assert!(
+            outcome.gap_first.valid && !outcome.gap_first_present,
+            "a null predecessor is a valid absent lane"
+        );
+        assert!(
+            outcome.pool_entry.valid && !outcome.pool_entry_present,
+            "an empty pool is a valid absent lane"
+        );
+        let transcript = transcript.lock().expect("transcript lock").clone();
+        assert_eq!(
+            transcript[2].1,
+            serde_json::json!([
+                format!("0x{}", alloy::hex::encode(sender.as_slice())),
+                "0x5"
+            ])
+        );
     }
 }

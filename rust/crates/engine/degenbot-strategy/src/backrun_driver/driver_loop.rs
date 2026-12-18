@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::backrun::{BackrunConfig, ObserveReason};
+use alloy::eips::{BlockId, BlockNumberOrTag};
 use alloy::primitives::{Address, Bytes, B256, U256};
 use degenbot_eventhub::{Head, HeadSubscription};
 use degenbot_rpc::pending_tx_stream::PendingTxStream;
@@ -565,9 +566,18 @@ async fn canonical_block_hash(provider: &AlloyProvider, block: u64) -> Option<B2
         .map(|b| b.header.hash)
 }
 
-/// Nonce-lane evidence gate: only a decoded `u64` counts. A transport error
-/// or an oversized value is NO evidence - the caller must skip, never feed
-/// a sentinel that would read as `nonce_consumed` for every tracked frame.
+/// Typed nonce-lane evidence gate: only a decoded `u64` counts. A transport
+/// or decode error (an oversized value included) is NO evidence - the caller
+/// must skip, never feed a sentinel that would read as `nonce_consumed` for
+/// every tracked frame.
+pub(super) fn typed_nonce_lane_evidence<E>(read: Result<u64, E>) -> Option<u64> {
+    read.ok()
+}
+
+/// Raw JSON nonce-lane evidence gate kept for the strict-spelling witness
+/// tests; production nonce reads arrive decoded from
+/// [`AlloyProvider::get_transaction_count`].
+#[cfg(test)]
 pub(super) fn nonce_lane_evidence<E>(read: Result<serde_json::Value, E>) -> Option<u64> {
     crate::gap_probe::quantity_u64(&read.ok()?)
 }
@@ -729,17 +739,13 @@ async fn hydrate_predecessors(
         hashes: Vec::with_capacity(nonces.len()),
     };
     for &nonce in nonces {
-        let nonce_hex = format!("0x{nonce:x}");
         let value = sim
-            .make_request(
-                "eth_getTransactionBySenderAndNonce",
-                serde_json::json!([sender, nonce_hex]),
-            )
+            .get_transaction_by_sender_nonce(sender, nonce)
             .await
             .map_err(|_| HydrationFailure::Transient("predecessor lookup failed"))?;
-        if value.is_null() {
+        let Some(value) = value else {
             return Err(HydrationFailure::Transient("predecessor missing"));
-        }
+        };
         // Lift the content identity first: the node returns the hash even when
         // the tx shape fails to decode, and the structural guard needs it.
         let Some(hash) = predecessor_hash(&value) else {
@@ -840,14 +846,11 @@ async fn classify_consumption(
         }
         return None;
     }
-    let nonce_hex = format!("0x{:x}", frame.claimed_nonce());
     let other = sim
-        .make_request(
-            "eth_getTransactionBySenderAndNonce",
-            serde_json::json!([frame.from(), nonce_hex]),
-        )
+        .get_transaction_by_sender_nonce(frame.from(), frame.claimed_nonce())
         .await
-        .ok();
+        .ok()
+        .flatten();
     let resolved = other.as_ref().and_then(|value| {
         let block = value
             .get("blockNumber")
@@ -1532,11 +1535,11 @@ async fn drive(
                     // would fabricate consumption for every tracked frame of
                     // the sender - a failed read skips the tick, holding every
                     // frame instead.
-                    let Some(head_nonce) = nonce_lane_evidence(
+                    let Some(head_nonce) = typed_nonce_lane_evidence(
                         sim_provider
-                            .make_request(
-                                "eth_getTransactionCount",
-                                serde_json::json!([sender, "latest"]),
+                            .get_transaction_count(
+                                &sender,
+                                Some(BlockId::Number(BlockNumberOrTag::Latest)),
                             )
                             .await,
                     ) else {
@@ -1546,11 +1549,11 @@ async fn drive(
                     // ONE pending-lane read; a failure is NO evidence and
                     // degrades this tick to the latest-lane behavior rather
                     // than skipping the sender's frames entirely.
-                    let pending_count = nonce_lane_evidence(
+                    let pending_count = typed_nonce_lane_evidence(
                         sim_provider
-                            .make_request(
-                                "eth_getTransactionCount",
-                                serde_json::json!([sender, "pending"]),
+                            .get_transaction_count(
+                                &sender,
+                                Some(BlockId::Number(BlockNumberOrTag::Pending)),
                             )
                             .await,
                     );

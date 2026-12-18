@@ -65,7 +65,7 @@ use alloy::primitives::{Address, B256, U256};
 
 use degenbot_rpc::provider::{AlloyProvider, BlockAccessListResponse};
 use degenbot_simulation::sim::evm2::bal_prefetch::{
-    decode_bal_seed, decode_bal_seed_json, fetch_bal_seed, BalPlan,
+    decode_bal_seed, decode_bal_seed_from_bal, fetch_bal_seed, BalPlan,
 };
 use degenbot_simulation::sim::evm2::delta_snapshot::{
     DeltaHub, DeltaSnapshotCache, ReadOrigin as ChainOrigin, Retention,
@@ -450,9 +450,8 @@ async fn seed_parity(
         .get_block_access_list_json(hash)
         .await
         .map_err(|error| format!("eth_getBlockAccessList({hash}): {error}"))?;
-    let json_seed =
-        decode_bal_seed_json(&json, &plan).map_err(|error| format!("json decode: {error}"))?;
-    let negotiated = fetch_bal_seed(provider, hash, &plan)
+    let json_seed = decode_bal_seed_from_bal(&json, &plan);
+    let negotiated = fetch_bal_seed(provider, hash, None, &plan)
         .await
         .map_err(|skip| format!("negotiated acquisition: {skip:?}"))?;
     let representation = match provider.get_block_access_list(hash).await {
@@ -557,7 +556,7 @@ async fn run() -> Result<(), String> {
         let anchor = ReadAnchor::identified(number, hash);
         // The anchor's full list, unfiltered: the write identities a report's
         // read-set overlap is measured against, and the read-only census.
-        let full_seed = fetch_bal_seed(&generation_provider, hash, &BalPlan::default())
+        let full_seed = fetch_bal_seed(&generation_provider, hash, None, &BalPlan::default())
             .await
             .map_err(|skip| format!("list at {number}: {skip:?}"))?;
         let seed_writes: BTreeSet<Key> = full_seed

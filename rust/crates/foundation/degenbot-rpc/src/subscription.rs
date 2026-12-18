@@ -54,7 +54,7 @@ use alloy::network::Ethereum;
 use alloy::primitives::B256;
 use alloy::providers::Provider;
 use alloy::rpc::types::Filter;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -80,6 +80,25 @@ pub(crate) const HEADER_WATCHDOG_SECS: u64 = 48;
 /// this same concrete type so [`pump_header_stream`]'s generic `S` unifies across
 /// the initial and re-established streams.
 pub(crate) type HeaderStream = futures_util::stream::BoxStream<'static, alloy::rpc::types::Header>;
+
+/// A provider-backed item stream buffered into a [`SubscriptionHandle`].
+type ItemStream = futures_util::stream::BoxStream<'static, Result<RawSubItem, String>>;
+
+/// One alloy subscription retained by a [`SubscriptionHandle`]: the provider
+/// that owns it and the local id to release on unsubscribe or before a
+/// resubscribe.
+struct AlloySubscription {
+    provider: Arc<dyn Provider<Ethereum>>,
+    local_id: B256,
+}
+
+impl std::fmt::Debug for AlloySubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlloySubscription")
+            .field("local_id", &self.local_id)
+            .finish_non_exhaustive()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Lifecycle: the subscription's sole state authority
@@ -496,6 +515,8 @@ pub struct SubscriptionHandle {
     wake: Notify,
     /// The pump task — aborted on unsubscribe.
     task: parking_lot::Mutex<Option<JoinHandle<()>>>,
+    /// The live alloy subscription whose local id this handle must release.
+    alloy: parking_lot::Mutex<Option<AlloySubscription>>,
     /// The current read owner (see [`Self::claim_read`]).
     read_owner: AtomicBool,
     /// Test-only publication hook (see [`PublishHook`]).
@@ -531,6 +552,7 @@ impl SubscriptionHandle {
             signaled: AtomicBool::new(false),
             wake: Notify::new(),
             task: parking_lot::Mutex::new(None),
+            alloy: parking_lot::Mutex::new(None),
             read_owner: AtomicBool::new(false),
             #[cfg(test)]
             publish_hook: PublishHook::default(),
@@ -553,6 +575,45 @@ impl SubscriptionHandle {
     #[must_use]
     pub fn is_terminal(&self) -> bool {
         self.lifecycle.lock().is_terminal()
+    }
+
+    /// Retain the alloy provider and subscription local id this handle owns.
+    ///
+    /// Returns `false` when the handle was already terminal: the just-created
+    /// subscription is released immediately so no holder outlives its handle.
+    fn adopt_alloy_subscription(
+        &self,
+        provider: &Arc<dyn Provider<Ethereum>>,
+        local_id: B256,
+    ) -> bool {
+        let previous = self.alloy.lock().replace(AlloySubscription {
+            provider: Arc::clone(provider),
+            local_id,
+        });
+        if let Some(previous) = previous {
+            spawn_release_alloy_subscription(previous.provider, previous.local_id);
+        }
+        if self.is_terminal() {
+            if let Some(binding) = self.take_alloy_subscription() {
+                spawn_release_alloy_subscription(binding.provider, binding.local_id);
+            }
+            return false;
+        }
+        true
+    }
+
+    fn take_alloy_subscription(&self) -> Option<AlloySubscription> {
+        self.alloy.lock().take()
+    }
+
+    /// Whether this handle's provider still has a live pubsub service.
+    fn alloy_pubsub_service_is_live(&self) -> bool {
+        let provider = self
+            .alloy
+            .lock()
+            .as_ref()
+            .map(|binding| Arc::clone(&binding.provider));
+        provider.is_some_and(|provider| pubsub_service_is_live(&provider))
     }
 
     /// A retained subscription to lifecycle changes — the multi-waiter seam.
@@ -718,11 +779,13 @@ impl SubscriptionHandle {
         }
     }
 
-    /// Unsubscribe: latch [`SubscriptionPhase::Unsubscribed`] and abort the pump.
+    /// Unsubscribe: latch [`SubscriptionPhase::Unsubscribed`], abort the pump,
+    /// and release the retained alloy subscription id.
     ///
     /// Idempotent, and terminal against a late pump event: the abort stops the
     /// task, and the absorbing phase refuses whatever the pump managed to
-    /// publish before it died.
+    /// publish before it died. Releasing the id is best-effort and runs once,
+    /// so alloy's shared-holder accounting is never decremented twice.
     pub fn unsubscribe(&self) {
         // A refused report means the subscription is already over: the absorbing
         // phase is the authority, and the abort below is still the right cleanup.
@@ -730,6 +793,9 @@ impl SubscriptionHandle {
         let task = self.task.lock().take();
         if let Some(task) = task {
             task.abort();
+        }
+        if let Some(binding) = self.take_alloy_subscription() {
+            spawn_release_alloy_subscription(binding.provider, binding.local_id);
         }
     }
 
@@ -829,12 +895,52 @@ fn signal_start_failed(handle: &SubscriptionHandle, message: String) {
     report(handle, LifecycleEvent::StartupFailed { message });
 }
 
+/// Release one alloy subscription local id, logging a best-effort failure.
+pub(crate) async fn release_alloy_subscription(
+    provider: Arc<dyn Provider<Ethereum>>,
+    local_id: B256,
+) {
+    if let Err(error) = provider.unsubscribe(local_id).await {
+        op_warn!(domain = rpc, %error, %local_id,
+            "failed to release alloy subscription local id"
+        );
+    }
+}
+
+/// Fire-and-forget release for synchronous callers (`unsubscribe`).
+fn spawn_release_alloy_subscription(provider: Arc<dyn Provider<Ethereum>>, local_id: B256) {
+    get_runtime().spawn(release_alloy_subscription(provider, local_id));
+}
+
+/// Take and release the handle's retained alloy subscription, if any.
+async fn release_handle_alloy_subscription(handle: &SubscriptionHandle) {
+    if let Some(binding) = handle.take_alloy_subscription() {
+        release_alloy_subscription(binding.provider, binding.local_id).await;
+    }
+}
+
+/// Whether the provider's alloy pubsub service is still running.
+///
+/// `PubSubFrontend::closed()` resolves once the service stops for good (for
+/// example after reconnect retries are exhausted). A stream end with the
+/// service still live is alloy closing the subscription under a live backend
+/// (2.9 closes a subscription after a rejected resubscription), not terminal
+/// transport death.
+fn pubsub_service_is_live(provider: &Arc<dyn Provider<Ethereum>>) -> bool {
+    provider
+        .client()
+        .pubsub_frontend()
+        .is_some_and(|frontend| frontend.closed().now_or_never().is_none())
+}
+
 /// Drive one normalized item stream into the handle.
 ///
-/// The shared body of every pump kind: an item is buffered, a clean stream end is
-/// the terminal [`LifecycleEvent::End`], and a stream error is the terminal
-/// [`LifecycleEvent::Fail`]. The loop also stops as soon as the lifecycle is
-/// terminal, so an unsubscribe ends the pump without waiting for the next item.
+/// The pure stream driver: an item is buffered, a clean stream end is the
+/// terminal [`LifecycleEvent::End`], and a stream error is the terminal
+/// [`LifecycleEvent::Fail`]. Provider-backed pumps use [`drive_provider_items`]
+/// so a stream end under a live pubsub service can reconnect. The loop also
+/// stops as soon as the lifecycle is terminal, so an unsubscribe ends the pump
+/// without waiting for the next item.
 pub async fn drive_items<S>(handle: &Arc<SubscriptionHandle>, mut items: S)
 where
     S: futures_util::Stream<Item = Result<RawSubItem, String>> + Unpin + Send,
@@ -857,6 +963,71 @@ where
     }
 }
 
+/// Drive a provider-backed item stream into the handle.
+///
+/// Alloy 2.9 closes a subscription stream when an internal resubscription is
+/// rejected while the pubsub service stays live. That end is recoverable:
+/// release the old local id, re-issue the subscribe, retain the new id, and
+/// resume the lifecycle through `Reconnecting` -> `Streaming`. A stream end
+/// after the pubsub service itself closed is the terminal `End`.
+async fn drive_provider_items<F, Fut>(
+    provider: Arc<dyn Provider<Ethereum>>,
+    handle: Arc<SubscriptionHandle>,
+    mut items: ItemStream,
+    mut resubscribe: F,
+) where
+    F: FnMut() -> Fut + Send,
+    Fut: Future<Output = Result<(B256, ItemStream), String>> + Send,
+{
+    loop {
+        if handle.is_terminal() {
+            return;
+        }
+        let Some(item) = items.next().await else {
+            if handle.is_terminal() {
+                return;
+            }
+            if !pubsub_service_is_live(&provider) {
+                report(&handle, LifecycleEvent::End);
+                return;
+            }
+            report(
+                &handle,
+                LifecycleEvent::Stall {
+                    message:
+                        "subscription stream ended while the pubsub service is live; resubscribing"
+                            .to_string(),
+                },
+            );
+            // Release the old id before the replacement subscribe so the node
+            // cancels the old server subscription and alloy's shared-holder
+            // count does not keep both.
+            release_handle_alloy_subscription(&handle).await;
+            match resubscribe().await {
+                Ok((local_id, stream)) => {
+                    if !handle.adopt_alloy_subscription(&provider, local_id) {
+                        return;
+                    }
+                    report(&handle, LifecycleEvent::Resumed);
+                    items = stream;
+                }
+                Err(message) => {
+                    report(&handle, LifecycleEvent::Fail { message });
+                    return;
+                }
+            }
+            continue;
+        };
+        match item {
+            Ok(item) => buffer_item(&handle, item),
+            Err(message) => {
+                report(&handle, LifecycleEvent::Fail { message });
+                return;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pump tasks for each subscription type
 // ---------------------------------------------------------------------------
@@ -871,8 +1042,23 @@ where
 /// transient — [`LifecycleEvent::Stall`] then [`LifecycleEvent::Resumed`] — so a
 /// reader sees a reconnect, not a terminal close.
 pub async fn pump_blocks(provider: Arc<dyn Provider<Ethereum>>, handle: Arc<SubscriptionHandle>) {
+    pump_blocks_with_watchdog(provider, handle, Duration::from_secs(HEADER_WATCHDOG_SECS)).await;
+}
+
+/// [`pump_blocks`] with an injectable watchdog window so a scripted transport
+/// test can drive the reconnect path without waiting out the 48s production
+/// window.
+async fn pump_blocks_with_watchdog(
+    provider: Arc<dyn Provider<Ethereum>>,
+    handle: Arc<SubscriptionHandle>,
+    watchdog: Duration,
+) {
     let stream: HeaderStream = match provider.subscribe_blocks().await {
         Ok(s) => {
+            let local_id = *s.local_id();
+            if !handle.adopt_alloy_subscription(&provider, local_id) {
+                return;
+            }
             signal_started(&handle);
             s.into_stream().boxed()
         }
@@ -883,18 +1069,21 @@ pub async fn pump_blocks(provider: Arc<dyn Provider<Ethereum>>, handle: Arc<Subs
     };
 
     // `provider` is reused (not duplicated) by the reconnect closure: each
-    // watchdog fire re-issues `subscribe_blocks` on the same provider, leaning
-    // on alloy-pubsub's backend reconnect for a dead socket.
+    // reconnect re-issues `subscribe_blocks` on the same provider, leaning on
+    // alloy-pubsub's backend reconnect for a dead socket.
     let reconnect_provider = Arc::clone(&provider);
-    pump_header_stream(
-        handle,
-        stream,
-        Duration::from_secs(HEADER_WATCHDOG_SECS),
-        move || {
-            let provider = Arc::clone(&reconnect_provider);
-            async move { reconnect_new_heads_stream(provider).await }
-        },
-    )
+    let reconnect_handle = Arc::clone(&handle);
+    pump_header_stream(handle, stream, watchdog, move || {
+        let provider = Arc::clone(&reconnect_provider);
+        let handle = Arc::clone(&reconnect_handle);
+        async move {
+            let (local_id, stream) = reconnect_new_heads_stream(provider.clone()).await?;
+            if !handle.adopt_alloy_subscription(&provider, local_id) {
+                return None;
+            }
+            Some(stream)
+        }
+    })
     .await;
 }
 
@@ -910,9 +1099,12 @@ pub async fn pump_blocks(provider: Arc<dyn Provider<Ethereum>>, handle: Arc<Subs
 /// cannot re-stall the pump. Retries indefinitely with the shared backoff curve
 /// ([`crate::retry_policy::rpc_retry_policy`]) so a transiently-downed provider
 /// recovers without an operator restart — the bot process stays alive.
+///
+/// Returns the replacement subscription's alloy local id together with its
+/// stream so the caller can retain and release it.
 pub(crate) async fn reconnect_new_heads_stream(
     provider: Arc<dyn Provider<Ethereum>>,
-) -> Option<HeaderStream> {
+) -> Option<(B256, HeaderStream)> {
     use crate::retry_policy::rpc_retry_policy;
     // This loop retries indefinitely, so the policy's attempt bound is unused;
     // only its shared curve (base/cap) is consumed.
@@ -928,7 +1120,10 @@ pub(crate) async fn reconnect_new_heads_stream(
         )
         .await
         {
-            Ok(Ok(s)) => return Some(s.into_stream().boxed()),
+            Ok(Ok(s)) => {
+                let local_id = *s.local_id();
+                return Some((local_id, s.into_stream().boxed()));
+            }
             Ok(Err(e)) => {
                 op_warn!(domain = rpc, %e,
                     delay_ms,
@@ -1053,9 +1248,10 @@ where
 
 /// Buffer `newHeads` headers into a [`SubscriptionHandle`] via
 /// [`drive_new_heads`]: a header becomes a [`RawSubItem::Header`], a watchdog fire
-/// a transient [`LifecycleEvent::Stall`] (a reconnect, not a disconnect), a
-/// successful resubscribe a [`LifecycleEvent::Resumed`], and a clean stream end
-/// the terminal [`LifecycleEvent::End`].
+/// or a stream end under a live pubsub service a transient
+/// [`LifecycleEvent::Stall`] (a reconnect, not a disconnect), a successful
+/// resubscribe a [`LifecycleEvent::Resumed`], and a stream end after the pubsub
+/// service closed the terminal [`LifecycleEvent::End`].
 ///
 /// Separated from [`pump_blocks`] so the watchdog/reconnect lifecycle is unit-
 /// testable with an injected never-yielding stream and a tiny threshold (no live
@@ -1084,6 +1280,7 @@ async fn pump_header_stream<S, F, Fut>(
         let next = next_stream();
         let resume_handle = Arc::clone(&resume_handle);
         async move {
+            release_handle_alloy_subscription(&resume_handle).await;
             let stream = next.await;
             if stream.is_some() {
                 report(&resume_handle, LifecycleEvent::Resumed);
@@ -1103,6 +1300,9 @@ async fn pump_header_stream<S, F, Fut>(
             !header_handle.is_terminal()
         },
         move || {
+            if stall_handle.is_terminal() {
+                return false;
+            }
             report(
                 &stall_handle,
                 LifecycleEvent::Stall {
@@ -1114,11 +1314,109 @@ async fn pump_header_stream<S, F, Fut>(
             true
         },
         move || {
-            report(&end_handle, LifecycleEvent::End);
-            false
+            if end_handle.is_terminal() {
+                return false;
+            }
+            if end_handle.alloy_pubsub_service_is_live() {
+                report(
+                    &end_handle,
+                    LifecycleEvent::Stall {
+                        message: "newHeads subscription stream ended while the pubsub service is live; reconnecting"
+                            .to_string(),
+                    },
+                );
+                true
+            } else {
+                report(&end_handle, LifecycleEvent::End);
+                false
+            }
         },
     )
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// Provider-backed stream openers (capture the alloy local id before boxing)
+// ---------------------------------------------------------------------------
+
+/// Open a full-block stream. Alloy's `SubFullBlocks` hides its local id, so
+/// subscribe headers directly (its same `newHeads` subscription) and resolve
+/// each header to its full body over `eth_getBlockByHash`.
+async fn open_full_blocks_stream(
+    provider: &Arc<dyn Provider<Ethereum>>,
+) -> Result<(B256, ItemStream), String> {
+    let subscription = provider
+        .subscribe_blocks()
+        .await
+        .map_err(|e| format!("Failed to subscribe to full blocks: {e}"))?;
+    let local_id = *subscription.local_id();
+    let blocks_provider = Arc::clone(provider);
+    let items = subscription
+        .into_stream()
+        .filter_map(move |header| {
+            let provider = Arc::clone(&blocks_provider);
+            async move {
+                match provider.get_block_by_hash(header.hash).full().await {
+                    Ok(Some(block)) => Some(Ok(RawSubItem::Block(block))),
+                    Ok(None) => None,
+                    Err(e) => Some(Err(format!("Full block subscription error: {e}"))),
+                }
+            }
+        })
+        .boxed();
+    Ok((local_id, items))
+}
+
+async fn open_pending_transactions_stream(
+    provider: &Arc<dyn Provider<Ethereum>>,
+) -> Result<(B256, ItemStream), String> {
+    let subscription = provider
+        .subscribe_pending_transactions()
+        .await
+        .map_err(|e| format!("Failed to subscribe to pending transactions: {e}"))?;
+    let local_id = *subscription.local_id();
+    let items = subscription
+        .into_stream()
+        .map(|hash| Ok(RawSubItem::PendingTxHash(hash)))
+        .boxed();
+    Ok((local_id, items))
+}
+
+async fn open_full_pending_transactions_stream(
+    provider: &Arc<dyn Provider<Ethereum>>,
+) -> Result<(B256, ItemStream), String> {
+    let subscription = provider
+        .subscribe_full_pending_transactions()
+        .await
+        .map_err(|e| format!("Failed to subscribe to full pending transactions: {e}"))?;
+    let local_id = *subscription.local_id();
+    // Serialize the transaction to JSON in the pump task (no GIL); Python
+    // conversion happens in the drain.
+    let items = subscription
+        .into_stream()
+        .map(|tx_data| {
+            serde_json::to_value(&tx_data)
+                .map(|value| RawSubItem::FullPendingTx(parking_lot::Mutex::new(Some(value))))
+                .map_err(|e| format!("Transaction serialization error: {e}"))
+        })
+        .boxed();
+    Ok((local_id, items))
+}
+
+async fn open_logs_stream(
+    provider: &Arc<dyn Provider<Ethereum>>,
+    filter: &Filter,
+) -> Result<(B256, ItemStream), String> {
+    let subscription = provider
+        .subscribe_logs(filter)
+        .await
+        .map_err(|e| format!("Failed to subscribe to logs: {e}"))?;
+    let local_id = *subscription.local_id();
+    let items = subscription
+        .into_stream()
+        .map(|log| Ok(RawSubItem::Log(log)))
+        .boxed();
+    Ok((local_id, items))
 }
 
 /// Pump task for full block subscriptions.
@@ -1126,24 +1424,24 @@ pub async fn pump_full_blocks(
     provider: Arc<dyn Provider<Ethereum>>,
     handle: Arc<SubscriptionHandle>,
 ) {
-    let stream = match provider.subscribe_full_blocks().full().into_stream().await {
-        Ok(s) => {
-            signal_started(&handle);
-            s
-        }
-        Err(e) => {
-            signal_start_failed(&handle, format!("Failed to subscribe to full blocks: {e}"));
+    let (local_id, items) = match open_full_blocks_stream(&provider).await {
+        Ok(opened) => opened,
+        Err(message) => {
+            signal_start_failed(&handle, message);
             return;
         }
     };
+    if !handle.adopt_alloy_subscription(&provider, local_id) {
+        return;
+    }
+    signal_started(&handle);
 
-    // Unlike a `newHeads` watchdog stall, a stream error here is terminal: the
-    // subscription itself failed, so there is nothing to resubscribe.
-    let items = stream.map(|item| {
-        item.map(RawSubItem::Block)
-            .map_err(|e| format!("Full block subscription error: {e}"))
-    });
-    drive_items(&handle, items).await;
+    let resubscribe_provider = Arc::clone(&provider);
+    drive_provider_items(provider, handle, items, move || {
+        let provider = Arc::clone(&resubscribe_provider);
+        async move { open_full_blocks_stream(&provider).await }
+    })
+    .await;
 }
 
 /// Pump task for pending transaction hash subscriptions.
@@ -1151,22 +1449,24 @@ pub async fn pump_pending_transactions(
     provider: Arc<dyn Provider<Ethereum>>,
     handle: Arc<SubscriptionHandle>,
 ) {
-    let stream = match provider.subscribe_pending_transactions().await {
-        Ok(s) => {
-            signal_started(&handle);
-            s.into_stream()
-        }
-        Err(e) => {
-            signal_start_failed(
-                &handle,
-                format!("Failed to subscribe to pending transactions: {e}"),
-            );
+    let (local_id, items) = match open_pending_transactions_stream(&provider).await {
+        Ok(opened) => opened,
+        Err(message) => {
+            signal_start_failed(&handle, message);
             return;
         }
     };
+    if !handle.adopt_alloy_subscription(&provider, local_id) {
+        return;
+    }
+    signal_started(&handle);
 
-    let items = stream.map(|hash| Ok(RawSubItem::PendingTxHash(hash)));
-    drive_items(&handle, items).await;
+    let resubscribe_provider = Arc::clone(&provider);
+    drive_provider_items(provider, handle, items, move || {
+        let provider = Arc::clone(&resubscribe_provider);
+        async move { open_pending_transactions_stream(&provider).await }
+    })
+    .await;
 }
 
 /// Pump task for full pending transaction subscriptions.
@@ -1174,28 +1474,24 @@ pub async fn pump_full_pending_transactions(
     provider: Arc<dyn Provider<Ethereum>>,
     handle: Arc<SubscriptionHandle>,
 ) {
-    let stream = match provider.subscribe_full_pending_transactions().await {
-        Ok(s) => {
-            signal_started(&handle);
-            s.into_stream()
-        }
-        Err(e) => {
-            signal_start_failed(
-                &handle,
-                format!("Failed to subscribe to full pending transactions: {e}"),
-            );
+    let (local_id, items) = match open_full_pending_transactions_stream(&provider).await {
+        Ok(opened) => opened,
+        Err(message) => {
+            signal_start_failed(&handle, message);
             return;
         }
     };
+    if !handle.adopt_alloy_subscription(&provider, local_id) {
+        return;
+    }
+    signal_started(&handle);
 
-    // Serialize the transaction to JSON in the pump task (no GIL); Python
-    // conversion happens in the drain.
-    let items = stream.map(|tx_data| {
-        serde_json::to_value(&tx_data)
-            .map(|value| RawSubItem::FullPendingTx(parking_lot::Mutex::new(Some(value))))
-            .map_err(|e| format!("Transaction serialization error: {e}"))
-    });
-    drive_items(&handle, items).await;
+    let resubscribe_provider = Arc::clone(&provider);
+    drive_provider_items(provider, handle, items, move || {
+        let provider = Arc::clone(&resubscribe_provider);
+        async move { open_full_pending_transactions_stream(&provider).await }
+    })
+    .await;
 }
 
 /// Pump task for log subscriptions.
@@ -1204,19 +1500,25 @@ pub async fn pump_logs(
     filter: Filter,
     handle: Arc<SubscriptionHandle>,
 ) {
-    let stream = match provider.subscribe_logs(&filter).await {
-        Ok(s) => {
-            signal_started(&handle);
-            s.into_stream()
-        }
-        Err(e) => {
-            signal_start_failed(&handle, format!("Failed to subscribe to logs: {e}"));
+    let (local_id, items) = match open_logs_stream(&provider, &filter).await {
+        Ok(opened) => opened,
+        Err(message) => {
+            signal_start_failed(&handle, message);
             return;
         }
     };
+    if !handle.adopt_alloy_subscription(&provider, local_id) {
+        return;
+    }
+    signal_started(&handle);
 
-    let items = stream.map(|log| Ok(RawSubItem::Log(log)));
-    drive_items(&handle, items).await;
+    let resubscribe_provider = Arc::clone(&provider);
+    drive_provider_items(provider, handle, items, move || {
+        let provider = Arc::clone(&resubscribe_provider);
+        let filter = filter.clone();
+        async move { open_logs_stream(&provider, &filter).await }
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------------------

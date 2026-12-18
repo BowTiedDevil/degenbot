@@ -18,8 +18,9 @@
 //! neither can be left on one representation. The provider prefers the raw
 //! representation and falls back to the JSON one only when the node does not
 //! serve the raw method; whichever answers, the SAME fold turns it into the same
-//! [`BalSeed`], so the two codecs ([`decode_bal_seed`], [`decode_bal_seed_json`])
-//! are interchangeable at every seam below them.
+//! [`BalSeed`], so the two codecs ([`decode_bal_seed`], [`decode_bal_seed_json`],
+//! and the provider-decoded [`decode_bal_seed_from_bal`]) are interchangeable
+//! at every seam below them.
 //!
 //! # The contract is best-effort, all-or-nothing, storage-only
 //!
@@ -42,7 +43,8 @@
 
 use alloy::primitives::{Address, B256, U256};
 use alloy_eip7928::bal::{Bal, DecodedBal};
-use alloy_eip7928::AccountChanges;
+use alloy_eip7928::{compute_block_access_list_hash, AccountChanges, BlockAccessListHashMismatch};
+use degenbot_core::errors::ProviderError;
 use degenbot_rpc::provider::{AlloyProvider, BlockAccessListResponse};
 use serde::Deserialize as _;
 
@@ -69,6 +71,12 @@ pub enum BalSkip {
     /// official one. Nothing is seeded from either.
     #[error("the block access list did not decode: {0}")]
     Decode(String),
+    /// The decoded list's canonical hash disagrees with the header's EIP-7928
+    /// `blockAccessListHash` (raw bytes checked by `DecodedBal::ensure_hash`,
+    /// JSON checked by `compute_block_access_list_hash`): the body is not the
+    /// list the header commits to, so nothing is seeded.
+    #[error("the block access list hash does not match the header: {0}")]
+    HashMismatch(String),
 }
 
 impl BalSkip {
@@ -82,6 +90,7 @@ impl BalSkip {
             Self::Unsupported(_) => "unsupported",
             Self::Rpc(_) => "transport",
             Self::Decode(_) => "decode",
+            Self::HashMismatch(_) => "hash-mismatch",
         }
     }
 }
@@ -178,6 +187,12 @@ pub struct BalPrefetchReport {
 /// account-change model, so a raw list and the JSON list of one block are
 /// indistinguishable below this function.
 ///
+/// When `expected_block_access_list_hash` is `Some`, the decoded list is
+/// bound to the header that named its block: raw bytes are checked with
+/// `DecodedBal::ensure_hash` (the exact served RLP) and the decoded JSON model
+/// with `compute_block_access_list_hash` (its canonical RLP). A `None` skips
+/// the binding — the header carried no EIP-7928 field.
+///
 /// # Errors
 ///
 /// [`BalSkip::Unsupported`] when the node's own refusal says it does not serve
@@ -185,11 +200,15 @@ pub struct BalPrefetchReport {
 /// the JSON one's absence means NEITHER method is served), [`BalSkip::Rpc`] when
 /// the acquisition of the representation actually chosen failed — a transport
 /// or classified provider error, or a `null` answer, none of which is EVER
-/// retried through the other representation — and [`BalSkip::Decode`] when the
-/// answer is not one complete list, in either representation.
+/// retried through the other representation — [`BalSkip::Decode`] when the
+/// answer is not one complete list, in either representation (including a JSON
+/// body the provider boundary refused as malformed), and
+/// [`BalSkip::HashMismatch`] when the list's canonical hash disagrees with the
+/// header's `blockAccessListHash`.
 pub async fn fetch_bal_seed(
     provider: &AlloyProvider,
     block_hash: B256,
+    expected_block_access_list_hash: Option<B256>,
     plan: &BalPlan,
 ) -> Result<BalSeed, BalSkip> {
     let response = provider
@@ -198,15 +217,51 @@ pub async fn fetch_bal_seed(
         .map_err(|error| {
             if degenbot_rpc::provider::is_unsupported_method(&error) {
                 BalSkip::Unsupported(error.to_string())
+            } else if matches!(&error, ProviderError::DecodingError { .. }) {
+                BalSkip::Decode(error.to_string())
             } else {
                 BalSkip::Rpc(error.to_string())
             }
         })?;
     match response {
-        BlockAccessListResponse::Raw(raw) => decode_bal_seed(&raw, plan),
-        BlockAccessListResponse::Json(json) => decode_bal_seed_json(&json, plan),
+        BlockAccessListResponse::Raw(raw) => {
+            let decoded =
+                decode_raw_bal(&raw).map_err(|error| BalSkip::Decode(error.to_string()))?;
+            if let Some(expected) = expected_block_access_list_hash {
+                decoded
+                    .ensure_hash(expected)
+                    .map_err(|mismatch| BalSkip::HashMismatch(mismatch.to_string()))?;
+            }
+            Ok(seed_from_accounts(decoded.as_bal(), plan))
+        }
+        BlockAccessListResponse::Json(bal) => {
+            if let Some(expected) = expected_block_access_list_hash {
+                verify_bal_hash(&bal, expected)?;
+            }
+            Ok(seed_from_accounts(bal.as_slice(), plan))
+        }
     }
-    .map_err(|error| BalSkip::Decode(error.to_string()))
+}
+
+/// Decode one RAW list into the canonical [`DecodedBal`] (whole input, trailing
+/// bytes rejected), so the acquisition can bind its exact served hash before
+/// folding.
+fn decode_raw_bal(raw: &[u8]) -> Result<DecodedBal, BalDecodeError> {
+    DecodedBal::from_rlp_bytes_as::<Bal>(alloy::primitives::Bytes::copy_from_slice(raw))
+        .map_err(|error| BalDecodeError(error.to_string()))
+}
+
+/// Bind a decoded JSON list to the header's EIP-7928 `blockAccessListHash` via
+/// its canonical RLP hash.
+fn verify_bal_hash(bal: &Bal, expected: B256) -> Result<(), BalSkip> {
+    let computed = compute_block_access_list_hash(bal.as_slice());
+    if computed == expected {
+        Ok(())
+    } else {
+        Err(BalSkip::HashMismatch(
+            BlockAccessListHashMismatch::new(computed, expected).to_string(),
+        ))
+    }
 }
 
 /// Decode one RAW block access list (the `debug_getRawBlockAccessList`
@@ -219,10 +274,15 @@ pub async fn fetch_bal_seed(
 ///
 /// [`BalDecodeError`] when `raw` is not exactly one EIP-7928 list.
 pub fn decode_bal_seed(raw: &[u8], plan: &BalPlan) -> Result<BalSeed, BalDecodeError> {
-    let decoded =
-        DecodedBal::from_rlp_bytes_as::<Bal>(alloy::primitives::Bytes::copy_from_slice(raw))
-            .map_err(|error| BalDecodeError(error.to_string()))?;
+    let decoded = decode_raw_bal(raw)?;
     Ok(seed_from_accounts(decoded.as_bal(), plan))
+}
+
+/// Fold an already-decoded EIP-7928 [`Bal`] (the provider-boundary JSON answer)
+/// into a [`BalSeed`] under `plan` — the same fold as the raw representation.
+#[must_use]
+pub fn decode_bal_seed_from_bal(bal: &Bal, plan: &BalPlan) -> BalSeed {
+    seed_from_accounts(bal.as_slice(), plan)
 }
 
 /// Decode one OFFICIAL JSON block access list (the `eth_getBlockAccessList`
@@ -306,9 +366,14 @@ mod tests {
     #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
     async fn a_transport_failure_is_labelled_transport_not_rpc() {
         // An empty mock queue answers every request with a transport error.
-        let skip = fetch_bal_seed(&provider_with(Asserter::new()), HASH, &BalPlan::default())
-            .await
-            .expect_err("a node answering nothing cannot serve a list");
+        let skip = fetch_bal_seed(
+            &provider_with(Asserter::new()),
+            HASH,
+            None,
+            &BalPlan::default(),
+        )
+        .await
+        .expect_err("a node answering nothing cannot serve a list");
         assert_eq!(skip.label(), "transport", "{skip:?}");
         assert_ne!(
             skip.label(),
@@ -331,7 +396,7 @@ mod tests {
                 data: None,
             });
         }
-        let skip = fetch_bal_seed(&provider_with(asserter), HASH, &BalPlan::default())
+        let skip = fetch_bal_seed(&provider_with(asserter), HASH, None, &BalPlan::default())
             .await
             .expect_err("neither representation is served");
         assert_eq!(skip.label(), "unsupported", "{skip:?}");

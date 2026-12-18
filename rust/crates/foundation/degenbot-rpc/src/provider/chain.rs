@@ -29,7 +29,7 @@ impl AlloyProvider {
             return Err(ProviderError::ChainMismatch {
                 expected: chain_id,
                 actual,
-                endpoint: self.rpc_url.clone(),
+                endpoint: degenbot_config::redact_uri(&self.rpc_url),
             });
         }
         let _ = self.verified_chain_id.set(actual);
@@ -62,5 +62,44 @@ impl AlloyProvider {
         let chain_id = rpc_call!(self, "Failed to get chain ID", self.inner.get_chain_id())?;
         let _ = self.chain_id_cache.set(chain_id);
         Ok(chain_id)
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::sync::Arc;
+
+    use alloy::network::Ethereum;
+    use alloy::providers::{Provider, ProviderBuilder};
+    use alloy::rpc::client::ClientBuilder;
+    use alloy::transports::mock::{Asserter, MockTransport};
+
+    use degenbot_core::errors::ProviderError;
+
+    use super::AlloyProvider;
+
+    #[tokio::test]
+    async fn wrong_chain_refusal_redacts_endpoint_credentials() {
+        let asserter = Asserter::new();
+        asserter.push_success(&format!("0x{:x}", 8453u64));
+        let client = ClientBuilder::default().transport(MockTransport::new(asserter), true);
+        let inner = ProviderBuilder::new().connect_client(client).erased();
+        let mut provider =
+            AlloyProvider::from_provider(Arc::new(inner) as Arc<dyn Provider<Ethereum>>);
+        provider.rpc_url = "https://user:secret@host.example/rpc?api_key=abc".to_string();
+
+        let error = provider
+            .bind_to_chain(1)
+            .await
+            .expect_err("an endpoint serving another chain refuses the binding");
+
+        let ProviderError::ChainMismatch { endpoint, .. } = &error else {
+            panic!("a wrong-chain endpoint is a chain refusal: {error:?}");
+        };
+        assert_eq!(endpoint, "https://host.example/rpc?api_key=REDACTED");
+        let message = error.to_string();
+        assert!(!message.contains("secret"), "{message}");
+        assert!(!message.contains("abc"), "{message}");
     }
 }

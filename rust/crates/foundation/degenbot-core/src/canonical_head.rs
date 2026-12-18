@@ -28,6 +28,7 @@
 //! await storage work on the block clock.
 
 use alloy::primitives::B256;
+use std::hash::{Hash, Hasher};
 
 /// One exact block identity: the chain, the height, the block's own canonical
 /// hash, and the parent hash its lineage is verified by.
@@ -38,7 +39,7 @@ use alloy::primitives::B256;
 /// facts are a construction refusal, never a default (ADR-105 D1). The zero
 /// hash marks "no block was named"; it is a real value only for a genesis
 /// parent, and this engine never fences a read at genesis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy)]
 pub struct ChainAnchor {
     /// The chain the block belongs to (EIP-155 id). One anchor is one chain:
     /// identical (number, hash) pairs on different chains are different
@@ -52,6 +53,34 @@ pub struct ChainAnchor {
     /// The hash of the block this one builds on, which is what makes a
     /// lineage link verifiable rather than merely consecutive.
     parent_hash: B256,
+    /// The header's optional EIP-7928 `blockAccessListHash`, carried so a BAL
+    /// fetched at this exact anchor can be bound to the header that named it.
+    /// It is an integrity fact about the block's access list, not part of the
+    /// block identity: pre-EIP-7928 headers omit it, and a header without it
+    /// skips the binding rather than guessing one.
+    block_access_list_hash: Option<B256>,
+}
+
+/// Equality and hashing cover only the identity fields: the optional BAL hash
+/// is an integrity binding riding beside the identity, never a different block.
+impl PartialEq for ChainAnchor {
+    fn eq(&self, other: &Self) -> bool {
+        self.chain_id == other.chain_id
+            && self.number == other.number
+            && self.hash == other.hash
+            && self.parent_hash == other.parent_hash
+    }
+}
+
+impl Eq for ChainAnchor {}
+
+impl Hash for ChainAnchor {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.chain_id.hash(state);
+        self.number.hash(state);
+        self.hash.hash(state);
+        self.parent_hash.hash(state);
+    }
 }
 
 /// Why a [`ChainAnchor`] could not be constructed: a required identity field
@@ -99,6 +128,7 @@ impl ChainAnchor {
             number,
             hash,
             parent_hash,
+            block_access_list_hash: None,
         })
     }
 
@@ -124,6 +154,20 @@ impl ChainAnchor {
     #[must_use]
     pub const fn parent_hash(&self) -> B256 {
         self.parent_hash
+    }
+
+    /// The header's EIP-7928 `blockAccessListHash`, when its header carried
+    /// one.
+    #[must_use]
+    pub const fn block_access_list_hash(&self) -> Option<B256> {
+        self.block_access_list_hash
+    }
+
+    /// Attach the header's EIP-7928 `blockAccessListHash` to this anchor.
+    #[must_use]
+    pub const fn with_block_access_list_hash(mut self, block_access_list_hash: B256) -> Self {
+        self.block_access_list_hash = Some(block_access_list_hash);
+        self
     }
 
     /// Whether `self` is the ordinary forward advance of `parent`: the next
@@ -611,6 +655,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(same_chain.links_from(&parent), Ok(()));
+    }
+
+    /// The header's optional BAL hash rides beside the identity without
+    /// altering the lineage link: an anchor carrying one still links from its
+    /// parent by the same number, hash, and parent hash.
+    #[test]
+    fn the_block_access_list_hash_is_header_binding_not_lineage() {
+        let parent = anchor(100, 0xaa);
+        let bal_hash = B256::new([0x55; 32]);
+        let child = ChainAnchor::new(CHAIN, 101, B256::new([0xbb; 32]), parent.hash())
+            .unwrap()
+            .with_block_access_list_hash(bal_hash);
+
+        assert_eq!(child.block_access_list_hash(), Some(bal_hash));
+        assert_eq!(parent.block_access_list_hash(), None);
+        assert_eq!(
+            child,
+            ChainAnchor::new(CHAIN, 101, B256::new([0xbb; 32]), parent.hash()).unwrap(),
+            "the optional BAL hash is not part of the block's identity"
+        );
+        assert_eq!(child.links_from(&parent), Ok(()));
     }
 
     /// A parent at the top of the height range has no next height: the check

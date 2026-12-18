@@ -226,11 +226,29 @@ mod tests {
     struct NoopProbe;
 
     impl ReceiptProbe for NoopProbe {
-        fn receipt_found(
+        fn receipt_inclusion(
             &self,
             _tx_hash: alloy::primitives::B256,
-        ) -> Pin<Box<dyn Future<Output = SubmissionResult<bool>> + Send + '_>> {
-            Box::pin(async { Ok(false) })
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = SubmissionResult<
+                            Option<degenbot_submission::monitor::ReceiptInclusion>,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn canonical_block_hash(
+            &self,
+            _block_number: u64,
+        ) -> Pin<
+            Box<dyn Future<Output = SubmissionResult<Option<alloy::primitives::B256>>> + Send + '_>,
+        > {
+            Box::pin(async { Ok(None) })
         }
     }
 

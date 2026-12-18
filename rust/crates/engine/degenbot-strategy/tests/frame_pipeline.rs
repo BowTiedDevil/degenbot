@@ -2402,6 +2402,11 @@ async fn a_reentered_blocked_bid_settles_a_target_that_landed_meanwhile() {
     // The target mined while the frame was parked: the re-entry's liveness probe
     // finds its receipt.
     asserter.push_success(&mined_receipt(event.hash));
+    // The receipt names block 100 at hash 0x65…; the confirmation recheck reads
+    // that height's canonical hash from the node.
+    asserter.push_success(&serde_json::json!({
+        "hash": B256::repeat_byte(0x65).to_string(),
+    }));
     let provider = Arc::new(submit_provider(&asserter));
 
     let mut spent = U256::ZERO;

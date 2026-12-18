@@ -410,6 +410,7 @@ impl Cassette {
             let (Some(hash), Some(parent_hash)) = (field("hash"), field("parentHash")) else {
                 return Err(HeaderEvidenceError::IncompleteHeader { number });
             };
+            let block_access_list_hash = field("blockAccessListHash");
             if let Some(served) = result
                 .get("number")
                 .and_then(Value::as_str)
@@ -419,8 +420,11 @@ impl Cassette {
                     return Err(HeaderEvidenceError::HeaderNumberMismatch { number, served });
                 }
             }
-            let anchor = ChainAnchor::new(self.chain_id, number, hash, parent_hash)
+            let mut anchor = ChainAnchor::new(self.chain_id, number, hash, parent_hash)
                 .map_err(|_| HeaderEvidenceError::IncompleteHeader { number })?;
+            if let Some(block_access_list_hash) = block_access_list_hash {
+                anchor = anchor.with_block_access_list_hash(block_access_list_hash);
+            }
             anchors.push(anchor);
         }
         anchors.sort_by_key(ChainAnchor::number);
@@ -868,16 +872,17 @@ impl RecordingTransport {
     /// Returns a message when the URL scheme is unrecognized or the
     /// WS/IPC handshake fails.
     pub async fn connect(rpc_url: &str) -> Result<Self, String> {
+        let redacted_url = degenbot_config::redact_uri(rpc_url);
         let transport = if rpc_url.starts_with("http://") || rpc_url.starts_with("https://") {
             let url = rpc_url
                 .parse()
-                .map_err(|e| format!("invalid RPC URL {rpc_url:?}: {e}"))?;
+                .map_err(|e| format!("invalid RPC URL {redacted_url:?}: {e}"))?;
             alloy::transports::http::Http::new(url).boxed()
         } else if rpc_url.starts_with("ws://") || rpc_url.starts_with("wss://") {
             alloy::transports::ws::WsConnect::new(rpc_url)
                 .into_service()
                 .await
-                .map_err(|e| format!("ws connect {rpc_url:?}: {e}"))?
+                .map_err(|e| format!("ws connect {redacted_url:?}: {e}"))?
                 .boxed()
         } else if rpc_url.starts_with("ipc://")
             || rpc_url.starts_with('/')
@@ -887,12 +892,12 @@ impl RecordingTransport {
             alloy::transports::ipc::IpcConnect::new(path.to_string())
                 .into_service()
                 .await
-                .map_err(|e| format!("ipc connect {rpc_url:?}: {e}"))?
+                .map_err(|e| format!("ipc connect {redacted_url:?}: {e}"))?
                 .boxed()
         } else {
             let scheme = rpc_url.split("://").next().unwrap_or(rpc_url);
             return Err(format!(
-                "unsupported transport scheme {scheme:?} for recording: {rpc_url:?}"
+                "unsupported transport scheme {scheme:?} for recording: {redacted_url:?}"
             ));
         };
         Ok(Self::new(transport))
@@ -2414,5 +2419,26 @@ mod artifact_tests {
             "packed {packed} bytes against {} canonical: the package is the size win",
             canonical.len()
         );
+    }
+
+    #[tokio::test]
+    async fn connect_errors_redact_endpoint_credentials() {
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let urls = [
+            "ftp://user:secret@host.example/rpc?api_key=abc".to_string(),
+            "https://user:secret@host.example:bad/rpc?api_key=abc".to_string(),
+            format!("ws://user:secret@127.0.0.1:{closed_port}/rpc?api_key=abc"),
+            "ipc:///nonexistent/degenbot-test.sock?api_key=abc".to_string(),
+        ];
+        for url in urls {
+            let error = RecordingTransport::connect(&url)
+                .await
+                .expect_err("each malformed or unreachable endpoint must error");
+            assert!(!error.contains("secret"), "{url}: {error}");
+            assert!(!error.contains("abc"), "{url}: {error}");
+            assert!(error.contains("REDACTED"), "{url}: {error}");
+        }
     }
 }

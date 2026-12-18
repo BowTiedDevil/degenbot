@@ -304,6 +304,12 @@ impl LogFilter {
 impl AlloyProvider {
     /// Fetch logs with retry logic.
     ///
+    /// The request goes to the raw client rather than through alloy's response
+    /// cache: every degenbot log filter is a numeric block range, and alloy's
+    /// request-keyed cache has no reorg invalidation, so a repeated post-reorg
+    /// range would replay the orphaned branch's log set. State snapshot reads
+    /// keep the cache layer; only reorgable log ranges bypass it.
+    ///
     /// # Errors
     ///
     /// Returns `ProviderError` if the RPC call fails or filter is invalid.
@@ -313,7 +319,8 @@ impl AlloyProvider {
         self.retry_with_backoff(|| async {
             let result: Vec<Log> = self
                 .inner
-                .get_logs(&alloy_filter)
+                .client()
+                .request("eth_getLogs", (&alloy_filter,))
                 .await
                 .map_err(|e| e.into_provider_error("Failed to get logs"))?;
             Ok(result)
@@ -1440,7 +1447,8 @@ mod tests {
 
     use std::sync::Mutex;
 
-    use alloy::providers::RootProvider;
+    use alloy::network::Ethereum;
+    use alloy::providers::{Provider, ProviderBuilder, RootProvider};
     use alloy::rpc::client::ClientBuilder;
     use alloy::rpc::json_rpc::{
         ErrorPayload, RequestPacket, Response, ResponsePacket, ResponsePayload, SerializedRequest,
@@ -1471,6 +1479,28 @@ mod tests {
             let client = ClientBuilder::default().transport(stub, true);
             let root: RootProvider = RootProvider::new(client);
             (AlloyProvider::from_provider(Arc::new(root)), requests)
+        }
+
+        /// The same scripted node behind alloy's default cache layer, so a
+        /// regression test can prove a reorgable log query is never answered
+        /// from a pre-reorg cache entry.
+        fn cached_provider(
+            script: impl Fn(u64, u64, usize) -> Result<Vec<Log>, (i64, String)> + Send + Sync + 'static,
+        ) -> (AlloyProvider, RecordedRanges) {
+            let requests = Arc::new(Mutex::new(VecDeque::new()));
+            let stub = Self {
+                script: Arc::new(script),
+                requests: Arc::clone(&requests),
+            };
+            let client = ClientBuilder::default().transport(stub, true);
+            let inner = ProviderBuilder::default()
+                .with_default_caching()
+                .connect_client(client)
+                .erased();
+            (
+                AlloyProvider::from_provider(Arc::new(inner) as Arc<dyn Provider<Ethereum>>),
+                requests,
+            )
         }
 
         fn requested_range(req: &SerializedRequest) -> (u64, u64, usize) {
@@ -1544,6 +1574,39 @@ mod tests {
             log_index: Some(log_index),
             ..Default::default()
         }
+    }
+
+    /// A numeric `eth_getLogs` range is reorgable: a post-reorg repeat of the
+    /// same filter must ask the node again rather than replay the pre-reorg
+    /// log set from alloy's request-keyed cache.
+    #[tokio::test]
+    async fn get_logs_never_replays_a_pre_reorg_numeric_cache_entry() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let script_calls = Arc::clone(&calls);
+        let (provider, requests) = ScriptedLogsStub::cached_provider(move |from, _to, _| {
+            let n = script_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![log_at(from, u64::try_from(n + 1).unwrap())])
+        });
+        let filter = LogFilter::new(100, 100, None, None).expect("valid filter");
+
+        let first = provider.get_logs(&filter).await.expect("first read");
+        assert_eq!(
+            first.iter().map(|log| log.log_index).collect::<Vec<_>>(),
+            vec![Some(1)],
+            "the first read is the pre-reorg header"
+        );
+
+        let second = provider.get_logs(&filter).await.expect("second read");
+        assert_eq!(
+            second.iter().map(|log| log.log_index).collect::<Vec<_>>(),
+            vec![Some(2)],
+            "a repeated numeric getLogs must re-read the node after a reorg"
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            2,
+            "both reads reached the node; the post-reorg read was not served from cache"
+        );
     }
 
     #[test]

@@ -120,7 +120,7 @@ pub use dispatcher::{
 pub use head_reconciliation::SweepOutcome;
 pub use monitor::{
     monitor_pending_transaction, monitor_pending_transaction_default, ExpiredBroadcast,
-    MonitorOutcome, ReceiptProbe, SubmittedTx, BLOCKS_BEFORE_NONCE_EXPIRES,
+    MonitorOutcome, ReceiptInclusion, ReceiptProbe, SubmittedTx, BLOCKS_BEFORE_NONCE_EXPIRES,
 };
 pub use sim_pipeline::{
     EnqueueDecline, EnqueueOutcome, PipelineFailure, PipelineState, SimFuture, SimLeaf,

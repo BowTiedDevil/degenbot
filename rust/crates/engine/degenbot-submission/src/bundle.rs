@@ -20,7 +20,11 @@
 
 use std::time::Duration;
 
-use alloy::primitives::{B256, U256};
+use alloy::eips::BlockId;
+use alloy::primitives::{Address, Bytes, B256, U256};
+use alloy::rpc::types::eth::{
+    Bundle, StateContext, TransactionIndex, TransactionInput, TransactionRequest,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value as Json};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -42,6 +46,19 @@ pub struct BundleBid {
 }
 
 /// Build the `eth_sendBundle` JSON-RPC request (golden-tested wire shape).
+///
+/// Diverges from alloy's `Bundle<TxReq>` (the `eth_callMany` wire type): the
+/// `MEVBlocker` searcher docs key the list as `txs` (a target tx HASH plus raw
+/// signed bytes, not transaction requests) and carry `blockNumber` /
+/// `replacementUuid`. Pinned by `send_bundle_and_cancels_diverge_from_alloy_bundles`.
+///
+/// Wire-identical to alloy v2.9 `alloy-rpc-types-mev::EthSendBundle` built with
+/// `txs: Vec<Bytes> = [target_hash_bytes, backrun_raw]`, `block_number`, and
+/// `replacement_uuid: Some(..)`; its timestamp, reverting/dropping/refund,
+/// and extra fields all default to omitted. Kept hand-rolled: the sibling
+/// envelopes below cannot all adopt the type, and the type would treat the
+/// target HASH as a raw tx `Bytes` so its `bundle_hash()` would hash the hash
+/// instead of a transaction envelope.
 #[must_use]
 pub fn eth_send_bundle_request(bid: &BundleBid) -> Json {
     json!({
@@ -60,6 +77,10 @@ pub fn eth_send_bundle_request(bid: &BundleBid) -> Json {
 }
 
 /// Build the `eth_cancelBundle` request (``replacementUuid`` only).
+///
+/// Wire-identical to alloy v2.9 `alloy-rpc-types-mev::EthCancelBundle`
+/// (`replacement_uuid: String`), kept hand-rolled alongside the other
+/// envelopes. Shape pinned by `send_bundle_and_cancels_diverge_from_alloy_bundles`.
 #[must_use]
 pub fn eth_cancel_bundle_request(replacement_uuid: &str) -> Json {
     json!({
@@ -71,6 +92,12 @@ pub fn eth_cancel_bundle_request(replacement_uuid: &str) -> Json {
 }
 
 /// Build the empty-`txs` `eth_sendBundle` cancel (Option 1 on the docs page).
+///
+/// Cannot be modelled by alloy v2.9 `EthSendBundle`: its `block_number: u64`
+/// is required and serialized as hex `blockNumber`, so the type always emits
+/// a `blockNumber` key this wire shape lacks. Also diverges from alloy's
+/// `Bundle<TxReq>` like the bid above; pinned by the cancel-shape divergence
+/// test.
 #[must_use]
 pub fn eth_send_bundle_cancel_request(replacement_uuid: &str) -> Json {
     json!({
@@ -81,40 +108,85 @@ pub fn eth_send_bundle_cancel_request(replacement_uuid: &str) -> Json {
     })
 }
 
-/// Build the `eth_callMany` bundle-sim request (doc step 2, upgraded to a
-/// requirement for backrun gating): `params[0].transactions = [targetCall,
-/// backrunCall]` executes the pending TARGET -- as an unsigned call object,
-/// every field of which the feed wire provides -- followed by our backrun,
-/// atomically. A head-only sim of the backrun alone asks the wrong question:
-/// a legitimate backrun's profit exists ONLY after the target lands, so the
-/// pre-target state structurally rejects perfect backruns and admits only
-/// cycles that were already live (the weakest possible bids).
+/// The alloy-typed `eth_callMany` bundle carrying the sim's call legs.
+fn call_many_bundle(transactions: &[TransactionRequest]) -> Bundle<TransactionRequest> {
+    Bundle {
+        transactions: transactions.to_vec(),
+        block_override: None,
+    }
+}
+
+/// The alloy-typed `eth_callMany` state context: the block anchor plus
+/// `transactionIndex: 0` (the pending target's position at the head).
+fn call_many_state_context(state_block: BlockId) -> StateContext {
+    StateContext {
+        block_number: Some(state_block),
+        transaction_index: Some(TransactionIndex::Index(0)),
+    }
+}
+
+/// Build the `eth_callMany` bundle-sim params in the searcher-docs shape
+/// (doc step 2, upgraded to a requirement for backrun gating):
+/// `params[0] = { transactions: [targetCall, backrunCall] }` executes the
+/// pending TARGET -- as an unsigned call object, every field of which the feed
+/// wire provides -- followed by our backrun, atomically. A head-only sim of
+/// the backrun alone asks the wrong question: a legitimate backrun's profit
+/// exists ONLY after the target lands, so the pre-target state structurally
+/// rejects perfect backruns and admits only cycles that were already live (the
+/// weakest possible bids).
+///
+/// The wire shape is alloy's `Bundle<TransactionRequest>` plus
+/// `StateContext`. The single-bundle object at `params[0]` is the documented
+/// divergence: alloy's `CallManyList` models the mev-geth block list
+/// (`Vec<Bundle<TxReq>>`), which `eth_call_many_bundle_sim_list_params`
+/// serves. Both shapes are pinned by tests.
 #[must_use]
-pub fn eth_call_many_bundle_sim_params(transactions: &[Json], state_block: &str) -> Json {
+pub fn eth_call_many_bundle_sim_params(
+    transactions: &[TransactionRequest],
+    state_block: BlockId,
+) -> Json {
     json!([
-        { "transactions": transactions },
-        { "blockNumber": state_block, "transactionIndex": 0 },
+        call_many_bundle(transactions),
+        call_many_state_context(state_block),
     ])
 }
 
-/// The backrun leg's call object for the sim (the operator calling our
-/// executor with the composed calldata).
+/// Build the `eth_callMany` bundle-sim params in the mev-geth block-list shape
+/// reth parses: `params[0] = [{ transactions: [...] },]` (alloy's
+/// `CallManyList` `Vec<Bundle<TxReq>>`) plus the same `StateContext`.
+#[must_use]
+pub fn eth_call_many_bundle_sim_list_params(
+    transactions: &[TransactionRequest],
+    state_block: BlockId,
+) -> Json {
+    json!([
+        [call_many_bundle(transactions)],
+        call_many_state_context(state_block),
+    ])
+}
+
+/// The backrun leg's alloy-typed call request for the sim (the operator
+/// calling our executor with the composed calldata).
 #[must_use]
 pub fn backrun_sim_call(
-    operator: alloy::primitives::Address,
-    executor: alloy::primitives::Address,
-    calldata: &alloy::primitives::Bytes,
+    operator: Address,
+    executor: Address,
+    calldata: &Bytes,
     gas_limit: u64,
     max_fee_per_gas: u128,
-) -> Json {
-    json!({
-        "from": format!("0x{}", alloy::hex::encode(operator)),
-        "to": format!("0x{}", alloy::hex::encode(executor)),
-        "data": format!("0x{}", alloy::hex::encode(calldata)),
-        "gas": format!("0x{gas_limit:x}"),
-        "gasPrice": format!("0x{max_fee_per_gas:x}"),
-        "value": "0x0",
-    })
+) -> TransactionRequest {
+    // `data` (not `input`) keeps the pre-typed wire bytes identical; the
+    // legacy spelling is the one the node accepted before adoption.
+    TransactionRequest::default()
+        .from(operator)
+        .to(executor)
+        .input(TransactionInput {
+            input: None,
+            data: Some(calldata.clone()),
+        })
+        .gas_limit(gas_limit)
+        .gas_price(max_fee_per_gas)
+        .value(U256::ZERO)
 }
 /// Deterministic ``replacementUuid`` per (target hash, block): idempotent
 /// replace/cancel across retries without a UUID crate (32 hex chars).
@@ -340,27 +412,156 @@ mod tests {
         );
     }
 
-    #[test]
-    fn call_many_bundle_sim_carries_target_then_backrun() {
-        // doc: params[0].transactions is the atomic tx list (unsigned call
-        // objects); params[1] is the state position (head, index 0 for a
-        // pending target). Returns the PARAMS ARRAY directly so the caller
-        // can paste it into request("eth_callMany", params).
-        let params = eth_call_many_bundle_sim_params(
-            &[
-                serde_json::json!({"from": "0xcb1588f3f7e92a1278c68a6aed4bdcbc68534b29"}),
-                serde_json::json!({"from": "0x5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c"}),
-            ],
-            "latest",
+    fn sample_sim_transactions() -> [TransactionRequest; 2] {
+        let target = TransactionRequest::default()
+            .from(Address::repeat_byte(0xaa))
+            .to(Address::repeat_byte(0xbb))
+            .input(TransactionInput {
+                input: None,
+                data: Some(Bytes::from(vec![0xde, 0xad])),
+            })
+            .gas_limit(200_000)
+            .gas_price(1_000_000_000)
+            .value(U256::from(7));
+        let backrun = backrun_sim_call(
+            Address::repeat_byte(0xcc),
+            Address::repeat_byte(0xdd),
+            &Bytes::from(vec![0x01, 0x02]),
+            21_000,
+            1_000_000_000,
         );
-        let txs = params[0]["transactions"].as_array().unwrap();
-        assert_eq!(txs.len(), 2);
+        [target, backrun]
+    }
+
+    fn latest_block() -> BlockId {
+        BlockId::Number(alloy::eips::BlockNumberOrTag::Latest)
+    }
+
+    #[test]
+    fn call_many_bundle_sim_matches_the_hand_rolled_wire_shape() {
+        // The existing goldens are the oracle: the typed build must be
+        // byte-identical to the pre-adoption hand-rolled JSON.
+        let [target, backrun] = sample_sim_transactions();
+        let params = eth_call_many_bundle_sim_params(&[target, backrun], latest_block());
+        let expected = json!([
+            {
+                "transactions": [
+                    {
+                        "from": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "to": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "data": "0xdead",
+                        "gas": "0x30d40",
+                        "gasPrice": "0x3b9aca00",
+                        "value": "0x7",
+                    },
+                    {
+                        "from": "0xcccccccccccccccccccccccccccccccccccccccc",
+                        "to": "0xdddddddddddddddddddddddddddddddddddddddd",
+                        "data": "0x0102",
+                        "gas": "0x5208",
+                        "gasPrice": "0x3b9aca00",
+                        "value": "0x0",
+                    },
+                ]
+            },
+            { "blockNumber": "latest", "transactionIndex": 0 },
+        ]);
+        assert_eq!(params, expected, "typed callMany params are byte-identical");
+
+        // The bundle payload is alloy's Bundle<TransactionRequest>; the
+        // single-object params[0] is our documented divergence from
+        // alloy's Vec<Bundle> (CallManyList) list shape.
+        let bundle: Bundle<TransactionRequest> = serde_json::from_value(params[0].clone()).unwrap();
+        assert_eq!(bundle.transactions.len(), 2);
         assert_eq!(
-            txs[0]["from"],
-            serde_json::json!("0xcb1588f3f7e92a1278c68a6aed4bdcbc68534b29"),
+            bundle.transactions[0].to,
+            Some(alloy::primitives::TxKind::Call(Address::repeat_byte(0xbb))),
             "the pending target goes FIRST"
         );
-        assert_eq!(params[1]["blockNumber"], "latest");
-        assert_eq!(params[1]["transactionIndex"], 0);
+        assert!(
+            serde_json::from_value::<Vec<Bundle<TransactionRequest>>>(params[0].clone()).is_err(),
+            "the doc shape is a single bundle, not alloy's block list"
+        );
+        let context: StateContext = serde_json::from_value(params[1].clone()).unwrap();
+        assert_eq!(context.block_number, Some(latest_block()));
+        assert_eq!(context.transaction_index, Some(TransactionIndex::Index(0)));
+    }
+
+    #[test]
+    fn mev_geth_list_params_match_alloy_call_many_list() {
+        let [target, backrun] = sample_sim_transactions();
+        let doc =
+            eth_call_many_bundle_sim_params(&[target.clone(), backrun.clone()], latest_block());
+        let list = eth_call_many_bundle_sim_list_params(&[target, backrun], latest_block());
+
+        let bundles: Vec<Bundle<TransactionRequest>> =
+            serde_json::from_value(list[0].clone()).unwrap();
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0].transactions.len(), 2);
+        let context: StateContext = serde_json::from_value(list[1].clone()).unwrap();
+        assert_eq!(context.block_number, Some(latest_block()));
+        assert_eq!(context.transaction_index, Some(TransactionIndex::Index(0)));
+        assert_eq!(
+            doc[0], list[0][0],
+            "the list shape only re-wraps the same typed bundle"
+        );
+        assert_eq!(doc[1], list[1], "both shapes share the state context");
+    }
+
+    #[test]
+    fn send_bundle_and_cancels_diverge_from_alloy_bundles() {
+        let bid = BundleBid {
+            target_tx_hash: B256::repeat_byte(0x11),
+            backrun_raw: Bytes::from_static(&[0x02, 0xf8, 0x01]),
+            block_number: 1,
+            replacement_uuid: String::from("u-1"),
+        };
+        let req = eth_send_bundle_request(&bid);
+        let shape = &req["params"][0];
+        let keys: std::collections::BTreeSet<&str> = shape
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            std::collections::BTreeSet::from(["blockNumber", "replacementUuid", "txs"]),
+            "MEVBlocker keys the bundle with txs + blockNumber + replacementUuid"
+        );
+        assert_eq!(
+            req.to_string(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendBundle","params":[{"txs":["0x1111111111111111111111111111111111111111111111111111111111111111","0x02f801"],"blockNumber":"0x1","replacementUuid":"u-1"}]}"#,
+            "byte-identical to alloy EthSendBundle field order (txs, blockNumber, replacementUuid)"
+        );
+        assert!(
+            serde_json::from_value::<Bundle<TransactionRequest>>(shape.clone()).is_err(),
+            "not alloy's Bundle<TransactionRequest> shape"
+        );
+
+        let cancel = eth_cancel_bundle_request("u-1");
+        let cancel_shape = &cancel["params"][0];
+        assert_eq!(cancel_shape, &json!({"replacementUuid": "u-1"}));
+        assert_eq!(
+            cancel.to_string(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_cancelBundle","params":[{"replacementUuid":"u-1"}]}"#,
+            "byte-identical to alloy EthCancelBundle"
+        );
+        assert!(
+            serde_json::from_value::<Bundle<TransactionRequest>>(cancel_shape.clone()).is_err()
+        );
+
+        let empty_cancel = eth_send_bundle_cancel_request("u-2");
+        let empty_shape = &empty_cancel["params"][0];
+        assert_eq!(empty_shape, &json!({"txs": [], "replacementUuid": "u-2"}));
+        assert!(
+            empty_shape.get("blockNumber").is_none(),
+            "alloy EthSendBundle requires and emits blockNumber, so it cannot model this shape"
+        );
+        assert_eq!(
+            empty_cancel.to_string(),
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendBundle","params":[{"txs":[],"replacementUuid":"u-2"}]}"#
+        );
+        assert!(serde_json::from_value::<Bundle<TransactionRequest>>(empty_shape.clone()).is_err());
     }
 }

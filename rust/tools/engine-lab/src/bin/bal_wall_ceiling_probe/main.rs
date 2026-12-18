@@ -696,7 +696,7 @@ async fn drive_seed(
         let hub = ReadHub::new(provider, ReadAnchor::identified(*block, mode.hash(*block)?));
         let unit_start = ledger.spans().len();
         let unit_started = Instant::now();
-        let seed = fetch_bal_seed(provider, mode.hash(*block)?, &BalPlan::default())
+        let seed = fetch_bal_seed(provider, mode.hash(*block)?, None, &BalPlan::default())
             .await
             .map_err(|error| format!("list at {block}: {error}"))?;
         ledger.record_fixed(WallBucket::BalFetchDecode, node.bal());

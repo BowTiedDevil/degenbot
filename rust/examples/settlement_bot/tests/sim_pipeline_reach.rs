@@ -72,17 +72,36 @@ async fn core_pipeline_is_reachable_through_the_umbrella() {
 
 struct NoopProbe;
 impl ReceiptProbe for NoopProbe {
-    fn receipt_found(
+    fn receipt_inclusion(
         &self,
         _tx_hash: alloy::primitives::B256,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<Output = degenbot::submission::SubmissionResult<bool>>
-                + Send
+            dyn std::future::Future<
+                    Output = degenbot::submission::SubmissionResult<
+                        Option<degenbot::submission::ReceiptInclusion>,
+                    >,
+                > + Send
                 + '_,
         >,
     > {
-        Box::pin(async { Ok(false) })
+        Box::pin(async { Ok(None) })
+    }
+
+    fn canonical_block_hash(
+        &self,
+        _block_number: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = degenbot::submission::SubmissionResult<
+                        Option<alloy::primitives::B256>,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { Ok(None) })
     }
 }
 

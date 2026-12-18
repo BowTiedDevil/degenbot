@@ -603,7 +603,7 @@ impl ReadHub {
                 ..BalPrefetchReport::default()
             };
         };
-        let seed = match fetch_bal_seed(&self.provider, hash, plan).await {
+        let seed = match fetch_bal_seed(&self.provider, hash, None, plan).await {
             Ok(seed) => seed,
             Err(skip) => {
                 return BalPrefetchReport {
@@ -919,17 +919,36 @@ impl PreparedBal {
     /// with no snapshot moved.
     ///
     /// A number-only anchor ([`BalSkip::NoAnchorHash`]), a refused or failed
-    /// request ([`BalSkip::Rpc`]), and malformed bytes ([`BalSkip::Decode`]) are
-    /// all prepared as a skip with no writes: the caller that later applies them
-    /// gets exactly the cold child a synchronous advance would have produced.
+    /// request ([`BalSkip::Rpc`]), malformed bytes ([`BalSkip::Decode`]), and a
+    /// list disagreeing with the header's `blockAccessListHash`
+    /// ([`BalSkip::HashMismatch`]) are all prepared as a skip with no writes:
+    /// the caller that later applies them gets exactly the cold child a
+    /// synchronous advance would have produced.
     ///
     /// Carry-forward is write-only: read-only identities are not prefetched, so
     /// unknown reads take the ordinary dynamic path.
     pub async fn prepare(provider: &AlloyProvider, anchor: ReadAnchor) -> Self {
+        Self::prepare_with_block_access_list_hash(provider, anchor, None).await
+    }
+
+    /// [`Self::prepare`] with the header's optional EIP-7928 `blockAccessListHash`
+    /// carried from the head delivery: `None` skips the hash binding.
+    pub async fn prepare_with_block_access_list_hash(
+        provider: &AlloyProvider,
+        anchor: ReadAnchor,
+        expected_block_access_list_hash: Option<B256>,
+    ) -> Self {
         let started = Instant::now();
         let (final_writes, skip) = match anchor.hash() {
             None => (Vec::new(), Some(BalSkip::NoAnchorHash)),
-            Some(hash) => match fetch_bal_seed(provider, hash, &BalPlan::default()).await {
+            Some(hash) => match fetch_bal_seed(
+                provider,
+                hash,
+                expected_block_access_list_hash,
+                &BalPlan::default(),
+            )
+            .await
+            {
                 Ok(seed) => (seed.writes, None),
                 Err(skip) => (Vec::new(), Some(skip)),
             },

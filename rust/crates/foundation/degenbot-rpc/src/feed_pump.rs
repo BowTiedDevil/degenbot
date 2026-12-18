@@ -27,6 +27,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
+use degenbot_config::redact_uri;
 use degenbot_core::retry::RetryPolicy;
 use degenbot_core::{op_info, op_warn};
 use degenbot_eventhub::{PendingTx, PendingTxPublisher};
@@ -327,6 +328,7 @@ pub(crate) async fn run_loop<S: FeedSession>(
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut reconnect = cfg.reconnect;
+    let redacted_url = redact_uri(&cfg.url);
     loop {
         if *stop_rx.borrow() {
             return;
@@ -335,7 +337,7 @@ pub(crate) async fn run_loop<S: FeedSession>(
         let request = match cfg.url.as_str().into_client_request() {
             Ok(r) => r,
             Err(e) => {
-                op_warn!(domain = rpc, url = %cfg.url, e = %e, "{}: invalid url", S::LABEL);
+                op_warn!(domain = rpc, url = %redacted_url, e = %e, "{}: invalid url", S::LABEL);
                 shared.count(Count::InvalidUrl);
                 shared.connected.store(false, Ordering::Relaxed);
                 return;
@@ -343,7 +345,7 @@ pub(crate) async fn run_loop<S: FeedSession>(
         };
         let socket = match tokio::time::timeout(cfg.watchdog, connect_async(request)).await {
             Ok(Ok((ws, _resp))) => {
-                op_info!(domain = rpc, url = %cfg.url, "{}: connected", S::LABEL);
+                op_info!(domain = rpc, url = %redacted_url, "{}: connected", S::LABEL);
                 ws
             }
             Ok(Err(e)) => {
@@ -362,7 +364,7 @@ pub(crate) async fn run_loop<S: FeedSession>(
         let accepted_before = shared.accepted.load(Ordering::Relaxed);
         match run_session(socket, &shared, cfg.watchdog, &mut wire, &mut stop_rx).await {
             SessionEnd::Stopped => {
-                op_info!(domain = rpc, url = %cfg.url, "{}: stopped", S::LABEL);
+                op_info!(domain = rpc, url = %redacted_url, "{}: stopped", S::LABEL);
                 return;
             }
             end @ (SessionEnd::Closed
@@ -378,7 +380,7 @@ pub(crate) async fn run_loop<S: FeedSession>(
                 let (reason, close_code, close_reason) = end.disconnect_evidence();
                 op_info!(
                     domain = rpc,
-                    url = %cfg.url,
+                    url = %redacted_url,
                     reason,
                     close_code = ?close_code,
                     close_reason = ?close_reason,
@@ -648,6 +650,40 @@ mod tests {
         assert_eq!(counters.invalid_url, 1);
         assert!(!counters.connected);
         assert_eq!(counters.accepted, 0);
+        drop(stop_tx);
+    }
+
+    /// Diagnostic redaction pin: the invalid-URL warning routes the endpoint
+    /// through `redact_uri`, so userinfo and credential query values never
+    /// reach a rendered log line even when the dial target is malformed.
+    #[tokio::test]
+    async fn invalid_url_warning_redacts_endpoint_credentials() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let capture = degenbot_core::telemetry::test_support::Capture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (source, _ring) = detached_pending_ring(NonZeroUsize::new(8).unwrap());
+        let shared = Arc::new(PumpShared::new(source));
+        let cfg = PumpConfig::new(
+            "user:secret@not a websocket url?api_key=abc".to_string(),
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        );
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        run_loop(cfg, Arc::clone(&shared), SilentWire, stop_rx).await;
+
+        let events = capture.events();
+        assert!(!events.is_empty(), "the invalid url warning was emitted");
+        let text = events.join("\n");
+        assert!(
+            text.contains("not a websocket url?api_key=REDACTED"),
+            "{text}"
+        );
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("abc"), "{text}");
         drop(stop_tx);
     }
 

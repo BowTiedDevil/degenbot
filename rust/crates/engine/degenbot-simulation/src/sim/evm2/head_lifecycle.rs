@@ -148,6 +148,7 @@ use degenbot_core::canonical_head::ChainAnchor;
 pub struct HeadTicket {
     anchor: ReadAnchor,
     seq: u64,
+    block_access_list_hash: Option<B256>,
 }
 
 impl HeadTicket {
@@ -1140,12 +1141,17 @@ impl BalHeadDriver {
         // fence (number + hash); the parent hash stays its separate linkage claim.
         let anchor = ReadAnchor::from(head);
         let parent_hash = head.parent_hash();
+        let block_access_list_hash = head.block_access_list_hash();
         let mut state = self.state.lock();
         let installed = self.cache.anchor();
         let seq = state.deliver(anchor, parent_hash, installed, || {
             cold_generation(&self.provider, anchor, self.retention)
         });
-        HeadTicket { anchor, seq }
+        HeadTicket {
+            anchor,
+            seq,
+            block_access_list_hash,
+        }
     }
 
     /// Fetch and fully decode `ticket`'s head BAL — the prepared phase, which
@@ -1153,7 +1159,12 @@ impl BalHeadDriver {
     /// off the critical path; the exact-hash fence is enforced by
     /// [`Self::apply`].
     pub async fn prepare(&self, ticket: HeadTicket) -> PreparedBal {
-        PreparedBal::prepare(&self.provider, ticket.anchor).await
+        PreparedBal::prepare_with_block_access_list_hash(
+            &self.provider,
+            ticket.anchor,
+            ticket.block_access_list_hash,
+        )
+        .await
     }
 
     /// Apply `prepared` to `ticket`'s head in one synchronous transition, with

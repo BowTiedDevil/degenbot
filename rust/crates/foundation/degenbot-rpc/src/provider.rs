@@ -19,6 +19,7 @@
 //! - `logs` — the resolved log filter and the chunked fetcher.
 //! - `calls` — the EVM call family.
 //! - `transactions` — transaction reads and the broadcast.
+//! - `txpool` — the `txpool` namespace's per-sender content read.
 //! - `access_list` — the EIP-7928 block access list acquisitions.
 //! - `method_absence` — what a refusal says about the method.
 
@@ -235,6 +236,7 @@ mod retry;
 mod round_trip;
 mod transactions;
 mod transport;
+mod txpool;
 
 pub use access_list::BlockAccessListResponse;
 pub use accounts::AccountRead;

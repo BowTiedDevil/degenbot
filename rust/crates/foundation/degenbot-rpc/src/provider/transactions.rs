@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use alloy::consensus::TxEnvelope;
-use alloy::primitives::B256;
+use alloy::primitives::{Address, B256, U64};
 use alloy::rpc::types::eth::{Transaction, TransactionReceipt};
 
 use degenbot_core::errors::{ProviderError, ProviderResult};
@@ -39,6 +39,41 @@ pub(super) fn compute_tx_hash_from_signed_payload(encoded_tx: &[u8]) -> Provider
 }
 
 impl AlloyProvider {
+    /// Get a transaction by its sender and nonce
+    /// (`eth_getTransactionBySenderAndNonce`).
+    ///
+    /// The request carries the typed `(Address, U64)` parameter pair Alloy's
+    /// `Provider::get_transaction_by_sender_nonce` constructs — byte-identical
+    /// to the raw `[sender, "0x{nonce:x}"]` call this replaces.
+    ///
+    /// The answer stays the raw JSON object (`Option<serde_json::Value>`)
+    /// rather than Alloy's decoded `Transaction`: predecessor hydration is
+    /// guarded by a strict shape decoder that refuses bodies Alloy's serde
+    /// defaults would silently accept (derived hashes, zero-filled missing
+    /// fields, doubled `0x` prefixes).
+    ///
+    /// Dispatch is a single attempt: this extension method sits outside
+    /// [`Self::make_request`]'s idempotent allowlist, exactly like the raw
+    /// call it replaces.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ProviderError`](degenbot_core::errors::ProviderError) classified from the request's own failure.
+    pub async fn get_transaction_by_sender_nonce(
+        &self,
+        sender: Address,
+        nonce: u64,
+    ) -> ProviderResult<Option<serde_json::Value>> {
+        self.inner
+            .client()
+            .request(
+                "eth_getTransactionBySenderAndNonce",
+                (sender, U64::from(nonce)),
+            )
+            .await
+            .map_err(|e| e.into_provider_error("Failed to get transaction by sender and nonce"))
+    }
+
     /// Get a transaction by hash.
     ///
     /// # Errors
@@ -63,6 +98,13 @@ impl AlloyProvider {
 
     /// Get a transaction receipt by hash.
     ///
+    /// The request goes to the raw client rather than through alloy's response
+    /// cache: a receipt names the block it was included in, and alloy's
+    /// request-keyed cache has no reorg invalidation, so a cached receipt can
+    /// point at an orphaned block (or hide a re-inclusion). Confirmation
+    /// callers recheck the typed receipt's block hash against the canonical
+    /// chain; state snapshot reads keep the cache layer.
+    ///
     /// # Errors
     ///
     /// Returns `ProviderError::RpcError` if the RPC call fails.
@@ -76,7 +118,8 @@ impl AlloyProvider {
 
         self.retry_with_backoff(|| async {
             self.inner
-                .get_transaction_receipt(hash)
+                .client()
+                .request("eth_getTransactionReceipt", (hash,))
                 .await
                 .map_err(|e| e.into_provider_error("Failed to get transaction receipt"))
         })
@@ -131,9 +174,16 @@ impl AlloyProvider {
             move || {
                 let inner = Arc::clone(&inner_for_reconcile);
                 async move {
-                    let receipt = inner.get_transaction_receipt(tx_hash).await.map_err(|e| {
-                        e.into_provider_error("reconcile get_transaction_receipt failed")
-                    })?;
+                    // Reconcile through the raw client as well: a cached
+                    // receipt could belong to an orphaned block and suppress a
+                    // rebroadcast that is actually needed.
+                    let receipt: Option<TransactionReceipt> = inner
+                        .client()
+                        .request("eth_getTransactionReceipt", (tx_hash,))
+                        .await
+                        .map_err(|e| {
+                            e.into_provider_error("reconcile get_transaction_receipt failed")
+                        })?;
                     Ok(receipt.is_some())
                 }
             },
@@ -461,6 +511,205 @@ mod tests {
             reconcile_count.load(Ordering::SeqCst),
             0,
             "reconcile must NOT be called for a definitive RpcError rejection"
+        );
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
+mod sender_nonce_read_tests {
+    use super::*;
+    use alloy::network::Ethereum;
+    use alloy::providers::{Provider, ProviderBuilder};
+    use alloy::rpc::client::ClientBuilder;
+    use alloy::rpc::json_rpc::ErrorPayload;
+    use alloy::transports::mock::{Asserter, MockTransport};
+
+    fn mock_provider(asserter: &Asserter) -> AlloyProvider {
+        let client = ClientBuilder::default().transport(MockTransport::new(asserter.clone()), true);
+        let inner = ProviderBuilder::new().connect_client(client).erased();
+        AlloyProvider::from_provider(Arc::new(inner) as Arc<dyn Provider<Ethereum>>)
+    }
+
+    fn params(asserter: &Asserter, index: usize) -> serde_json::Value {
+        let request = &asserter.requests()[index];
+        serde_json::from_str(request.params().expect("params present").get())
+            .expect("params are JSON")
+    }
+
+    /// The typed wrapper emits exactly the raw call's wire params and returns
+    /// the raw response body without Alloy `Transaction` defaults rewriting
+    /// malformed fields.
+    #[tokio::test]
+    async fn sender_nonce_wrapper_matches_the_raw_call_wire_and_body() {
+        let asserter = Asserter::new();
+        let body = serde_json::json!({
+            "hash": "0xdead",
+            "nonce": "0x0x1",
+            "input": "0x0x",
+        });
+        asserter.push_success(&body);
+        asserter.push_success(&body);
+        let provider = mock_provider(&asserter);
+        let sender = Address::from([0x11; 20]);
+
+        let typed = provider
+            .get_transaction_by_sender_nonce(sender, 0x1f)
+            .await
+            .unwrap();
+        let raw = provider
+            .make_request(
+                "eth_getTransactionBySenderAndNonce",
+                serde_json::json!([sender, "0x1f"]),
+            )
+            .await
+            .unwrap();
+
+        let requests = asserter.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method(), "eth_getTransactionBySenderAndNonce");
+        assert_eq!(
+            params(&asserter, 0),
+            serde_json::json!(["0x1111111111111111111111111111111111111111", "0x1f"])
+        );
+        assert_eq!(params(&asserter, 0), params(&asserter, 1));
+        assert_eq!(typed, Some(raw));
+        assert_eq!(typed.unwrap()["nonce"], serde_json::json!("0x0x1"));
+    }
+
+    /// A null answer is `None`, matching the raw `null` result.
+    #[tokio::test]
+    async fn sender_nonce_null_answer_is_none() {
+        let asserter = Asserter::new();
+        asserter.push_success(&serde_json::Value::Null);
+        let provider = mock_provider(&asserter);
+
+        let typed = provider
+            .get_transaction_by_sender_nonce(Address::ZERO, 0)
+            .await
+            .unwrap();
+
+        assert_eq!(typed, None);
+        assert_eq!(
+            params(&asserter, 0),
+            serde_json::json!(["0x0000000000000000000000000000000000000000", "0x0"])
+        );
+    }
+
+    /// The extension method stays single-attempt on a retryable refusal,
+    /// exactly like the raw `make_request` call it replaces.
+    #[tokio::test]
+    async fn sender_nonce_keeps_a_single_attempt_like_the_raw_call() {
+        let refusal = || ErrorPayload {
+            code: -32_005,
+            message: "rate limit exceeded".into(),
+            data: None,
+        };
+
+        let typed_asserter = Asserter::new();
+        typed_asserter.push_failure(refusal());
+        let typed_provider = mock_provider(&typed_asserter);
+        let typed = typed_provider
+            .get_transaction_by_sender_nonce(Address::ZERO, 7)
+            .await;
+        assert!(
+            matches!(typed, Err(ProviderError::RateLimited { .. })),
+            "a retryable refusal still classifies as RateLimited, got {typed:?}"
+        );
+        assert_eq!(
+            typed_asserter.requests().len(),
+            1,
+            "the extension method is outside the idempotent allowlist: one attempt"
+        );
+
+        let raw_asserter = Asserter::new();
+        raw_asserter.push_failure(refusal());
+        let raw_provider = mock_provider(&raw_asserter);
+        let raw = raw_provider
+            .make_request(
+                "eth_getTransactionBySenderAndNonce",
+                serde_json::json!([Address::ZERO, "0x7"]),
+            )
+            .await;
+        assert!(
+            matches!(raw, Err(ProviderError::RateLimited { .. })),
+            "the raw call classifies identically, got {raw:?}"
+        );
+        assert_eq!(raw_asserter.requests().len(), 1);
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod receipt_cache_tests {
+    use super::*;
+    use alloy::network::Ethereum;
+    use alloy::providers::{Provider, ProviderBuilder};
+    use alloy::rpc::client::ClientBuilder;
+    use alloy::transports::mock::{Asserter, MockTransport};
+
+    fn receipt_json(tx_hash: B256, block_number: u64, block_hash: B256) -> serde_json::Value {
+        serde_json::json!({
+            "type": "0x2",
+            "status": "0x1",
+            "cumulativeGasUsed": "0x5208",
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "logs": [],
+            "transactionHash": tx_hash.to_string(),
+            "transactionIndex": "0x0",
+            "blockHash": block_hash.to_string(),
+            "blockNumber": format!("0x{block_number:x}"),
+            "gasUsed": "0x5208",
+            "effectiveGasPrice": "0x1",
+            "from": Address::repeat_byte(0x11).to_string(),
+            "to": Address::repeat_byte(0x22).to_string(),
+            "contractAddress": null,
+        })
+    }
+
+    fn cached_provider(asserter: &Asserter) -> AlloyProvider {
+        let client = ClientBuilder::default().transport(MockTransport::new(asserter.clone()), true);
+        let inner = ProviderBuilder::default()
+            .with_default_caching()
+            .connect_client(client)
+            .erased();
+        AlloyProvider::from_provider(Arc::new(inner) as Arc<dyn Provider<Ethereum>>)
+    }
+
+    /// A receipt is inclusion evidence: after a reorg moves the transaction
+    /// (or orphans a block), a repeated read must ask the node rather than
+    /// replay the stale cached receipt.
+    #[tokio::test]
+    async fn transaction_receipt_reads_are_never_served_from_a_stale_cache() {
+        let tx_hash = B256::repeat_byte(0x11);
+        let old_block_hash = B256::repeat_byte(0xaa);
+        let new_block_hash = B256::repeat_byte(0xbb);
+        let asserter = Asserter::new();
+        asserter.push_success(&receipt_json(tx_hash, 100, old_block_hash));
+        asserter.push_success(&receipt_json(tx_hash, 100, new_block_hash));
+        let provider = cached_provider(&asserter);
+
+        let first = provider
+            .get_transaction_receipt(&tx_hash.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.block_hash, Some(old_block_hash));
+
+        let second = provider
+            .get_transaction_receipt(&tx_hash.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second.block_hash,
+            Some(new_block_hash),
+            "a repeated receipt read must not replay an orphaned cached receipt"
+        );
+        assert_eq!(
+            asserter.requests().len(),
+            2,
+            "both receipt reads reached the node; the second was not served from cache"
         );
     }
 }

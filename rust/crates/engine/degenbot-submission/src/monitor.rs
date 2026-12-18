@@ -30,18 +30,19 @@
 //!   on confirm/expire. No outer mutex guard is held across an `.await` (the
 //!   release path is synchronous).
 //!
-//! # Receipt fetch (the "not yet included" branch)
+//! # Receipt fetch and canonical inclusion recheck
 //!
 //! JSON-RPC `eth_getTransactionReceipt` answers `null` for a hash the node has
 //! not included yet, and the receipt for one it has: "not yet included" is a
-//! state of the chain, not an error. The Rust equivalent is a typed
-//! `get_transaction_receipt` that returns `Option` (the rpc leaf exists at
-//! `degenbot-rpc::AlloyProvider::get_transaction_receipt` — `None` = not yet
-//! included, `Some(receipt)` = confirmed). This module defines a minimal
-//! [`ReceiptProbe`] trait so the monitor lifecycle is testable with injected
-//! probes; the concrete impl (`PyReceiptProbe`) lives in `degenbot-python`
-//! (`submission/submit.rs`) and consumes the `AlloyProvider`
-//! `get_transaction_receipt` leaf.
+//! state of the chain, not an error. A receipt also names the block it was
+//! included in, and after a reorg that block hash can be orphaned even when a
+//! receipt still answers. The typed receipt fields (`block_number`,
+//! `block_hash`) therefore ride [`ReceiptInclusion`], and the monitor
+//! rechecks the receipt's block hash against the node's canonical hash at that
+//! height before confirming. The concrete impl (`PyReceiptProbe`) lives in
+//! `degenbot-python` (`submission/submit.rs`) and consumes the
+//! `AlloyProvider` `get_transaction_receipt` leaf (which reads the node
+//! uncached).
 //!
 //! # Parity gate (`docs/architecture/parity-gate.md`)
 //!
@@ -196,28 +197,82 @@ impl MonitorOutcome {
     }
 }
 
-/// The receipt-presence probe the monitor depends on.
+/// The typed block identity a transaction receipt names.
 ///
-/// A minimal async trait abstracting `get_transaction_receipt` so the
-/// monitor is:
+/// Both fields are the receipt's own inclusion evidence — the block height and
+/// the block hash — so confirmation can recheck canonicality instead of
+/// treating mere receipt presence as proof the transaction landed on the
+/// canonical chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiptInclusion {
+    /// The height of the block the receipt names.
+    pub block_number: u64,
+    /// The hash of the block the receipt names.
+    pub block_hash: B256,
+}
+
+impl ReceiptInclusion {
+    /// Construct a receipt inclusion identity from its typed receipt fields.
+    #[must_use]
+    pub const fn new(block_number: u64, block_hash: B256) -> Self {
+        Self {
+            block_number,
+            block_hash,
+        }
+    }
+}
+
+/// The receipt and canonical-chain probe the monitor depends on.
+///
+/// A minimal async trait abstracting `get_transaction_receipt` plus the
+/// canonical block-hash read so the monitor is:
 /// - testable with a mock (the parity-gate property tests inject a controllable
 ///   probe).
 ///
 /// The concrete impl (`PyReceiptProbe`) lives in `degenbot-python`
 /// (`submission/submit.rs`) and consumes `AlloyProvider::get_transaction_receipt`
-/// (map `Ok(None)` → `false`, `Ok(Some(_))` → `true`, `Err(e)` → propagate). An
-/// absent receipt is a state of the chain, not a failure — only a transport
-/// error propagates.
+/// (typed receipt fields extracted into [`ReceiptInclusion`]; `Err(e)`
+/// propagates). An absent receipt is a state of the chain, not a failure — only
+/// a transport error propagates. An orphaned receipt (its block hash does not
+/// match the node's canonical hash at that height) is NOT inclusion: the
+/// monitor keeps waiting, so a re-included transaction confirms on a later
+/// head.
 ///
 /// Returns a pinned, boxed, `Send` future so the trait is object-safe and
 /// the monitor's spawned task future is `Send` (tokio `JoinSet` requires
 /// `Send` futures).
 pub trait ReceiptProbe: Send + Sync {
-    /// Whether `tx_hash` has a receipt yet (`true` = confirmed/mined).
+    /// The receipt's typed inclusion identity for `tx_hash`, or `None` when
+    /// the node holds no receipt (pending or not yet mined).
+    fn receipt_inclusion(
+        &self,
+        tx_hash: B256,
+    ) -> Pin<Box<dyn Future<Output = SubmissionResult<Option<ReceiptInclusion>>> + Send + '_>>;
+
+    /// The canonical block hash at `block_number`, or `None` when the node
+    /// holds no block at that height.
+    fn canonical_block_hash(
+        &self,
+        block_number: u64,
+    ) -> Pin<Box<dyn Future<Output = SubmissionResult<Option<B256>>> + Send + '_>>;
+
+    /// Whether `tx_hash` is included in a canonical block: a receipt exists and
+    /// its `block_hash` matches the canonical block at `block_number`.
+    ///
+    /// A convenience for one-shot liveness gates; the monitor itself performs
+    /// the two reads so the recheck is structural rather than delegated.
     fn receipt_found(
         &self,
         tx_hash: B256,
-    ) -> Pin<Box<dyn Future<Output = SubmissionResult<bool>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = SubmissionResult<bool>> + Send + '_>> {
+        Box::pin(async move {
+            let Some(inclusion) = self.receipt_inclusion(tx_hash).await? else {
+                return Ok(false);
+            };
+            let canonical = self.canonical_block_hash(inclusion.block_number).await?;
+            Ok(canonical == Some(inclusion.block_hash))
+        })
+    }
 }
 
 /// Structural owner of the pending-tx pool release.
@@ -376,8 +431,8 @@ pub async fn monitor_pending_transaction(
         // Receipt check: once immediately, then once per head event. The
         // monitor is woken by `advance_block`, never by a fixed-interval
         // timer.
-        let found = match probe.receipt_found(tx.tx_hash).await {
-            Ok(found) => found,
+        let inclusion = match probe.receipt_inclusion(tx.tx_hash).await {
+            Ok(inclusion) => inclusion,
             Err(e) => {
                 span.record("monitor.result", "error");
                 // No eager release: the guard's Drop frees the pools on this
@@ -385,16 +440,37 @@ pub async fn monitor_pending_transaction(
                 return Err(e);
             }
         };
-        if found {
-            // receipt found → confirmed: release the pools, return.
-            #[expect(clippy::expect_used)] // poisoned sync-guard = process bug; panic loudly
-            let confirmed_at = *block_ref.lock().expect("current_block mutex poisoned");
-            reservation.release();
-            span.record("monitor.result", "confirmed");
-            span.record("monitor.confirmed_at_block", confirmed_at);
-            return Ok(MonitorOutcome::Confirmed {
-                confirmed_at_block: confirmed_at,
-            });
+        if let Some(inclusion) = inclusion {
+            // A receipt alone is not confirmation: recheck the typed receipt
+            // block hash against the node's canonical hash at that height, so
+            // an orphaned receipt (including one cached before a reorg) cannot
+            // confirm a transaction that did not land on the canonical chain.
+            let canonical = match probe.canonical_block_hash(inclusion.block_number).await {
+                Ok(canonical) => canonical,
+                Err(e) => {
+                    span.record("monitor.result", "error");
+                    return Err(e);
+                }
+            };
+            if canonical == Some(inclusion.block_hash) {
+                // receipt found in a canonical block → confirmed: release the
+                // pools, return.
+                #[expect(clippy::expect_used)] // poisoned sync-guard = process bug; panic loudly
+                let confirmed_at = *block_ref.lock().expect("current_block mutex poisoned");
+                reservation.release();
+                span.record("monitor.result", "confirmed");
+                span.record("monitor.confirmed_at_block", confirmed_at);
+                return Ok(MonitorOutcome::Confirmed {
+                    confirmed_at_block: confirmed_at,
+                });
+            }
+            tracing::debug!(
+                tx = %tx.tx_hash,
+                block = inclusion.block_number,
+                receipt_hash = %inclusion.block_hash,
+                canonical_hash = ?canonical,
+                "receipt block is not canonical; continuing to monitor"
+            );
         }
         // not yet included → check the expiry window against the shared clock.
         #[expect(clippy::expect_used)] // poisoned sync-guard = process bug; panic loudly
@@ -483,22 +559,31 @@ mod tests {
     }
 
     impl ReceiptProbe for StepProbe {
-        fn receipt_found(
+        fn receipt_inclusion(
             &self,
             _tx_hash: B256,
-        ) -> Pin<Box<dyn Future<Output = SubmissionResult<bool>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = SubmissionResult<Option<ReceiptInclusion>>> + Send + '_>>
+        {
             Box::pin(async move {
                 let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let dispatcher = self.dispatcher.lock().unwrap();
+                let current = dispatcher.current_block();
                 if self.confirm_at != u64::MAX && n >= self.confirm_at {
-                    return Ok(true);
+                    return Ok(Some(ReceiptInclusion::new(current, block_hash(current))));
                 }
                 // Still pending: emulate the chain reaching the next head.
                 // `advance_block` publishes the event that wakes the monitor.
-                let dispatcher = self.dispatcher.lock().unwrap();
-                let next = dispatcher.current_block() + 1;
+                let next = current + 1;
                 dispatcher.advance_block(next);
-                Ok(false)
+                Ok(None)
             })
+        }
+
+        fn canonical_block_hash(
+            &self,
+            block_number: u64,
+        ) -> Pin<Box<dyn Future<Output = SubmissionResult<Option<B256>>> + Send + '_>> {
+            Box::pin(async move { Ok(Some(block_hash(block_number))) })
         }
     }
 
@@ -531,15 +616,85 @@ mod tests {
     }
 
     impl ReceiptProbe for ClockProbe {
-        fn receipt_found(
+        fn receipt_inclusion(
             &self,
             _tx_hash: B256,
-        ) -> Pin<Box<dyn Future<Output = SubmissionResult<bool>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = SubmissionResult<Option<ReceiptInclusion>>> + Send + '_>>
+        {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.entered.notify_one();
                 let block = self.dispatcher.lock().unwrap().current_block();
-                Ok(block >= self.confirm_at_block)
+                if block >= self.confirm_at_block {
+                    Ok(Some(ReceiptInclusion::new(block, block_hash(block))))
+                } else {
+                    Ok(None)
+                }
+            })
+        }
+
+        fn canonical_block_hash(
+            &self,
+            block_number: u64,
+        ) -> Pin<Box<dyn Future<Output = SubmissionResult<Option<B256>>> + Send + '_>> {
+            Box::pin(async move { Ok(Some(block_hash(block_number))) })
+        }
+    }
+
+    /// Deterministic canonical block hash for a height in the synthetic chain.
+    fn block_hash(block: u64) -> B256 {
+        let mut bytes = [0u8; 32];
+        bytes[24..].copy_from_slice(&block.to_be_bytes());
+        B256::from(bytes)
+    }
+
+    /// A probe whose first receipt names an orphaned block hash while the node
+    /// reports a different canonical hash at that height, then re-includes the
+    /// tx in the canonical block on the next probe.
+    struct ReorgedReceiptProbe {
+        dispatcher: Arc<Mutex<Dispatcher>>,
+        calls: AtomicU64,
+        canonical_checks: AtomicU64,
+    }
+
+    impl ReorgedReceiptProbe {
+        fn new(dispatcher: Arc<Mutex<Dispatcher>>) -> Self {
+            Self {
+                dispatcher,
+                calls: AtomicU64::new(0),
+                canonical_checks: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl ReceiptProbe for ReorgedReceiptProbe {
+        fn receipt_inclusion(
+            &self,
+            _tx_hash: B256,
+        ) -> Pin<Box<dyn Future<Output = SubmissionResult<Option<ReceiptInclusion>>> + Send + '_>>
+        {
+            Box::pin(async move {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    // Emulate the next head arriving with the old receipt still
+                    // pointing at a pre-reorg block hash.
+                    let dispatcher = self.dispatcher.lock().unwrap();
+                    let next = dispatcher.current_block() + 1;
+                    dispatcher.advance_block(next);
+                    return Ok(Some(ReceiptInclusion::new(next, B256::repeat_byte(0xaa))));
+                }
+                let block = self.dispatcher.lock().unwrap().current_block();
+                Ok(Some(ReceiptInclusion::new(block, block_hash(block))))
+            })
+        }
+
+        fn canonical_block_hash(
+            &self,
+            block_number: u64,
+        ) -> Pin<Box<dyn Future<Output = SubmissionResult<Option<B256>>> + Send + '_>> {
+            Box::pin(async move {
+                self.canonical_checks.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(block_hash(block_number)))
             })
         }
     }
@@ -678,6 +833,36 @@ mod tests {
                 "pool leaked"
             );
         }
+    }
+
+    /// A receipt whose block hash is orphaned is NOT confirmation: the monitor
+    /// rechecks canonical inclusion, keeps waiting, and confirms only once the
+    /// transaction is re-included in the canonical block.
+    #[tokio::test]
+    async fn orphaned_receipt_does_not_confirm_until_canonical_reinclusion() {
+        let mut dispatcher = Dispatcher::for_block(100);
+        let tx = sample_tx(100);
+        reserve_tx_state(&mut dispatcher, &tx);
+        let dispatcher = Arc::new(Mutex::new(dispatcher));
+        let probe = ReorgedReceiptProbe::new(Arc::clone(&dispatcher));
+
+        let outcome = monitor(tx, &probe, &dispatcher, BLOCKS_BEFORE_NONCE_EXPIRES)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            MonitorOutcome::Confirmed {
+                confirmed_at_block: 101
+            },
+            "the orphaned receipt must not confirm; the re-included receipt does"
+        );
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            probe.canonical_checks.load(Ordering::SeqCst),
+            2,
+            "every receipt candidate is checked against the canonical chain"
+        );
     }
 
     /// Cancellation safety: a monitor task aborted mid-await (the

@@ -21,10 +21,11 @@
 //! # The receipt probe (orphan-rule solution)
 //!
 //! [`ReceiptProbe`] is a foreign trait (from `degenbot_submission`) + the
-//! `Arc<dyn Provider<Ethereum>>` it polls is a foreign type — but the impl is
+//! `AlloyProvider` it polls is a foreign type — but the impl is
 //! on [`PyReceiptProbe`], a LOCAL struct defined in this crate, so the orphan
-//! rule is satisfied. The probe polls `Provider::get_transaction_receipt`
-//! (typed) — `true` iff a receipt exists (the transaction is mined).
+//! rule is satisfied. The probe reads the typed receipt fields
+//! (`block_number`, `block_hash`) and rechecks the receipt's block hash
+//! against the canonical chain before reporting confirmation.
 
 use crate::ambient_runtime::future_into_py;
 use crate::prelude::*;
@@ -44,9 +45,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::provider::AlloyProvider;
-use alloy::network::Ethereum;
 use alloy::primitives::{B256, U256};
-use alloy::providers::Provider;
 use alloy::rpc::types::AccessList as AlloyAccessList;
 
 /// `PySubmitCandidate` — the builder the Python submit-tail constructs from
@@ -219,21 +218,22 @@ fn path_pool_keys(path_pools: &Bound<'_, PyAny>) -> PyResult<HashSet<PoolKey>> {
         .collect()
 }
 
-/// The local `ReceiptProbe` impl — polls `Provider::get_transaction_receipt`.
+/// The local `ReceiptProbe` impl — reads the typed receipt fields and
+/// rechecks canonical inclusion through `AlloyProvider`.
 ///
-/// Held as an `Arc<dyn Provider<Ethereum>>` (cloned from the
-/// `AsyncAlloyProvider` the caller passes) so the spawned monitor tasks can
-/// poll receipts without crossing back into Python per-poll (ADR-005 — the
-/// monitor is pure Rust-side coordination state release).
+/// Holds a clone of the `AlloyProvider` the caller passes (its inner transport
+/// is `Arc`-shared) so the spawned monitor tasks can poll receipts and the
+/// canonical block hash without crossing back into Python per-poll (ADR-005 —
+/// the monitor is pure Rust-side coordination state release).
 pub(crate) struct PyReceiptProbe {
-    provider: Arc<dyn Provider<Ethereum>>,
+    provider: AlloyProvider,
 }
 
 impl PyReceiptProbe {
-    /// Wrap the provider's inner typed handle.
+    /// Clone the typed provider handle the probe reads through.
     pub(crate) fn new(provider: &AlloyProvider) -> Self {
         Self {
-            provider: provider.provider_arc(),
+            provider: provider.clone(),
         }
     }
 }
@@ -248,24 +248,54 @@ pub(crate) fn settlement_lane_error(refusal: &degenbot_submission::LaneRefusal) 
 }
 
 impl ReceiptProbe for PyReceiptProbe {
-    fn receipt_found(
+    fn receipt_inclusion(
         &self,
         tx_hash: B256,
-    ) -> Pin<Box<dyn Future<Output = degenbot_submission::SubmissionResult<bool>> + Send + '_>>
-    {
-        let provider = Arc::clone(&self.provider);
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = degenbot_submission::SubmissionResult<
+                        Option<degenbot_submission::monitor::ReceiptInclusion>,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        let provider = self.provider.clone();
         Box::pin(async move {
-            // `get_transaction_receipt` returns `Ok(Some(_))` once mined,
-            // `Ok(None)` while pending, `Err(_)` on RPC failure. The Python
-            // oracle wrapped ONLY `except TransactionNotFound`; other RPC
-            // errors propagate — `unwrap_or(false)` would mask them. Map the
-            // RPC error to a SubmissionError non-"not-found" propagation
-            // (matches the monitor's `?` propagation the leaf docs describe).
+            // An absent receipt is chain state (pending), not an error; a
+            // transport failure propagates like the Python oracle's
+            // non-TransactionNotFound path.
             let receipt = provider
-                .get_transaction_receipt(tx_hash)
+                .get_transaction_receipt(&tx_hash.to_string())
                 .await
                 .map_err(|e| degenbot_submission::SubmissionError::MonitorProbe(e.to_string()))?;
-            Ok(receipt.is_some())
+            let Some(receipt) = receipt else {
+                return Ok(None);
+            };
+            let (Some(block_number), Some(block_hash)) = (receipt.block_number, receipt.block_hash)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(degenbot_submission::monitor::ReceiptInclusion::new(
+                block_number,
+                block_hash,
+            )))
+        })
+    }
+
+    fn canonical_block_hash(
+        &self,
+        block_number: u64,
+    ) -> Pin<
+        Box<dyn Future<Output = degenbot_submission::SubmissionResult<Option<B256>>> + Send + '_>,
+    > {
+        let provider = self.provider.clone();
+        Box::pin(async move {
+            provider
+                .get_block_hash_at(block_number)
+                .await
+                .map_err(|e| degenbot_submission::SubmissionError::MonitorProbe(e.to_string()))
         })
     }
 }

@@ -62,6 +62,8 @@ pub struct ChainStub {
     bal_null: Arc<AtomicBool>,
     head: Arc<AtomicU64>,
     lineage: Arc<Mutex<HashMap<u64, (B256, B256)>>>,
+    /// The optional EIP-7928 `blockAccessListHash` each scripted header serves.
+    header_bal_hash: Arc<Mutex<HashMap<u64, B256>>>,
     /// The height each exact block hash names — the resolution a hash-pinned
     /// storage read needs. A pin at a hash no scripted header and no
     /// [`Self::exact`] registration names refuses.
@@ -96,6 +98,7 @@ impl Default for ChainStub {
             bal_null: Arc::default(),
             head: Arc::default(),
             lineage: Arc::default(),
+            header_bal_hash: Arc::default(),
             pins: Arc::default(),
             head_unreadable: Arc::default(),
             lineage_unreadable: Arc::default(),
@@ -167,6 +170,16 @@ impl ChainStub {
             .lock()
             .unwrap()
             .insert(number, (hash, parent_hash));
+    }
+
+    /// Serve an EIP-7928 `blockAccessListHash` on the scripted header at
+    /// `number` — the header field a BAL fetch binds against. A header without
+    /// one skips the binding.
+    pub fn serve_head_bal_hash(&self, number: u64, bal_hash: B256) {
+        self.header_bal_hash
+            .lock()
+            .unwrap()
+            .insert(number, bal_hash);
     }
 
     /// Report `number` as the head while serving NO header at it — a node whose
@@ -446,14 +459,19 @@ impl ChainStub {
         )
         .expect("the block number is a hex quantity");
         match self.lineage.lock().unwrap().get(&number) {
-            Some((hash, parent_hash)) => ResponsePayload::Success(
-                to_raw_value(&serde_json::json!({
+            Some((hash, parent_hash)) => {
+                let block_access_list_hash =
+                    self.header_bal_hash.lock().unwrap().get(&number).copied();
+                let mut header = serde_json::json!({
                     "number": format!("0x{number:x}"),
                     "hash": hash,
                     "parentHash": parent_hash,
-                }))
-                .expect("a header serializes"),
-            ),
+                });
+                if let Some(block_access_list_hash) = block_access_list_hash {
+                    header["blockAccessListHash"] = serde_json::json!(block_access_list_hash);
+                }
+                ResponsePayload::Success(to_raw_value(&header).expect("a header serializes"))
+            }
             None => ResponsePayload::Success(to_raw_value(&Value::Null).expect("null")),
         }
     }

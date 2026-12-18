@@ -152,7 +152,13 @@ pub async fn probe_bal_capability(
             cause: error.to_string(),
         })?
         .ok_or(BalCapabilityError::UnknownHead { number })?;
-    probe_bal_capability_at(provider, lineage.number(), lineage.hash()).await
+    probe_bal_capability_bound(
+        provider,
+        lineage.number(),
+        lineage.hash(),
+        lineage.block_access_list_hash(),
+    )
+    .await
 }
 
 /// Prove capability at ONE named block — the explicit-hash seam, for a caller
@@ -171,13 +177,30 @@ pub async fn probe_bal_capability_at(
     number: u64,
     hash: B256,
 ) -> Result<BalCapability, BalCapabilityError> {
-    let seed = fetch_bal_seed(provider, hash, &BalPlan::default())
-        .await
-        .map_err(|cause| BalCapabilityError::Unusable {
-            number,
-            hash,
-            cause,
-        })?;
+    probe_bal_capability_bound(provider, number, hash, None).await
+}
+
+/// The capability prove with an optional header `blockAccessListHash`: the
+/// current-head path passes the lineage's field, the explicit-hash seam passes
+/// `None` because it reads no header to bind against.
+async fn probe_bal_capability_bound(
+    provider: &AlloyProvider,
+    number: u64,
+    hash: B256,
+    expected_block_access_list_hash: Option<B256>,
+) -> Result<BalCapability, BalCapabilityError> {
+    let seed = fetch_bal_seed(
+        provider,
+        hash,
+        expected_block_access_list_hash,
+        &BalPlan::default(),
+    )
+    .await
+    .map_err(|cause| BalCapabilityError::Unusable {
+        number,
+        hash,
+        cause,
+    })?;
     op_info!(
         domain = sim,
         block = number,

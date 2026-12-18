@@ -19,6 +19,8 @@ alloy = { version = "^2.9", features = ["full", "signer-local", "network"] }
 # fan-out lives in relay.rs; rustls matches the bot crate's reqwest pinned
 # feature set (# no default-tls native openssl).
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# Render-time credential redaction for relay diagnostics.
+degenbot-config.workspace = true
 degenbot-core.workspace = true
 
 # Neutral deployment/candidate identity (ADR-098 D4): the suppression ledger and
@@ -67,6 +69,8 @@ tokio-tungstenite = { version = "^0.30", default-features = false, features = ["
 # `registry()` subscriber to read back recorded span fields; no shipped path
 # builds a subscriber here (the process-wide one is a consumer's job).
 tracing-subscriber = { version = "^0.3", default-features = false, features = ["std", "registry", "fmt", "env-filter", "time"] }
+# Shared tracing capture subscriber for the relay diagnostic redaction pin.
+degenbot-core = { workspace = true, features = ["test-support"] }
 # Test-only: the ledger and head-reconciliation `#[cfg(test)]` modules and the
 # `mock_third_family`/`hosted_driver_ambient_runtime` integration tests drive a
 # real `Hub` (the pending-tx feed the backrun driver registers).

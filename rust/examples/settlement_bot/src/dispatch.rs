@@ -31,7 +31,9 @@ use degenbot::bot::arb_engine::EngineStages;
 use degenbot::errors::NextBaseFeeError;
 use degenbot::execution::PathInfo;
 use degenbot::rpc::provider::AlloyProvider;
-use degenbot::submission::{Dispatcher, ReceiptProbe, SubmissionError, SubmissionResult};
+use degenbot::submission::{
+    Dispatcher, ReceiptInclusion, ReceiptProbe, SubmissionError, SubmissionResult,
+};
 
 /// A map-backed [`PathResolver`] (offline drivers + tests).
 #[derive(Debug, Default, Clone)]
@@ -69,17 +71,37 @@ pub struct ProviderReceiptProbe {
 }
 
 impl ReceiptProbe for ProviderReceiptProbe {
-    fn receipt_found(
+    fn receipt_inclusion(
         &self,
         tx_hash: B256,
-    ) -> Pin<Box<dyn Future<Output = SubmissionResult<bool>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = SubmissionResult<Option<ReceiptInclusion>>> + Send + '_>> {
         let provider = Arc::clone(&self.provider);
         Box::pin(async move {
             let receipt = provider
                 .get_transaction_receipt(&tx_hash.to_string())
                 .await
                 .map_err(|e| SubmissionError::MonitorProbe(format!("{e}")))?;
-            Ok(receipt.is_some())
+            let Some(receipt) = receipt else {
+                return Ok(None);
+            };
+            let (Some(block_number), Some(block_hash)) = (receipt.block_number, receipt.block_hash)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(ReceiptInclusion::new(block_number, block_hash)))
+        })
+    }
+
+    fn canonical_block_hash(
+        &self,
+        block_number: u64,
+    ) -> Pin<Box<dyn Future<Output = SubmissionResult<Option<B256>>> + Send + '_>> {
+        let provider = Arc::clone(&self.provider);
+        Box::pin(async move {
+            provider
+                .get_block_hash_at(block_number)
+                .await
+                .map_err(|e| SubmissionError::MonitorProbe(format!("{e}")))
         })
     }
 }

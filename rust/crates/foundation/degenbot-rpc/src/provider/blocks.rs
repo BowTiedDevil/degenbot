@@ -92,14 +92,17 @@ impl AlloyProvider {
     }
 
     /// One canonical block's LINEAGE: the height, the block's own canonical
-    /// hash, and the parent hash its header names — all three out of ONE
-    /// `eth_getBlockByNumber` round trip.
+    /// hash, the parent hash its header names, and the header's optional EIP-7928
+    /// `blockAccessListHash` — all out of ONE `eth_getBlockByNumber` round
+    /// trip.
     ///
-    /// `fullTransactions = false` plus a decode target carrying only `hash` and
-    /// `parentHash`, so a caller that must state a block's exact identity AND
-    /// the block it links to (the BAL delta snapshot's head lifecycle, whose
-    /// carry is fenced by the parent hash) pays one header read rather than the
-    /// body — and never a second read for the parent.
+    /// `fullTransactions = false` plus a decode target carrying only `hash`,
+    /// `parentHash`, and `blockAccessListHash`, so a caller that must state a
+    /// block's exact identity AND the block it links to (the BAL delta snapshot's
+    /// head lifecycle, whose carry is fenced by the parent hash) pays one header
+    /// read rather than the body — and never a second read for the parent. A
+    /// header that carries no `blockAccessListHash` yields an anchor whose BAL
+    /// binding is absent (pre-EIP-7928 or an endpoint that omits the field).
     ///
     /// `Ok(None)` means the node has no block at that number, or served a header
     /// missing either hash, or a header stating another height: a caller that
@@ -120,13 +123,15 @@ impl AlloyProvider {
         &self,
         block_number: u64,
     ) -> ProviderResult<Option<ChainAnchor>> {
-        /// The three header fields this read wants out of a block body.
+        /// The header fields this read wants out of a block body.
         #[derive(Debug, serde::Deserialize)]
         struct HeaderLineage {
             number: Option<serde_json::Value>,
             hash: Option<B256>,
             #[serde(rename = "parentHash")]
             parent_hash: Option<B256>,
+            #[serde(rename = "blockAccessListHash")]
+            block_access_list_hash: Option<B256>,
         }
 
         /// A header's own height in every quantity form a node or a recorded
@@ -164,7 +169,14 @@ impl AlloyProvider {
                     (Some(number), Some(hash), Some(parent_hash)) if number == block_number => {
                         // A zero hash or parent hash states no identity, exactly
                         // like a missing field: no anchor is invented from it.
-                        ChainAnchor::new(chain_id, block_number, hash, parent_hash).ok()
+                        let anchor =
+                            ChainAnchor::new(chain_id, block_number, hash, parent_hash).ok()?;
+                        Some(match header.block_access_list_hash {
+                            Some(block_access_list_hash) => {
+                                anchor.with_block_access_list_hash(block_access_list_hash)
+                            }
+                            None => anchor,
+                        })
                     }
                     _ => None,
                 }
@@ -210,6 +222,8 @@ mod tests {
         /// A complete header whose height is a decimal string (the canonical
         /// cassette form).
         DecimalNumber,
+        /// A complete header carrying its EIP-7928 `blockAccessListHash`.
+        WithBlockAccessListHash,
         /// A transport-level refusal.
         Down,
     }
@@ -305,6 +319,15 @@ mod tests {
                             }))
                             .unwrap(),
                         ),
+                        Answer::WithBlockAccessListHash => ResponsePayload::Success(
+                            to_raw_value(&serde_json::json!({
+                                "number": "0x64",
+                                "hash": hash(0xa1),
+                                "parentHash": hash(0xa0),
+                                "blockAccessListHash": hash(0xb1),
+                            }))
+                            .unwrap(),
+                        ),
                         Answer::Header => ResponsePayload::Success(
                             to_raw_value(&serde_json::json!({
                                 "number": "0x64",
@@ -349,16 +372,20 @@ mod tests {
         let lineage = provider
             .get_block_lineage_at(100)
             .await
-            .expect("the stub answers");
+            .expect("the stub answers")
+            .expect("the fixture header is complete");
 
         assert_eq!(
             lineage,
-            Some(
-                ChainAnchor::new(1, 100, hash(0xa1), hash(0xa0))
-                    .expect("the fixture lineage carries every identity field")
-            ),
+            ChainAnchor::new(1, 100, hash(0xa1), hash(0xa0))
+                .expect("the fixture lineage carries every identity field"),
             "the height the caller asked for, the canonical hash, and the header's parent, \
              on the endpoint's chain"
+        );
+        assert_eq!(
+            lineage.block_access_list_hash(),
+            None,
+            "a header carrying no blockAccessListHash skips BAL binding"
         );
         let packets = stub.packets();
         assert_eq!(packets.len(), 1, "one header read, never one per hash");
@@ -427,6 +454,35 @@ mod tests {
                     .expect("the fixture lineage carries every identity field")
             )
         );
+    }
+
+    /// A header's EIP-7928 `blockAccessListHash` rides on the lineage anchor,
+    /// still out of the same single header read.
+    #[tokio::test]
+    async fn a_header_block_access_list_hash_rides_on_the_lineage_anchor() {
+        let stub = LineageStub::serving(Answer::WithBlockAccessListHash);
+        let provider = stub.provider();
+        provider
+            .bind_to_chain(1)
+            .await
+            .expect("the stub serves its chain id");
+        stub.forget_packets();
+
+        let lineage = provider
+            .get_block_lineage_at(100)
+            .await
+            .expect("the stub answers")
+            .expect("the header is complete");
+
+        assert_eq!(
+            lineage,
+            ChainAnchor::new(1, 100, hash(0xa1), hash(0xa0))
+                .expect("the fixture lineage carries every identity field")
+                .with_block_access_list_hash(hash(0xb1)),
+            "the header's BAL hash is bound to the block identity"
+        );
+        assert_eq!(lineage.block_access_list_hash(), Some(hash(0xb1)));
+        assert_eq!(stub.packets().len(), 1, "still one header read");
     }
 
     /// A failing transport is an error the caller sees, never a fabricated

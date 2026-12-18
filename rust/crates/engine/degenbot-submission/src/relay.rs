@@ -26,6 +26,7 @@
 use std::time::Duration;
 
 use alloy::primitives::Bytes;
+use degenbot_config::redact_uri;
 use degenbot_core::op_warn;
 use serde_json::{json, Value as Json};
 
@@ -44,6 +45,16 @@ pub struct BuilderRelayBundle {
 }
 
 /// Build the relay `eth_sendBundle` JSON-RPC body (golden-tested).
+///
+/// Diverges from alloy's `Bundle<TxReq>` (the `eth_callMany` wire type), and
+/// from alloy v2.9 `alloy-rpc-types-mev::EthSendBundle` on one field:
+/// `txs`, hex-quantity `blockNumber`, and numeric
+/// `minTimestamp`/`maxTimestamp` (`Option<u64>`) match, but its
+/// `reverting_tx_hashes: Vec<TxHash>` has
+/// `#[serde(default, skip_serializing_if = "Vec::is_empty")]`, so an empty
+/// list is omitted while this relay contract sends `"revertingTxHashes":[]`
+/// explicitly. Keeping the body hand-rolled preserves the exact signed bytes.
+/// Pinned by `builder_bundle_diverges_from_alloy_bundle`.
 #[must_use]
 pub fn builder_bundle_request(bundle: &BuilderRelayBundle) -> Json {
     json!({
@@ -87,20 +98,26 @@ pub enum RelayOutcome {
     Rejected,
 }
 
-async fn post_relay(relay_url: &str, body: &str, auth: &str) -> RelayOutcome {
-    let client = match reqwest::Client::builder()
-        .timeout(RELAY_POST_TIMEOUT)
-        .connect_timeout(RELAY_POST_TIMEOUT)
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            op_warn!(domain = exec, %e, url = %relay_url, "relay client build failed");
-            return RelayOutcome::Rejected;
-        }
-    };
+fn warn_relay_client_build_failed(relay_urls: &[String], error: &dyn std::fmt::Display) {
+    for relay_url in relay_urls {
+        op_warn!(
+            domain = exec,
+            %error,
+            url = %redact_uri(relay_url),
+            "relay client build failed"
+        );
+    }
+}
+
+async fn post_relay(
+    client: &reqwest::Client,
+    relay_url: &str,
+    body: &str,
+    auth: &str,
+) -> RelayOutcome {
     let resp = client
         .post(relay_url)
+        .timeout(RELAY_POST_TIMEOUT)
         .header("X-Flashbots-Signature", auth)
         .header("Content-Type", "application/json")
         .body(body.to_owned())
@@ -130,10 +147,24 @@ pub async fn send_bundle_to_relays(
     bundle_request: &Json,
     signature_header: &str,
 ) -> Vec<RelayOutcome> {
+    if relay_urls.is_empty() {
+        return Vec::new();
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(RELAY_POST_TIMEOUT)
+        .connect_timeout(RELAY_POST_TIMEOUT)
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            warn_relay_client_build_failed(relay_urls, &e);
+            return vec![RelayOutcome::Rejected; relay_urls.len()];
+        }
+    };
     let body = bundle_request.to_string();
     let posts = relay_urls
         .iter()
-        .map(|url| post_relay(url, &body, signature_header));
+        .map(|url| post_relay(&client, url, &body, signature_header));
     futures_util::future::join_all(posts).await
 }
 
@@ -144,4 +175,39 @@ pub fn accepted_count(outcomes: &[RelayOutcome]) -> usize {
         .iter()
         .filter(|o| **o == RelayOutcome::Accepted)
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use degenbot_core::telemetry::test_support::Capture;
+
+    use super::warn_relay_client_build_failed;
+
+    #[test]
+    fn relay_client_build_warning_redacts_endpoint_credentials() {
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let error = String::from("client construction failed");
+        warn_relay_client_build_failed(
+            &[
+                "https://user:secret@relay-a.example/rpc?api_key=abc".to_string(),
+                "https://relay-b.example/rpc?token=deadbeef".to_string(),
+            ],
+            &error,
+        );
+
+        let events = capture.events();
+        assert_eq!(events.len(), 2, "{events:?}");
+        let text = events.join("\n");
+        for secret in ["secret", "abc", "deadbeef"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert!(text.contains("relay-a.example"), "{text}");
+        assert!(text.contains("api_key=REDACTED"), "{text}");
+        assert!(text.contains("token=REDACTED"), "{text}");
+    }
 }

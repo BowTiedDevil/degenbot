@@ -573,6 +573,7 @@ mod tests {
         assert!(is_idempotent_rpc_method("eth_getTransactionReceipt"));
         assert!(is_idempotent_rpc_method("eth_chainId"));
         assert!(is_idempotent_rpc_method("eth_feeHistory"));
+        assert!(is_idempotent_rpc_method("eth_getTransactionCount"));
     }
 
     #[test]
@@ -584,5 +585,9 @@ mod tests {
         assert!(!is_idempotent_rpc_method("trace_call"));
         assert!(!is_idempotent_rpc_method("trace_block"));
         assert!(!is_idempotent_rpc_method("custom_method"));
+        assert!(!is_idempotent_rpc_method(
+            "eth_getTransactionBySenderAndNonce"
+        ));
+        assert!(!is_idempotent_rpc_method("txpool_contentFrom"));
     }
 }

@@ -2003,11 +2003,13 @@ fn ipc_node(dir: &std::path::Path, chain_id: u64) -> std::path::PathBuf {
 /// composer the gate uses.
 fn eth_call_many_probe() -> serde_json::Value {
     degenbot_submission::bundle::eth_call_many_bundle_sim_params(
-        &[serde_json::json!({
-            "to": "0x0000000000000000000000000000000000000000",
-            "data": "0x",
-        })],
-        "latest",
+        &[alloy::rpc::types::eth::TransactionRequest::default()
+            .to(alloy::primitives::Address::ZERO)
+            .input(alloy::rpc::types::eth::TransactionInput {
+                input: None,
+                data: Some(alloy::primitives::Bytes::new()),
+            })],
+        alloy::eips::BlockId::Number(alloy::eips::BlockNumberOrTag::Latest),
     )
 }
 

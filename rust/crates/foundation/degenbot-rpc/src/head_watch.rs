@@ -15,7 +15,8 @@
 //! within the watchdog and re-subscribed on the shared curve.
 
 use crate::subscription::{
-    drive_new_heads, reconnect_new_heads_stream, HeaderStream, HEADER_WATCHDOG_SECS,
+    drive_new_heads, reconnect_new_heads_stream, release_alloy_subscription, HeaderStream,
+    HEADER_WATCHDOG_SECS,
 };
 use alloy::network::Ethereum;
 use alloy::providers::Provider;
@@ -57,7 +58,10 @@ fn anchored_head(
     chain_id: u64,
     header: &alloy::rpc::types::Header,
 ) -> Result<Head, ChainAnchorError> {
-    let anchor = ChainAnchor::new(chain_id, header.number, header.hash, header.parent_hash)?;
+    let mut anchor = ChainAnchor::new(chain_id, header.number, header.hash, header.parent_hash)?;
+    if let Some(block_access_list_hash) = header.inner.block_access_list_hash {
+        anchor = anchor.with_block_access_list_hash(block_access_list_hash);
+    }
     Ok(Head::new(
         anchor,
         Some(HeadMetadata {
@@ -123,17 +127,18 @@ impl HeadWatch {
         spawn_on: tokio::runtime::Handle,
     ) -> Result<Self, HeadWatchError> {
         let watchdog = config.watchdog;
-        let stream: HeaderStream =
-            match tokio::time::timeout(watchdog, provider.subscribe_blocks()).await {
-                Ok(Ok(s)) => s.into_stream().boxed(),
-                Ok(Err(e)) => return Err(HeadWatchError::Subscribe(format!("{e}"))),
-                Err(_) => {
-                    return Err(HeadWatchError::Subscribe(format!(
-                        "eth_subscribe(newHeads) did not answer within {}s",
-                        watchdog.as_secs()
-                    )))
-                }
-            };
+        let subscription = match tokio::time::timeout(watchdog, provider.subscribe_blocks()).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(HeadWatchError::Subscribe(format!("{e}"))),
+            Err(_) => {
+                return Err(HeadWatchError::Subscribe(format!(
+                    "eth_subscribe(newHeads) did not answer within {}s",
+                    watchdog.as_secs()
+                )))
+            }
+        };
+        let current_id = Arc::new(parking_lot::Mutex::new(Some(*subscription.local_id())));
+        let stream: HeaderStream = subscription.into_stream().boxed();
         tracing::info!("head watch subscribed");
 
         let provider_for_reconnect = Arc::clone(&provider);
@@ -144,7 +149,17 @@ impl HeadWatch {
         spawn_on.spawn(async move {
             let reconnect = move || {
                 let provider = Arc::clone(&provider_for_reconnect);
-                async move { reconnect_new_heads_stream(provider).await }
+                let current_id = Arc::clone(&current_id);
+                async move {
+                    let old_id = current_id.lock().take();
+                    if let Some(old_id) = old_id {
+                        release_alloy_subscription(Arc::clone(&provider), old_id).await;
+                    }
+                    let (new_id, stream) =
+                        reconnect_new_heads_stream(Arc::clone(&provider)).await?;
+                    *current_id.lock() = Some(new_id);
+                    Some(stream)
+                }
             };
             drive_new_heads(
                 stream,
@@ -222,11 +237,25 @@ mod tests {
             "the anchor is the header's own identity, on the session's chain"
         );
         assert_eq!(head.number(), 101);
+        assert_eq!(
+            head.anchor().block_access_list_hash(),
+            None,
+            "a header without the EIP-7928 field skips BAL binding"
+        );
         let metadata = head.metadata().expect("a full header carries its facts");
         assert_eq!(metadata.timestamp, 7);
         assert_eq!(metadata.base_fee_per_gas, Some(9));
         assert_eq!(metadata.gas_used, 11);
         assert_eq!(metadata.gas_limit, 13);
+    }
+
+    #[test]
+    fn a_full_newheads_header_carries_its_block_access_list_hash() {
+        let mut observed = header(101, 0xaa, 0xa0);
+        let bal_hash = B256::with_last_byte(0xb1);
+        observed.inner.block_access_list_hash = Some(bal_hash);
+        let head = anchored_head(1, &observed).expect("the header names its block");
+        assert_eq!(head.anchor().block_access_list_hash(), Some(bal_hash));
     }
 
     #[test]

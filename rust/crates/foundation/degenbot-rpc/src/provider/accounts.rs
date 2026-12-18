@@ -1703,3 +1703,190 @@ mod block_id_read_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
+mod transaction_count_read_tests {
+    use super::*;
+    use alloy::eips::BlockNumberOrTag;
+    use alloy::network::Ethereum;
+    use alloy::providers::{Provider, ProviderBuilder};
+    use alloy::rpc::client::ClientBuilder;
+    use alloy::rpc::json_rpc::ErrorPayload;
+    use alloy::transports::mock::{Asserter, MockTransport};
+    use std::sync::Arc;
+
+    fn mock_provider(asserter: &Asserter) -> AlloyProvider {
+        let client = ClientBuilder::default().transport(MockTransport::new(asserter.clone()), true);
+        let inner = ProviderBuilder::new().connect_client(client).erased();
+        AlloyProvider::from_provider(Arc::new(inner) as Arc<dyn Provider<Ethereum>>)
+    }
+
+    fn params(asserter: &Asserter, index: usize) -> serde_json::Value {
+        let request = &asserter.requests()[index];
+        serde_json::from_str(request.params().expect("params present").get())
+            .expect("params are JSON")
+    }
+
+    /// `latest` and `pending` tags stay exact and the typed wrapper is
+    /// byte-identical to the raw `eth_getTransactionCount` request.
+    #[tokio::test]
+    async fn transaction_count_latest_and_pending_match_the_raw_call() {
+        let asserter = Asserter::new();
+        for _ in 0..4 {
+            asserter.push_success(&serde_json::json!("0x2a"));
+        }
+        let provider = mock_provider(&asserter);
+        let address = Address::from([0x11; 20]);
+
+        let latest = provider
+            .get_transaction_count(&address, Some(BlockId::Number(BlockNumberOrTag::Latest)))
+            .await
+            .unwrap();
+        let pending = provider
+            .get_transaction_count(&address, Some(BlockId::Number(BlockNumberOrTag::Pending)))
+            .await
+            .unwrap();
+        let raw_latest = provider
+            .make_request(
+                "eth_getTransactionCount",
+                serde_json::json!([address, "latest"]),
+            )
+            .await
+            .unwrap();
+        let raw_pending = provider
+            .make_request(
+                "eth_getTransactionCount",
+                serde_json::json!([address, "pending"]),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(latest, 42);
+        assert_eq!(pending, 42);
+        assert_eq!(raw_latest, serde_json::json!("0x2a"));
+        assert_eq!(raw_pending, serde_json::json!("0x2a"));
+        let requests = asserter.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0].method(), "eth_getTransactionCount");
+        assert_eq!(
+            params(&asserter, 0),
+            serde_json::json!(["0x1111111111111111111111111111111111111111", "latest"])
+        );
+        assert_eq!(
+            params(&asserter, 1),
+            serde_json::json!(["0x1111111111111111111111111111111111111111", "pending"])
+        );
+        assert_eq!(params(&asserter, 2), params(&asserter, 0));
+        assert_eq!(params(&asserter, 3), params(&asserter, 1));
+    }
+
+    /// Strict quantity decoding still refuses doubled prefixes and oversized
+    /// nonces before an evidence value can exist.
+    #[tokio::test]
+    async fn transaction_count_refuses_non_quantity_and_oversized_answers() {
+        for spelling in [
+            "0x0x1f",
+            "0x0X1f",
+            "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ] {
+            let asserter = Asserter::new();
+            asserter.push_success(&serde_json::json!(spelling));
+            let provider = mock_provider(&asserter);
+            let result = provider
+                .get_transaction_count(
+                    &Address::ZERO,
+                    Some(BlockId::Number(BlockNumberOrTag::Latest)),
+                )
+                .await;
+            assert!(
+                result.is_err(),
+                "{spelling} is not a u64 quantity and must not decode"
+            );
+        }
+    }
+
+    /// The idempotent nonce read retries a rate-limited failure exactly like
+    /// the raw `make_request` path (which allowlists `eth_getTransactionCount`).
+    #[tokio::test(start_paused = true)]
+    async fn transaction_count_retries_a_rate_limited_read_like_the_raw_call() {
+        let refusal = || ErrorPayload {
+            code: -32_005,
+            message: "rate limit exceeded".into(),
+            data: None,
+        };
+
+        let typed_asserter = Asserter::new();
+        typed_asserter.push_failure(refusal());
+        typed_asserter.push_success(&serde_json::json!("0x7"));
+        let typed_provider = mock_provider(&typed_asserter);
+        let typed = typed_provider
+            .get_transaction_count(
+                &Address::ZERO,
+                Some(BlockId::Number(BlockNumberOrTag::Latest)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(typed, 7);
+        assert_eq!(typed_asserter.requests().len(), 2);
+
+        let raw_asserter = Asserter::new();
+        raw_asserter.push_failure(refusal());
+        raw_asserter.push_success(&serde_json::json!("0x7"));
+        let raw_provider = mock_provider(&raw_asserter);
+        let raw = raw_provider
+            .make_request(
+                "eth_getTransactionCount",
+                serde_json::json!([Address::ZERO, "latest"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw, serde_json::json!("0x7"));
+        assert_eq!(raw_asserter.requests().len(), 2);
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod state_cache_retention_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use alloy::eips::BlockNumberOrTag;
+    use alloy::network::Ethereum;
+    use alloy::providers::{Provider, ProviderBuilder};
+    use alloy::rpc::client::ClientBuilder;
+    use alloy::transports::mock::{Asserter, MockTransport};
+
+    /// Removing the reorgable log/receipt reads from alloy's cache must not
+    /// silently disable the default cache layer: a repeated numeric snapshot
+    /// state read still resolves from the cache without a second round trip.
+    #[tokio::test]
+    async fn numeric_snapshot_state_reads_keep_the_default_cache() {
+        let asserter = Asserter::new();
+        asserter.push_success(&serde_json::json!("0x2a"));
+        let client = ClientBuilder::default().transport(MockTransport::new(asserter.clone()), true);
+        let inner = ProviderBuilder::default()
+            .with_default_caching()
+            .connect_client(client)
+            .erased();
+        let provider = AlloyProvider::from_provider(Arc::new(inner) as Arc<dyn Provider<Ethereum>>);
+
+        let block = Some(BlockId::Number(BlockNumberOrTag::Number(100)));
+        let first = provider
+            .get_transaction_count(&Address::ZERO, block)
+            .await
+            .unwrap();
+        let second = provider
+            .get_transaction_count(&Address::ZERO, block)
+            .await
+            .unwrap();
+        assert_eq!(first, 42);
+        assert_eq!(second, 42);
+        assert_eq!(
+            asserter.requests().len(),
+            1,
+            "the repeated snapshot state read is still served by the retained cache layer"
+        );
+    }
+}

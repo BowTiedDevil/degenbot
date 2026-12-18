@@ -60,6 +60,41 @@ fn bundle_request_shape_matches_flashbots_envelope() {
     assert_eq!(bundle["minTimestamp"], json!(0));
     assert_eq!(bundle["maxTimestamp"], json!(600));
     assert_eq!(bundle["revertingTxHashes"], json!([]));
+    assert_eq!(
+        v.to_string(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendBundle","params":[{"txs":["0x02f801","0xdeadbeef"],"blockNumber":"0x111","minTimestamp":0,"maxTimestamp":600,"revertingTxHashes":[]}]}"#,
+        "byte-pinned: alloy EthSendBundle would omit the empty revertingTxHashes key"
+    );
+}
+
+#[test]
+fn builder_bundle_diverges_from_alloy_bundle() {
+    let v = relay::builder_bundle_request(&sample_bundle());
+    let bundle = &v["params"][0];
+    let keys: std::collections::BTreeSet<&str> = bundle
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        std::collections::BTreeSet::from([
+            "blockNumber",
+            "maxTimestamp",
+            "minTimestamp",
+            "revertingTxHashes",
+            "txs",
+        ]),
+        "Flashbots keys the bundle with txs + block bounds"
+    );
+    assert!(
+        serde_json::from_value::<
+            alloy::rpc::types::eth::Bundle<alloy::rpc::types::eth::TransactionRequest>,
+        >(bundle.clone())
+        .is_err(),
+        "not alloy's eth Bundle<TransactionRequest> shape"
+    );
 }
 
 #[test]

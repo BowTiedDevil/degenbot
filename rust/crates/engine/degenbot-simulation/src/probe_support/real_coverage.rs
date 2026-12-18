@@ -404,9 +404,14 @@ pub async fn capture(
             .await
             .map_err(|error| format!("get_block({number}): {error}"))?
             .ok_or_else(|| format!("no canonical block at {number}"))?;
-        let seed = fetch_bal_seed(provider, block.header.hash, &BalPlan::default())
-            .await
-            .map_err(|error| format!("list at {number}: {error}"))?;
+        let seed = fetch_bal_seed(
+            provider,
+            block.header.hash,
+            block.header.inner.block_access_list_hash,
+            &BalPlan::default(),
+        )
+        .await
+        .map_err(|error| format!("list at {number}: {error}"))?;
         let (writes, other_writes) = fold_writes(&seed, tracked);
         blocks.push(RealBlock {
             number,

@@ -3050,13 +3050,29 @@ mod tests {
     struct NoopProbe;
 
     impl ReceiptProbe for NoopProbe {
-        fn receipt_found(
+        fn receipt_inclusion(
             &self,
             _tx_hash: B256,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = crate::SubmissionResult<bool>> + Send + '_>,
+            Box<
+                dyn std::future::Future<
+                        Output = crate::SubmissionResult<Option<crate::monitor::ReceiptInclusion>>,
+                    > + Send
+                    + '_,
+            >,
         > {
-            Box::pin(async { Ok(false) })
+            Box::pin(async { Ok(None) })
+        }
+
+        fn canonical_block_hash(
+            &self,
+            _block_number: u64,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = crate::SubmissionResult<Option<B256>>> + Send + '_,
+            >,
+        > {
+            Box::pin(async { Ok(None) })
         }
     }
     /// The `dispatch_and_submit` span records the candidate count and outcome
@@ -3159,15 +3175,33 @@ mod tests {
     }
 
     impl ReceiptProbe for OneHashProbe {
-        fn receipt_found(
+        fn receipt_inclusion(
             &self,
             tx_hash: B256,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = crate::SubmissionResult<bool>> + Send + '_>,
+            Box<
+                dyn std::future::Future<
+                        Output = crate::SubmissionResult<Option<crate::monitor::ReceiptInclusion>>,
+                    > + Send
+                    + '_,
+            >,
         > {
             self.seen.lock().unwrap().push(tx_hash);
             let hit = tx_hash == self.confirms;
-            Box::pin(async move { Ok(hit) })
+            Box::pin(async move {
+                Ok(hit.then(|| crate::monitor::ReceiptInclusion::new(1, B256::repeat_byte(0x77))))
+            })
+        }
+
+        fn canonical_block_hash(
+            &self,
+            _block_number: u64,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = crate::SubmissionResult<Option<B256>>> + Send + '_,
+            >,
+        > {
+            Box::pin(async { Ok(Some(B256::repeat_byte(0x77))) })
         }
     }
 

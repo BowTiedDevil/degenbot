@@ -64,7 +64,7 @@ use alloy::primitives::{Address, B256, U256};
 
 use degenbot_rpc::provider::{AlloyProvider, BlockAccessListResponse};
 use degenbot_simulation::sim::evm2::bal_prefetch::{
-    decode_bal_seed, decode_bal_seed_json, fetch_bal_seed, BalPlan, BalSeed,
+    decode_bal_seed, decode_bal_seed_from_bal, fetch_bal_seed, BalPlan, BalSeed,
 };
 
 use scaling::{median, prefetch_identity_set, read_identity};
@@ -228,7 +228,15 @@ async fn run(derived: Vec<(usize, Vec<(Address, U256)>)>) -> Result<(), String> 
     );
     let plan = BalPlan::default();
     let mut failures = Vec::new();
-    let acquisition = acquire(&provider, hash, &plan, reps, &mut failures).await?;
+    let acquisition = acquire(
+        &provider,
+        hash,
+        lineage.block_access_list_hash(),
+        &plan,
+        reps,
+        &mut failures,
+    )
+    .await?;
     // The negotiated representation this node resolves to (one extra request).
     let negotiated = provider
         .get_block_access_list(hash)
@@ -318,14 +326,16 @@ async fn acquire_json(
         .await
         .map_err(|error| format!("eth_getBlockAccessList({hash}): {error}"))?;
     let fetch_us = us(started);
+    let payload_bytes = serde_json::to_string(&json)
+        .map_err(|error| format!("json encode: {error}"))?
+        .len();
     let started = Instant::now();
-    let seed =
-        decode_bal_seed_json(&json, plan).map_err(|error| format!("json decode: {error}"))?;
+    let seed = decode_bal_seed_from_bal(&json, plan);
     let decode_us = us(started);
     Ok(RepAcquisition {
         fetch_us,
         decode_us,
-        payload_bytes: json.to_string().len(),
+        payload_bytes,
         seed,
     })
 }
@@ -336,6 +346,7 @@ async fn acquire_json(
 async fn acquire(
     provider: &AlloyProvider,
     hash: B256,
+    expected_block_access_list_hash: Option<B256>,
     plan: &BalPlan,
     reps: usize,
     failures: &mut Vec<String>,
@@ -345,7 +356,7 @@ async fn acquire(
         let raw = acquire_raw(provider, hash, plan).await?;
         let json = acquire_json(provider, hash, plan).await?;
         let started = Instant::now();
-        let prepared = fetch_bal_seed(provider, hash, plan)
+        let prepared = fetch_bal_seed(provider, hash, expected_block_access_list_hash, plan)
             .await
             .map_err(|error| format!("production acquisition: {error}"))?;
         let prepared_us = us(started);

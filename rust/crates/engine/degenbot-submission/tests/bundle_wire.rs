@@ -53,6 +53,11 @@ fn t01_send_bundle_wire_shape_matches_docs() {
         p["replacementUuid"],
         json!("degenbot-0102286b-beefbeefdeadcafe")
     );
+    assert_eq!(
+        req.to_string(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendBundle","params":[{"txs":["0x5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f","0x02f8010203"],"blockNumber":"0x102286b","replacementUuid":"degenbot-0102286b-beefbeefdeadcafe"}]}"#,
+        "byte-identical to alloy EthSendBundle field order (txs, blockNumber, replacementUuid)"
+    );
 }
 
 #[test]
@@ -60,9 +65,22 @@ fn t02_cancel_wire_shapes() {
     let c = eth_cancel_bundle_request("blinklabsxyz");
     assert_eq!(c["method"], "eth_cancelBundle");
     assert_eq!(c["params"][0]["replacementUuid"], json!("blinklabsxyz"));
+    assert_eq!(
+        c.to_string(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_cancelBundle","params":[{"replacementUuid":"blinklabsxyz"}]}"#,
+        "byte-identical to alloy EthCancelBundle"
+    );
     let c2 = eth_send_bundle_cancel_request("blinklabsxyz");
     assert_eq!(c2["method"], "eth_sendBundle");
     assert_eq!(c2["params"][0]["txs"].as_array().unwrap().len(), 0);
+    assert!(
+        c2["params"][0].get("blockNumber").is_none(),
+        "alloy EthSendBundle requires and emits blockNumber, so it cannot model this shape"
+    );
+    assert_eq!(
+        c2.to_string(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendBundle","params":[{"txs":[],"replacementUuid":"blinklabsxyz"}]}"#
+    );
 }
 
 #[test]

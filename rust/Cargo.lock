@@ -2712,6 +2712,7 @@ name = "degenbot-rpc"
 version = "0.6.0-alpha.21"
 dependencies = [
  "alloy",
+ "alloy-eip7928",
  "dashmap",
  "degenbot-abi",
  "degenbot-config",
@@ -2864,6 +2865,7 @@ version = "0.6.0-alpha.21"
 dependencies = [
  "alloy",
  "degenbot-bot",
+ "degenbot-config",
  "degenbot-core",
  "degenbot-eventhub",
  "degenbot-execution",
