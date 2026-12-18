@@ -91,6 +91,8 @@ fn is_log_address_cap_error(error: &ProviderError) -> bool {
     ADDRESS_CAP_MARKERS
         .iter()
         .any(|marker| text.contains(marker))
+        // PublicNode states the cap as "A maximum of 10 addresses is allowed".
+        || (text.contains("maximum of") && text.contains("addresses"))
 }
 
 /// Fetch one chunk, recursively splitting on address-cap or result-cap errors
@@ -1580,6 +1582,7 @@ mod tests {
             "too many addresses for this filter",
             "address limit exceeded",
             "maximum number of addresses is 1000",
+            "A maximum of 10 addresses is allowed. No limit on a dedicated node: https://www.allnodes.com/publicnode",
         ] {
             let error = ProviderError::RpcError {
                 code: -32602,
@@ -1802,6 +1805,34 @@ mod tests {
             "each address-cap refusal splits the address set in half"
         );
         assert_eq!(logs.len(), 4, "every leaf supplies its log");
+    }
+
+    #[tokio::test]
+    async fn fetch_logs_chunked_splits_publicnode_address_cap_refusal() {
+        let (provider, requests) = ScriptedLogsStub::provider(|_from, _to, address_count| {
+            if address_count > 2 {
+                return Err((
+                    -32_602,
+                    "A maximum of 2 addresses is allowed. No limit on a dedicated node: https://www.allnodes.com/publicnode"
+                        .to_string(),
+                ));
+            }
+            Ok(vec![log_at(100, address_count as u64)])
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 2_000).with_concurrency(1);
+
+        let logs = fetcher
+            .fetch_logs_chunked(100, 100, Some(addresses(4)), None)
+            .await
+            .expect("the PublicNode address-cap refusal splits the address set");
+
+        let recorded: Vec<(u64, u64, usize)> = requests.lock().unwrap().iter().copied().collect();
+        assert_eq!(
+            recorded,
+            vec![(100, 100, 4), (100, 100, 2), (100, 100, 2)],
+            "the PublicNode cap wording is recognized as an address-cap refusal"
+        );
+        assert_eq!(logs.len(), 2, "every leaf supplies its log");
     }
 
     #[tokio::test]
