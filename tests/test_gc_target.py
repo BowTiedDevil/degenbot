@@ -43,6 +43,7 @@ def test_dry_run_reports_complete_families_without_deleting(tmp_path: Path) -> N
     selected = [
         target / "debug" / "incremental",
         target / "debug" / "deps" / "stale",
+        target / "dev-debug" / "deps" / "stale",
         target / "rust-analyzer" / "debug" / "incremental",
         target / "llvm-cov-target" / "debug",
         target / "llvm-cov-target" / "rust-1.profraw",

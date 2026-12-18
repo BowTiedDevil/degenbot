@@ -374,7 +374,8 @@ oracles have one shared source of truth.
 The repository root pins Rust 1.100.1 for local development and releases; the
 workspace MSRV is Rust 1.100. The devcontainer runs the distro's Rust, un-pinned and currently at
 the MSRV floor (ADR-116). `just toolchain` prints the policy. Local builds
-use `[profile.dev]` (`opt-level = 1`, debug info off to match CI, no
+use `[profile.dev]` (`opt-level = 1`, build scripts/proc macros at `0` via
+`[profile.dev.build-override]`, debug info off for the shape CI compiles too, no
 LTO/stripping; `--profile dev-debug` adds line tables for backtraces). Release
 builds use thin LTO and stripping, with the ADR-088
 codegen shape: every workspace member compiles at 16 codegen units, and the

@@ -1,8 +1,10 @@
 # degenbot Rust workspace — pure virtual manifest.
 #
-# The workspace root holds ONLY the `[workspace]` declaration + the `[profile.*]`
-# blocks (Cargo only honors `[profile]` at the workspace root — keep them here).
-# The workspace contains 33 crates, the non-publishable development tool
+# The workspace root holds only workspace-scoped tables (`[workspace]` plus
+# `[workspace.package]`/`[workspace.lints.*]`/`[workspace.dependencies]`) and the
+# `[profile.*]` blocks (Cargo only honors `[profile]` at the workspace root — keep
+# them here). The workspace contains 33 product crates — 32 publishable plus the
+# non-publishable `degenbot_rs` binding shell — the non-publishable development tool
 # packages under `rust/tools/` (the stub generator plus the fixture, executor-fixture,
 # solver, and engine labs), and two non-publishable examples. Crates are explicitly grouped
 # by architectural role under
@@ -30,31 +32,8 @@ rust-version = "1.100"
 repository = "https://github.com/BowTiedDevil/degenbot"
 authors = ["BowTiedDevil <devil@bowtieddevil.com>"]
 
-# Single source of truth for lint policy across all workspace members
-# (ADR: centralize per-crate [lints] duplication). Every member inherits these
-# via `[lints] workspace = true`, so adjusting a clippy group or adding a lint
-# is a one-line edit here instead of a per-crate sweep. This is the in-tree
-# POLICY; the push gate's `cargo clippy -- --deny warnings` is what escalates
-# the warn-level groups to hard failure at push/CI time.
-#
-# The open-ended `warnings` group is deliberately NOT denied here: it would bind
-# every toolchain to the lint surface of whichever vintage compiled the tree, so
-# a lint the reference toolchain never had would fail compliant contributors.
-# Escalation belongs to the strict tier's verdict (the reference channel - see
-# scripts/toolchain_tier.sh); the named denies below stay hard everywhere.
 [workspace.lints.rust]
-# cargo-llvm-cov builds set --cfg coverage and the instrumented tests carry
-# #[cfg_attr(coverage, ignore)] for timing-sensitive pins; declare the name so
-# default (non-instrumented) builds accept the attribute instead of
-# erroring on an unknown cfg. `tokio_unstable` is supplied per-build via RUSTFLAGS
-# on the hotpath lanes (degenbot-bot / the degenbot-pools `solve` tree carry a `compile_error!`
-# guard so a hotpath build without it fails loudly instead of silently dropping
-# the tokio RuntimeMetrics).
 unexpected_cfgs = { level = "deny", check-cfg = ['cfg(coverage, values(none()))', 'cfg(tokio_unstable)'] }
-# Four defect-class lints with zero baseline warnings: unused_variables,
-# dead_code, unused_mut, and clippy::no_effect_underscore_binding are denied
-# everywhere. The strict tier's pedantic baseline (doc_markdown, too_many_lines,
-# result_large_err, ...) stays separate.
 unused_variables = "deny"
 dead_code = "deny"
 unused_mut = "deny"
@@ -66,29 +45,15 @@ perf = { level = "warn", priority = -1 }
 style = { level = "warn", priority = -1 }
 suspicious = { level = "warn", priority = -1 }
 
-# Panic safety - must handle errors, not crash
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 panic_in_result_fn = "deny"
-
-# Assert semantics - a debug_assert! expression is evaluated only when
-# debug_assertions are on, so a mutation parked inside it runs under dev tests
-# and vanishes from the shipped release profile. The assertion inspects the
-# result of a hoisted mutation, never performs it. Enforcement is partial: the
-# lint sees mutation through local bindings, not `self.field.method(..)`-shaped
-# side effects, so the release-profile test leg stays the whole-class backstop.
 debug_assert_with_mut_call = "deny"
-
-# The "no cheating" rule
-# NOTE: allow_attributes_without_reason would ALSO demand a reason on every #[expect]
-# (882 expects, only 19 reasoned) - too costly. keep allow_attributes (outer) + a CI rg guard for inner #![allow].
 allow_attributes = "deny"
 no_effect_underscore_binding = "deny"
 
-# Async hygiene - a future bound to `let _ =` is dropped on the spot and never runs,
-# so the async body never executes (the cancelling-async talk's opening example).
-# Rust cannot backstop this with unused_must_use: most futures are not #[must_use].
+# Async hygiene - a future bound to `let _ =` is dropped on the spot and never runs
 let_underscore_future = "deny"
 
 # Code hygiene - no debug leftovers
@@ -106,9 +71,6 @@ exit = "deny"
 
 [workspace.dependencies]
 degenbot = { version = "0.6.0-alpha.21", path = "crates/facade/degenbot" }
-# Internal path deps carry explicit version requirements here so the 30
-# publishable crates pass cargo publish manifest validation. Keep these
-# version literals in sync with [workspace.package].version (lockstep, ADR-009).
 degenbot-aave = { version = "0.6.0-alpha.21", path = "crates/integrations/degenbot-aave" }
 degenbot-abi = { version = "0.6.0-alpha.21", path = "crates/foundation/degenbot-abi" }
 degenbot-batch-executor = { version = "0.6.0-alpha.21", path = "crates/engine/degenbot-batch-executor" }
@@ -141,32 +103,24 @@ degenbot-substrate = { version = "0.6.0-alpha.21", path = "crates/foundation/deg
 degenbot-uniswap = { version = "0.6.0-alpha.21", path = "crates/foundation/degenbot-uniswap" }
 degenbot-workers = { version = "0.6.0-alpha.21", path = "crates/engine/degenbot-workers" }
 
-# Upstream evm2 family (ADR-096 cutover). Defaults stay off so native GMP/MCL/aws-lc
-# precompile backends never enter either consumer; members declare pure-Rust features.
 evm2 = { version = "1.0.0", default-features = false }
 evm2-jit = { version = "1.0.0", default-features = false }
 evm2-jit-build = { version = "1.0.0", default-features = false }
 evm2-jit-runtime = { version = "1.0.0" }
-# hashbrown: foldhash-based HashMap/HashSet for the hot maps (small int/string
-# keys generated in-process — no DoS surface). 0.17.1 + foldhash 0.2.0 already
-# resolve transitively (indexmap 2.14 / lru 0.18), so this direct dependency
-# unifies the graph instead of growing it. default-hasher = foldhash.
 hashbrown = { version = "0.17", features = ["default-hasher"] }
-# indexmap: insertion-ordered set/map. `IndexSet` is the recency ledger's bucket
-# set — hashbrown offers no ordered variant, and the
-# ledger needs order-preserving mutation: `shift_remove` on promotion, a
-# `split_off` head/tail split on a partial drain, and `mem::take` for a
-# whole-bucket drain. 2.14.2 already resolves transitively (alloy et al.), so
-# this direct dep unifies the graph rather than growing it.
 indexmap = "2"
-# zstd: decode-only use for the committed .jsonl.zst capture fixtures
-# (degenbot-pools/src/solve/capture_fixture.rs). arrays avoids building the
-# legacy/mt C code paths we never touch.
 zstd = { version = "0.14", default-features = false, features = ["arrays"] }
 
 [workspace]
 resolver = "3"
 members = [
+    "crates/engine/degenbot-arbitrage",
+    "crates/engine/degenbot-batch-executor",
+    "crates/engine/degenbot-bot",
+    "crates/engine/degenbot-simulation",
+    "crates/engine/degenbot-strategy",
+    "crates/engine/degenbot-submission",
+    "crates/engine/degenbot-workers",
     "crates/facade/degenbot",
     "crates/foundation/degenbot-abi",
     "crates/foundation/degenbot-config",
@@ -176,51 +130,32 @@ members = [
     "crates/foundation/degenbot-eventhub",
     "crates/foundation/degenbot-execution",
     "crates/foundation/degenbot-executor",
+    "crates/foundation/degenbot-ingestion",
     "crates/foundation/degenbot-math",
     "crates/foundation/degenbot-order-index",
     "crates/foundation/degenbot-pathfinding",
+    "crates/foundation/degenbot-pool-updater",
     "crates/foundation/degenbot-pools",
     "crates/foundation/degenbot-primitives",
-    "crates/foundation/degenbot-substrate",
     "crates/foundation/degenbot-rpc",
+    "crates/foundation/degenbot-runs",
+    "crates/foundation/degenbot-substrate",
     "crates/foundation/degenbot-uniswap",
-    "crates/engine/degenbot-arbitrage",
-    "crates/engine/degenbot-batch-executor",
-    "crates/engine/degenbot-bot",
-    "crates/engine/degenbot-simulation",
-    "crates/engine/degenbot-strategy",
-    "crates/engine/degenbot-submission",
-    "crates/engine/degenbot-workers",
     "crates/integrations/degenbot-aave",
     "crates/integrations/degenbot-fork",
     "crates/integrations/degenbot-price",
-    # ADR-084 D4: transport/IO the stack depends on is foundation — ingestion,
-    # runs, and pool-updater are foundation-resident.
-    "crates/foundation/degenbot-ingestion",
-    "crates/foundation/degenbot-pool-updater",
-    "crates/foundation/degenbot-runs",
-    "crates/shells/degenbot-cli",
     "crates/shells/degenbot-cli-core",
+    "crates/shells/degenbot-cli",
     "crates/shells/degenbot-python",
-    # Non-publishable samples + the ADR-066 stub generator live outside the
-    # role-grouped product crates.
     "examples/degenbot-execution-sample",
-    # The external umbrella-consumer example depends through `degenbot` like an
-    # out-of-workspace `cargo add degenbot` user.
     "examples/settlement_bot",
-    "tools/stubgen",
-
-    # Development instruments: workspace members so their manifests resolve,
-    # their dependencies lock with everything else, and one `cargo metadata`
-    # reports them, and deliberately absent from `default-members` so an
-    # unqualified build never selects one. Each carries its own optional feature
-    # forwards; there is no catch-all tool package and no combined tool feature.
-    "tools/fixture-tools",
-    "tools/executor-fixture-tools",
-    "tools/solver-lab",
     "tools/engine-lab",
-
+    "tools/executor-fixture-tools",
+    "tools/fixture-tools",
+    "tools/solver-lab",
+    "tools/stubgen",
 ]
+
 # Keep unqualified Cargo commands focused on the two first-class pure-Rust
 # entry points. The PyO3 binding, the non-publishable samples, and the
 # non-publishable development tools remain workspace members, but dedicated
@@ -273,8 +208,8 @@ strip = false
 # Dev profile (default for `cargo test` / `just dev`): favor representative
 # optimization over a fully unoptimized debug build, while keeping iteration
 # substantially cheaper than release. No LTO or stripping. Debug info is off so
-# local dev/test artifacts match CI's CARGO_PROFILE_DEV_DEBUG=0 binary shape and
-# dev and test builds share one artifact universe instead of duplicating deps.
+# dev and test builds share one artifact universe (CI compiles the same manifest
+# profile) instead of duplicating deps by debug shape.
 # This is intentionally opt-level 1: the development extension should exercise
 # representative optimized code, and release remains the only profile that pays
 # for thin LTO and stripping.
@@ -282,6 +217,11 @@ strip = false
 # More codegen units for faster incremental dev builds across all crates.
 opt-level = 1
 debug = 0
+
+# Build scripts and proc macros are compile-time tools; inheriting dev's
+# opt-level only spends build time on them.
+[profile.dev.build-override]
+opt-level = 0
 
 # Debug-info companion to dev for ad-hoc backtraces and profiling. A separate
 # profile name keeps line tables out of the default dev/test artifact graph.

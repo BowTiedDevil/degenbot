@@ -186,7 +186,7 @@ select_stale_children() {
 
 build_roots=()
 for root in "${target_roots[@]}"; do
-    for build_root in "$root/debug" "$root/release" "$root/release-tests" "$root/rust-analyzer/debug"; do
+    for build_root in "$root/debug" "$root/dev-debug" "$root/release" "$root/release-tests" "$root/rust-analyzer/debug"; do
         [[ -d "$build_root" ]] || continue
         build_roots+=("$build_root")
         # Incremental caches are age-gated like every other candidate: a
@@ -312,7 +312,7 @@ for root in "${target_roots[@]}"; do
     )
 done
 
-family_size["normal-cargo"]="$(family_size_for debug release release-tests rust-analyzer)"
+family_size["normal-cargo"]="$(family_size_for debug dev-debug release release-tests rust-analyzer)"
 family_size["maturin"]="$(family_size_for maturin)"
 family_size["coverage"]="$(family_size_for coverage)"
 family_size["llvm-coverage"]="$(family_size_for llvm-cov-target)"

@@ -3565,6 +3565,11 @@ fn profile_release_policy_is_respected() {
         "[profile.release] codegen-units must be 16 — every member lib inherits it; \
          strict codegen belongs to the shipped-artifact pin (ADR-088)"
     );
+    assert!(
+        matches!(section_value(release, "panic"), None | Some("\"unwind\"")),
+        "[profile.release] panic must stay unwind (or be omitted): the PyO3 binding \
+         relies on unwinding to turn Rust panics into Python exceptions (ADR-088)"
+    );
 
     let unexpected: Vec<&String> = sections
         .packages

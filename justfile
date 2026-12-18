@@ -123,9 +123,10 @@ bump-version version:
 # ========== Rust Development ==========
 
 # Local Cargo and maturin development builds intentionally use the workspace
-# [profile.dev]: opt-level = 1, no LTO or stripping, and debug info off (the
-# same test-binary shape as CI's CARGO_PROFILE_DEV_DEBUG=0). Use
-# `cargo test --profile dev-debug` when line-table backtraces are needed.
+# [profile.dev]: opt-level = 1 (build scripts and proc macros at 0 via
+# [profile.dev.build-override]), no LTO or stripping, and debug info off — the
+# manifest owns CI's test-binary shape too. Use `cargo test --profile dev-debug`
+# when line-table backtraces are needed.
 # Release builds keep thin LTO and stripping, with the ADR-088 codegen shape:
 # member default 16 units, the degenbot_rs cdylib pinned to 1.
 
@@ -302,13 +303,14 @@ probe-surface-check:
     exit "$fail"
 
 
-# Reproduce CI's test-binary build exactly (ci.yml sets these two globally):
+# Reproduce CI's test-binary build exactly (ci.yml sets CARGO_INCREMENTAL=0
+# globally; `[profile.dev] debug = 0` in rust/Cargo.toml owns the debug shape):
 # a crate-private fn's LAYOUT can depend on profile flags -- the ADR-071 D3
 # entry-row identity gate failed in CI under exactly these while passing
 # locally (2026-10-14). Any "passes here, fails in CI" suspicion gets
 # reproduced with this recipe before anything else is theorized.
 test-rust-ci:
-    CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 just test-rust
+    CARGO_INCREMENTAL=0 just test-rust
 
 
 # Two-sided golden replay gate (offline): the owning `degenbot-pools`

@@ -31,10 +31,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # Incremental state is never reused within a run on ephemeral CI runners and
-  # only bloats the rust-cache save. Debuginfo likewise: rust/target (and the
-  # cache) shrink substantially without it.
+  # only bloats the rust-cache save. Debuginfo is owned by `[profile.dev]`
+  # (`debug = 0` in rust/Cargo.toml), so CI compiles the manifest's shape.
   CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   # Path gate: cheap first job that decides which tracks the event actually
