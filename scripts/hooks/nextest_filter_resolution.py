@@ -36,12 +36,13 @@ import re
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
 TEST_SELECTOR = re.compile(r"test\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)")
 UNJUDGED_SELECTOR = re.compile(r"(binary|package|kind|test\(/|deps\()")
 
 
-def _load(config: Path) -> dict:
+def _load(config: Path) -> dict[str, Any]:
     return tomllib.loads(config.read_text(encoding="utf-8"))
 
 
@@ -159,7 +160,7 @@ def selectors(config: Path) -> list[tuple[int, str]]:
 
 def _is_test_attribute(attribute: str) -> bool:
     inner = attribute.strip().removeprefix("#[").removesuffix("]").strip()
-    path = re.split(r"[\s(]", inner, maxsplit=1)[0]
+    path: str = str(re.split(r"[\s(]", inner, maxsplit=1)[0])
     if path.startswith(("cfg", "allow", "expect", "warn", "deny", "doc", "must_use")):
         return False
     return (

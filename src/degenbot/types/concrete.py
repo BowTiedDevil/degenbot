@@ -3,7 +3,7 @@
 import copy
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable
-from typing import Any, Self
+from typing import Any, Self, cast
 
 
 class KeyedDefaultDict[KT, VT](defaultdict[KT, VT]):
@@ -14,7 +14,7 @@ class KeyedDefaultDict[KT, VT](defaultdict[KT, VT]):
 
     def __init__(self, default_factory: Callable[[KT], VT]) -> None:
         """Initialize the instance."""
-        super().__init__(default_factory)
+        super().__init__(cast("Callable[[], VT]", default_factory))
         self._default_factory = default_factory
 
     def __missing__(self, key: KT) -> VT:
