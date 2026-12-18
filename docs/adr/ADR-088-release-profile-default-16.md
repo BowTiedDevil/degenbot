@@ -58,11 +58,14 @@ shipped cdylib is pinned back to strict-1 by exactly one named override.**
 5. The profile shape is pinned by the `profile_release_policy_is_respected`
    gate on the umbrella crate's `architecture_gates` suite, wired as
    `just check-profile-policy` into `lint-rust-check`. The gate asserts the
-   shape (root values, `panic` omitted or `"unwind"`, override set ⊆
+   shape (root values, `panic` omitted or `"unwind"`,
+   `debug-assertions`/`overflow-checks` omitted or `false`, override set ⊆
    `{degenbot_rs}` at 1, and the test-only profile below), not a member
    enumeration, so crate splits stay gate-clean. `panic = "abort"` is refused
    because the PyO3 binding relies on unwinding to turn a Rust panic into a
-   Python exception instead of aborting the interpreter.
+   Python exception instead of aborting the interpreter; the two checked
+   keys are pinned off so the shipped semantics stay explicit rather than
+   resting on Cargo defaults.
 
 6. `[profile.release-tests]` is the test-only shape: `inherits = "release"`
    with `lto = false` and `strip = false`, and nothing else. It exists because

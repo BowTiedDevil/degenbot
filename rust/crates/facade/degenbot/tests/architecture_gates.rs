@@ -3528,7 +3528,8 @@ fn record_section(sections: &mut ProfileSections, header: &str, body: Vec<String
 /// ADR-088: the release-profile shape — member default 16, one binding pin.
 ///
 /// Asserts the manifest shape, not a member enumeration: `[profile.release]`
-/// carries `lto = "thin"`, `strip = true`, `codegen-units = 16`, and the
+/// carries `lto = "thin"`, `strip = true`, `codegen-units = 16`, keeps
+/// `panic` on unwind and `debug-assertions`/`overflow-checks` off, and the
 /// explicit `[profile.release.package.*]` set is `{degenbot_rs}` at
 /// `codegen-units = 1`. New members and crate splits inherit the root
 /// default without touching this gate; a second shipped artifact joins the
@@ -3570,6 +3571,13 @@ fn profile_release_policy_is_respected() {
         "[profile.release] panic must stay unwind (or be omitted): the PyO3 binding \
          relies on unwinding to turn Rust panics into Python exceptions (ADR-088)"
     );
+    for key in ["debug-assertions", "overflow-checks"] {
+        assert!(
+            matches!(section_value(release, key), None | Some("false")),
+            "[profile.release] {key} must stay false (or be omitted): the shipped profile \
+             must not silently enable it (ADR-088)"
+        );
+    }
 
     let unexpected: Vec<&String> = sections
         .packages
