@@ -1204,6 +1204,7 @@ impl PendingTxReaction for BackrunStrategy {
         admit_extracted_verified(ctx, workspace, states, cx.head, cx.trace).await
     }
 
+    #[expect(clippy::too_many_lines)]
     async fn discover(
         &mut self,
         cx: &mut FrameContext<'_>,

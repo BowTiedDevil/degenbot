@@ -249,6 +249,7 @@ mod tests {
         );
     }
 
+    #[expect(clippy::doc_markdown)]
     /// Regression (SP-4): a dead Sparse-coverage pool is NotViable, not
     /// relabelled SequenceUnavailable by the coverage flag.
     #[test]

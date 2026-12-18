@@ -1763,7 +1763,7 @@ pub fn decode_aave_log(log: &Log) -> Option<DecodedAaveEvent> {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
     use alloy::primitives::{Bytes, Log as AlloyLog};

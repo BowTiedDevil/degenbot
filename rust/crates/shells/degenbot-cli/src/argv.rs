@@ -467,6 +467,7 @@ impl MarketVerifyFlags {
     ///
     /// A non-clap construction that sets both flags is refused here rather than
     /// silently resolving the contradiction differently at each call site.
+    #[expect(clippy::result_large_err)]
     pub fn all_gate(&self) -> Result<bool, CliError> {
         verify_gate(self.verify_all, self.no_verify_all, false, "verify-all")
     }
@@ -503,6 +504,7 @@ impl VerifyFlags {
     /// # Errors
     ///
     /// A non-clap construction that sets both flags is refused by the owner.
+    #[expect(clippy::result_large_err)]
     pub fn chunk_gate(&self) -> Result<bool, CliError> {
         verify_gate(
             self.verify_chunk,
@@ -517,6 +519,7 @@ impl VerifyFlags {
     /// # Errors
     ///
     /// A non-clap construction that sets both flags is refused by the owner.
+    #[expect(clippy::result_large_err)]
     pub fn all_gate(&self) -> Result<bool, CliError> {
         verify_gate(self.verify_all, self.no_verify_all, false, "verify-all")
     }
@@ -524,6 +527,7 @@ impl VerifyFlags {
 
 /// Resolve one mutually-overriding flag pair in its owner: both set is a
 /// refusal, never a per-site expression with its own idea of which wins.
+#[expect(clippy::result_large_err)]
 fn verify_gate(enable: bool, disable: bool, default: bool, name: &str) -> Result<bool, CliError> {
     match (enable, disable) {
         (true, true) => Err(CliError::InvalidArgument(format!(
@@ -1033,6 +1037,7 @@ pub fn console_surfaces(cli: &Cli) -> Surfaces {
 ///
 /// [`CliError`] when an arm needs a driver-domain value no layer supplied, or a
 /// malformed `--chain-id` / `cordon_sim_intake_floor`.
+#[expect(clippy::result_large_err)]
 pub fn resolve(cli: &Cli) -> Result<Command, CliError> {
     resolve_with_env(cli, &ProcessEnv)
 }
@@ -1047,6 +1052,7 @@ pub fn resolve(cli: &Cli) -> Result<Command, CliError> {
 /// # Panics
 ///
 /// Never: a missing subcommand is a typed [`CliError::InvalidArgument`].
+#[expect(clippy::result_large_err)]
 pub fn resolve_with_env(cli: &Cli, env: &dyn EnvVars) -> Result<Command, CliError> {
     let ctx = context(cli, env);
     let Some(command) = &cli.command else {
@@ -1076,6 +1082,7 @@ pub fn write_missing_subcommand_error() {
     );
 }
 
+#[expect(clippy::result_large_err)]
 fn database(command: &DatabaseSub) -> Result<DatabaseCommand, CliError> {
     match command {
         DatabaseSub::Backup => Ok(DatabaseCommand::Backup),
@@ -1171,6 +1178,7 @@ fn exchange(command: &ExchangeSub) -> ExchangeCommand {
     }
 }
 
+#[expect(clippy::result_large_err, clippy::unnecessary_wraps)]
 fn pool(command: &PoolSub) -> Result<PoolCommand, CliError> {
     match command {
         PoolSub::Update {
@@ -1237,6 +1245,7 @@ fn pool(command: &PoolSub) -> Result<PoolCommand, CliError> {
     }
 }
 
+#[expect(clippy::result_large_err)]
 fn aave(command: &AaveSub, cli: &Cli, ctx: &CliContext<'_>) -> Result<AaveCommand, CliError> {
     match command {
         AaveSub::Activate => Ok(AaveCommand::Activate {
@@ -1324,6 +1333,7 @@ fn aave(command: &AaveSub, cli: &Cli, ctx: &CliContext<'_>) -> Result<AaveComman
     }
 }
 
+#[expect(clippy::result_large_err)]
 fn fleet(command: &FleetSub) -> Result<FleetCommand, CliError> {
     match command {
         FleetSub::Posture { command } => match command {
@@ -1451,6 +1461,7 @@ fn facet_of(arg: FacetArg) -> StrategyFacet {
 /// The session chain id for the aave arms, which carry Python's Ethereum
 /// default when NO chain layer named a value. A layer that IS present and
 /// malformed stays an error.
+#[expect(clippy::result_large_err)]
 fn chain_or_default(cli: &Cli, ctx: &CliContext<'_>, default: u64) -> Result<u64, CliError> {
     let cli_layer = cli
         .chain_id
@@ -1489,6 +1500,7 @@ mod tests {
         );
     }
 
+    #[expect(clippy::result_large_err)]
     fn mapped_pool(args: &[&str]) -> Result<PoolCommand, CliError> {
         let cli = Cli::try_parse_from(args).expect("the argv parses");
         let Some(Commands::Pool { command }) = &cli.command else {

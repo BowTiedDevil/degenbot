@@ -268,6 +268,7 @@ impl CmdExecutorBinding {
     /// [`degenbot_executor::deployment_bake::RuntimeVerificationError`] when
     /// the code is absent, a different length, or differs from the designated
     /// bake — naming the region that differs.
+    #[expect(clippy::similar_names)]
     pub fn verify_deployed_code(
         &self,
         deployed_code: &Bytes,

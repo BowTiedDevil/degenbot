@@ -1082,7 +1082,7 @@ fn dispatch_skips_candidates_through_divergent_pools() {
         outcome.candidate_count, 1,
         "only the clean candidate simmed"
     );
-    assert!(outcome.fail_count + outcome.exception_count == 1);
+    assert_eq!(outcome.fail_count + outcome.exception_count, 1);
     // The lifetime tally bumped once.
     assert_eq!(
         pool_divergence.lock().unwrap().total_divergent_dropped(),
@@ -1143,7 +1143,7 @@ fn dispatch_feedback_skips_non_solvercalc_failures() {
     });
 
     // The failed sim carries no captured_swaps → not SolverCalc → no feedback.
-    assert!(outcome.fail_count + outcome.exception_count == 1);
+    assert_eq!(outcome.fail_count + outcome.exception_count, 1);
     // The memo is unchanged — no pools flagged.
     assert!(
         pool_divergence

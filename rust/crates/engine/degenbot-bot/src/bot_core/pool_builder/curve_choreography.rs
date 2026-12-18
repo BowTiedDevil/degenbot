@@ -198,12 +198,11 @@ pub async fn discover_curve_coins(
         // Determine the coin-getter prototype on the first successful coin read.
         if coin_prototype.is_none() {
             let (prototype, failed) = discover_curve_prototype(io, pool, i, block).await;
-            match prototype {
-                Some(p) => coin_prototype = Some(p),
-                None => {
-                    truncated |= failed;
-                    break;
-                }
+            if let Some(p) = prototype {
+                coin_prototype = Some(p);
+            } else {
+                truncated |= failed;
+                break;
             }
         }
         // `coin_prototype` is Some here (we would have broken above otherwise).
@@ -224,12 +223,11 @@ pub async fn discover_curve_coins(
         // `balances(int128)` answers.
         if balance_prototype.is_none() {
             let (prototype, failed) = discover_curve_balance_prototype(io, pool, i, block).await;
-            match prototype {
-                Some(bp) => balance_prototype = Some(bp),
-                None => {
-                    truncated |= failed;
-                    break;
-                }
+            if let Some(bp) = prototype {
+                balance_prototype = Some(bp);
+            } else {
+                truncated |= failed;
+                break;
             }
         }
         let Some(bp) = balance_prototype else { break };
@@ -260,6 +258,7 @@ pub async fn discover_curve_coins(
 /// Determine which coin-getter prototype works by attempting a read of coin index
 /// `i` under both the uint256 and int128 prototypes. Returns the first working
 /// prototype, or `None` if neither returns a non-zero address.
+#[expect(clippy::match_same_arms)]
 async fn discover_curve_prototype(
     io: &impl ContractRead,
     pool: Address,
@@ -291,6 +290,7 @@ async fn discover_curve_prototype(
 /// Determine which balance-getter prototype works by attempting a read of
 /// balance index `i` under both `balances(uint256)` and `balances(int128)`.
 /// Returns the first prototype that answers, or `None` if neither does.
+#[expect(clippy::match_same_arms)]
 async fn discover_curve_balance_prototype(
     io: &impl ContractRead,
     pool: Address,
@@ -613,6 +613,7 @@ pub async fn find_curve_lp_token(
 /// coins, mirroring `detect_metapool` (`is_meta` per registry, base-pool address
 /// resolution with 3Crv fallback, `address[8]` underlying-coins decode with
 /// zero stop).
+#[expect(clippy::single_match_else)]
 pub async fn detect_curve_metapool(
     io: &impl ContractRead,
     pool: Address,

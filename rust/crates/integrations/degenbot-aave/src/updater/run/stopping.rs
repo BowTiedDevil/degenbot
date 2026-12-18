@@ -42,6 +42,7 @@ impl FollowCandidate {
     ///
     /// [`RunError::UnsequencedFollow`] when the anchor is not the branch's next
     /// block: a gap above the watermark would be an advance no phase may claim.
+    #[expect(clippy::result_large_err)]
     pub fn next_after(branch: BranchCursor, anchor: ChainAnchor) -> Result<Self, RunError> {
         SharedFollowCandidate::next_after(branch, anchor)
             .map(Self)

@@ -697,7 +697,7 @@ pub(crate) fn validate_target_shape(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-/// Verify that a LegacyAlembic database carries the minimal recognizable
+/// Verify that a `LegacyAlembic` database carries the minimal recognizable
 /// degenbot schema (and any legacy optional relations have their known shape)
 /// before its marker is trusted.
 ///
@@ -816,8 +816,7 @@ pub(crate) fn preflight_rust_owned_shape(
             }
         }
         object_sql_on(conn, "table", "pool_sync_cursors")?
-            .map(|sql| normalized_ddl(&sql).contains("'discovered'"))
-            .unwrap_or(false)
+            .is_some_and(|sql| normalized_ddl(&sql).contains("'discovered'"))
     } else {
         false
     };

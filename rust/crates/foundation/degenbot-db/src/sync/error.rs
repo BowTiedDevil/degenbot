@@ -138,9 +138,9 @@ pub enum ChunkRefusal {
         "the exchange holds {staged} for V4 PoolManager {manager} pool {pool_hash} while it states {claim} - this run cannot be ordered after it; remedy: resume initialization (`degenbot pool update`) or reset the exchange (`degenbot pool reset`)"
     )]
     BootstrapStagedV4 {
-        /// The PoolManager that owns the staged pool.
+        /// The `PoolManager` that owns the staged pool.
         manager: Address,
-        /// The managed pool's bytes32 PoolId (its database `pool_hash`).
+        /// The managed pool's bytes32 `PoolId` (its database `pool_hash`).
         pool_hash: B256,
         /// A staged row or a map stamped ahead of this run's events.
         staged: StagedState,

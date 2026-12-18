@@ -40,7 +40,7 @@ fn pool_hash(seed: u8) -> String {
     format!("0x{}", format!("{seed:02x}").repeat(32))
 }
 
-/// A temp DB with one exchange, one PoolManager, two tokens, and no pools.
+/// A temp DB with one exchange, one `PoolManager`, two tokens, and no pools.
 fn seeded() -> (TempDir, std::path::PathBuf, i64) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("naming-family.db");

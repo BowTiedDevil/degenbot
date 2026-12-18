@@ -1468,7 +1468,7 @@ impl PyLiquidityPool {
     /// This is the uniform family-guard primitive every `from_handle`
     /// seam asserts against — dispatches on the `PoolEntry` variant
     /// directly, so it is correct for every registered family. `variant` is
-    /// the reserve-pair discriminator (V2 and AerodromeV2) and returns `""`
+    /// the reserve-pair discriminator (V2 and `AerodromeV2`) and returns `""`
     /// for families with no string variant.
     #[getter]
     fn pool_family(&self, py: Python<'_>) -> PyResult<String> {
@@ -3527,6 +3527,7 @@ pub struct PyCurveView {
 
 /// Translate a Curve provider failure into a Python exception naming what
 /// failed, instead of letting callers read it as a provider-less pool.
+#[expect(clippy::needless_pass_by_value)]
 fn curve_provider_err(context: &str, error: CurveDataProviderError) -> pyo3::PyErr {
     let reason = match error {
         CurveDataProviderError::FetchFailed => "RPC fetch failed",

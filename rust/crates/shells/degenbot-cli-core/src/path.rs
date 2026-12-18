@@ -59,6 +59,7 @@ impl PathCommand {
 /// [`CliError::OperatorRefused`] for a `{"ok": false}` host reply;
 /// [`CliError::OperatorProtocol`] for an unreachable socket or a malformed
 /// response.
+#[expect(clippy::result_large_err)]
 pub(crate) fn execute(command: &PathCommand, ctx: &CliContext<'_>) -> Result<PathReport, CliError> {
     match command {
         PathCommand::Add {
@@ -96,6 +97,7 @@ pub(crate) fn execute(command: &PathCommand, ctx: &CliContext<'_>) -> Result<Pat
 }
 
 /// Send one path request and return the host's ok frame (or its refusal).
+#[expect(clippy::result_large_err)]
 fn call(
     ctx: &CliContext<'_>,
     socket: Option<&str>,

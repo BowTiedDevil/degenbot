@@ -118,6 +118,7 @@ impl ForwardLoop<'_> {
     /// # Errors
     ///
     /// Every stage refusal the chunk's read phase and commit report.
+    #[expect(clippy::result_large_err)]
     pub(super) async fn drive_chunks(
         &self,
         writer: &mut CatchUpWriter<'_>,
@@ -196,6 +197,7 @@ impl ForwardLoop<'_> {
 
     /// Commit ONE chunk: its exact first-block and terminal anchors, its shared
     /// read phase, and its single transaction through the writer's capability.
+    #[expect(clippy::result_large_err)]
     async fn drive_chunk(
         &self,
         writer: &mut CatchUpWriter<'_>,
@@ -320,11 +322,13 @@ impl ForwardLoop<'_> {
     }
 
     /// Resolve one height to its exact anchor, under the run's own taxonomy.
+    #[expect(clippy::result_large_err)]
     pub(super) async fn anchor_at(&self, number: u64) -> Result<ChainAnchor, RunError> {
         Ok(resolve_anchor_at_for_chain(self.provider, self.chain, number).await?)
     }
 
     /// Refuse an anchor from another chain: an anchor is chain-local evidence.
+    #[expect(clippy::result_large_err)]
     pub(super) fn require_chain(&self, anchor: ChainAnchor) -> Result<(), RunError> {
         if anchor.chain_id() == self.chain {
             return Ok(());

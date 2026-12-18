@@ -174,7 +174,7 @@ pub(crate) fn loaded() -> &'static ::degenbot_config::LoadedConfig {
     if let Some(loaded) = read_layers() {
         return loaded;
     }
-    *FLOOR.get_or_init(|| Box::leak(Box::new(floor_loaded())))
+    FLOOR.get_or_init(|| Box::leak(Box::new(floor_loaded())))
 }
 
 /// Read the published layers, ignoring a poisoned writer.

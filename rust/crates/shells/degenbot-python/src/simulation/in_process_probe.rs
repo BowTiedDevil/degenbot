@@ -218,6 +218,7 @@ fn smoke_v2_path(path_id: u64) -> SimulatePath {
 /// `ProviderResult` is honored for parity with the production signature).
 #[pyfunction]
 #[pyo3(signature = (path_id, runtime_bytecode))]
+#[expect(unused_must_use)]
 pub fn simulate_in_process_revert_probe<'py>(
     py: Python<'py>,
     path_id: u64,
@@ -311,6 +312,7 @@ pub fn simulate_in_process_revert_probe<'py>(
 /// surfacing as a Python error.
 #[pyfunction]
 #[pyo3(signature = (path_id))]
+#[expect(unused_must_use)]
 pub fn simulate_in_process_success_probe(
     py: Python<'_>,
     path_id: u64,

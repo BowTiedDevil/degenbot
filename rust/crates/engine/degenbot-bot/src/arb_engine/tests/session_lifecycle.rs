@@ -143,6 +143,7 @@ fn crawl_config_for_test() -> CrawlConfig {
 // ── the public projection: 9 poses x 11 events ──────────────────────────────
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn the_pump_session_table_is_total_over_nine_poses_by_eleven_events() {
     // The grid's SHAPE is the contract: every pose answers every event, and an
     // edge added or removed anywhere has to be acknowledged here.

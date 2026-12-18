@@ -393,24 +393,21 @@ fn drive(
             envelope(TxKind::Call(to), data, gas, nonce),
         ),
     };
-    let (result, trace) = match inspector {
-        Some(inspector) => {
-            let executed = evm
-                .evm
-                .transact_with_inspector(&tx, inspector)
-                .map_err(|error| {
-                    HarnessFailed::new(SetupStep::Transaction, SetupError::Rejected(error))
-                })?;
-            let result = executed.commit();
-            let trace = inspector.drain().trace;
-            (result, Some(trace))
-        }
-        None => {
-            let executed = evm.evm.transact(&tx).map_err(|error| {
+    let (result, trace) = if let Some(inspector) = inspector {
+        let executed = evm
+            .evm
+            .transact_with_inspector(&tx, inspector)
+            .map_err(|error| {
                 HarnessFailed::new(SetupStep::Transaction, SetupError::Rejected(error))
             })?;
-            (executed.commit(), None)
-        }
+        let result = executed.commit();
+        let trace = inspector.drain().trace;
+        (result, Some(trace))
+    } else {
+        let executed = evm.evm.transact(&tx).map_err(|error| {
+            HarnessFailed::new(SetupStep::Transaction, SetupError::Rejected(error))
+        })?;
+        (executed.commit(), None)
     };
     let gas_used = result.tx_gas_used();
     let verdict = if result.status {

@@ -185,6 +185,7 @@ pub(super) fn guard_terminal_transaction_identity(
 /// Returns [`RunError::Db`] on any write failure; the caller drops the
 /// transaction, rolling the whole chunk back.
 #[hotpath::measure(label = "aave.apply.persist")]
+#[expect(clippy::result_large_err)]
 pub(super) fn persist_chunk(
     apply: &AaveChunkApply<'_>,
     resolution: &mut ChunkResolution,
@@ -376,6 +377,7 @@ impl ChunkStage<'_> {
     /// The fetch, log-identity, evidence, seed, dispatch, parse, and exact-read
     /// refusals the stages below report. Every one of them is raised before the
     /// chunk's write transaction opens, so no refusal can move a cursor.
+    #[expect(clippy::result_large_err)]
     pub(super) async fn prepare<W: ChunkPreparation>(
         mut self,
         writer: &mut W,
@@ -461,6 +463,7 @@ impl ChunkStage<'_> {
     /// The reserve-fact acquisition's exact-read refusals (raised before the
     /// window opens), the seed's own read/intern/decode refusals, and the
     /// capability's coordination refusals.
+    #[expect(clippy::result_large_err)]
     async fn load_seed<W: ChunkPreparation>(
         &self,
         writer: &mut W,
@@ -508,6 +511,7 @@ impl ChunkStage<'_> {
     ///
     /// The fetch refusals, a log set that contradicts its own coordinates, and a
     /// terminal-height log that names another branch.
+    #[expect(clippy::result_large_err)]
     async fn fetch_logs(&mut self) -> Result<(Vec<Log>, Duration), RunError> {
         let db = self.db;
         let fetcher = self.fetcher;
@@ -621,6 +625,7 @@ impl ChunkStage<'_> {
     /// window is its own short writer transaction — never one stretched across
     /// the acquisition — and each is skipped entirely when its gate is off, so
     /// an empty chunk still opens none.
+    #[expect(clippy::result_large_err)]
     async fn acquire_truths<W: ChunkPreparation>(
         &self,
         writer: &mut W,
@@ -769,6 +774,7 @@ fn uncovered_discount_generations(
 /// was re-resolved to a same-height branch between the two reads. Logs below the
 /// terminal height belong to the chunk's own range rather than to the anchor, so
 /// only the terminal height is fenced here.
+#[expect(clippy::result_large_err)]
 fn guard_terminal_evidence(terminal: ChainAnchor, logs: &[Log]) -> Result<(), RunError> {
     let at_terminal: Vec<Log> = logs
         .iter()
@@ -794,6 +800,7 @@ fn guard_terminal_evidence(terminal: ChainAnchor, logs: &[Log]) -> Result<(), Ru
 ///
 /// [`RunError::Verification`] / [`RunError::FullVerification`] carrying the
 /// divergences, and [`RunError::Db`] when a comparison cannot read its rows.
+#[expect(clippy::result_large_err)]
 pub(super) fn verify_chunk(
     apply: &AaveChunkApply<'_>,
     report: &ChunkCoreReport,
@@ -871,6 +878,7 @@ pub(super) fn cleanup_zero_balances(
 ///
 /// Every [`persist_chunk`], [`verify_chunk`], and
 /// [`cleanup_zero_balances`] refusal, and the chunk's core report.
+#[expect(clippy::result_large_err)]
 pub(super) fn apply_journal_free_chunk(
     apply: &AaveChunkApply<'_>,
     resolution: &mut ChunkResolution,

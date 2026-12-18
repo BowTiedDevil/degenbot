@@ -965,7 +965,7 @@ impl RecordingTransport {
         };
         let digest = try_entry_digest(&response)
             .map_err(|error| format!("response for {} cannot be hashed: {error}", req.method()))?;
-        let entry = CassetteEntry { digest, response };
+        let entry = CassetteEntry { response, digest };
         self.entries.lock().entry(key).or_insert(entry);
         Ok(())
     }

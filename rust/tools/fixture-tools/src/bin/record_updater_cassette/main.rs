@@ -1660,9 +1660,8 @@ mod tests {
             "--out",
             "x.json.zst",
         ]));
-        let kind_error = match kind {
-            Err(error) => error,
-            Ok(_) => panic!("--kind pool must be refused"),
+        let Err(kind_error) = kind else {
+            panic!("--kind pool must be refused");
         };
         assert!(
             kind_error.contains("expected aave | aave-run"),
@@ -1682,9 +1681,8 @@ mod tests {
             "--out",
             "x.json.zst",
         ]));
-        let factory_error = match factory_flag {
-            Err(error) => error,
-            Ok(_) => panic!("--factory must be refused as unknown"),
+        let Err(factory_error) = factory_flag else {
+            panic!("--factory must be refused as unknown");
         };
         assert!(
             factory_error.contains("unknown flag \"--factory\""),

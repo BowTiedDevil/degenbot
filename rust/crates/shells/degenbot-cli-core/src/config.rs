@@ -82,6 +82,7 @@ impl ConfigCommand {
 /// the operator named that is unreadable, unparsable, or holds an invalid
 /// value), or [`CliError::InvalidArgument`] when no config file location
 /// resolves for `config path`.
+#[expect(clippy::result_large_err)]
 pub(crate) fn execute(
     command: ConfigCommand,
     ctx: &CliContext<'_>,
@@ -107,6 +108,7 @@ enum ConfigTarget {
 
 /// `config get`: read the value out of the very inventory `config show`
 /// renders, so the two arms cannot disagree about a value or its layer.
+#[expect(clippy::result_large_err)]
 fn get(ctx: &CliContext<'_>, key: &str) -> Result<ConfigReport, CliError> {
     let wanted = inventory_key(key);
     let ConfigReport::Shown { values, .. } = show(ctx, true)? else {
@@ -147,6 +149,7 @@ fn inventory_key(key: &str) -> String {
 
 /// `config set`: confirm (unless forced) then write through the single
 /// validate-before-write path.
+#[expect(clippy::result_large_err)]
 fn set(
     ctx: &CliContext<'_>,
     prompter: &dyn Prompter,
@@ -181,6 +184,7 @@ fn set(
 
 /// `config unset`: confirm (unless forced) then drop the override so the
 /// declared default applies again.
+#[expect(clippy::result_large_err)]
 fn unset(
     ctx: &CliContext<'_>,
     prompter: &dyn Prompter,
@@ -211,6 +215,7 @@ fn unset(
 }
 
 /// Resolve one operator-spelled key into a declared key or a `StrMap` entry.
+#[expect(clippy::result_large_err)]
 fn resolve_target(path: &str) -> Result<ConfigTarget, CliError> {
     if let Some(decl) = SCHEMA.iter().find(|decl| decl.toml_path == path) {
         return Ok(ConfigTarget::Scalar(decl));
@@ -234,6 +239,7 @@ fn resolve_target(path: &str) -> Result<ConfigTarget, CliError> {
     )))
 }
 
+#[expect(clippy::result_large_err)]
 fn confirm_mutation(prompter: &dyn Prompter, force: bool, message: &str) -> Result<(), CliError> {
     if force || prompter.confirm(message, false) {
         Ok(())
@@ -262,6 +268,7 @@ fn shadow_outcome(ctx: &CliContext<'_>, env_name: &str) -> MutationOutcome {
 
 /// The `show` arm over the context's ONE loaded config, so every line reports
 /// the same load the resolvers read.
+#[expect(clippy::result_large_err)]
 fn show(ctx: &CliContext<'_>, resolved: bool) -> Result<ConfigReport, CliError> {
     let loaded = ctx.loaded_config()?;
     let mut values = Vec::new();

@@ -2553,6 +2553,7 @@ mod tests {
     /// engine's production sim seam — fixed outcomes, bucket tallies, and
     /// deep revert attribution (ADR-089).
     #[test]
+    #[expect(unused_must_use)]
     fn simulate_in_process_revert_fixtures_characterize_the_seam() {
         for (path_id, bytecode, bucket, label, revert_data) in [
             // The INVALID-executor fixture: Halt, no data, its own halt bucket.
@@ -2764,6 +2765,7 @@ mod tests {
 
     /// The fixture `CacheDB` for a declared-code build: the state overrides and
     /// nothing else (the receipt needs no auxiliary contract code).
+    #[expect(unused_must_use)]
     fn smoke_cache_db(ctx: &SimulateContext<'_>) -> ::evm2::evm::InMemoryDB {
         let mut db = ::evm2::evm::InMemoryDB::default();
         degenbot_simulation::sim::evm2::state_override::apply_simulation_overrides(
@@ -3713,6 +3715,7 @@ mod tests {
     /// Reuses the reverting-path smoke fixture (exec() call [3] reverts ->
     /// `Ok(None)` -> `not_profitable`).
     #[test]
+    #[expect(unused_must_use)]
     fn simulate_span_records_verdict_for_reverting_path() {
         span_capture::install_scoped(|cap| {
             const UNIQUE_PATH_ID: u64 = 991_234;
@@ -3763,6 +3766,7 @@ mod tests {
     /// verdict on it) rather than open a duplicate same-named span nested
     /// under `degenbot.simulate.inline`.
     #[test]
+    #[expect(unused_must_use)]
     fn caller_held_sim_span_is_reused_not_duplicated() {
         span_capture::install_scoped(|cap| {
             const UNIQUE_PATH_ID: u64 = 991_235;

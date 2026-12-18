@@ -283,6 +283,7 @@ impl BackrunWire {
 impl BackrunWire {
     /// The wire's frame handling without the session socket: this feed writes
     /// nothing, so tests drive the real handler directly.
+    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn handle_frame_inner(
         &mut self,
         shared: &PumpShared,

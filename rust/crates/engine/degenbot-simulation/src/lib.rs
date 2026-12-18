@@ -22,6 +22,11 @@
 // to match the peer core crates.
 #![expect(clippy::doc_markdown)]
 
+// The JIT runner records through `degenbot-bot::instruments` behind the
+// `evm2-jit` feature; this default-build anchor keeps Cargo's unused-dependency
+// scan able to see the dependency's owner.
+use degenbot_bot as _;
+
 /// The canonical EIP-7928 block-access-list types (`alloy-eip7928`) this engine
 /// decodes with, re-exported so a consumer or fixture names the SAME codec
 /// family instead of pinning a second copy of it.

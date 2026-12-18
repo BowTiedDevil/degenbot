@@ -485,6 +485,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::assert_is_empty)]
     fn v24_spec_loading_tracks_the_configuration_only_active_flag() {
         let db = write_db();
         let factory = address!("0x1F98431c8aD98523631AE4a59f267346ea31F984");

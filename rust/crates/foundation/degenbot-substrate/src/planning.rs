@@ -631,6 +631,7 @@ impl Workspace {
 
     /// The full evaluate verdict for one declared index. Private: the
     /// tri-state split matters only to `evaluate`/`resolve_debug`.
+    #[expect(clippy::manual_let_else)]
     fn evaluate_verbose(&mut self, path_idx: usize, min_profit: U256) -> EvalVerbose {
         let Some(hops) = self.paths.get(path_idx).cloned() else {
             return EvalVerbose::NoSuchPath;

@@ -341,6 +341,7 @@ fn the_fresh_head_carries_the_cursor_state_and_no_projection_persistence() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn upgrading_a_genuine_v9_file_classifies_it_and_converges_on_the_head() {
     let dir = TempDir::new().unwrap();
     let path = fresh(dir.path(), "v9.db");

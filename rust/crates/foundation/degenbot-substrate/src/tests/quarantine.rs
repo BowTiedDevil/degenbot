@@ -953,7 +953,7 @@ fn quarantined_pool_backfill_always_fully_drained() {
 /// blocks — every pool's pin's `update_block` ≤ `last_complete_block`
 /// while Quarantined (the family-level closure of the single-pool fix).
 #[test]
-#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[expect(clippy::too_many_lines)]
 fn concurrent_registration_lifecycle_invariant() {
     use crate::state_lock::{LockSite, StateLock};
     use alloy::primitives::U128;

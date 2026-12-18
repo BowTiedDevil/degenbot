@@ -36,7 +36,7 @@ impl TransactionOperationsParser<'_, '_> {
     /// types; liquidation, GHO-liquidation, GHO-flash-loan and unknown
     /// operations fall through unvalidated. Kept as a single fn because each
     /// arm is a few predicate checks.
-    #[expect(clippy::too_many_lines)]
+    #[expect(clippy::match_same_arms)]
     pub(super) fn validate_operation(op: &mut Operation<'_>) -> Result<(), ParseError> {
         // Collect miss-pattern messages; a non-empty result refuses the parse
         // rather than leaving an unread Vec on a returned operation.

@@ -168,6 +168,7 @@ fn narrow_to_i128(v: I256) -> Result<i128, LiquidityMappingError> {
 
 /// Compute the update without mutating the map, so validation can run before
 /// the caller's map is consumed.
+#[expect(clippy::too_many_arguments, clippy::type_complexity)]
 fn plan_update(
     tick_data: &HashMap<i32, LiquidityAtTick>,
     tick: i32,
@@ -221,6 +222,7 @@ fn plan_update(
 }
 
 /// Validate a liquidity update against a borrowed map without consuming it.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn check_liquidity_mapping_update(
     tick_data: &HashMap<i32, LiquidityAtTick>,
     tick: i32,

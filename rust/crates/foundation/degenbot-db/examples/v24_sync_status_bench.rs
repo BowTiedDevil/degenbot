@@ -3,21 +3,7 @@
 //! Frozen procedure: benches/v24_sync_status_procedure.md
 //! Mandatory arm SQL snapshot: benches/v24_mandatory_arm.sql
 
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::print_stdout,
-    clippy::print_stderr,
-    clippy::too_many_lines,
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_lossless,
-    clippy::pedantic,
-    clippy::missing_panics_doc,
-    clippy::missing_errors_doc
-)]
+#![expect(clippy::print_stdout, clippy::print_stderr, clippy::pedantic)]
 
 use std::error::Error;
 use std::fs;
@@ -377,6 +363,10 @@ fn generate_fixture(path: &Path) -> Result<Value, Box<dyn Error>> {
              (4, 8453, '0x0000000000000000000000000000000000000004', 'T4', 'T4', 18);",
         )?;
 
+        #[expect(
+            clippy::type_complexity,
+            reason = "fixture tuple mirrors the exchange columns in insert order"
+        )]
         let exchanges: Vec<(i64, i64, &str, i64, Option<i64>, Option<&str>, Option<i64>)> = vec![
             (1, 1, "uniswap_v3", 1, Some(100), Some("forward"), None),
             (2, 1, "sushiswap_v3", 0, None, Some("cold_boot"), Some(1)),
@@ -1239,8 +1229,8 @@ fn child_write(args: &[String]) -> Result<Value, Box<dyn Error>> {
                 params![PENDING_EXCHANGE_ID, SNAPSHOT_BATCH_SIZE as i64],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
             )?;
-            let collected = rows.collect::<Result<Vec<_>, _>>()?;
-            collected
+
+            rows.collect::<Result<Vec<_>, _>>()?
         };
         if batch.len() != SNAPSHOT_BATCH_SIZE {
             return Err(format!(

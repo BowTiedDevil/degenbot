@@ -912,6 +912,7 @@ mod tests {
     /// caller-supplied host-lock scope: one detach per call, and construction
     /// I/O runs while detached.
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn build_doors_run_the_whole_scope_inside_the_supplied_detach() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

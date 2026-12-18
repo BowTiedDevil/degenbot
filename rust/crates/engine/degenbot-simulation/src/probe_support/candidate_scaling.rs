@@ -1255,6 +1255,7 @@ mod tests {
     /// panicking/wrapping in the denominator, and a pooled pair of corpora sums
     /// their counts instead of keeping only the last.
     #[test]
+    #[expect(clippy::cast_precision_loss)]
     fn scenario_rates_refuses_an_over_counted_write_only_size() {
         let broken = super::CorpusFacts {
             write_only_entries: Some(

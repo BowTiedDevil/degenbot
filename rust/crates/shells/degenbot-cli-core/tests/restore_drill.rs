@@ -9,7 +9,6 @@
 //! environment variable behind one lock.
 #![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::panic,
     clippy::too_many_lines,
     reason = "restore drill assertions are intentionally exhaustive"
@@ -141,6 +140,7 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+#[expect(clippy::needless_raw_string_hashes)]
 fn static_previous_binary(dir: &Path) -> PathBuf {
     write_script(
         dir,
@@ -495,6 +495,7 @@ fn cli_restore_live_destination_writer_excluded_and_destination_unchanged() {
 }
 
 #[test]
+#[expect(clippy::used_underscore_binding)]
 fn cli_restore_handles_wal_shm_hot_journal_and_combined_sidecars() {
     let _lock = env_lock();
     for (index, (wal, shm, journal)) in [
@@ -755,6 +756,7 @@ fn cli_restore_crash_at_every_manifest_phase_recovers_exact_phase_outcome() {
 }
 
 #[test]
+#[expect(clippy::needless_borrow)]
 fn cli_staged_recovery_cleans_complete_staging_set_and_dirs() {
     let _lock = env_lock();
     let dir = TempDir::new().unwrap();

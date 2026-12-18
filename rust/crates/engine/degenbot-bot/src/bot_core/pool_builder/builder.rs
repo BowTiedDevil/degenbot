@@ -225,6 +225,7 @@ const UNKNOWN_SYMBOL: &str = "UNKNOWN";
 /// fallback contract the Python builder seam carries. The selector, decode,
 /// fallback, and per-token degradation mechanics live in the shared read;
 /// what a `None` becomes is the caller's policy.
+#[expect(clippy::missing_errors_doc)]
 pub async fn fetch_erc20_metadata_batch(
     read: &impl ContractRead,
     addresses: &[Address],

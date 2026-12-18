@@ -83,6 +83,7 @@ pub struct ActivatedMarket {
 /// `PyO3` fleet threads + the CLI main thread (no ambient tokio context); it
 /// MUST NOT be called from within ANY `tokio` runtime context — nested
 /// `block_on` panics, the shared runtime included.
+#[expect(clippy::result_large_err)]
 pub fn activate_aave_market(
     database_path: &Path,
     chain_id: i64,
@@ -237,6 +238,7 @@ pub enum ActivationMetadataError {
 /// [`RunError::ExactRead`] when a read cannot be served at that anchor, and
 /// [`RunError::ActivationMetadata`] when a required identity fact was not
 /// established.
+#[expect(clippy::result_large_err)]
 pub async fn fetch_activation_metadata_at(
     provider: &AlloyProvider,
     anchor: ChainAnchor,
@@ -264,6 +266,7 @@ pub async fn fetch_activation_metadata_at(
 /// [`RunError::TerminalAnchor`] when the head resolves to no usable exact anchor
 /// (a missing header, or an endpoint on another chain), plus every error the
 /// anchored read raises.
+#[expect(clippy::result_large_err)]
 pub(crate) async fn fetch_activation_metadata(
     provider: &AlloyProvider,
     chain_id: u64,
@@ -276,6 +279,7 @@ pub(crate) async fn fetch_activation_metadata(
 
 /// A GHO text field: the value, an established nonconforming absence (the
 /// getter answered and reverted), or a refusal carrying the evidence.
+#[expect(clippy::result_large_err)]
 fn optional_gho_text(
     evidence: ReadEvidence<String>,
     address: &Address,
@@ -295,6 +299,7 @@ fn optional_gho_text(
 
 /// The GHO token's decimals: a required fact, so every non-value class is a
 /// refusal rather than a NULL column.
+#[expect(clippy::result_large_err)]
 fn required_gho_decimals(evidence: ReadEvidence<u64>, address: &Address) -> Result<i64, RunError> {
     match evidence {
         ReadEvidence::Value(value) => match i64::try_from(value) {
@@ -323,6 +328,7 @@ fn required_gho_decimals(evidence: ReadEvidence<u64>, address: &Address) -> Resu
 /// pre-upgrade deployment gives for a method it does not implement — exactly
 /// once. A transport failure or a malformed answer names itself instead of
 /// spending a second read on a fact the chain never denied.
+#[expect(clippy::result_large_err)]
 async fn fetch_market_id(reads: &BlockReads<'_>, ap_address: &Address) -> Result<String, RunError> {
     let lower = reads
         .read_evidence::<String>(
@@ -371,6 +377,7 @@ async fn fetch_market_id(reads: &BlockReads<'_>, ap_address: &Address) -> Result
 /// [`RunError::Db`] on a DB failure — including [`DbError::MaintenanceHeld`]
 /// while a participant or another maintenance operation holds the database's
 /// fence.
+#[expect(clippy::result_large_err)]
 pub fn deactivate_aave_market(database_path: &Path, market_id: i64) -> Result<(), RunError> {
     AaveLifecycleWriter::open(database_path)?
         .deactivate(market_id)

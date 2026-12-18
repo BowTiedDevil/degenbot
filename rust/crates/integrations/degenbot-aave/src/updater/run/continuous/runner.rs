@@ -275,6 +275,7 @@ impl<'a, 'db: 'a> ContinuousSyncRunner<'a, 'db> {
     ///
     /// [`ContinuousSyncError`] for every refusal that ended the run; a clean
     /// administrative stop is [`ContinuousSyncReport`], never an error.
+    #[expect(clippy::result_large_err)]
     pub async fn run(self) -> Result<ContinuousSyncReport, ContinuousSyncError> {
         let Self {
             db,
@@ -375,6 +376,7 @@ impl<'a, 'db: 'a> ContinuousSyncRunner<'a, 'db> {
 ///
 /// [`ContinuousSyncError::Refused`] when the observed head is not a chain height,
 /// which no target can be resolved against.
+#[expect(clippy::result_large_err)]
 fn resolved_stop(
     stopping: StoppingPolicy,
     startup: &StartupObservation,
@@ -394,6 +396,7 @@ fn resolved_stop(
 /// # Errors
 ///
 /// The terminal record's own coordination refusal.
+#[expect(clippy::result_large_err)]
 fn finish_bounded(
     writer: CatchUpWriter<'_>,
     report: CatchUpReport,
@@ -427,6 +430,7 @@ fn finish_bounded(
 
 /// The chain identity as the report states it, or the same decode refusal the
 /// engine's own chain check states.
+#[expect(clippy::result_large_err)]
 fn chain_id_of(chain: u64, market_id: i64) -> Result<i64, ContinuousSyncError> {
     i64::try_from(chain).map_err(|_| ContinuousSyncError::Run {
         reason: StopReason::InternalFailure,
@@ -446,6 +450,7 @@ fn wall_ms(started: &Instant, now_ms: i64) -> i64 {
 /// ONE validated observation of the chain's head and finalized watermark, with
 /// the startup's fail-fast classification: a provider-class refusal is the
 /// exhausted observation class, and an unusable fact is structural.
+#[expect(clippy::result_large_err)]
 async fn observe(spec: &ContinuousSyncSpec) -> Result<Observation, ContinuousSyncError> {
     spec.observe.acquire().await.map_err(|error| {
         let reason = error.stop_reason();
@@ -455,6 +460,7 @@ async fn observe(spec: &ContinuousSyncSpec) -> Result<Observation, ContinuousSyn
 
 /// The finalized anchor the observation's watermark names at startup: fail-fast,
 /// so a null watermark refuses before any run is established.
+#[expect(clippy::result_large_err)]
 async fn startup_finalized(
     spec: &ContinuousSyncSpec,
     chain: u64,
@@ -479,6 +485,7 @@ async fn startup_finalized(
 /// The caller's canonical verdict for the stored forward anchor: the node's own
 /// hash at the stored height. A market with no stored pair has no resume anchor
 /// to judge, so the classification ignores the verdict.
+#[expect(clippy::result_large_err)]
 async fn resume_verdict(
     spec: &ContinuousSyncSpec,
     starting: &StartingWriter<'_>,
@@ -506,6 +513,7 @@ async fn resume_verdict(
 /// The startup evidence the classification is decided on: one validated
 /// observation, the finalized anchor it names, and the stored anchor's canonical
 /// verdict.
+#[expect(clippy::result_large_err)]
 async fn startup_observation(
     spec: &ContinuousSyncSpec,
     starting: &StartingWriter<'_>,
@@ -592,6 +600,7 @@ async fn build_engine<'a, 'db>(
 /// catch-up (including a max-chunks cap landing short) is a clean report over
 /// the chunks it committed; every other refusal records one terminal outcome
 /// and releases the fence.
+#[expect(clippy::result_large_err)]
 async fn catch_up_to_baseline<'db>(
     db: &AaveUpdaterDb<'db>,
     writer: CatchUpWriter<'db>,
@@ -803,6 +812,7 @@ impl LoopState {
 /// cursor already covered — takes the SAME `finish` call and leaves the same
 /// record, evidence, and fence release; only the recorded reason differs
 /// (ADR-111 D4, Q22).
+#[expect(clippy::result_large_err)]
 async fn follow_and_finish(
     mut engine: ContinuousBlockEngine<'_, '_>,
     chain_id: i64,
@@ -1242,6 +1252,7 @@ async fn prove_branch(
 /// the same write, so they share one round, never two in a pass. A run that
 /// already holds an admitted lifecycle and no strike pause writes nothing
 /// here: its block commit or recovery owns that write.
+#[expect(clippy::result_large_err)]
 fn resume_canonical_round(
     engine: &mut ContinuousBlockEngine<'_, '_>,
     observation: Observation,

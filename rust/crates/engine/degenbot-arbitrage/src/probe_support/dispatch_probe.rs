@@ -705,7 +705,6 @@ mod tests {
     use super::{block_number, respond, storage_key, DeltaRecorder};
     use alloy::primitives::{Address, U256};
     use alloy::rpc::json_rpc::{Id, Request, SerializedRequest};
-    use serde_json::json;
 
     const IDENTITY: &str = "0x0000000000000000000000000000000000000001";
 

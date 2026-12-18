@@ -222,6 +222,7 @@ pub(crate) fn apply_ev<F: ClStateFixture>(state: &mut F, block: u64, ev: &Ev) {
 }
 
 #[cfg(test)]
+#[expect(clippy::items_after_test_module)]
 mod fixture_guard_tests {
     use super::*;
     use crate::state::v3_state::V3PoolState;

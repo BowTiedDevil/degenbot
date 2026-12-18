@@ -12,7 +12,6 @@ use degenbot_pools::PoolStateUpdate;
 use degenbot_pools::V3StateSync;
 use degenbot_pools::V4StateSync;
 use degenbot_substrate::PoolLookup;
-use std::sync::Arc;
 
 #[pymethods]
 impl PyArbEngine {

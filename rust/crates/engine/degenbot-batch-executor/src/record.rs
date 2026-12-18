@@ -172,6 +172,7 @@ pub enum FailureKind {
 impl FailureKind {
     /// Classify a `FailBuckets` label (the shared revert taxonomy).
     #[must_use]
+    #[expect(clippy::match_same_arms)]
     pub fn from_bucket(bucket: &str) -> Self {
         match bucket {
             "no-profit" => Self::NoProfit,

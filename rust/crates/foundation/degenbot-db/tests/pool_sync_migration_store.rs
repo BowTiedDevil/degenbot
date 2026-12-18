@@ -117,6 +117,7 @@ fn caught_up(exchange_id: i64, subject: MigrationSubject, block: u64) -> Migrati
 /// End to end: stream, apply with a simulated interruption, resume, and prove the
 /// interruption neither lost a write nor re-did one.
 #[test]
+#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn an_interrupted_apply_resumes_at_the_first_unwritten_pool() {
     let (_dir, path, exchange_id) = seeded();
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
@@ -371,6 +372,7 @@ fn a_migrated_cursor_less_pool_leaves_the_remaining_set() {
 /// The reader's attribution rule: the exchange comes from the ROW, and a row that
 /// cannot be attributed to the bound exchange is refused rather than defaulted.
 #[test]
+#[expect(clippy::cast_possible_wrap)]
 fn the_reader_attributes_from_the_row_and_refuses_a_foreign_one() {
     let (_dir, path, exchange_id) = seeded();
     let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
@@ -467,6 +469,7 @@ fn a_cursor_naming_another_exchange_is_refused_by_the_bound_store() {
 
 /// A pool the migration does not need is untouched by a pass over the others.
 #[test]
+#[expect(clippy::cast_possible_wrap)]
 fn a_pool_already_at_its_target_is_not_rebuilt() {
     let (_dir, path, exchange_id) = seeded();
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();

@@ -525,6 +525,7 @@ fn clear_record(
 }
 
 /// Read the reset facts from the transaction the reset wrote.
+#[expect(clippy::type_complexity)]
 fn read_reset_facts(
     conn: &Connection,
     exchange_id: i64,
@@ -1103,6 +1104,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn reset_purges_one_exchange_and_leaves_every_other_projection_byte_identical() {
         let dir = TempDir::new().unwrap();
         let (path, v3, v4) = two_exchange_database(dir.path());
@@ -1449,6 +1451,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::used_underscore_binding)]
     fn the_next_run_sees_no_registry_subjects_after_reset() {
         let dir = TempDir::new().unwrap();
         let (path, v3, _v4) = two_exchange_database(dir.path());

@@ -222,6 +222,7 @@ impl IntV3TickRangeHop {
     /// fits in U256 (128 + 160 bits = 288 bits — fits in U512). The
     /// numerator L · 2^96 fits in u128 + 96 = 224 bits — fits in U256.
     #[must_use]
+    #[expect(clippy::missing_panics_doc)]
     pub fn compute_virtual_reserves(&self) -> (U256, U256) {
         let l = U256::from(self.liquidity);
         let sp = self.sqrt_price_x96;

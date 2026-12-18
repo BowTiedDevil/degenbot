@@ -123,7 +123,7 @@ pub enum PoolCreationToWrite {
     },
 }
 
-/// A V4 pool's full follow identity: emitting PoolManager and PoolId hex.
+/// A V4 pool's full follow identity: emitting `PoolManager` and `PoolId` hex.
 pub type V4PoolIdentity = (Address, String);
 
 /// The decoded chunk data the driver built from RPC — the input to
@@ -369,6 +369,7 @@ pub fn map_pool_creation(
 ///
 /// Returns [`DbError`](degenbot_db::DbError) on any write/query failure - the
 /// caller drops the `Transaction` (rollback) on `Err`.
+#[expect(clippy::too_many_lines)]
 pub fn apply_chunk_relations(
     apply: &PoolChunkApply<'_>,
     chain_id: i64,
@@ -622,7 +623,7 @@ fn in_scope_v3_creation_tick_spacing(
     })
 }
 
-/// The V4 twin of [`in_scope_v3_creation_tick_spacing`], keyed by manager and PoolId.
+/// The V4 twin of [`in_scope_v3_creation_tick_spacing`], keyed by manager and `PoolId`.
 fn in_scope_v4_creation_tick_spacing(
     manager: Address,
     pool_hash: &str,

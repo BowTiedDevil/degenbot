@@ -877,6 +877,7 @@ mod tests {
         );
     }
 
+    #[expect(clippy::needless_pass_by_value)]
     fn aggregate_fixture(calls: HashMap<String, Option<String>>) -> OfflineProvider {
         OfflineProvider::from_json_str(
             &serde_json::json!({

@@ -629,6 +629,7 @@ mod tests {
     /// polling `changed()` once returns Pending for a live publisher and Ready
     /// (the closed error) once every publisher is gone — a deterministic fact,
     /// not a timed wait.
+    #[expect(clippy::unused_async)]
     async fn fake_head_liveness(mut head: HeadSubscription) -> bool {
         futures_util::FutureExt::now_or_never(head.changed()).is_none()
     }

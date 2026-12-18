@@ -814,6 +814,7 @@ impl SubmissionLedger {
         clippy::expect_used,
         reason = "a non-terminal record admits every reconcile event by construction (the state table is pinned total by the_state_transition_table_is_total_and_closed); a table/classifier disagreement must be a loud invariant failure rather than a silently dropped notification"
     )]
+    #[expect(clippy::missing_panics_doc)]
     pub fn reconcile(&self, confirmed: u64, outstanding: &[u64]) -> Vec<Notification> {
         let outstanding: BTreeSet<u64> = outstanding.iter().copied().collect();
         let mut state = self.state.lock();

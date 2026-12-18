@@ -255,6 +255,7 @@ fn smoke_v2_path(path_id: u64) -> SimulatePath {
 /// fixture through the `simulate_in_process_revert_probe` PyO3 binding.
 #[test]
 #[expect(clippy::too_many_lines)]
+#[expect(unused_must_use)]
 fn inspector_dual_driver_parity_cafebabe_revert() {
     let fx = load_fixture();
     let provider = mock_no_rpc_provider();

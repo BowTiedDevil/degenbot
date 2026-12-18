@@ -3797,7 +3797,7 @@ class Pool:
         This is the uniform family-guard primitive every `from_handle`
         seam asserts against — dispatches on the `PoolEntry` variant
         directly, so it is correct for every registered family. `variant` is
-        the reserve-pair discriminator (V2 and AerodromeV2) and returns `""`
+        the reserve-pair discriminator (V2 and `AerodromeV2`) and returns `""`
         for families with no string variant.
         """
     @property

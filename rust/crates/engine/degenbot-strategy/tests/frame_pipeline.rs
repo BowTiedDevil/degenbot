@@ -897,6 +897,7 @@ fn usdc_quoted_pair_admits_with_quote_orientation() {
 /// rides the JSONL detail) instead of dropping into an unexplained
 /// no-candidate. Positive path: a known V2 address still types as `V2Pair`.
 #[test]
+#[expect(clippy::too_many_lines)]
 fn unsupported_family_observes_loudly_not_silently() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("connectors.db");

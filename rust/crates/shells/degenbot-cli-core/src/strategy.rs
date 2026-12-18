@@ -101,6 +101,7 @@ impl StrategyFacet {
     /// # Errors
     ///
     /// [`CliError::InvalidArgument`] naming the accepted spellings.
+    #[expect(clippy::result_large_err)]
     pub fn parse(raw: &str) -> Result<Self, CliError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "settlement" => Ok(Self::Settlement),
@@ -257,6 +258,7 @@ impl From<WriteOutcome> for MutationOutcome {
 ///
 /// [`CliError`] for an unsettled activation, an off-allowlist endpoint, an
 /// unknown or facet-foreign key, or a config read/write failure.
+#[expect(clippy::result_large_err)]
 pub(crate) fn execute(
     command: &StrategyCommand,
     ctx: &CliContext<'_>,
@@ -366,12 +368,14 @@ fn endpoint_summary(
 }
 
 /// Load the file-backed config through the standard loader (env included).
+#[expect(clippy::result_large_err)]
 fn load(file: &Path, ctx: &CliContext<'_>) -> Result<degenbot_config::LoadedConfig, CliError> {
     ctx.load_bot_config_at(file)
 }
 
 /// The activate arm: settle the posture THEN set `active` (an activation can
 /// never leave the config in a state the readiness gate would refuse).
+#[expect(clippy::result_large_err)]
 fn activate(
     facet: StrategyFacet,
     endpoints: Option<&String>,
@@ -457,6 +461,7 @@ fn activate(
 /// Write the optional endpoints key and the required activation key as one
 /// command-level transaction: snapshot the file, apply each write through the
 /// one config writer, and restore the snapshot if the second write fails.
+#[expect(clippy::result_large_err)]
 fn write_activation_pair(
     file: &Path,
     endpoints_key: &'static degenbot_config::KeyDecl,
@@ -520,6 +525,7 @@ fn facet_has_settled_choice(
 }
 
 /// Resolve a `set`/`default` key against the facet's declared section.
+#[expect(clippy::result_large_err)]
 fn facet_lookup(
     facet: StrategyFacet,
     key: &str,
@@ -983,7 +989,7 @@ mod tests {
             &env,
         )
         .expect_err("the invalid activation write must refuse");
-        assert!(!error.message().is_empty());
+        assert_ne!(error.message(), "");
         assert_eq!(
             std::fs::read(&file).expect("config readable"),
             original,

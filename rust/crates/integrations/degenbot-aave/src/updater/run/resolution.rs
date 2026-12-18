@@ -134,6 +134,7 @@ impl<'a, 'span> TransactionResolution<'a, 'span> {
     /// A resolution refusal (an exact read or a seed hole), a substrate
     /// projection failure, or the projection refusal of an effect the view
     /// cannot interpret under the generation it names.
+    #[expect(clippy::result_large_err)]
     pub(crate) async fn apply_configuration(
         &mut self,
         tx_logs: &[&Log],
@@ -185,6 +186,7 @@ impl<'a, 'span> TransactionResolution<'a, 'span> {
     /// reduction refusal (mapped onto the run's taxonomy after the
     /// `AAVE-PARSE-FAIL` diagnostic states its coordinates), or a follow-up read
     /// the exact parent position cannot serve.
+    #[expect(clippy::result_large_err)]
     pub(super) async fn resolve(
         mut self,
         provider: &AlloyProvider,
@@ -266,6 +268,7 @@ impl<'a, 'span> TransactionResolution<'a, 'span> {
     /// names, a projection refusal for a position the view never resolved, an
     /// exact read failure, a short `balanceOf` return, or a composition the pure
     /// calculator refuses.
+    #[expect(clippy::result_large_err)]
     async fn resolve_requests(
         &mut self,
         requests: Vec<ResolutionRequest>,
@@ -353,6 +356,7 @@ impl<'a, 'span> TransactionResolution<'a, 'span> {
     ///
     /// A seed hole for the user the position names, a `ray_mul` overflow, or a
     /// rate the pure calculator refuses.
+    #[expect(clippy::result_large_err)]
     fn apply_refresh(
         &mut self,
         plan: RefreshPlan,
@@ -755,6 +759,7 @@ mod tests {
     }
 
     /// Drive one transaction's refresh pass at its own event boundary.
+    #[expect(clippy::result_large_err)]
     fn refresh_in_boundary(
         substrate: &mut ChunkSubstrate,
         view: &mut ProjectionView,

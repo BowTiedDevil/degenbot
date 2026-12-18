@@ -427,11 +427,11 @@ pub fn json_to_py_with_hexbytes(
     )
 }
 
-fn json_to_py_inner<'py>(
-    py: Python<'py>,
+fn json_to_py_inner(
+    py: Python<'_>,
     value: serde_json::Value,
     rule: FieldRule,
-) -> PyResult<Bound<'py, PyAny>> {
+) -> PyResult<Bound<'_, PyAny>> {
     match value {
         serde_json::Value::Null => Ok(py.None().into_bound(py)),
         serde_json::Value::Bool(b) => {
@@ -1291,7 +1291,7 @@ mod tests {
                 let log = log.cast::<PyDict>().unwrap();
                 let ctx = format!("receipt.logs[{index}]");
                 let mut log_seen = HashSet::new();
-                assert_fields(&log, LOG_WIRE_KINDS, true, &mut log_seen, &ctx);
+                assert_fields(log, LOG_WIRE_KINDS, true, &mut log_seen, &ctx);
             }
 
             for (key, _) in RECEIPT_WIRE_KINDS {
@@ -1327,7 +1327,7 @@ mod tests {
                 let tx = tx.cast::<PyDict>().unwrap();
                 let ctx = format!("block.transactions[{index}]");
                 let mut tx_seen = HashSet::new();
-                assert_fields(&tx, TRANSACTION_WIRE_KINDS, false, &mut tx_seen, &ctx);
+                assert_fields(tx, TRANSACTION_WIRE_KINDS, false, &mut tx_seen, &ctx);
                 assert!(
                     tx_seen.contains("nonce") && tx_seen.contains("chainId"),
                     "{ctx}: nested transaction quantities must be declared"
@@ -1350,7 +1350,7 @@ mod tests {
                 let ctx = format!("block.withdrawals[{index}]");
                 let mut withdrawal_seen = HashSet::new();
                 assert_fields(
-                    &withdrawal,
+                    withdrawal,
                     WITHDRAWAL_WIRE_KINDS,
                     true,
                     &mut withdrawal_seen,

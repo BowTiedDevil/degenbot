@@ -168,7 +168,7 @@ mod tests {
         static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static EXPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn first_hook(samples: &[RoleGaugeSample]) {
-            let _ = SEEN.store(samples.len(), std::sync::atomic::Ordering::Relaxed);
+            let () = SEEN.store(samples.len(), std::sync::atomic::Ordering::Relaxed);
             let _ = EXPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         fn losing_hook(_samples: &[RoleGaugeSample]) {}

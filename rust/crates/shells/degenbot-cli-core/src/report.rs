@@ -369,6 +369,7 @@ pub struct ClearUpdaterOutcome {
 impl DatabaseReport {
     /// The operator-facing lines for this report.
     #[must_use]
+    #[expect(clippy::too_many_lines)]
     pub fn render_lines(&self) -> Vec<String> {
         match self {
             Self::BackedUp { backup, report, .. } => {
@@ -934,7 +935,7 @@ fn coordinated_lines(chain_id: i64, sync: &CoordinatedSync) -> Vec<String> {
              incomplete.",
             render_block(sync.target)
         ));
-        push_coordinated_body(&mut lines, sync, &coverage, incomplete);
+        push_coordinated_body(&mut lines, sync, coverage, incomplete);
         return lines;
     }
     match &sync.outcome {
@@ -1001,6 +1002,7 @@ fn updated_coordinated_lines(
 /// the per-state counts, the target/pin/coverage triple, the committed batches
 /// with their own pins and costs, each exchange's terminal state, and the
 /// mixed-heights note that keeps differing pins from reading as a fault.
+#[expect(clippy::format_push_string)]
 fn push_coordinated_body(
     lines: &mut Vec<String>,
     sync: &CoordinatedSync,
@@ -1913,6 +1915,7 @@ fn cleared_updater_lines(path: &std::path::Path, outcome: &ClearUpdaterOutcome) 
 /// observation renders as unavailable, never as eligible, and health that
 /// cannot be judged renders as such — a live verdict never implies a chain
 /// observation this read did not take.
+#[expect(clippy::ptr_arg)]
 fn restored_lines(destination: &PathBuf, report: &RestoreReport, json: bool) -> Vec<String> {
     if json {
         let value = serde_json::json!({
@@ -1957,6 +1960,7 @@ fn restored_lines(destination: &PathBuf, report: &RestoreReport, json: bool) -> 
     ]
 }
 
+#[expect(clippy::ptr_arg)]
 fn recovered_lines(destination: &PathBuf, outcome: RecoverOutcome, json: bool) -> Vec<String> {
     let manifest_path = restore_manifest_path(destination);
     if json {
@@ -2003,19 +2007,16 @@ fn updater_status_lines(path: &std::path::Path, snapshot: &UpdaterStatusSnapshot
     for row in snapshot.entries() {
         lines.push(updater_status_entry_line(row));
         if matches!(row.family(), ProjectionFamily::PoolExchange { .. }) {
-            match row.exchange_sync() {
-                Some(sync) => {
-                    lines.push(format!("{DISCOVERY_PREFIX}{}", sync.discovery.text()));
-                    lines.push(format!("{LIQUIDITY_PREFIX}{}", sync.liquidity.text()));
-                }
-                None => {
-                    lines.push(format!(
-                        "{DISCOVERY_PREFIX}unavailable (exchange configuration missing (orphan run))"
-                    ));
-                    lines.push(format!(
-                        "{LIQUIDITY_PREFIX}unavailable (exchange configuration missing (orphan run))"
-                    ));
-                }
+            if let Some(sync) = row.exchange_sync() {
+                lines.push(format!("{DISCOVERY_PREFIX}{}", sync.discovery.text()));
+                lines.push(format!("{LIQUIDITY_PREFIX}{}", sync.liquidity.text()));
+            } else {
+                lines.push(format!(
+                    "{DISCOVERY_PREFIX}unavailable (exchange configuration missing (orphan run))"
+                ));
+                lines.push(format!(
+                    "{LIQUIDITY_PREFIX}unavailable (exchange configuration missing (orphan run))"
+                ));
             }
         }
         lines.push(updater_cursor_line(row));
@@ -2308,6 +2309,7 @@ fn owner_bracket(record: &RunRecord) -> Option<String> {
     }
 }
 
+#[expect(clippy::format_push_string)]
 fn pool_run_lines(
     record: Option<&RunRecord>,
     fence: FenceProbe,
@@ -2330,9 +2332,7 @@ fn pool_run_lines(
             health_line,
         ],
         Some(record) if !record.is_active() => {
-            let owner = owner_bracket(record)
-                .map(|bracket| format!(" {bracket}"))
-                .unwrap_or_default();
+            let owner = owner_bracket(record).map_or_default(|bracket| format!(" {bracket}"));
             vec![
                 format!(
                     "{POOL_RUN_PREFIX}{} ({}, {}){owner}",
@@ -2469,7 +2469,7 @@ fn run_record_json(record: &RunRecord) -> Value {
     json!({
         "projection": record.projection,
         "run_id": record.run_id.map(RunId::get),
-        "writer_epoch": record.writer_epoch.map(|epoch| epoch.get()),
+        "writer_epoch": record.writer_epoch.map(degenbot_db::WriterEpoch::get),
         "process_id": record.process_id,
         "mode": record.mode.as_ref().map(RecordedMode::as_str),
         "lifecycle": record.lifecycle.as_str(),
@@ -2494,6 +2494,7 @@ fn run_record_json(record: &RunRecord) -> Value {
     })
 }
 
+#[expect(clippy::too_many_lines)]
 fn insert_discovery_liquidity(map: &mut Map<String, Value>, sync: Option<&ExchangeSyncStatus>) {
     if let Some(sync) = sync {
         map.insert(
@@ -2638,7 +2639,7 @@ fn insert_run_fields(
     );
     map.insert(
         "writer_epoch".to_string(),
-        json!(record.and_then(|record| record.writer_epoch.map(|epoch| epoch.get()))),
+        json!(record.and_then(|record| record.writer_epoch.map(degenbot_db::WriterEpoch::get))),
     );
     map.insert(
         "process_id".to_string(),
@@ -2746,7 +2747,7 @@ fn database_status_entry_json(entry: &UpdaterStatus) -> Value {
             exchange_id,
         } => (Some(chain_id), Some(exchange_id), None),
         ProjectionFamily::AaveMarket(market_id) => (
-            registration.map(|row| row.chain_id()),
+            registration.map(degenbot_db::Registration::chain_id),
             None,
             Some(market_id),
         ),
@@ -2766,23 +2767,23 @@ fn database_status_entry_json(entry: &UpdaterStatus) -> Value {
     map.insert("market_id".to_string(), json!(market_id));
     map.insert(
         "name".to_string(),
-        json!(registration.map(|row| row.name())),
+        json!(registration.map(degenbot_db::Registration::name)),
     );
     map.insert(
         "active".to_string(),
-        json!(registration.map(|row| row.active())),
+        json!(registration.map(degenbot_db::Registration::active)),
     );
     insert_discovery_liquidity(&mut map, entry.exchange_sync());
     let cursor = entry.cursor();
     map.insert(
         "cursor_origin".to_string(),
         json!(cursor
-            .and_then(|cursor| cursor.origin())
+            .and_then(degenbot_db::ProjectionCursor::origin)
             .map(CursorOrigin::as_str)),
     );
     map.insert(
         "cursor_block".to_string(),
-        json!(cursor.and_then(|cursor| cursor.block())),
+        json!(cursor.and_then(degenbot_db::ProjectionCursor::block)),
     );
     map.insert(
         "cursor_hash".to_string(),

@@ -204,7 +204,6 @@ impl WorkerRole {
 }
 
 #[cfg(test)]
-#[expect(clippy::expect_used)]
 mod tests {
     use super::*;
 

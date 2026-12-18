@@ -1223,6 +1223,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::assert_is_empty)]
     fn refusal_vocabulary_names_every_cause() {
         for refusal in [
             WalkRefusal::TooShort,

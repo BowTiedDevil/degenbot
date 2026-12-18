@@ -66,6 +66,7 @@ impl ChunkResolver {
     /// deltas as the only product that crosses into persistence.
     #[expect(clippy::too_many_arguments)]
     #[hotpath::measure(label = "aave.resolve")]
+    #[expect(clippy::result_large_err)]
     pub(crate) async fn resolve(
         &mut self,
         provider: &AlloyProvider,

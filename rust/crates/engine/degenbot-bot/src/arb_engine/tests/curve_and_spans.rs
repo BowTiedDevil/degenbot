@@ -321,7 +321,6 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SpanParentCapture 
 /// same span-branch as parenting, so no code path does work without either.
 #[test]
 #[expect(clippy::expect_used)]
-#[expect(clippy::too_many_lines)]
 fn solve_cycle_race_marks_dirty_work_with_solve_span() {
     use crate::arb_engine::EngineStages;
     use std::collections::HashSet;

@@ -377,6 +377,7 @@ fn fold_registration_verdict(
 /// unknown identity, CREATE2 contradiction) is the loud-abort class; every
 /// other builder failure stays a skip whose `BuildFailure` class rides the
 /// ledger taxonomy's own stable-vs-transient fact.
+#[expect(clippy::needless_pass_by_value)]
 fn classify_builder_error(err: PoolBuilderError, address: Address) -> ConstructionRefusal {
     match err.class() {
         BuilderErrorClass::UnsupportedFactory { factory } => {

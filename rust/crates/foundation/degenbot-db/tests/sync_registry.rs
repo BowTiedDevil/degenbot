@@ -705,6 +705,7 @@ fn an_operator_action_refuses_only_the_repeated_request() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn health_is_derived_from_the_fence_heartbeat_and_lag() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());

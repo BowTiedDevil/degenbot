@@ -497,6 +497,7 @@ fn validate_map_domains(map: &LiquidityMap) -> Result<(), LiquidityMapVerifyErro
 /// The spacing-bounded bitmap word domain: every word that can hold a tick at
 /// `tick_spacing`, and nothing else. Word `w` covers compressed ticks
 /// `[w*256, w*256+255]`.
+#[expect(clippy::missing_errors_doc)]
 pub fn bitmap_word_domain(tick_spacing: i32) -> Result<(i32, i32), LiquidityMapVerifyError> {
     if !(1..=32_767).contains(&tick_spacing) {
         return Err(LiquidityMapVerifyError::Decode {
@@ -1172,6 +1173,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn invalid_v3_v4_and_v4_bitmap_domains_are_rejected_before_reads() {
         let pool = address!("0000000000000000000000000000000000000001");
         let provider = crate::offline::OfflineProvider::from_json_str(

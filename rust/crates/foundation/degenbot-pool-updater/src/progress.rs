@@ -280,10 +280,6 @@ pub fn snapshot_commit(
 }
 
 /// Emit that a snapshot batch aborted uncommitted.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the abort event carries the batch identity, cost, and reason for the console's abort line"
-)]
 pub fn snapshot_abort(
     chain_id: i64,
     exchange_id: i64,
@@ -332,6 +328,7 @@ pub fn state(
 }
 
 /// Emit that one exchange's run reached a terminal state.
+#[expect(clippy::too_many_arguments)]
 pub fn exchange_done(
     chain_id: i64,
     exchange_id: i64,
@@ -404,10 +401,6 @@ impl Identity {
     }
 
     /// Emit a snapshot start for this exchange.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the snapshot start carries the pin and durable counts the console renders"
-    )]
     pub fn snapshot_start(&self, pin: u64, subjects: u64, total: u64, ready: u64, pending: u64) {
         snapshot_start(
             self.chain_id,

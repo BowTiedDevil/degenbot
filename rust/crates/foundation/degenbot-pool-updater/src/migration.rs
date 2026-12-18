@@ -425,8 +425,11 @@ pub trait MigrationSink {
     /// The stored cursor for `subject`, or `Ok(None)` when the store genuinely
     /// holds none. A store that cannot read the row returns `Err`: an unreadable
     /// row and an absent row are different facts.
+    #[expect(clippy::missing_errors_doc)]
     fn cursor(&self, subject: Subject) -> Result<Option<CursorWrite>, MigrationError>;
+    #[expect(clippy::missing_errors_doc)]
     fn write_cursor(&mut self, cursor: &CursorWrite) -> Result<(), String>;
+    #[expect(clippy::missing_errors_doc)]
     fn checkpoint(&mut self, completed: usize) -> Result<(), String>;
 }
 

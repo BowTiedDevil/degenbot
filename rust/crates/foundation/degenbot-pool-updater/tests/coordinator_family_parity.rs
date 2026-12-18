@@ -199,6 +199,7 @@ fn activity_receipts(family: Family) -> Vec<(i64, i64)> {
 }
 
 /// One coordinator step for either family.
+#[expect(clippy::result_large_err)]
 fn step(
     path: &std::path::Path,
     stub: &StubNode,
@@ -211,6 +212,7 @@ fn step(
 
 /// One coordinator step for either family, with an explicit provider retry
 /// budget (a test lane can force `RetryBudgetExhausted` quickly).
+#[expect(clippy::result_large_err)]
 fn step_with_retry_budget(
     path: &std::path::Path,
     stub: &StubNode,
@@ -1368,6 +1370,7 @@ fn assert_live_window_cursor_writes<A: PoolSyncAdapter>(
 /// commit window advance each cursor once (cursor UPDATE count == live cursors,
 /// never live cursors x subchunks).
 #[test]
+#[expect(clippy::too_many_lines)]
 fn family_bounded_window_advances_each_live_cursor_once() {
     use degenbot_db::sql_ledger::LedgerDb;
     for family in [Family::V2, Family::V3] {

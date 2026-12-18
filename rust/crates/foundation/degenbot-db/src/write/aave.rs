@@ -760,6 +760,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure.
+    #[expect(clippy::type_complexity)]
     pub(crate) fn lookup_asset_row_on_conn(
         conn: &rusqlite::Connection,
         asset_id: i64,

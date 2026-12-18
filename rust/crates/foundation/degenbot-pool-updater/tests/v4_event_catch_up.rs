@@ -185,6 +185,7 @@ impl Lane {
         self.try_step().expect("the step runs")
     }
 
+    #[expect(clippy::result_large_err)]
     fn try_step(&self) -> Result<(StepOutcome, Vec<CoordinatorTrace>), CoordinatorError> {
         let (fixture, _state) = FixtureDb::open_for_writes(&self.path).unwrap();
         let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
@@ -1417,6 +1418,7 @@ fn a_refused_v4_scan_never_records_a_scanned_interval() {
     );
 }
 
+#[expect(clippy::doc_markdown)]
 /// B14-C1: HTTP 503 is an ordinary scan failure, never the historical
 /// EventRangeUnavailable refusal; a live cursor and its receipt survive.
 #[test]
@@ -1526,6 +1528,7 @@ fn retry_budget_exhaustion_does_not_resnapshot_or_delete_receipts() {
     );
 }
 
+#[expect(clippy::doc_markdown)]
 /// Only Initialize (cold discovery) and Initialize + ModifyLiquidity (live
 /// catch-up) are requested; a served Swap log is ignored and leaves no receipt
 /// or tick row.
@@ -1666,6 +1669,7 @@ fn a_malformed_log_after_a_signature_match_refuses_the_chunk() {
 /// registry, and a creation candidate is promoted only after its committed
 /// detail row is found by the indexed per-pool lookup.
 #[test]
+#[expect(clippy::too_many_lines)]
 fn v4_live_scale_registry_loads_once_and_scans_stay_incremental() {
     let keys: Vec<(i64, V4PoolKey)> = (1_i64..=128)
         .map(|id| (id, key(u8::try_from(id + 1).unwrap())))
@@ -1857,6 +1861,7 @@ fn v4_live_scale_registry_loads_once_and_scans_stay_incremental() {
 /// `Initialize` creations are spooled as candidates and named inside ONE
 /// commit-fold transaction rather than opening a write transaction per pool.
 #[test]
+#[expect(clippy::too_many_lines)]
 fn multiple_new_creations_are_named_in_one_commit_fold() {
     let keys = vec![(1_i64, key(0x02))];
     let (_dir, path, exchange_id) = seeded(&keys);
@@ -2032,6 +2037,7 @@ fn receipt_verdict_cache_loads_once_for_a_scan_of_many_positions() {
 /// the database is — no speculative identity — so the SAME instance's retry
 /// writes the row instead of skipping it and failing the registration.
 #[test]
+#[expect(clippy::too_many_lines)]
 fn a_rolled_back_creation_is_retried_by_the_same_instance() {
     let keys = vec![(1_i64, key(0x02))];
     let (_dir, path, exchange_id) = seeded(&keys);

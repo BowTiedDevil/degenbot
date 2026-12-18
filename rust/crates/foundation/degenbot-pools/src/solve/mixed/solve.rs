@@ -1519,6 +1519,7 @@ mod gate_tests {
     /// `refuse_to_math` and solve the path unscreened.
     #[test]
     fn singleton_family_rows_are_order_independent() {
+        #[expect(clippy::filter_next)]
         fn pick(iter: impl Iterator<Item = &'static FamilyRow>, ht: HopType) -> &'static FamilyRow {
             iter.filter(|row| {
                 !row.refuses

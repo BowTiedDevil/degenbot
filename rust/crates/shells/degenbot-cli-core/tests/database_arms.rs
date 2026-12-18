@@ -803,6 +803,7 @@ fn cutover_malformed_current_stamped_returns_shape_mismatch_without_mutation() {
 }
 
 #[test]
+#[expect(clippy::assert_is_empty)]
 fn cutover_dry_run_refuses_well_formed_behind_and_malformed_without_writing() {
     let dir = TempDir::new().unwrap();
     let behind = v23_shape(dir.path(), true);
@@ -2419,6 +2420,7 @@ fn status_json_value(outcome: &CommandOutcome) -> serde_json::Value {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn status_json_covers_configured_never_run_claim_only_orphan_and_exit_parity() {
     let dir = TempDir::new().unwrap();
     let db = rust_owned(dir.path());
@@ -2619,6 +2621,7 @@ fn status_json_covers_configured_never_run_claim_only_orphan_and_exit_parity() {
     );
 
     // Deterministic: a second invocation differs only in the snapshot clock.
+    #[expect(clippy::items_after_statements)]
     fn strip_clock(mut value: serde_json::Value) -> serde_json::Value {
         value.as_object_mut().unwrap().remove("snapshot_at_ms");
         if let Some(entries) = value
@@ -2636,6 +2639,7 @@ fn status_json_covers_configured_never_run_claim_only_orphan_and_exit_parity() {
 }
 
 #[test]
+#[expect(clippy::assert_is_empty)]
 fn status_json_empty_database_is_success_and_has_null_disposition() {
     let dir = TempDir::new().unwrap();
     let db = rust_owned(dir.path());

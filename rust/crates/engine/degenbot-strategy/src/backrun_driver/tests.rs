@@ -240,6 +240,7 @@ async fn loop_end_boot(
 /// A method-dispatching HTTP node double for boot tests: chain binding, a
 /// block number, and a full header carrying a real `baseFeePerGas`, so the
 /// live pricing policy accepts the fixture head.
+#[expect(clippy::too_many_lines)]
 async fn boot_provider() -> Arc<AlloyProvider> {
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;

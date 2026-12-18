@@ -168,6 +168,7 @@ pub(crate) fn record_on(conn: &Connection, pass: &VerificationPass) -> Result<i6
     Ok(conn.last_insert_rowid())
 }
 
+#[expect(clippy::needless_pass_by_value)]
 fn conversion_failure(
     index: usize,
     column: &str,

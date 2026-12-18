@@ -658,6 +658,7 @@ impl CliError {
     /// (ADR-112 D7/D11). `None` is an ordinary diagnosed failure that exits `1`
     /// and requires a person's diagnosis rather than a supervisor's retry.
     #[must_use]
+    #[expect(clippy::match_same_arms)]
     pub fn disposition(&self) -> Option<TerminalDisposition> {
         match self {
             Self::MigrationRequired { .. }

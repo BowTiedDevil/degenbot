@@ -131,6 +131,7 @@ pub fn discovery_state_on_conn(
     }
 }
 
+#[expect(clippy::type_complexity)]
 fn read_stored_on_conn(
     conn: &Connection,
     chain_id: i64,
@@ -461,12 +462,13 @@ impl LegacyAdoptionState {
     }
 }
 
-/// Read the durable legacy adoption/resolution state for (chain_id, exchange_id).
+/// Read the durable legacy adoption/resolution state for (`chain_id`, `exchange_id`).
 ///
 /// # Errors
 ///
-/// DbError::MissingRow for an absent or wrong-chain exchange; DbError::Decode
+/// `DbError::MissingRow` for an absent or wrong-chain exchange; `DbError::Decode`
 /// for a malformed stored baseline.
+#[expect(clippy::type_complexity)]
 pub fn legacy_adoption_state_on_conn(
     conn: &Connection,
     chain_id: i64,
@@ -560,14 +562,14 @@ pub fn legacy_adoption_state_on_conn(
     })
 }
 
-/// Durably mark the adopted legacy baseline of (chain_id, exchange_id)
+/// Durably mark the adopted legacy baseline of (`chain_id`, `exchange_id`)
 /// invalidated after a canonical mismatch. Touches only the baseline
 /// verification/invalidation fields; claim, frontier, and cursors are
 /// unchanged.
 ///
 /// # Errors
 ///
-/// DbError::MissingRow for an absent/wrong-chain exchange or an exchange with
+/// `DbError::MissingRow` for an absent/wrong-chain exchange or an exchange with
 /// no adopted baseline.
 pub fn mark_legacy_baseline_invalidated_on_conn(
     conn: &Connection,
@@ -619,11 +621,11 @@ pub(crate) fn retire_baseline_provenance_on_conn(
 }
 
 /// Record a verified legacy adoption baseline directly (fixtures and the
-/// adoption door). Only CanonicalVerification::Verified may create a baseline.
+/// adoption door). Only `CanonicalVerification::Verified` may create a baseline.
 ///
 /// # Errors
 ///
-/// DbError::Decode for a non-verified result; DbError::MissingRow for an
+/// `DbError::Decode` for a non-verified result; `DbError::MissingRow` for an
 /// absent/wrong-chain exchange.
 pub fn record_adopted_baseline_on_conn(
     conn: &Connection,
@@ -686,7 +688,7 @@ pub enum LegacySubjectKind {
 }
 
 impl LegacySubjectKind {
-    /// The exact stored subject_kind spelling.
+    /// The exact stored `subject_kind` spelling.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -711,7 +713,7 @@ impl LegacySubjectKind {
 ///
 /// # Errors
 ///
-/// DbError::MissingRow for an absent/wrong-chain exchange; DbError::Decode for
+/// `DbError::MissingRow` for an absent/wrong-chain exchange; `DbError::Decode` for
 /// an unknown stored subject kind.
 pub fn legacy_baseline_subjects_on_conn(
     conn: &Connection,
@@ -756,8 +758,8 @@ pub fn legacy_baseline_subjects_on_conn(
 ///
 /// # Errors
 ///
-/// DbError::MissingRow for an absent/wrong-chain exchange, a missing baseline,
-/// or an unregistered subject; DbError::Decode for a non-verified baseline or
+/// `DbError::MissingRow` for an absent/wrong-chain exchange, a missing baseline,
+/// or an unregistered subject; `DbError::Decode` for a non-verified baseline or
 /// a subject already owned by another exchange.
 pub fn record_legacy_baseline_subjects_on_conn(
     conn: &Connection,
@@ -842,7 +844,7 @@ pub struct LegacyResolutionCounts {
     /// provenance are unchanged after resolution.
     pub preserved_count: i64,
     /// Registered subjects whose baseline membership was retired or whose
-    /// state moved to resnapshot_required.
+    /// state moved to `resnapshot_required`.
     pub reset_count: i64,
     /// Whether unadopted staged evidence / the step-25 unresolved disposition
     /// was cleared.
@@ -851,16 +853,16 @@ pub struct LegacyResolutionCounts {
     pub cleared_baseline: bool,
 }
 
-/// Record the durable resolved_by_resnapshot resolution for one exchange:
+/// Record the durable `resolved_by_resnapshot` resolution for one exchange:
 /// clears only its unadopted staged evidence or its adopted/invalidated
 /// baseline and baseline-provenance membership, retires both blocking legacy
 /// states, and preserves independent cursors, claim, and frontier. Baseline-
-/// dependent live/ready/snapshotting cursors move to resnapshot_required;
+/// dependent live/ready/snapshotting cursors move to `resnapshot_required`;
 /// pending/unproven rows stay pending. The caller owns the fenced transaction.
 ///
 /// # Errors
 ///
-/// DbError::MissingRow for an absent/wrong-chain exchange.
+/// `DbError::MissingRow` for an absent/wrong-chain exchange.
 pub fn record_resnapshot_resolution_on_conn(
     conn: &Connection,
     chain_id: i64,

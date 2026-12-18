@@ -204,7 +204,7 @@ fn composed_fetch_and_filter_matches_python_prepare_graph() {
 }
 
 /// Regression (SP-4): the graph's kind string comes from the row's own
-/// managed_pools.kind, never a fabricated "uniswap_v4".
+/// `managed_pools.kind`, never a fabricated "`uniswap_v4`".
 #[test]
 fn v4_kind_string_is_read_from_the_row_not_fabricated() {
     let dir = TempDir::new().unwrap();

@@ -77,6 +77,7 @@ pub struct AaveSyncSpec {
 /// [`ContinuousSyncError`] for every refusal that ended the run; a clean stop —
 /// a completed target, an `AlreadyAdvanced` no-op, or the caller's interrupt — is
 /// a [`ContinuousSyncReport`], never an error.
+#[expect(clippy::result_large_err)]
 pub fn run_aave_sync(
     db: &AaveUpdaterDb<'_>,
     spec: AaveSyncSpec,

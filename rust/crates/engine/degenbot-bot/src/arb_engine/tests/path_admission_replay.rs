@@ -662,7 +662,7 @@ fn path_admission_replay_body() {
     let mut out: Vec<String> = Vec::new();
     let mut admitted: Vec<(&'static str, u64, Vec<MixedPoolRef>)> = Vec::new();
     for row in &corpus.rows {
-        let route: Vec<PoolHop> = row.hops.iter().map(|(hop, _)| hop.clone()).collect();
+        let route: Vec<PoolHop> = row.hops.iter().map(|(hop, _)| *hop).collect();
         match register_path(&mut corpus.engine, route) {
             Ok(path_id) => {
                 out.push(format!(

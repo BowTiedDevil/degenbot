@@ -14,7 +14,7 @@ use degenbot_core::errors::AbiDecodeError;
 ///
 /// # Errors
 ///
-/// Returns [AbiDecodeError::EmptyTypesList] for a zero-length decode list.
+/// Returns [`AbiDecodeError::EmptyTypesList`] for a zero-length decode list.
 pub fn guard_empty_types(decode: bool, types_len: usize) -> Result<bool, AbiDecodeError> {
     if types_len != 0 {
         return Ok(false);

@@ -156,6 +156,7 @@ fn aave_report_to_dict(py: Python<'_>, r: &ContinuousSyncReport) -> PyResult<Py<
     max_block_range=10000,
 ))]
 #[expect(clippy::too_many_arguments)]
+#[expect(clippy::result_large_err)]
 fn run_aave_update(
     py: Python<'_>,
     database_path: &str,
@@ -268,6 +269,7 @@ fn nonzero_interval(blocks: u64) -> PyResult<NonZeroU64> {
 /// The run's acquisition time, in Unix milliseconds — the wall clock every
 /// later registry write is stated against. A clock failure or an epoch past
 /// `i64` refuses the run instead of stamping a fabricated far-future instant.
+#[expect(clippy::result_large_err)]
 fn acquisition_ms() -> Result<i64, RunError> {
     let unix_ms = degenbot_core::time::try_unix_ms()
         .map_err(|err| RunError::Runtime(std::io::Error::other(err)))?;
@@ -275,6 +277,7 @@ fn acquisition_ms() -> Result<i64, RunError> {
 }
 
 /// Convert epoch milliseconds into the run record's signed column domain.
+#[expect(clippy::result_large_err)]
 fn unix_ms_to_i64(unix_ms: u64) -> Result<i64, RunError> {
     i64::try_from(unix_ms).map_err(|_| {
         RunError::Runtime(std::io::Error::new(
@@ -363,6 +366,7 @@ fn run_err_to_py(err: RunError) -> PyErr {
 ///   Rust-owned and passes `resolution.touched_user_addresses`).
 #[pyfunction]
 #[pyo3(signature = (database_path, rpc_url, market_id, chain_id, block_number, touched_users=None))]
+#[expect(clippy::result_large_err)]
 fn verify_touched_positions_on_chain(
     py: Python<'_>,
     database_path: &str,
@@ -472,6 +476,7 @@ fn verify_touched_positions_on_chain(
 ///   `Some(["0x...", ...])` verifies only those users.
 #[pyfunction]
 #[pyo3(signature = (database_path, rpc_url, market_id, chain_id, block_number, touched_users=None))]
+#[expect(clippy::result_large_err, clippy::too_many_lines)]
 fn verify_all_positions_on_chain(
     py: Python<'_>,
     database_path: &str,
@@ -618,6 +623,7 @@ fn verify_all_positions_on_chain(
 /// Opens the DB for writes, deletes, + commits. The GIL is released across
 /// the call.
 #[pyfunction]
+#[expect(clippy::result_large_err)]
 fn cleanup_zero_balance_positions(
     py: Python<'_>,
     database_path: &str,
@@ -655,6 +661,7 @@ fn cleanup_zero_balance_positions(
 ///
 /// `ValueError` on a DB / RPC / address-parse failure.
 #[pyfunction]
+#[expect(clippy::result_large_err)]
 fn activate_aave_market(
     py: Python<'_>,
     database_path: &str,
@@ -699,6 +706,7 @@ fn activate_aave_market(
 ///
 /// `ValueError` if `market_id` doesn't exist or on a DB failure.
 #[pyfunction]
+#[expect(clippy::result_large_err)]
 fn deactivate_aave_market(py: Python<'_>, database_path: &str, market_id: i64) -> PyResult<()> {
     let path = PathBuf::from(database_path);
     py.detach(move || core_deactivate_aave_market(&path, market_id))
@@ -742,7 +750,7 @@ mod interval_tests {
         );
     }
 
-    /// A wall-clock epoch past i64 refuses instead of pinning i64::MAX.
+    /// A wall-clock epoch past i64 refuses instead of pinning `i64::MAX`.
     #[test]
     fn an_out_of_range_epoch_refuses_instead_of_saturating() {
         let error = unix_ms_to_i64(u64::MAX).expect_err("u64::MAX does not fit i64");
@@ -892,7 +900,7 @@ mod tests {
                 .unwrap()
                 .extract()
                 .unwrap();
-            assert!(checkpoints.is_empty());
+            assert_eq!(checkpoints, [] as [u64; 0]);
 
             let open = ContinuousSyncReport {
                 from_block: None,

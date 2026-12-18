@@ -473,6 +473,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        #[expect(clippy::items_after_statements)]
         type Hook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
         let original = std::panic::take_hook();
         let restore: Arc<Mutex<Option<Hook>>> = Arc::new(Mutex::new(Some(original)));

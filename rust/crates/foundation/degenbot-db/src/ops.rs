@@ -121,12 +121,12 @@ pub fn compact_database(maintenance: &MaintenanceGuard) -> Result<(), DbError> {
 /// ownership marker is trusted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CutoverDisposition {
-    /// Verified current v24 target RustOwned — a true no-op.
+    /// Verified current v24 target `RustOwned` — a true no-op.
     AlreadyRustOwned,
-    /// Legacy Alembic input (or a recognized legacy-shaped RustOwned mismatch)
+    /// Legacy Alembic input (or a recognized legacy-shaped `RustOwned` mismatch)
     /// routes through the shared full target transformation.
     ConvertLegacy,
-    /// A recognized pre-v24 RustOwned shape whose stamp cannot be trusted;
+    /// A recognized pre-v24 `RustOwned` shape whose stamp cannot be trusted;
     /// transform it to the v24 target in place.
     RepairShapeMismatch {
         /// The unusable pre-v24 stamp the shape was claimed under.
@@ -264,7 +264,7 @@ pub fn upgrade_database(maintenance: &MaintenanceGuard) -> Result<UpgradeOutcome
 }
 
 /// Open a read-only inspection connection for shape preflight; a missing file
-/// keeps the historical create-on-open classification (FreshStandalone).
+/// keeps the historical create-on-open classification (`FreshStandalone`).
 fn open_inspect(path: &Path) -> Result<Connection, DbError> {
     if path == Path::new(":memory:") {
         Connection::open_in_memory().map_err(Into::into)
@@ -305,15 +305,15 @@ pub use crate::heal::{heal_database, HealReport};
 /// The opt-in one-way cutover (ADR-010 §1+§2): shape-preflighted, version-safe
 /// ownership conversion under the maintenance hold.
 ///
-/// - Already-current RustOwned with verified target shape is a true no-op
+/// - Already-current `RustOwned` with verified target shape is a true no-op
 ///   (no writes, no re-stamp).
 /// - Well-formed RustOwned-behind refuses [`DbError::MigrationRequired`] and
 ///   leaves schema/stamp untouched (the operator runs `database upgrade`).
-/// - LegacyAlembic and recognized legacy-shaped RustOwned mismatches route
+/// - `LegacyAlembic` and recognized legacy-shaped `RustOwned` mismatches route
 ///   through [`migrate::convert_alembic_to_rust_owned`]'s shared full target
 ///   transformation in one atomic transaction (target verified, v24 stamp
 ///   written last; failure rolls back to the original marker/schema).
-/// - FreshStandalone is refused as [`DbError::NothingToCutOver`] and never
+/// - `FreshStandalone` is refused as [`DbError::NothingToCutOver`] and never
 ///   bare-restamped; malformed shapes refuse [`DbError::SchemaShapeMismatch`].
 ///
 /// # Errors
@@ -868,6 +868,7 @@ mod tests {
         format!("0x{}", byte_hex.repeat(32))
     }
 
+    #[expect(clippy::uninlined_format_args)]
     fn test_address(n: u8) -> String {
         format!("0x{:040x}", n)
     }
@@ -881,6 +882,7 @@ mod tests {
     /// Build a populated v23-shaped fixture (from the frozen baseline DDL),
     /// optionally missing the v23 frontier relation (the v22 shape a baseline
     /// bare-stamp left behind).
+    #[expect(clippy::too_many_lines)]
     fn build_v23_fixture(path: &Path, with_frontier: bool, ownership: Ownership) {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
@@ -1003,6 +1005,7 @@ mod tests {
         }
     }
 
+    #[expect(clippy::too_many_lines, clippy::type_complexity)]
     fn assert_target_conversion(path: &Path, with_frontier: bool) {
         let conn = Connection::open(path).unwrap();
         crate::migrate::validate_target_shape(&conn).unwrap_or_else(|error| {

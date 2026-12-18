@@ -867,6 +867,7 @@ impl InlineSimulator for InlineSimHook {
 /// engine state. A Quoter leg only needs the anchor's own storage, and the
 /// layered `CacheDB` IS the per-anchor memo — a second quote at the same anchor
 /// reads no slot twice.
+#[expect(clippy::too_many_lines)]
 fn quote_leg_at_anchor(
     provider: &AlloyProvider,
     warm_cache: &Arc<RwLock<WarmCodeCacheInner>>,

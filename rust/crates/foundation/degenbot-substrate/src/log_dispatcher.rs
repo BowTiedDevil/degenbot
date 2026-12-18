@@ -353,6 +353,7 @@ pub trait LogDecoder: Send + Sync {
     /// `default_block` stamps the event's block number when the log carries
     /// none: 0 on the forward path, the log's own validated block number on the
     /// backfill path.
+    #[expect(clippy::missing_errors_doc)]
     fn try_decode(
         &self,
         log: &Log,
@@ -1186,7 +1187,6 @@ mod tests {
     /// against a captured payload independent of the test body; tick 201020's
     /// liquidityGross advances from the seed to seed + amount.
     #[test]
-    #[expect(clippy::too_many_lines)]
     fn v3_mint_log_lands_on_decoded_tick_lower() {
         use crate::{PoolTickCoverage, RegisterV3PoolParams, TickInfo};
         use alloy::primitives::{Address, B256, U256};

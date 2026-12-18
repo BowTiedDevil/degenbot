@@ -159,6 +159,7 @@ impl PoolCommand {
 /// [`CliError::InvalidAddress`] for malformed inputs, [`CliError::Config`] for
 /// an unresolved driver-domain value, and [`CliError::PoolCoordinated`] for a
 /// coordinator failure.
+#[expect(clippy::result_large_err)]
 pub(crate) fn execute(
     command: &PoolCommand,
     ctx: &CliContext<'_>,
@@ -289,6 +290,7 @@ fn adoption_resolution_prompt(path: &Path, exchange_id: i64, name: &str) -> Stri
     clippy::too_many_arguments,
     reason = "one argument per adopt-legacy flag keeps the arm's argv mapping explicit"
 )]
+#[expect(clippy::result_large_err, clippy::too_many_lines)]
 fn adopt_legacy(
     ctx: &CliContext<'_>,
     prompter: &dyn Prompter,
@@ -607,6 +609,7 @@ fn adopt_legacy(
     Ok(PoolReport::AdoptLegacy(map_adoption_report(final_report)))
 }
 
+#[expect(clippy::result_large_err)]
 fn adopt_legacy_resolution(
     database_path: &Path,
     chain_id: i64,
@@ -736,6 +739,7 @@ struct ChainUpdate {
 
 /// `pool update`: every chain with an active exchange by default, or exactly the
 /// chain named by an explicit `--chain-id` CLI option.
+#[expect(clippy::result_large_err)]
 fn update(
     ctx: &CliContext<'_>,
     cancel: &CancelHandle,
@@ -836,6 +840,7 @@ fn update(
 }
 
 /// Convert a DB chain id back to the resolved console chain id type.
+#[expect(clippy::result_large_err)]
 fn chain_u64(chain_id: i64) -> Result<u64, CliError> {
     u64::try_from(chain_id)
         .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))
@@ -843,6 +848,7 @@ fn chain_u64(chain_id: i64) -> Result<u64, CliError> {
 
 /// Resolve one chain's node URI and one-shot target — both before any provider
 /// build or DB write, so a malformed target or missing endpoint fails first.
+#[expect(clippy::result_large_err)]
 fn prepare_chain_update(
     ctx: &CliContext<'_>,
     chain_id: u64,
@@ -893,6 +899,7 @@ fn progress_outcome_label(outcome: &crate::report::CoordinatedOutcome) -> &'stat
 /// construction — ONE build per chain on the shared runtime — and the driver
 /// only injects it. A build failure is the coordinated run's own transport
 /// failure report.
+#[expect(clippy::result_large_err)]
 fn execute_prepared_chain(
     prepared: &PreparedChainUpdate,
     database_path: &Path,
@@ -918,6 +925,7 @@ fn execute_prepared_chain(
     result
 }
 
+#[expect(clippy::result_large_err)]
 fn run_prepared_chain(
     prepared: &PreparedChainUpdate,
     database_path: &Path,
@@ -990,6 +998,7 @@ fn run_prepared_chain(
 
 /// Follow every prepared chain concurrently until cooperative cancel. A chain
 /// failure cancels its siblings so no follower outlives the failed invocation.
+#[expect(clippy::result_large_err)]
 fn execute_prepared_chains_follow(
     prepared: &[PreparedChainUpdate],
     database_path: &Path,
@@ -1049,6 +1058,7 @@ fn coordinated_outcome_text(sync: &crate::report::CoordinatedSync) -> String {
 /// `latest` — both are the head THIS run observes at its start, which needs no
 /// read at all; every other form is exact and is resolved here, before the run,
 /// so the request's own text still names the run's registry identity.
+#[expect(clippy::result_large_err)]
 fn requested_stop(to_block: Option<&str>, rpc_url: &str) -> Result<Option<u64>, CliError> {
     match BlockTargetRequest::parse(to_block)? {
         BlockTargetRequest::Default
@@ -1069,6 +1079,7 @@ fn requested_stop(to_block: Option<&str>, rpc_url: &str) -> Result<Option<u64>, 
 /// transaction under the database's exclusive maintenance fence
 /// ([`PoolLifecycleWriter`]), which reads back the facts this report renders. A
 /// dry run states the per-relation counts and touches nothing.
+#[expect(clippy::result_large_err)]
 fn reset(
     ctx: &CliContext<'_>,
     chain_selector: &str,
@@ -1145,6 +1156,7 @@ fn reset(
 
 /// `pool status`: the probe-backed discovery/liquidity/run status for one
 /// chain's pool exchanges (plus orphan registry records).
+#[expect(clippy::result_large_err)]
 fn status(
     ctx: &CliContext<'_>,
     chain_selector: &str,
@@ -1188,6 +1200,7 @@ fn reset_failure(error: PoolResetError) -> CliError {
 }
 
 /// `pool verify`.
+#[expect(clippy::result_large_err)]
 fn verify(
     ctx: &CliContext<'_>,
     rpc_url: &str,
@@ -1255,6 +1268,7 @@ fn verify(
 /// # Errors
 ///
 /// [`CliError::RuntimeNested`] when called from inside an existing runtime.
+#[expect(clippy::result_large_err)]
 pub(crate) fn shared_runtime_block_on<F: Future>(fut: F) -> Result<F::Output, CliError> {
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err(CliError::RuntimeNested);
@@ -1290,6 +1304,7 @@ pub fn reset_verify_provider_build_count() -> u64 {
 
 /// Resolve the verify target and load the pool's committed state + full
 /// liquidity map through ONE diagnostic read transaction.
+#[expect(clippy::result_large_err)]
 fn resolve_verify_target(
     database: &PoolUpdaterDb<'_>,
     chain_id: i64,

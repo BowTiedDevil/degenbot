@@ -57,6 +57,7 @@ pub struct RegistrationReport {
 ///
 /// [`CliError`] on a DB failure (the ensure runs INSIDE write arms, so a
 /// registration failure fails the arm before any updater work).
+#[expect(clippy::result_large_err)]
 pub fn ensure_supported_registrations(
     path: &std::path::Path,
 ) -> Result<RegistrationReport, CliError> {

@@ -424,6 +424,7 @@ fn the_panic_shaped_arms_answer_the_typed_refusal() {
 /// The table's own refusal and the direct arm's refusal are one policy: an arm
 /// cannot answer a duplicate differently from the table it registers through.
 #[test]
+#[expect(clippy::match_wildcard_for_single_variants)]
 fn an_arm_claim_is_the_tables_claim() {
     let mut state = BotState::new();
     let address = Address::from([0xc3; 20]);

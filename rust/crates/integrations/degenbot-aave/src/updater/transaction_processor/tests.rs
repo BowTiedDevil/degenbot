@@ -1990,7 +1990,7 @@ fn build_liquidation_patterns_propagates_a_seed_hole() {
 }
 
 /// A liquidation op whose debt reserve resolves to no row refuses loudly: a
-/// skipped leg would leave CombinedBurn detection blind to a real liquidation.
+/// skipped leg would leave `CombinedBurn` detection blind to a real liquidation.
 #[test]
 fn build_liquidation_patterns_refuses_a_missing_underlying_row() {
     let db = fresh_db_with_asset();
@@ -3249,7 +3249,7 @@ fn dispatch_balance_transfer_refuses_a_missing_paired_balance_transfer() {
     );
 }
 
-/// The DeficitCoverage arm has the same pairing invariant: a missing paired
+/// The `DeficitCoverage` arm has the same pairing invariant: a missing paired
 /// `BalanceTransfer` refuses instead of emitting the unscaled amount as scaled.
 #[test]
 fn dispatch_deficit_coverage_refuses_a_missing_paired_balance_transfer() {

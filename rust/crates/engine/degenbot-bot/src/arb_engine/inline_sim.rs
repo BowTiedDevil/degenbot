@@ -447,6 +447,7 @@ pub trait InlineSimulator: Send + Sync + 'static {
     /// Simulate ONE clamp-admitted path. `Err` = refused without a payload
     /// (the entry's batch payload slot stays empty and the dispatch leaf falls
     /// back to the FFI sim path for that entry); the error names the cause.
+    #[expect(clippy::missing_errors_doc)]
     fn simulate_path(
         &self,
         request: InlineSimRequest,

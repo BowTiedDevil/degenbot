@@ -269,21 +269,18 @@ impl<L: NonceLedger> LaneRegistry<L> {
             );
             return;
         };
-        match entries[index].stakes.checked_sub(1) {
-            Some(remaining) => {
-                if remaining > 0 {
-                    entries[index].stakes = remaining;
-                } else {
-                    entries.remove(index);
-                }
-            }
-            None => {
-                tracing::error!(
-                    stakes = entries[index].stakes,
-                    "lane registry filing had a zero stake count on release; removing it loudly"
-                );
+        if let Some(remaining) = entries[index].stakes.checked_sub(1) {
+            if remaining > 0 {
+                entries[index].stakes = remaining;
+            } else {
                 entries.remove(index);
             }
+        } else {
+            tracing::error!(
+                stakes = entries[index].stakes,
+                "lane registry filing had a zero stake count on release; removing it loudly"
+            );
+            entries.remove(index);
         }
     }
 }

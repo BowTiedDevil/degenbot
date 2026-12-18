@@ -83,6 +83,7 @@ impl RunArgs<'_> {
     /// # Errors
     ///
     /// [`CliError::InvalidArgument`] naming the flag.
+    #[expect(clippy::result_large_err)]
     fn limits(&self) -> Result<EvidenceLimits, CliError> {
         for (flag, width) in [
             ("--chunk", self.chunk_size),
@@ -110,6 +111,7 @@ impl RunArgs<'_> {
     /// # Errors
     ///
     /// The interval refusal [`verify_all_interval`] states.
+    #[expect(clippy::result_large_err)]
     fn verify(&self) -> Result<degenbot_aave::VerifyPolicy, CliError> {
         Ok(degenbot_aave::VerifyPolicy {
             verify_chunk: self.verify_chunk,
@@ -136,6 +138,7 @@ impl RunArgs<'_> {
     clippy::too_many_lines,
     reason = "one supervisor's whole scope: resolve, preview, drive, and clean up"
 )]
+#[expect(clippy::result_large_err)]
 pub(crate) fn run_markets(
     ctx: &CliContext<'_>,
     cancel: &CancelHandle,
@@ -268,6 +271,7 @@ fn entry(market: &degenbot_db::AaveV3MarketRow, outcome: AaveUpdateOutcome) -> A
 /// The block a bounded `update` stops at, resolved ONCE here when a tag needs the
 /// chain: an absent target and a bare `latest` are the head the run observes at
 /// its own start, and every other form is exact (ADR-111 D4).
+#[expect(clippy::result_large_err)]
 fn requested_stop(to_block: Option<&str>, rpc_url: &str) -> Result<StoppingPolicy, CliError> {
     match BlockTargetRequest::parse(to_block)? {
         BlockTargetRequest::Default => Ok(StoppingPolicy::update_now()),
@@ -364,6 +368,7 @@ fn map_failure(error: ContinuousSyncError, market_id: i64) -> CliError {
 /// Refuse to run from inside an existing runtime *before* any writer is moved
 /// into a future: the engine's own `block_on` would refuse the call only after
 /// its argument (and the writer inside it) had been constructed.
+#[expect(clippy::result_large_err)]
 fn require_no_runtime() -> Result<(), CliError> {
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err(CliError::RuntimeNested);
@@ -373,6 +378,7 @@ fn require_no_runtime() -> Result<(), CliError> {
 
 /// The console's transport build: one thin provider wrapper over the resolved
 /// endpoint, on the shared runtime.
+#[expect(clippy::result_large_err)]
 fn build_provider(rpc_url: &str) -> Result<AlloyProvider, CliError> {
     match shared_runtime_block_on(AlloyProvider::new(rpc_url, RPC_MAX_RETRIES)) {
         Ok(Ok(provider)) => Ok(provider),

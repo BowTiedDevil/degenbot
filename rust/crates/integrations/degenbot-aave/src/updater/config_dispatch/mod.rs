@@ -1089,7 +1089,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::too_many_lines)]
     fn captured_rev1_stk_aave_burn_applies_its_parent_balance_observation_first() {
         let discount_token: Address = "0x4da27a545c0c5B758a6BA100e3a049001de870f5"
             .parse()

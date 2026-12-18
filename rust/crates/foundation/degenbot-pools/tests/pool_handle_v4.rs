@@ -93,7 +93,7 @@ fn v4_pool_handle_exposes_structure_identity_concentrated_liquidity_view_and_swa
     assert!(out > U256::ZERO);
 }
 
-/// Regression (SP-4): a V4 pool under a manifest-declared PoolManager reports
+/// Regression (SP-4): a V4 pool under a manifest-declared `PoolManager` reports
 /// its DEX name instead of degrading to None.
 #[test]
 fn v4_pool_handle_resolves_the_managers_dex_name() {

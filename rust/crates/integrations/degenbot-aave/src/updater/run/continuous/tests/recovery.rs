@@ -676,7 +676,6 @@ fn a_replacement_candidates_touched_verification_divergence_commits_nothing() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn a_recovery_refreshes_the_fetch_plan_from_the_restored_rows() {
     let fixture = Fixture::with_head(BASE + 1, BASE);
     let handle = AaveUpdaterDb::borrow_fixture(&fixture.db);

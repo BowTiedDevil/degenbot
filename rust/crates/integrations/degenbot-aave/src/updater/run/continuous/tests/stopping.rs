@@ -113,6 +113,7 @@ fn runner_spec(
 }
 
 /// One run of the unified runner under `policy`.
+#[expect(clippy::result_large_err)]
 fn run(
     fixture: &Fixture,
     handle: &AaveUpdaterDb<'_>,

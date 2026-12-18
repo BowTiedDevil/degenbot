@@ -276,7 +276,6 @@ impl ChunkSeed {
     ///
     /// FIXTURE-ONLY, like [`Self::for_tests`].
     #[cfg(test)]
-    #[expect(clippy::expect_used)]
     pub(crate) fn for_tests_reserve(
         conn: &Connection,
         market_id: i64,
@@ -341,7 +340,6 @@ impl ChunkSeed {
     ///
     /// FIXTURE-ONLY, like [`Self::for_tests`].
     #[cfg(test)]
-    #[expect(clippy::expect_used)]
     pub(crate) fn for_tests_users(
         conn: &Connection,
         market_id: i64,

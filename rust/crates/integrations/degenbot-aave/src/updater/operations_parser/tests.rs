@@ -644,6 +644,7 @@ fn classify_is_independent_of_input_order() {
 /// One disposition per decoded log: the semantic event, the zero-address
 /// companion mirroring it, or the two reports of a movement.
 #[test]
+#[expect(clippy::too_many_lines)]
 fn classify_assigns_one_disposition_per_decoded_log() {
     let logs = TestLogs::new();
     let user = Address::from([0xA0; 20]);
@@ -3636,6 +3637,7 @@ fn collateral_adjustment_pairs_the_interest_exceeds_mint_to_the_repaid_reserves_
 /// A Withdraw whose interest exceeds the withdrawal must claim the withdrawing
 /// user's own interest-Mint, not another user's Mint on the same aToken.
 #[test]
+#[expect(clippy::items_after_statements)]
 fn create_withdraw_operation_matches_the_users_interest_mint_not_another_users() {
     let logs = TestLogs::new();
     use alloy::primitives::{Bytes, Log as AlloyLog, B256};
@@ -3921,7 +3923,7 @@ fn debt_validation_names_the_observed_event_count() {
     }
 }
 
-/// A truncated LiquidationCall data payload refuses instead of defaulting its
+/// A truncated `LiquidationCall` data payload refuses instead of defaulting its
 /// debtToCover word to zero.
 #[test]
 fn a_truncated_liquidation_call_data_refuses_the_debt_word() {

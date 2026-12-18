@@ -381,7 +381,7 @@ fn hit_classification_prefers_the_anchor_s_final_write_hits_over_carried_hits() 
     );
 }
 
-/// A classification that exceeds the hub's memo_hits counter is a refusal, not
+/// A classification that exceeds the hub's `memo_hits` counter is a refusal, not
 /// an unexplained residual of 0 indistinguishable from a clean run.
 #[test]
 fn hit_classification_refuses_classified_hits_above_the_hub_counter() {

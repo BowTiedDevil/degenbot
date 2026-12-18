@@ -768,7 +768,7 @@ mod tests {
     }
 
     /// A revert before every coin answered produces a short vector, which is a
-    /// LengthMismatch refusal — never measured-looking truncated data.
+    /// `LengthMismatch` refusal — never measured-looking truncated data.
     #[test]
     fn admin_balances_refuses_a_truncated_vector() {
         let mut s = StubRpc::new();
@@ -784,7 +784,7 @@ mod tests {
         );
     }
 
-    /// A transport failure is FetchFailed, never folded into a short vector.
+    /// A transport failure is `FetchFailed`, never folded into a short vector.
     #[test]
     fn admin_balances_reports_a_transport_failure() {
         let p = provider(Arc::new(StubRpc::failing()));

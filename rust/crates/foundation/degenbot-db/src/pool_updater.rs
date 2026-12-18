@@ -267,11 +267,11 @@ impl<'db> PoolUpdaterDb<'db> {
     /// reads, and computes name exactly `manager`; `include_v3` lets a per-manager
     /// verification loop run the V3 pass only once. Ordinary handles are unscoped.
     #[must_use]
-    pub fn for_v4_manager_verification<'scope>(
-        &'scope self,
+    pub fn for_v4_manager_verification(
+        &self,
         manager: Address,
         include_v3: bool,
-    ) -> PoolUpdaterDb<'scope> {
+    ) -> PoolUpdaterDb<'_> {
         PoolUpdaterDb {
             connection: PoolUpdaterConnection::Fixture(self.connection.db()),
             database: self.database.clone(),
@@ -620,8 +620,9 @@ impl<'db> PoolUpdaterDb<'db> {
         DegenbotDb::fetch_v4_pool_update_state_on_conn(&conn, pool_hash, pool_manager_chain)
     }
 
-    /// The PoolManager configured for one exchange, or `None` when no manager names it.
+    /// The `PoolManager` configured for one exchange, or `None` when no manager names it.
     /// Multiple managers for one exchange are ambiguous and refused.
+    #[expect(clippy::missing_errors_doc)]
     pub fn pool_manager_for_exchange(
         &self,
         chain_id: i64,
@@ -926,7 +927,7 @@ impl<'db> PoolUpdaterDb<'db> {
         )
     }
 
-    /// The V4 delta at one explicit PoolManager, computed through this handle.
+    /// The V4 delta at one explicit `PoolManager`, computed through this handle.
     ///
     /// # Errors
     ///
@@ -2197,10 +2198,12 @@ mod tests {
         assert_eq!(handle.exchange_resume_cursors(CHAIN + 2).unwrap(), []);
     }
 
+    #[expect(clippy::doc_markdown)]
     /// Cursor-less registered subjects are counted pending/incomplete/missing_cursor
     /// by the resume read, and their unknown coverage makes the floor sticky NULL,
     /// agreeing with the shared subject-union view.
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn exchange_resume_states_include_cursor_less_subjects_and_sticky_floor() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("resume-cursorless.db");

@@ -170,6 +170,7 @@ struct Session {
 /// The ONE process-global capture slot (see module docs for why it exists).
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
+#[expect(clippy::doc_markdown)]
 /// Unit-test builds serialize `LedgerDb` instances so a forgotten per-test
 /// guard cannot race a sibling into `LedgerArmed`. A LedgerDb holds the guard
 /// for its lifetime; integration-test binaries have process isolation instead.

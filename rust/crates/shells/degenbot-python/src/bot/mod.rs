@@ -399,7 +399,7 @@ impl PyBot {
     /// The ONE translation: the family-tagged construction request -> the core
     /// door's request. `pair_echo` is the seam's echo convention — the generic
     /// constant-product, concentrated-liquidity, and managed-V4 families echo
-    /// their identity pair; AerodromeV2 and the multi-token families echo empty
+    /// their identity pair; `AerodromeV2` and the multi-token families echo empty
     /// token strings (their identity rides factory/coin list or the handle).
     fn translate_construction_request<'a>(
         request: &PyPoolConstructionRequest,
@@ -4522,7 +4522,6 @@ mod tests {
     /// the rows is admitted. The DB stores no word bitmap, so a rows-only
     /// check would be a tautology over rows alone — chain truth owns the
     /// reconciliation.
-    #[expect(clippy::too_many_lines)]
     #[test]
     fn assemble_v3_tick_map_chain_truth_gate() {
         use alloy::primitives::{Address, U256};

@@ -2507,6 +2507,7 @@ mod tests {
     /// answering `TornDown` — a refusal must not park the lifecycle in
     /// `Starting` and hand the NEXT start a bogus `StartInFlight`.
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn every_refused_start_leaves_the_phase_unchanged() {
         // TornDown: repeated post-teardown starts all answer `TornDown`.
         let (hub, _sender) = claimed_hub();

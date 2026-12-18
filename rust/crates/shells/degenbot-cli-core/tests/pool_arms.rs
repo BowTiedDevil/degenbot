@@ -300,6 +300,7 @@ fn pool_follow_cancel_is_a_truthful_follow_cancelled_report() {
 }
 
 #[test]
+#[expect(clippy::assert_is_empty)]
 fn pool_update_with_no_active_exchanges_advances_nothing_and_says_so() {
     // A numeric target takes no chain read, the CLI's live-provider wrapper
     // builds an HTTP transport WITHOUT dialing (connection-pool construction is
@@ -397,6 +398,7 @@ fn pool_update_cancel_is_a_truthful_incomplete_report() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn pool_update_pre_cancel_reports_durable_pending_pool_without_rpc() {
     // B21-C2: a cancelled report is derived from durable state, not from the
     // (empty) list of runs the coordinator happened to start. A pending pool
@@ -1250,6 +1252,7 @@ impl Drop for StubNode {
     }
 }
 
+#[expect(clippy::too_many_lines)]
 fn answer(
     stream: &mut std::net::TcpStream,
     refuse_finalized: bool,
@@ -1769,6 +1772,7 @@ fn stop_status_run(
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn pool_status_renders_discovery_liquidity_and_all_discovery_categories() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
@@ -1900,6 +1904,7 @@ fn pool_status_renders_discovery_liquidity_and_all_discovery_categories() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn pool_status_renders_no_run_diagnostic_stopped_owned_unknown_head_and_heartbeat() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
@@ -2099,6 +2104,7 @@ fn pool_status_renders_no_run_diagnostic_stopped_owned_unknown_head_and_heartbea
 }
 
 #[test]
+#[expect(clippy::assert_is_empty, clippy::too_many_lines)]
 fn pool_status_fence_states_render_compromised_and_stale_and_orphan_entries_exit_worst() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());

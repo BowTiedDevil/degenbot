@@ -852,7 +852,7 @@ mod tests {
         assert_eq!(lifecycle.ledger().verified_pool_count(), 2);
     }
 
-    /// A V4 pool id is unique only within its PoolManager: verifying the same
+    /// A V4 pool id is unique only within its `PoolManager`: verifying the same
     /// id under one manager must not excuse the other manager's pool.
     #[tokio::test]
     async fn v4_pools_with_the_same_id_under_different_managers_verify_independently() {

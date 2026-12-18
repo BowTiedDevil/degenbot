@@ -43,6 +43,7 @@ fn pair() -> Address {
 
 /// One cursor tuple plus the receipt count and the applied positions, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(clippy::type_complexity)]
 struct Observed {
     cursors: Vec<(
         i64,
@@ -293,6 +294,7 @@ fn seeded_v4() -> (TempDir, std::path::PathBuf, i64) {
     (dir, path, exchange_id)
 }
 
+#[expect(clippy::needless_pass_by_value)]
 fn v4_initialize_of(key: degenbot_pools::V4PoolKey, block: u64, index: u64) -> serde_json::Value {
     common::bootstrap_node::v4_initialize_log(
         MANAGER,

@@ -119,6 +119,7 @@ impl<'a> CliContext<'a> {
     /// [`crate::error::CliError::Config`] carrying the loader's fail-closed
     /// [`degenbot_config::ConfigError`] when a file the operator named is
     /// unreadable, unparsable, or holds an invalid value.
+    #[expect(clippy::result_large_err)]
     pub fn loaded_config(&self) -> Result<&LoadedConfig, crate::error::CliError> {
         if let Some(loaded) = self.loaded.get() {
             return Ok(loaded);
@@ -144,6 +145,7 @@ impl<'a> CliContext<'a> {
     ///
     /// [`crate::error::CliError::Config`] when the context's config layers do
     /// not load.
+    #[expect(clippy::result_large_err)]
     pub fn database_path(&self) -> Result<Resolved<PathBuf>, crate::error::CliError> {
         let resolved =
             resolve_database_path_with(self.loaded_config()?, self.database.as_deref(), self.env);
@@ -167,6 +169,7 @@ impl<'a> CliContext<'a> {
     /// [`crate::error::CliError::Config`] when no layer named a chain, when
     /// the explicit value is not an integer, or when the config layers do not
     /// load.
+    #[expect(clippy::result_large_err)]
     pub fn chain_id(&self) -> Result<Resolved<u64>, crate::error::CliError> {
         Ok(resolve_chain_id(
             self.loaded_config()?,
@@ -184,6 +187,7 @@ impl<'a> CliContext<'a> {
     ///
     /// [`crate::error::CliError::Config`] when no layer supplied an endpoint
     /// for the chain, or when the config layers do not load.
+    #[expect(clippy::result_large_err)]
     pub fn node_request_uri_for(
         &self,
         chain_id: u64,
@@ -201,6 +205,7 @@ impl<'a> CliContext<'a> {
     ///
     /// [`crate::error::CliError::Config`] when the chain id or the endpoint is
     /// unresolved, or when the config layers do not load.
+    #[expect(clippy::result_large_err)]
     pub fn node_request_uri(&self) -> Result<Resolved<String>, crate::error::CliError> {
         let chain_id = self.chain_id()?;
         self.node_request_uri_for(chain_id.value)
@@ -213,6 +218,7 @@ impl<'a> CliContext<'a> {
     ///
     /// [`crate::error::CliError::Config`] when the chain id or the feed
     /// endpoint is unresolved, or when the config layers do not load.
+    #[expect(clippy::result_large_err)]
     pub fn node_subscription_uri(&self) -> Result<Resolved<String>, crate::error::CliError> {
         let chain_id = self.chain_id()?;
         Ok(resolve_node_subscription_uri(
@@ -232,6 +238,7 @@ impl<'a> CliContext<'a> {
     ///
     /// [`CliError::Config`]-carrying [`crate::error::CliError`] when no
     /// config location resolves at all.
+    #[expect(clippy::result_large_err)]
     pub fn resolve_config_file(&self) -> Result<std::path::PathBuf, crate::error::CliError> {
         use crate::error::CliError;
 
@@ -255,6 +262,7 @@ impl<'a> CliContext<'a> {
     ///
     /// The loader's fail-closed [`degenbot_config::ConfigError`] wrapped in
     /// [`crate::error::CliError::InvalidArgument`].
+    #[expect(clippy::result_large_err)]
     pub fn load_bot_config(&self) -> Result<degenbot_config::LoadedConfig, crate::error::CliError> {
         let file = self.resolve_config_file()?;
         self.load_bot_config_at(&file)
@@ -268,6 +276,7 @@ impl<'a> CliContext<'a> {
     ///
     /// The loader's fail-closed [`degenbot_config::ConfigError`] wrapped in
     /// [`crate::error::CliError::InvalidArgument`].
+    #[expect(clippy::result_large_err)]
     pub fn load_bot_config_at(
         &self,
         file: &std::path::Path,

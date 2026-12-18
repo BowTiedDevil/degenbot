@@ -71,6 +71,7 @@ impl<'a> GhoDiscountContext<'a> {
     /// [`ProcessTxError`] when a `DISCOUNT_PERCENT_UPDATED` log carries no
     /// `logIndex` or its data word is truncated: its effective position is
     /// unknown, never log 0.
+    #[expect(clippy::double_must_use)]
     pub fn new(
         tx_logs: &[&Log],
         discounts: &'a HashMap<Address, U256>,

@@ -317,6 +317,7 @@ pub const RETIRED_EXCHANGES: &[RetiredExchange] = &[
 ///
 /// [`CliError::UnknownDeployment`] when the pair is not a retired exchange, or
 /// when a registry-backed entry has no shipped `deployments.json` record.
+#[expect(clippy::result_large_err)]
 pub fn resolve_deployment(chain_id: u64, dex_slug: &str) -> Result<ExchangeDeployment, CliError> {
     let entry = RETIRED_EXCHANGES
         .iter()
@@ -367,6 +368,7 @@ pub fn resolve_deployment(chain_id: u64, dex_slug: &str) -> Result<ExchangeDeplo
 ///
 /// [`CliError::UnknownChain`] / [`CliError::UnknownDeployment`] for an
 /// unresolvable selector, or a DB failure from the discovery primitives.
+#[expect(clippy::result_large_err)]
 pub(crate) fn execute(
     command: &ExchangeCommand,
     ctx: &CliContext<'_>,
@@ -382,6 +384,7 @@ pub(crate) fn execute(
     }
 }
 
+#[expect(clippy::result_large_err)]
 fn deployment_for(chain: &str, name: &str) -> Result<ExchangeDeployment, CliError> {
     let chain_id = crate::block::resolve_chain_selector(chain)?;
     resolve_deployment(chain_id, name)
@@ -389,6 +392,7 @@ fn deployment_for(chain: &str, name: &str) -> Result<ExchangeDeployment, CliErro
 
 /// List every supported `(chain, DEX)` pair (optionally one chain's), joined
 /// with its DB activation state.
+#[expect(clippy::result_large_err)]
 fn list(chain_filter: Option<&str>, path: &std::path::Path) -> Result<ExchangeReport, CliError> {
     let chain_id = chain_filter
         .map(crate::block::resolve_chain_selector)
@@ -429,6 +433,7 @@ fn list(chain_filter: Option<&str>, path: &std::path::Path) -> Result<ExchangeRe
 /// Every listed pair's activation state, read from ONE chain-scoped session per
 /// chain: a chain's rows come from one transaction, so the states one `list`
 /// renders cannot be assembled from two cuts.
+#[expect(clippy::result_large_err)]
 fn exchange_states(
     path: &std::path::Path,
     entries: &[(i64, &RetiredExchange)],
@@ -477,6 +482,7 @@ fn session_failure(error: ReadError) -> CliError {
 }
 
 /// Activate (get-or-create the row, flip active true, upsert the V4 manager).
+#[expect(clippy::result_large_err)]
 fn activate(
     deployment: &ExchangeDeployment,
     path: &std::path::Path,
@@ -520,6 +526,7 @@ fn activate(
     })
 }
 
+#[expect(clippy::result_large_err)]
 fn deactivate(
     deployment: &ExchangeDeployment,
     path: &std::path::Path,

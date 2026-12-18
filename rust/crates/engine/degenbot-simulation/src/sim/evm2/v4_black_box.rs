@@ -558,7 +558,7 @@ pub fn implied_pips(traded_out: U256, hookless_out: U256) -> Option<i32> {
         return Some(-rebate);
     }
     let pips = (((hookless_out - traded_out) * scale) / hookless_out).min(cap);
-    Some(i32::try_from(pips).ok()?)
+    i32::try_from(pips).ok()
 }
 
 impl V4BlackBoxQuoter {
@@ -1026,6 +1026,7 @@ mod tests {
         let mut scratch = scratch(db);
         let config = stub_config();
 
+        #[expect(clippy::items_after_statements)]
         const BEFORE_SELECTOR: [u8; 4] = [0x57, 0x5E, 0x24, 0xB4];
         let before = scratch
             .replay(&config.transaction(HOOK, Bytes::from_static(&BEFORE_SELECTOR)))
@@ -1038,6 +1039,7 @@ mod tests {
             "BeforeSwapDelta(0) and lpFeeOverride(0)"
         );
 
+        #[expect(clippy::items_after_statements)]
         const AFTER_SELECTOR: [u8; 4] = [0xB4, 0x7B, 0x2F, 0xB1];
         let after = scratch
             .replay(&config.transaction(HOOK, Bytes::from_static(&AFTER_SELECTOR)))

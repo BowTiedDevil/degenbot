@@ -204,6 +204,7 @@ impl<'db> MigrationRunner<'db> {
         }
     }
 
+    #[expect(clippy::missing_errors_doc)]
     pub fn dry_run(&self) -> Result<MigrationPlan, MigrationError> {
         self.refuse_legacy_adoption()?;
         let store = PoolSyncMigrationStore::new(self.db, self.exchange_id);

@@ -200,6 +200,7 @@ impl<'db> PoolCoordinatorRun<'db> {
     ///
     /// A lost fence, a superseded writer, a missing record, a refused terminal
     /// transition, or a database failure; nothing is written on refusal.
+    #[expect(clippy::needless_pass_by_value)]
     pub fn stop(&mut self, outcome: RunOutcome, now_ms: i64) -> Result<Vec<RunRecord>, SyncError> {
         let mut conn = self.db.lock();
         let transaction = tx::write(&mut conn)?;

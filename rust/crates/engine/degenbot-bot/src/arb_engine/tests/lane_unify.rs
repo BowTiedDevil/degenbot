@@ -168,6 +168,7 @@ fn merged_ledger_prunes_only_past_ledger_age() {
 /// arm adopts the lane witness so a panicked bin emits Failed records on the
 /// detached pipe for its undelivered pids.
 #[test]
+#[expect(clippy::never_loop)]
 fn detached_undercount_trips_the_fan_in_assert() {
     assert!(
         std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2),
@@ -259,6 +260,7 @@ fn detached_undercount_trips_the_fan_in_assert() {
 // pins constraint (b) THROUGH the panic path AND
 // the variant-gated bump/decrement pairing.
 #[test]
+#[expect(clippy::never_loop)]
 fn detached_panic_does_not_leak_inflight_gauge() {
     assert!(
         std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2),

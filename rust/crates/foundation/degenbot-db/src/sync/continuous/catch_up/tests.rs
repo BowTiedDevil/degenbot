@@ -143,6 +143,7 @@ macro_rules! rig_with {
     };
 }
 
+#[expect(clippy::doc_markdown)]
 /// The catch-up capability over one admitted holder, with coherent startup
 /// evidence: the fixture observes chain head 1_000 with finalized watermark
 /// 1_000 and its canonical anchor, matching the status assertions below.

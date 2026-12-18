@@ -475,7 +475,6 @@ mod tests {
         clippy::panic,
         clippy::items_after_statements,
         clippy::type_complexity,
-        clippy::naive_bytecount,
         clippy::similar_names
     )]
     use super::*;

@@ -617,7 +617,7 @@ fn discover_originals(dest: &Path, quarantine_dir: &Path) -> Result<Vec<Original
     }
     let dest_name = dest
         .file_name()
-        .map_or_else(|| OsString::new(), ToOwned::to_owned);
+        .map_or_else(OsString::new, ToOwned::to_owned);
     let parent = parent_dir(dest);
     if let Ok(entries) = fs::read_dir(parent) {
         for entry in entries {
@@ -759,6 +759,7 @@ fn read_schema_version(conn: &Connection) -> Result<i64, DbError> {
     Ok(version)
 }
 
+#[expect(clippy::too_many_lines)]
 fn validate_source_active_record_shapes(source: &Path) -> Result<(), DbError> {
     let conn = open_raw_read_only(source)?;
     let table_exists: i64 = conn.query_row(
@@ -1049,10 +1050,7 @@ fn probe_matches(rows: &[Vec<JsonValue>], expected: &JsonValue) -> bool {
             return true;
         }
     }
-    if rows.len() == 1 && expected == &JsonValue::Array(rows[0].clone()) {
-        return true;
-    }
-    false
+    rows.len() == 1 && expected == &JsonValue::Array(rows[0].clone())
 }
 
 fn prepare_validation_copy(manifest: &RestoreManifest) -> Result<(), DbError> {
@@ -1089,15 +1087,15 @@ fn run_stage_b(
 ) -> Result<i32, DbError> {
     let actual = run_previous_binary_status(previous_binary, &manifest.validation_db, "stage_b")?;
     if actual.exit_code != golden.exit_code || actual.normalized != golden.normalized {
-        let detail = if actual.exit_code != golden.exit_code {
-            format!(
-                "Stage-B previous binary exit code {} differs from golden {}",
-                actual.exit_code, golden.exit_code
-            )
-        } else {
+        let detail = if actual.exit_code == golden.exit_code {
             format!(
                 "Stage-B normalized status differs from golden\n--- golden ---\n{}\n--- actual ---\n{}",
                 golden.normalized, actual.normalized
+            )
+        } else {
+            format!(
+                "Stage-B previous binary exit code {} differs from golden {}",
+                actual.exit_code, golden.exit_code
             )
         };
         return Err(DbError::RestoreValidationFailed {
@@ -1587,7 +1585,7 @@ fn prepare_destination_for_rollback(
     }
     let dest_name = dest
         .file_name()
-        .map_or_else(|| OsString::new(), ToOwned::to_owned);
+        .map_or_else(OsString::new, ToOwned::to_owned);
     let parent = parent_dir(dest);
     if let Ok(entries) = fs::read_dir(parent) {
         let prefix = format!("{}.tmp-", dest_name.to_string_lossy());
@@ -1636,7 +1634,7 @@ fn remove_destination_sidecars_and_temps(dest: &Path) -> Result<(), DbError> {
     }
     let dest_name = dest
         .file_name()
-        .map_or_else(|| OsString::new(), ToOwned::to_owned);
+        .map_or_else(OsString::new, ToOwned::to_owned);
     let parent = parent_dir(dest);
     if let Ok(entries) = fs::read_dir(parent) {
         let prefix = format!("{}.tmp-", dest_name.to_string_lossy());
@@ -1765,7 +1763,7 @@ fn remove_sqlite_file_set(base: &Path) -> Result<(), DbError> {
     }
     let base_name = base
         .file_name()
-        .map_or_else(|| OsString::new(), ToOwned::to_owned);
+        .map_or_else(OsString::new, ToOwned::to_owned);
     let parent = parent_dir(base);
     if let Ok(entries) = fs::read_dir(parent) {
         let base_text = base_name.to_string_lossy();
@@ -1830,7 +1828,7 @@ fn remove_manifest_temp_files(dest: &Path) -> Result<(), DbError> {
     let manifest_path = restore_manifest_path(dest);
     let manifest_name = manifest_path
         .file_name()
-        .map_or_else(|| OsString::new(), ToOwned::to_owned);
+        .map_or_else(OsString::new, ToOwned::to_owned);
     let prefix = format!("{}.tmp-", manifest_name.to_string_lossy());
     let parent = parent_dir(&manifest_path);
     if let Ok(entries) = fs::read_dir(parent) {
@@ -1844,6 +1842,7 @@ fn remove_manifest_temp_files(dest: &Path) -> Result<(), DbError> {
     Ok(())
 }
 
+#[expect(clippy::large_stack_arrays)]
 fn copy_file_durable(source: &Path, destination: &Path) -> Result<(), DbError> {
     let mut input = File::open(source)?;
     let mut output = OpenOptions::new()
@@ -1871,6 +1870,7 @@ fn rename_durable(source: &Path, destination: &Path) -> Result<(), DbError> {
     Ok(())
 }
 
+#[expect(clippy::large_stack_arrays)]
 fn sha256_file(path: &Path) -> Result<String, DbError> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -2016,6 +2016,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::manual_let_else)]
     fn normal_open_refuses_unresolved_manifest_with_recovery_required() {
         let dir = tempfile::tempdir().unwrap();
         let database = make_database(dir.path(), "database.db");
@@ -2166,6 +2167,7 @@ mod tests {
         (backup, digest, destination, originals, previous)
     }
 
+    #[expect(clippy::unnecessary_wraps)]
     fn catch_crash(
         request: &RestoreRequest,
         point: &'static str,
@@ -2330,6 +2332,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::manual_let_else)]
     fn post_publish_faults_hold_published_and_recovery_rolls_back() {
         let points = [
             "after-published-manifest",
@@ -2449,6 +2452,7 @@ exit 0
     }
 
     #[test]
+    #[expect(clippy::semicolon_if_nothing_returned)]
     fn active_record_repeated_invocation_normalizes_clock_path_fence_and_heartbeat() {
         let dir = tempfile::tempdir().unwrap();
         let source = make_database(dir.path(), "source.db");

@@ -1153,6 +1153,7 @@ async fn async_reconcile_shares_the_sync_guard_and_verification_contract() {
     );
 
     #[async_trait::async_trait]
+    #[expect(clippy::items_after_statements)]
     impl TickWordReconcileSource for MustNotRead {
         type Error = TickMapAssemblyError;
         async fn fetch_word_bitmap(&self, _word: i64) -> Result<U256, TickMapAssemblyError> {

@@ -924,6 +924,7 @@ impl StageMachine {
     /// The settle-point decision (no new event in the window): the quiesce-
     /// gated publish (ADR-008 D2) when the open block holds an arm, else the
     /// 60s inactivity backfill.
+    #[expect(clippy::match_same_arms)]
     pub fn on_settle(&mut self) -> Vec<StageDecision> {
         let mut decisions = Vec::new();
         match self.take_quiesce_publish(&mut decisions) {
@@ -945,7 +946,7 @@ impl StageMachine {
     /// The stream-exhaustion (final settle) decision: the same quiesce point as
     /// [`on_settle`](Self::on_settle), then stop — an idle stream end emits the
     /// stop alone, because there is no window left to backfill behind. A
-    /// publish emitted here takes the same Published stage row as on_settle.
+    /// publish emitted here takes the same Published stage row as `on_settle`.
     pub fn on_stream_end(&mut self) -> Vec<StageDecision> {
         let mut decisions = Vec::new();
         let _ = self.take_quiesce_publish(&mut decisions);

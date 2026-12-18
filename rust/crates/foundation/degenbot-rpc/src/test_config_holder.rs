@@ -12,6 +12,7 @@ pub(crate) struct ConfigHolderGuard {
 }
 
 impl Drop for ConfigHolderGuard {
+    #[expect(unused_must_use)]
     fn drop(&mut self) {
         ::degenbot_config::holder::reinstall_for_tests(std::sync::Arc::new(
             ::degenbot_config::BotConfig::default(),
@@ -21,6 +22,7 @@ impl Drop for ConfigHolderGuard {
 
 /// Reinstall a holder carrying `cfg`; the returned guard holds the
 /// serialisation lock and restores the schema defaults on drop.
+#[expect(unused_must_use)]
 pub(crate) fn govern_config(cfg: ::degenbot_config::BotConfig) -> ConfigHolderGuard {
     let lock = CONFIG_LOCK
         .lock()

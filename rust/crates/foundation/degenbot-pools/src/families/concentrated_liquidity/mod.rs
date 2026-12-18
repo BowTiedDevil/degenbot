@@ -483,6 +483,7 @@ fn drive_shared<S: ConcentratedLiquidityPoolMut>(
 /// and the CALLER owns its retry budget. Discovery mode never fetches: a
 /// forged-empty fill lands on the (transient) target and the walk steps past
 /// the word, surfacing EVERY missing word in one pass.
+#[expect(clippy::match_same_arms)]
 fn drive<S: ConcentratedLiquidityPoolMut>(
     state: &mut S,
     mut compute: impl FnMut(&S) -> Result<V3SwapOutcome, SimulateSwapError>,

@@ -115,6 +115,7 @@ impl RegisteredPoolFamily {
 }
 
 impl PoolEntry {
+    #[expect(clippy::empty_line_after_doc_comments)]
     /// The identity-layer family key this entry's state names — which identity
     /// VARIANT the entry holds.
     ///

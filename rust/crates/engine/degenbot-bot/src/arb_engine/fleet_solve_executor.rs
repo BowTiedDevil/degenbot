@@ -384,7 +384,7 @@ fn seat_loop(rx: mpsc::Receiver<SeatJob>, done: &mpsc::Sender<HostMsg>) {
 }
 
 /// The Solver seat<->slot map: the owner of the bijection between a
-/// FleetHost grant slot and the mailbox of the seat that serves it.
+/// `FleetHost` grant slot and the mailbox of the seat that serves it.
 ///
 /// Constructed from the boot-frozen Solver slot range, so the offset
 /// (`SlotLayout::solver.start`) is carried as data and the length is
@@ -1814,10 +1814,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::panic,
-    reason = "the test fails loudly when the seat reports an unexpected message shape"
-)]
 mod seat_completion_slot_tests {
     use super::{seat_loop, SeatTable};
     use crate::arb_engine::seat_host::{HostMsg, SeatJob};

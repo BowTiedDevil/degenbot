@@ -612,6 +612,7 @@ fn the_production_boot_path_installs_a_live_session_path_owner() {
 /// door REFUSES the second driver by typed error, and the session keeps the
 /// FIRST owner (a complete, working identity space).
 #[test]
+#[expect(clippy::manual_let_else)]
 fn a_second_driver_over_one_session_is_refused_and_keeps_the_first_path_owner() {
     let (first, registry) = booted_session();
     let object = registry

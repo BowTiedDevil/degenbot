@@ -33,8 +33,6 @@
 
 #![expect(
     clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
     clippy::print_stdout,
     reason = "a probe fails loudly and prints its evidence: every read must answer, and the live leg's table is the report"
 )]
@@ -67,7 +65,7 @@ use degenbot_simulation::{CapitalLayouts, ProbeCapital};
 const EXECUTOR: Address = address!("543C7eF4F2368a9411c94A055e7236E6Dc6f99D5");
 /// Canonical mainnet WETH9 — the balance word the settlement warmup writes.
 const WETH: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
-/// The canonical mainnet Uniswap V4 PoolManager the built-in deployment names.
+/// The canonical mainnet Uniswap V4 `PoolManager` the built-in deployment names.
 const POOL_MANAGER: Address = address!("000000000004444c5dc75cB358380D2e3dE08A90");
 /// An ordinary EOA: the simulated sender of the read-only reads (the production
 /// session's `owner`), which funds gas and holds no contract capital.
@@ -160,6 +158,7 @@ fn weth_word(db: &mut CacheDB<InMemoryDB>) -> U256 {
 /// executor's balance slots without changing the chain's executor WETH balance;
 /// the deployed arm's code and nonce survive, and `settlement: None` agrees.
 #[test]
+#[expect(unused_must_use)]
 fn the_settlement_warmup_preserves_the_chain_executor_weth_balance() {
     let mut db = CacheDB::new(chain());
     assert_eq!(
@@ -330,6 +329,7 @@ fn live_word(db: &mut LiveDb<'_>) -> U256 {
 
 /// Apply the production overrides to a fresh anchor-pinned scratch over the
 /// node, then run one frame through the seam.
+#[expect(unused_must_use)]
 fn sim_frame(
     provider: &AlloyProvider,
     anchor: ReadAnchor,
@@ -395,6 +395,7 @@ async fn eth_call(
 /// reproduces the chain's verdict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "live-RPC probe: needs the declared TEST_ETHEREUM_HEAD_NODE_URIS mainnet endpoint"]
+#[expect(clippy::too_many_lines)]
 async fn deployed_executor_weth_frame_agrees_with_chain_only_without_the_settlement_warmup() {
     let provider = AlloyProvider::new(&rpc_url(), 2)
         .await

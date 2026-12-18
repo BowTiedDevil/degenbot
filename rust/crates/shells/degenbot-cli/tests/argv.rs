@@ -41,6 +41,7 @@ fn resolve(args: &[&str]) -> Command {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn database_arms_round_trip() {
     assert_eq!(
         resolve(&["degenbot", "database", "backup"]),
@@ -234,6 +235,7 @@ fn exchange_arms_round_trip() {
 }
 
 #[test]
+#[expect(clippy::manual_let_else)]
 fn pool_update_defaults_and_follow_spelling() {
     assert_eq!(
         resolve(&["degenbot", "pool", "update"]),
@@ -368,6 +370,7 @@ fn pool_reset_names_exactly_one_exchange() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn pool_adopt_legacy_round_trips_and_refuses_invalid_source_combinations() {
     let anchor_hash = "0xcf0db8f1b2c7a8825007f16b39ba001040268d2c941ed8d5f39e2c6c281b1dcb";
     assert_eq!(

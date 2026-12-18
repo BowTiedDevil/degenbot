@@ -1303,12 +1303,13 @@ mod tests {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, clippy::expect_used)]
+#[expect(clippy::unwrap_used)]
 mod derived_anchor_tests {
     use super::*;
     use tempfile::TempDir;
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn family_anchor_is_ready_per_pool_minimum() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("derived-seed.db");

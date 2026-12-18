@@ -117,6 +117,7 @@ impl TokenCatalog {
 
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "tests assert on known-valid fixtures")]
+#[expect(clippy::items_after_test_module)]
 mod tests {
     use alloy::primitives::Address;
 

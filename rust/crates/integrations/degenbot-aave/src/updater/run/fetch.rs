@@ -52,6 +52,7 @@ const BOOTSTRAP_WINDOW: u64 = 2_000;
 /// bootstrap window was too small for a non-mainnet market). The market is the
 /// writer's own, so the fence the window holds and the rows it interns cannot
 /// name two different markets.
+#[expect(clippy::result_large_err)]
 pub(super) async fn bootstrap_pool_contracts<W: ChunkPreparation>(
     db: &AaveUpdaterDb<'_>,
     writer: &mut W,
@@ -165,6 +166,7 @@ pub(super) async fn bootstrap_pool_contracts<W: ChunkPreparation>(
 /// Returns `(spec, gho_asset)` — the `gho_asset` is the chain's GHO token row
 /// (`None` for non-GHO markets); the orchestrator passes it to the discount
 /// pre-pass + `OperationReducer::reduce_transaction`.
+#[expect(clippy::result_large_err)]
 pub(super) fn build_fetch_spec(
     db: &AaveUpdaterDb<'_>,
     market_id: i64,
@@ -232,6 +234,7 @@ pub(super) fn build_fetch_spec(
 /// # Errors
 ///
 /// Propagates the substrate read failure.
+#[expect(clippy::result_large_err)]
 pub(super) fn refresh_chunk_fetch_spec(
     db: &AaveUpdaterDb<'_>,
     market_id: i64,

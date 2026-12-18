@@ -45,12 +45,14 @@ fn seeded_exchange() -> (TempDir, PathBuf, i64) {
     (dir, path, exchange_id)
 }
 
+#[expect(clippy::doc_markdown)]
 /// The retained V3 cassette's recorded getLogs answer is re-keyed under the
 /// LIVE coordinator V3 discovery request (PoolCreated only; the capture
 /// predates the narrower topic filter and holds the four-topic OR group's
 /// answer), and driving the real V3 adapter over it discovers the recorded
 /// pool instead of returning a fixture gap.
 #[test]
+#[expect(clippy::too_many_lines)]
 fn v3_adapter_discovers_recorded_pool_from_coordinator_multi_topic_cassette() {
     let cassette_path =
         repo_root().join("tests/fixtures/cassettes/pool_v3_created_26102622-26102626.json.zst");

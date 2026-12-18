@@ -683,7 +683,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     ///
     /// Returns [`ParseError::IllFormedEvent`] when
     /// [`Self::collect_debt_movements`] refuses one of the transaction's debt burns.
-    #[expect(clippy::too_many_lines, clippy::too_many_arguments)] // 5-nested-branch fn — intrinsic; one arg per parse coordinate
+    #[expect(clippy::too_many_arguments)] // 5-nested-branch fn — intrinsic; one arg per parse coordinate
     pub(super) fn create_liquidation_operation(
         &mut self,
         operation_id: u32,

@@ -195,6 +195,7 @@ pub struct V2SnapshotReadProgress {
     clippy::too_many_lines,
     reason = "one ordered state read reports states and fees progress at the same awaits"
 )]
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub async fn read_v2_pool_states_with_progress<F: Fn(V2SnapshotReadProgress)>(
     transport: &impl ContractRead,
     pools: &[Address],

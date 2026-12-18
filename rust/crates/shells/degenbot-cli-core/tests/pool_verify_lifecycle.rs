@@ -96,6 +96,7 @@ impl Drop for StubNode {
     }
 }
 
+#[expect(clippy::manual_is_multiple_of)]
 fn answer(
     stream: &mut TcpStream,
     chain_id: u64,

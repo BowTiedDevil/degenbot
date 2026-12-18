@@ -107,9 +107,9 @@ pub enum MigrationBody {
     V24Cutover,
     /// The v25 legacy adoption surface: create the preservation staging and
     /// provenance relations for pre-existing v24 files, rebuild
-    /// exchange_discovery_state to the v25 baseline/invalidation/resolution
+    /// `exchange_discovery_state` to the v25 baseline/invalidation/resolution
     /// shape, recreate the status view, and record the unresolved
-    /// legacy_adoption_required disposition for eligible pre-existing
+    /// `legacy_adoption_required` disposition for eligible pre-existing
     /// exchanges with no cursor seeding or baseline fabrication.
     V25LegacyAdoption,
 }
@@ -328,7 +328,7 @@ CREATE TABLE IF NOT EXISTS legacy_baseline_subjects (
 CREATE INDEX IF NOT EXISTS ix_legacy_baseline_subjects_exchange ON legacy_baseline_subjects (exchange_id);";
 
 /// The staged v25 discovery-state table DDL (renamed onto the target name).
-/// Token-identical to schema_v25.sql modulo the staging table name.
+/// Token-identical to `schema_v25.sql` modulo the staging table name.
 const V25_DISCOVERY_STATE_TABLE_DDL: &str = "\
 CREATE TABLE exchange_discovery_state__v25 (
 	exchange_id INTEGER NOT NULL,
@@ -358,8 +358,8 @@ CREATE TABLE exchange_discovery_state__v25 (
 
 /// The v25 legacy adoption surface step: idempotently creates the staging and
 /// provenance relations for a pre-existing v24 file, rebuilds
-/// exchange_discovery_state to the v25 shape, recreates the status view, and
-/// records the unresolved legacy_adoption_required disposition for eligible
+/// `exchange_discovery_state` to the v25 shape, recreates the status view, and
+/// records the unresolved `legacy_adoption_required` disposition for eligible
 /// pre-existing exchanges. Never seeds cursors or fabricates a baseline.
 pub(crate) fn apply_v25_legacy_adoption(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(V25_LEGACY_EVIDENCE_DDL)?;
@@ -478,6 +478,7 @@ fn record_v25_unresolved_dispositions(conn: &Connection) -> Result<(), rusqlite:
 /// marker, discovery claim/frontier, and old cursor provenance BEFORE the
 /// exchanges rebuild and frontier drop. Never seeds cursors or writes a
 /// baseline. Existing staged rows are preserved.
+#[expect(clippy::too_many_lines)]
 fn populate_v24_legacy_evidence(conn: &Connection) -> Result<(), rusqlite::Error> {
     let exchange_columns = table_columns(conn, "exchanges")?;
     let has_marker = exchange_columns
@@ -2681,6 +2682,7 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, clippy::type_complexity)]
     fn v23_to_v24_migrates_all_discovery_shapes_and_cursor_states() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(V1_BASELINE_DDL).unwrap();
@@ -3142,6 +3144,7 @@ CREATE TABLE exchanges (
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn historical_v21_v22_steps_run_on_the_released_v20_shape() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(

@@ -3,7 +3,7 @@
 //! per-family pool writes, discovery-state doors, and the pool-reset lifecycle
 //! all operate on one configuration-only database.
 #![cfg(feature = "sql-ledger")]
-#![expect(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used)]
 
 use alloy::primitives::{address, Address, B256};
 use degenbot_db::discovery::V3PoolRowInput;
@@ -21,6 +21,7 @@ const MANAGER: Address = address!("0x00000000000444F6DC9C6A6Fc78Fa31c6a7C8e1d");
 const STATE_VIEW: Address = address!("0x49aab6879414105c7D7C09d2Cb01414e2e9dE828");
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn v24_public_configuration_write_read_discovery_and_reset_probe() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("consumer-v24.db");
@@ -155,7 +156,10 @@ fn v24_public_configuration_write_read_discovery_and_reset_probe() {
         assert!(!updater
             .exchange_discovered_from_genesis(CHAIN, exchange_id)
             .unwrap());
-        assert!(updater.pool_sync_subjects(exchange_id).unwrap().is_empty());
+        assert_eq!(
+            updater.pool_sync_subjects(exchange_id).unwrap(),
+            [] as [degenbot_db::sync::PoolSubject; 0]
+        );
         assert_eq!(
             updater.active_exchanges(CHAIN).unwrap().len(),
             1,
@@ -173,10 +177,10 @@ fn v24_public_configuration_write_read_discovery_and_reset_probe() {
         degenbot_db::exchange_config::ExchangeDeactivation::Deactivated { exchange_id }
     );
     let (reader, _state) = DegenbotDb::open(&path).unwrap();
-    assert!(reader
-        .fetch_active_exchanges_by_chain(CHAIN)
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        reader.fetch_active_exchanges_by_chain(CHAIN).unwrap(),
+        [] as [degenbot_db::rows::ExchangeRow; 0]
+    );
     assert_eq!(
         reader.fetch_exchange(exchange_id).unwrap().unwrap().name,
         "uniswap_v3"

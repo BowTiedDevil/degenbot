@@ -620,6 +620,7 @@ mod tests {
     /// The family/phase tags a kind carries — an exhaustive classifier, so a
     /// new variant does not compile until it declares where it sits in the
     /// pipeline.
+    #[expect(clippy::match_same_arms)]
     fn tags(kind: &RefusalKind) -> (Option<RegisteredPoolFamily>, RegistrationPhase) {
         match kind {
             RefusalKind::MalformedInput { phase, .. }

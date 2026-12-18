@@ -195,6 +195,7 @@ mod mechanics {
     /// [`v3_flash`] for a lead pool already staged: the step never extends
     /// the address table for its own pool, so a caller's pair staging order
     /// cannot be overtaken by a hidden re-add.
+    #[expect(clippy::unnecessary_wraps)]
     pub fn v3_flash_at(
         facts: &HopFacts,
         pool_idx: u8,

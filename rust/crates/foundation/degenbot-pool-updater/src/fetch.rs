@@ -1240,6 +1240,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::assert_is_empty)]
     fn a_v2_spec_missing_its_constant_fee_refuses_pool_creation() {
         let factory = Address::from([0x1f; 20]);
         let mut spec = aerodrome_v3_spec(factory);

@@ -83,6 +83,7 @@ pub(crate) fn note_current_thread(span_name: &str, span_loc: Option<&str>) {
 /// Dump the thread registry + the /proc futex table to a JSON file. Returns
 /// the path on success. Designed for the watchdog thread (never takes the
 /// GIL; safe to call during a permanent GIL deadlock).
+#[must_use]
 pub fn dump_to_file() -> Option<std::path::PathBuf> {
     let pid = std::process::id();
     // typed schema key `state_lock.thread_registry_path`
@@ -301,7 +302,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The `bot` feature embeds the caller-supplied StateLock hold table
+    /// The `bot` feature embeds the caller-supplied `StateLock` hold table
     /// verbatim — a deterministic fixture, independent of the ambient
     /// `DEGENBOT_STATE_LOCK_DIAG` environment.
     #[cfg(feature = "bot")]

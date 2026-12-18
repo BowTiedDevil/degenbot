@@ -682,6 +682,7 @@ impl LogQuery {
     }
 }
 
+#[expect(clippy::too_many_lines)]
 fn reply(chain: &ScriptedChain, req: &SerializedRequest) -> ResponsePayload {
     let params: Value = req
         .params()

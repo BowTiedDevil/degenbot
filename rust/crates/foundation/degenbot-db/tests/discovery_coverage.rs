@@ -1,7 +1,7 @@
 //! Runtime contracts for the v24 `exchange_discovery_state` store: chain-qualified
 //! doors, column-preserving independent writers, crash/rollback boundaries, and
 //! claim-only rendering.
-#![expect(clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
 

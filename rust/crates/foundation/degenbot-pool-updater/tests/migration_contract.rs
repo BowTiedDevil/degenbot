@@ -10,6 +10,7 @@ use degenbot_pool_updater::migration::{
 };
 use degenbot_pool_updater::migration::{LegacyRow, Pin};
 
+#[expect(clippy::uninlined_format_args)]
 fn pin(block: u64) -> Pin {
     Pin {
         block,
@@ -109,6 +110,7 @@ fn a_dry_run_accounts_for_every_managed_pool() {
 }
 
 #[test]
+#[expect(clippy::assert_is_empty)]
 fn a_dry_run_writes_nothing() {
     let sink = RecordingSink::default();
     let plan = plan(100, 1, &base_v4_rows(4)).unwrap();
@@ -494,6 +496,7 @@ fn a_catch_up_coverage_above_the_target_is_refused() {
 }
 
 #[test]
+#[expect(clippy::assert_is_empty)]
 fn a_hash_that_does_not_decode_is_refused_and_writes_nothing() {
     // Length-correct, 0x-prefixed, and not hex: accepted by a prefix check, but the
     // cursor store's own B256 reader refuses it, so the migration must too.
@@ -671,6 +674,7 @@ fn a_cursor_read_failure_is_never_treated_as_an_absent_row() {
     );
 }
 
+#[expect(clippy::doc_markdown)]
 /// B12R1-01, the refusing side: a subject whose stored coverage sits ABOVE what the plan
 /// proposes is refused rather than rewound. The pins must still be there afterwards —
 /// that is the `DO UPDATE` NULLing this prevents.
@@ -731,6 +735,7 @@ fn a_subject_ahead_of_the_plan_is_refused_not_rewound() {
     assert_eq!(kept.snapshot.as_ref().map(|pin| pin.block), Some(880));
 }
 
+#[expect(clippy::doc_markdown)]
 /// B12R1-01, the NULLing case specifically: a plan that promises NO evidence (a
 /// `Pending` row) must refuse a subject that holds any — otherwise the write would
 /// null both pin pairs.

@@ -219,15 +219,14 @@ pub fn parse_golden(golden: Option<&Value>) -> Option<GoldenOutcome> {
         .last()
         .copied()
         .unwrap_or_else(|| panic!("golden hop_outputs must not be empty"));
-    if final_output < optimal_input {
-        panic!(
-            "golden final hop output {final_output} is below optimal_input {optimal_input} (negative profit)"
-        );
-    }
+    assert!(final_output >= optimal_input,
+        "golden final hop output {final_output} is below optimal_input {optimal_input} (negative profit)"
+    );
     let profit = final_output - optimal_input;
-    if profit.is_zero() {
-        panic!("golden profit must be positive, not a zero golden");
-    }
+    assert!(
+        !profit.is_zero(),
+        "golden profit must be positive, not a zero golden"
+    );
     Some(GoldenOutcome {
         optimal_input,
         profit,

@@ -1103,10 +1103,7 @@ impl PathIterator {
 /// The materialized tuple for `idx`: after `materialize_pool_keys` succeeds
 /// every slot up to `idx` is filled, so a missing slot is an internal
 /// invariant violation — raise rather than silently dropping the hop.
-fn materialized_pool_key<'a>(
-    slots: &'a [Option<Py<PyTuple>>],
-    idx: u32,
-) -> PyResult<&'a Py<PyTuple>> {
+fn materialized_pool_key(slots: &[Option<Py<PyTuple>>], idx: u32) -> PyResult<&Py<PyTuple>> {
     slots
         .get(idx as usize)
         .and_then(Option::as_ref)

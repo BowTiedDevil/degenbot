@@ -1031,6 +1031,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::similar_names)]
     fn composer_memo_separates_different_hop_tables_at_the_same_ks() {
         let table_a: Vec<ShiftedPieceHop> = vec![
             ShiftedPieceHop {

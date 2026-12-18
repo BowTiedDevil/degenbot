@@ -231,6 +231,7 @@ impl Default for StepConfig {
     }
 }
 
+#[expect(clippy::result_large_err)]
 fn step_with(
     path: &Path,
     stub: &StubNode,
@@ -340,6 +341,7 @@ fn v4_discovery_requests_only_initialize_logs() {
     assert_eq!(managed_pool_rows(&path), vec![1]);
 }
 
+#[expect(clippy::doc_markdown)]
 /// Two V4 passes over a lookback window: pass 1 receipts the
 /// ModifyLiquidity position; pass 2 re-offers it and skips it from the durable
 /// receipt rather than marking the pool ResnapshotRequired.
@@ -529,6 +531,7 @@ fn v4_zero_delta_modify_liquidity_is_not_spooled_or_receipted() {
     );
 }
 
+#[expect(clippy::doc_markdown)]
 /// Per-pool V4 liquidity backfill filters server-side by the indexed pool id
 /// (topic[1]), so the node never returns another pool's ModifyLiquidity events
 /// for the caller to decode and discard.
@@ -572,6 +575,7 @@ fn per_pool_v4_liquidity_fetch_filters_by_pool_id_topic() {
 /// connection at a time; marker reads and map reads all occur inside the one
 /// fold transaction, with no nested store-handle lock.
 #[test]
+#[expect(clippy::too_many_lines)]
 fn dense_window_folds_one_pool_map_at_a_time_inside_one_transaction() {
     let keys: Vec<(i64, V4PoolKey)> = (1_i64..=5)
         .map(|id| (id, key(u8::try_from(id + 1).unwrap())))
@@ -775,6 +779,7 @@ fn mid_window_reorg_subchunk_aborts_uncommitted_window() {
 /// V4 crash mid-window discovery: the scan spools a candidate without naming;
 /// a fold failure rolls back base/detail/cursor/receipt; retry allocates one id.
 #[test]
+#[expect(clippy::map_identity)]
 fn crash_mid_window_v4_discovery_commits_nothing_and_resume_names_once() {
     let new_key = key(0x07);
     let (_dir, path, exchange_id) = seeded(&[]);
@@ -1113,6 +1118,7 @@ fn scan_spool_overflow_stale_cleanup_and_drop() {
 /// The u64 spool codec used by scripted fixtures round-trips too.
 #[test]
 fn u64_spool_codec_round_trips() {
+    #[expect(clippy::needless_pass_by_value)]
     fn assert_codec<T: ScanSpoolCodec + PartialEq + std::fmt::Debug>(value: T) {
         let bytes = value.encode();
         assert_eq!(T::decode(&bytes).unwrap(), value);

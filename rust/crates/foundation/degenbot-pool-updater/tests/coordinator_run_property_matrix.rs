@@ -395,6 +395,7 @@ fn permanent_is_documented(case: ScopeCase, reason: &str) -> bool {
     names_case(adr_known_limits(), case_name(case))
 }
 
+#[expect(clippy::doc_markdown)]
 /// Whether `haystack` names `name` as a whole token. A longer variant that merely
 /// begins with `name` is not evidence for it: SharedFactoryBothReconciled must not
 /// justify SharedFactory, or the oracle stops discriminating when a longer variant

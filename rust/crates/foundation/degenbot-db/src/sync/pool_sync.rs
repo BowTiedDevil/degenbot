@@ -2316,6 +2316,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn scan_frontier_round_trips_and_enforces_its_column_contract() {
         let conn = frontier_conn();
         assert_eq!(scan_frontier_for_chain_on(&conn, 1, 1).unwrap(), None);

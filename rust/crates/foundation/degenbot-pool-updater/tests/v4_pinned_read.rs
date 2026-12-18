@@ -947,6 +947,7 @@ fn a_custom_event_halves_scanned_interval_flows_through_the_adapter() {
     );
 }
 
+#[expect(clippy::doc_markdown)]
 /// KTAQGL: a newly discovered pool's identity is resolved through the event
 /// half once and then cached in V4ChainAdapter, so repeated snapshot batches
 /// never re-query the database for the same managed-pool id.

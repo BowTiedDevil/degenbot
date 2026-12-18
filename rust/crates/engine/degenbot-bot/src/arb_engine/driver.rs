@@ -1537,6 +1537,7 @@ impl EngineDriver {
     /// gone or tearing down — the §1.3(b) regression), and
     /// [`CrawlRefusal::Config`] for an invalid configuration, a `Bot` with no
     /// construction I/O, or a driver that already holds a crawl.
+    #[expect(clippy::result_large_err)]
     pub fn begin_crawl(
         self: &Arc<Self>,
         config: CrawlConfig,
@@ -1549,6 +1550,7 @@ impl EngineDriver {
     /// # Errors
     ///
     /// As [`Self::begin_crawl`].
+    #[expect(clippy::result_large_err)]
     pub fn begin_crawl_with(
         self: &Arc<Self>,
         boot: CrawlBoot,
@@ -1772,6 +1774,7 @@ impl EngineDriver {
     /// [`CrawlRefusal`] when the table does not admit the attach, or the session
     /// already owns a crawl.
     #[cfg(test)]
+    #[expect(clippy::result_large_err)]
     pub(crate) fn attach_crawl_teardown_for_test(
         &self,
         controller: &Arc<CrawlController>,

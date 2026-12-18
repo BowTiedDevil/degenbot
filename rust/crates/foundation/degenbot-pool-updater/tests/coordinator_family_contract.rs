@@ -283,6 +283,7 @@ fn receipts(path: &std::path::Path) -> Vec<(i64, i64)> {
 }
 
 /// One coordinator step over the seeded pool.
+#[expect(clippy::result_large_err)]
 fn drive(
     path: &std::path::Path,
     stub: &StubNode,
@@ -914,6 +915,7 @@ fn drive_trace(
 /// retry: the next scan's total rebuild drops the identity whose row is absent,
 /// so the retry writes the row instead of skipping it.
 #[test]
+#[expect(clippy::too_many_lines)]
 fn a_rolled_back_v3_creation_is_retried_by_the_same_instance() {
     let (_dir, path, exchange_id) = seeded_kind("uniswap_v3");
     let new_pool = Address::repeat_byte(0xa2);
@@ -1166,6 +1168,7 @@ fn a_concurrent_v3_family_write_between_the_scan_and_the_apply_is_folded_on() {
 /// Two of the three shared refusals, exercised through the V3 adapter: a
 /// matching log with no position, and a matching log that does not decode.
 #[test]
+#[expect(clippy::err_expect)]
 fn a_positionless_and_an_undecodable_v3_movement_are_refused() {
     for (label, log, needle) in [
         (

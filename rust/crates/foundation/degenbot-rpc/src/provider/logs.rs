@@ -1297,7 +1297,7 @@ mod tests {
     // ── Chunk planning through the real fetch_logs_chunked entry ──────
 
     /// The range planner lives in `LogFetcher::fetch_logs_chunked`; the test
-    /// calls that entry and observes the eth_getLogs ranges it actually
+    /// calls that entry and observes the `eth_getLogs` ranges it actually
     /// dispatches instead of reimplementing the arithmetic.
     #[tokio::test]
     async fn fetch_logs_chunked_plans_the_expected_ranges() {

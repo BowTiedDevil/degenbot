@@ -2,7 +2,7 @@
 //! pool status reader: discovery classification, liquidity summary, configured
 //! never-run exchanges, orphan registry rows, and run health that ignores
 //! inherited cursors.
-#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(clippy::unwrap_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
 
@@ -94,6 +94,7 @@ fn add_discovery(
     };
 }
 
+#[expect(clippy::cast_sign_loss)]
 fn add_pool(db: &Path, exchange_id: i64, chain_id: i64, pool_id: i64) {
     let connection = conn(db);
     connection
@@ -110,6 +111,7 @@ fn add_pool(db: &Path, exchange_id: i64, chain_id: i64, pool_id: i64) {
         .unwrap();
 }
 
+#[expect(clippy::cast_sign_loss)]
 fn add_managed_pool(db: &Path, exchange_id: i64, chain_id: i64, manager_id: i64, pool_id: i64) {
     let connection = conn(db);
     connection
@@ -208,7 +210,7 @@ fn stopped_run(db: &Path, chain_id: i64, exchange_id: i64, reason: StopReason) -
     started
 }
 
-fn entry<'a>(entries: &'a [ExchangeStatusEntry], exchange_id: i64) -> &'a ExchangeStatusEntry {
+fn entry(entries: &[ExchangeStatusEntry], exchange_id: i64) -> &ExchangeStatusEntry {
     entries
         .iter()
         .find(|entry| entry.exchange_id == exchange_id)
@@ -309,6 +311,7 @@ fn discovery_states_classify_scanned_claim_only_frontier_unavailable_and_never_s
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn liquidity_summary_covers_states_cursorless_subjects_and_sticky_floors() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
@@ -578,6 +581,7 @@ fn assert_health_stays_live_without_cursor_lag(
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn pool_run_health_is_fence_and_heartbeat_based_and_never_cursor_lagging() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());

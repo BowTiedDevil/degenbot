@@ -55,6 +55,7 @@ fn fresh_head_carries_the_selected_index_shape() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, clippy::type_complexity)]
 fn selected_view_plan_avoids_full_scans_and_preserves_subject_union_semantics() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(SCHEMA_HEAD).unwrap();

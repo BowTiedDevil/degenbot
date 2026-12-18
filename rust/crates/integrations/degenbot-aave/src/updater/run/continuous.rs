@@ -80,6 +80,7 @@ impl CheckpointCadence {
     ///
     /// [`RunError::Provider`] with [`ProviderError::InvalidBlockRange`] for a
     /// zero width, which selects no block at all.
+    #[expect(clippy::result_large_err)]
     pub const fn every(blocks: u64) -> Result<Self, RunError> {
         if blocks == 0 {
             return Err(RunError::Provider(ProviderError::InvalidBlockRange {
@@ -303,6 +304,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     /// A zero `max_block_range` ([`ProviderError::InvalidBlockRange`]), a chain
     /// identifier the market row cannot state, the endpoint's own chain binding,
     /// and the fetch plan's substrate read.
+    #[expect(clippy::result_large_err)]
     pub async fn new(
         db: &'a AaveUpdaterDb<'db>,
         writer: ContinuousWriter<'db>,
@@ -407,6 +409,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     /// # Errors
     ///
     /// [`RunError::Db`] when the branch height is not a chain height.
+    #[expect(clippy::result_large_err)]
     pub fn cursor_height(&self) -> Result<i64, RunError> {
         let branch = self.writer.branch();
         i64::try_from(branch.height()).map_err(|_| {
@@ -463,6 +466,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     /// [`ContinuousBlockOutcome::Paused`] and a candidate whose anchor names
     /// another parent is [`ContinuousBlockOutcome::RecoveryDue`], never an error.
     #[expect(clippy::too_many_lines)]
+    #[expect(clippy::result_large_err)]
     pub async fn process_block(
         &mut self,
         terminal: ChainAnchor,
@@ -632,6 +636,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     /// # Errors
     ///
     /// See [`degenbot_db::sync::ContinuousWriter::advance`].
+    #[expect(clippy::result_large_err)]
     pub fn advance_round(&mut self, round: ObservationRound) -> Result<RoundOutcome, RunError> {
         let now_ms = self.now();
         Ok(self.writer.advance(round, now_ms)?)
@@ -658,6 +663,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     ///
     /// See [`ContinuousWriter::reap_idle`], and the round and writer refusals of
     /// the resume it decides.
+    #[expect(clippy::result_large_err)]
     pub fn reap_idle(&mut self, observation: Observation) -> Result<IdleReapReport, RunError> {
         let now_ms = self.now();
         let report = self.writer.reap_idle(observation, now_ms)?;
@@ -673,6 +679,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     /// height against the observed finalized watermark, and the evidence the reap
     /// left retained against the byte bound. Both must admit; a run the reap did
     /// not leave `Paused`, or one an observation cannot place, stays as it is.
+    #[expect(clippy::result_large_err)]
     fn resume_admitted_candidate(
         &mut self,
         observation: Observation,
@@ -705,6 +712,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     ///
     /// The lifecycle machine's refusal of the stop edge, and the writer's fence,
     /// supersession, registry, and database refusals.
+    #[expect(clippy::result_large_err)]
     pub fn finish(
         self,
         reason: StopReason,
@@ -730,6 +738,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     }
 
     /// Refuse an anchor from another chain: an anchor is chain-local evidence.
+    #[expect(clippy::result_large_err)]
     fn require_chain(&self, anchor: ChainAnchor) -> Result<(), RunError> {
         if anchor.chain_id() == self.chain {
             return Ok(());

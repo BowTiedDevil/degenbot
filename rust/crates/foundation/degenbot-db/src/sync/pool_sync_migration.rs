@@ -330,6 +330,8 @@ impl<'db> PoolSyncMigrationStore<'db> {
     /// # Errors
     ///
     /// [`DbError`] when a stored row does not decode, or when `visit` fails.
+    #[expect(clippy::too_many_lines)]
+    #[expect(clippy::cast_possible_wrap)]
     pub fn for_each_legacy_row(
         &self,
         mut visit: impl FnMut(MigrationLegacyRow) -> Result<ScanControl, DbError>,
@@ -356,6 +358,7 @@ impl<'db> PoolSyncMigrationStore<'db> {
                 // The exchange is taken from the SUBJECT side (`pm.exchange_id` /
                 // `p.exchange_id`), which is a stored column — never invented, and
                 // the only source available for a subject with no cursor row.
+                #[expect(clippy::items_after_statements)]
                 const SUBJECTS: &str = concat!(
                     "WITH subjects(kind, id, exchange_id) AS (",
                     " SELECT 'managed_pool', m.id, pm.exchange_id",
@@ -478,7 +481,7 @@ fn decode_subject(kind: &str, id: i64) -> Result<MigrationSubject, DbError> {
 }
 
 fn encode_block(block: u64) -> Result<i64, DbError> {
-    crate::integer_column::integer_column(block).map_err(|range| DbError::IntegerColumn(range))
+    crate::integer_column::integer_column(block).map_err(DbError::IntegerColumn)
 }
 
 fn decode_coordinate(
@@ -535,6 +538,7 @@ fn exchange_of_subject(
     Ok(exchange)
 }
 
+#[expect(clippy::type_complexity)]
 fn read_cursor(
     conn: &Connection,
     subject: MigrationSubject,
@@ -725,6 +729,7 @@ pub struct AdoptionSnapshot {
 
 /// A preview of the --resnapshot-unresolved disposition, without writing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools)]
 pub struct ResolutionPreview {
     pub preserved_count: i64,
     pub reset_count: i64,
@@ -838,6 +843,7 @@ pub fn read_staged_legacy_evidence_on_conn(
 /// # Errors
 ///
 /// A decode or SQLite failure.
+#[expect(clippy::too_many_lines)]
 pub fn read_adoption_subjects_on_conn(
     conn: &Connection,
     exchange_id: i64,
@@ -1104,7 +1110,7 @@ pub fn read_adoption_cursors_on_conn(
     Ok(out)
 }
 
-/// Count post-state pending and resnapshot_required subjects for an exchange.
+/// Count post-state pending and `resnapshot_required` subjects for an exchange.
 ///
 /// # Errors
 ///

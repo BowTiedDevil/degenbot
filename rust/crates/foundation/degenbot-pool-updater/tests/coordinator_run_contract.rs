@@ -172,6 +172,7 @@ fn a_cancelled_run_reports_cancelled_and_never_complete() {
 /// 2 — V2 is COVERED, not skipped: the run drives the coordinator through the V2
 /// adapter, commits a batch, and the reserve read was pinned at that batch's pin.
 #[test]
+#[expect(clippy::manual_contains, clippy::redundant_closure_for_method_calls)]
 fn a_v2_run_covers_the_family_and_pins_its_reserve_read() {
     let (_dir, path, exchange_id) = seeded_v2();
     let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
@@ -560,6 +561,7 @@ fn v4_stub_pool() -> common::bootstrap_node::StubV4Pool {
 /// B6-SC1 (1) — the V3 arm runs through `run_exchange_sync`: snapshot, report,
 /// pinned reads, and its own cursor.
 #[test]
+#[expect(clippy::manual_contains, clippy::redundant_closure_for_method_calls)]
 fn a_v3_run_covers_the_family_and_pins_its_tick_map_read() {
     let (_dir, path, exchange_id) = seeded_v3();
     let mut state = StubState::new(CHAIN as u64, 88, vec![v3_stub_pool()]);
@@ -1232,6 +1234,7 @@ fn an_unverified_empty_live_v4_head_writes_no_claim_and_commits_no_discovery() {
 /// A creation AT GENESIS must be discovered, not skipped by an interval
 /// that starts at block 1. Run for all three families.
 #[test]
+#[expect(clippy::too_many_lines)]
 fn a_genesis_creation_is_discovered_for_every_family() {
     // V2
     {
@@ -1339,6 +1342,7 @@ fn a_genesis_creation_is_discovered_for_every_family() {
     }
 }
 
+#[expect(clippy::doc_markdown)]
 /// A PARTIAL discovery must not complete: two candidates, one inside the
 /// lookback (discovered) and one before it (never delivered). Run for all three
 /// families, both directions: partial -> DiscoveryIncomplete, both-in-window -> Complete.
@@ -1446,6 +1450,7 @@ fn a_partially_discovered_candidate_set_is_never_complete() {
 /// creation event sits in the second chunk, so the old first-chunk
 /// `DiscoveryIncomplete` stop missed it.
 #[test]
+#[expect(clippy::assert_is_empty)]
 fn an_adopted_baseline_candidate_is_discovered_across_catch_up_chunks() {
     const BASELINE: u64 = 10_000;
     const HEAD: u64 = 210_000;
@@ -2751,6 +2756,11 @@ fn forever_family_preparation_error_terminalizes_and_releases_fence() {
     clippy::too_many_lines,
     reason = "the two-exchange Forever scenario seeds both exchanges, a stub, a stopper observation, and the chain assertions as one evidence flow"
 )]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::range_plus_one
+)]
 fn multi_exchange_forever_interleaves_later_exchange_until_cancel() {
     const SECOND_POOLS: usize = 64;
     let dir = TempDir::new().unwrap();
@@ -3207,6 +3217,7 @@ fn forever_discovers_snapshots_and_catches_up_a_new_v2_pool() {
 }
 
 #[test]
+#[expect(clippy::assert_is_empty)]
 fn forever_repairs_genesis_frontier_with_null_discovery_claim_by_rescanning_genesis() {
     let (_dir, path, exchange_id) = empty_exchange_v2();
     let head_block = 90_u64;
@@ -3300,6 +3311,7 @@ fn forever_repairs_genesis_frontier_with_null_discovery_claim_by_rescanning_gene
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn forever_repairs_live_cursor_null_claim_from_genesis_for_v2_v3_and_v4() {
     let head_block = 10_000_u64;
     let head_hash = common::bootstrap_node::block_hash(head_block);
@@ -3694,6 +3706,7 @@ fn clear_legacy_refusal_state(path: &std::path::Path, exchange_id: i64) {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn legacy_refusals_record_retryable_anchor_unavailable_and_admit_post_recovery_run() {
     for (mode, expected_message) in [
         ("adoption_required", "legacy_adoption_required"),

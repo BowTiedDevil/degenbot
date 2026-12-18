@@ -91,6 +91,7 @@ pub struct StubPool {
 
 /// One PoolManager-owned V4 identity and its complete storage-backed state.
 #[derive(Debug, Clone)]
+#[expect(clippy::type_complexity)]
 pub struct StubV4Pool {
     pub manager: Address,
     pub pool_id: B256,
@@ -122,6 +123,7 @@ impl StubV4Pool {
 
 /// The stub's whole mutable state.
 #[derive(Debug)]
+#[expect(clippy::struct_excessive_bools, clippy::type_complexity)]
 pub struct StubState {
     pub chain_id: u64,
     pub latest: u64,
@@ -394,6 +396,7 @@ impl Drop for StubNode {
     }
 }
 
+#[expect(clippy::manual_unwrap_or_default, clippy::too_many_lines)]
 fn answer(stream: &mut TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(20)))?;
     let mut buf = Vec::new();
@@ -973,6 +976,7 @@ pub fn aerodrome_v3_pool_created_log(
 
 /// A canonical V3 `PoolCreated` log: `token0`/`token1`/`fee` indexed, then
 /// `(tickSpacing, pool)`.
+#[expect(clippy::too_many_arguments)]
 pub fn v3_pool_created_log(
     factory: Address,
     token0: Address,
@@ -1149,7 +1153,9 @@ fn v4_storage(pool: &StubV4Pool, block: Option<u64>) -> HashMap<B256, U256> {
 
     // V4's inclusive int24 tick domain. These constants keep the test node
     // independent of the production reader's private bitmap-bound helper.
+    #[expect(clippy::items_after_statements)]
     const MIN_TICK: i32 = -887_272;
+    #[expect(clippy::items_after_statements)]
     const MAX_TICK: i32 = 887_272;
     let spacing = pool.key.tick_spacing;
     let min_compressed =
@@ -1174,6 +1180,7 @@ fn v4_storage(pool: &StubV4Pool, block: Option<u64>) -> HashMap<B256, U256> {
     storage
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn v4_extsload(
     state: &mut StubState,
     target: Address,
@@ -1232,6 +1239,7 @@ fn v4_extsload(
 
 /// The per-selector answers: the V2 state batch, the Solidly fee read, the factory
 /// enumeration accessors, and the V3/V4 tick accessors.
+#[expect(clippy::too_many_lines)]
 fn dispatch(
     state: &mut StubState,
     target: Address,

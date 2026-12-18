@@ -2053,7 +2053,10 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         if frontier.coordinate().block_number() < floor {
             return Ok(false);
         }
-        let required = target.map_or(head.block_number(), |coordinate| coordinate.block_number());
+        let required = target.map_or(
+            head.block_number(),
+            degenbot_db::BlockCoordinate::block_number,
+        );
         Ok(frontier.coordinate().block_number() >= required)
     }
 
@@ -2326,6 +2329,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         clippy::too_many_arguments,
         reason = "one serialized spooled window names its explicit range, live cohort, frontier and verification coordinate"
     )]
+    #[expect(clippy::too_many_lines)]
     fn run_spooled_window(
         &mut self,
         after_block: u64,
@@ -2469,6 +2473,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         clippy::too_many_arguments,
         reason = "the atomic fold names every durable effect it lands together"
     )]
+    #[expect(clippy::if_same_then_else, clippy::too_many_lines)]
     fn fold_spooled_window(
         _exchange_id: i64,
         adapter: &mut A,
@@ -3463,6 +3468,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
     /// ADR-119 D5 step 3: snapshot one bounded pending batch at a fresh
     /// pin selected after catch-up. `catch_up_head` bounds the pin from
     /// below together with every pending discard recorded so far.
+    #[expect(clippy::too_many_lines)]
     fn snapshot_batch(
         &mut self,
         catch_up_head: BlockCoordinate,
@@ -3636,6 +3642,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         Ok(StepOutcome::SnapshotAborted { pin, reason })
     }
 
+    #[expect(clippy::needless_pass_by_value)]
     fn abort_batch_quietly(
         &mut self,
         pin: BlockCoordinate,
@@ -3667,7 +3674,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[expect(clippy::unwrap_used)]
 mod fence_order_tests {
     use super::*;
     use alloy::primitives::{Address, B256};

@@ -150,7 +150,6 @@ fn coerce_arguments(types: &[AbiType], args: &[String]) -> ContractResult<Vec<Ab
         .zip(args.iter())
         .map(|(ty, arg)| AbiValue::from_str_arg(ty, arg))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(Into::into)
 }
 
 /// Encode arguments for an ABI function call.

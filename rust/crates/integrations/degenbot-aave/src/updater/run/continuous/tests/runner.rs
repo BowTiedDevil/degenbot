@@ -314,6 +314,7 @@ fn starting_writer<'a>(handle: &'a AaveUpdaterDb<'a>, fixture: &Fixture) -> Star
 }
 
 /// Drive the real runner to one terminal outcome.
+#[expect(clippy::result_large_err)]
 fn run(
     fixture: &Fixture,
     spec: ContinuousSyncSpec,

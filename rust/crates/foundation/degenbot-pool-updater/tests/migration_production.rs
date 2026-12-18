@@ -22,11 +22,13 @@ fn fence(path: &std::path::Path, exchange_id: i64) -> degenbot_db::sync::Project
 
 const HEAD: u64 = 1_000;
 
+#[expect(clippy::uninlined_format_args)]
 fn hash(block: u64) -> String {
     format!("0x{:064x}", block)
 }
 
 /// Three V2 pools on one exchange: one caught up, one partial, one bare identity.
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn seeded() -> (TempDir, std::path::PathBuf, i64) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("migration.db");

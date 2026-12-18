@@ -553,6 +553,7 @@ fn a_pool_no_active_market_serves_reads_as_no_market_and_no_account() {
 }
 
 #[test]
+#[expect(clippy::redundant_closure_for_method_calls)]
 fn an_unserved_pool_oracle_read_is_a_no_market_refusal() {
     let dir = TempDir::new().unwrap();
     let (_database, db) = seeded(dir.path());

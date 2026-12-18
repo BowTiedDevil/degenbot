@@ -150,6 +150,7 @@ const RENAME_OVERRIDES: &[(&str, &str, &str)] = &[
 /// untouched, temp file cleaned up); [`DbError::Sqlite`] on any I/O / SQL
 /// failure (mid-heal failure leaves the live DB untouched and cleans up the
 /// partial temp file).
+#[expect(clippy::manual_let_else, clippy::too_many_lines)]
 pub fn heal_database(maintenance: &MaintenanceGuard) -> Result<HealReport, DbError> {
     let old_path = maintenance.database();
 
@@ -316,14 +317,13 @@ pub fn heal_database(maintenance: &MaintenanceGuard) -> Result<HealReport, DbErr
                 return Err(DbError::Sqlite(e));
             }
         };
-        let discovery_count = match u64::try_from(discovery_count) {
-            Ok(count) => count,
-            Err(_) => {
-                cleanup_temp(&tmp_path);
-                return Err(DbError::Decode(format!(
-                    "exchange_discovery_state row count out of range: {discovery_count}"
-                )));
-            }
+        let discovery_count = if let Ok(count) = u64::try_from(discovery_count) {
+            count
+        } else {
+            cleanup_temp(&tmp_path);
+            return Err(DbError::Decode(format!(
+                "exchange_discovery_state row count out of range: {discovery_count}"
+            )));
         };
         rows_copied.insert("exchange_discovery_state".to_string(), discovery_count);
         let evidence_count: i64 = match new_conn.query_row(
@@ -337,14 +337,13 @@ pub fn heal_database(maintenance: &MaintenanceGuard) -> Result<HealReport, DbErr
                 return Err(DbError::Sqlite(e));
             }
         };
-        let evidence_count = match u64::try_from(evidence_count) {
-            Ok(count) => count,
-            Err(_) => {
-                cleanup_temp(&tmp_path);
-                return Err(DbError::Decode(format!(
-                    "legacy_exchange_sync_evidence row count out of range: {evidence_count}"
-                )));
-            }
+        let evidence_count = if let Ok(count) = u64::try_from(evidence_count) {
+            count
+        } else {
+            cleanup_temp(&tmp_path);
+            return Err(DbError::Decode(format!(
+                "legacy_exchange_sync_evidence row count out of range: {evidence_count}"
+            )));
         };
         rows_copied.insert("legacy_exchange_sync_evidence".to_string(), evidence_count);
 
@@ -574,6 +573,7 @@ fn content_tables(new_conn: &Connection) -> Result<Vec<String>, rusqlite::Error>
 ///   is lost).
 ///
 /// Returns the number of rows copied (from [`Connection::changes`]).
+#[expect(clippy::needless_continue)]
 fn copy_table(
     new: &mut Connection,
     table: &str,
@@ -846,6 +846,7 @@ fn derive_legacy_evidence(conn: &Connection) -> Result<(), DbError> {
 }
 
 /// The exchanges the old database carries legacy evidence for, in id order.
+#[expect(clippy::too_many_lines, clippy::type_complexity)]
 fn collect_legacy_evidence(
     conn: &Connection,
     schema: &str,
@@ -977,9 +978,7 @@ fn collect_legacy_evidence(
         if !eligible {
             continue;
         }
-        let (scanned_block, scanned_hash, scanned_origin) = frontier
-            .map(|(b, h, o)| (b, h, o))
-            .unwrap_or((None, None, None));
+        let (scanned_block, scanned_hash, scanned_origin) = frontier.unwrap_or((None, None, None));
         rows.push(LegacyEvidenceRow {
             exchange_id: id,
             marker_block,
@@ -995,6 +994,7 @@ fn collect_legacy_evidence(
     Ok(rows)
 }
 
+#[expect(clippy::similar_names)]
 fn legacy_family_evidence_ids(
     conn: &Connection,
     schema: &str,
@@ -1094,7 +1094,7 @@ fn legacy_family_evidence_ids(
     Ok(ids)
 }
 
-/// The expected number of legacy_exchange_sync_evidence rows after heal:
+/// The expected number of `legacy_exchange_sync_evidence` rows after heal:
 /// any rows already present in an old staging table plus every exchange with
 /// derived legacy evidence not already staged.
 fn expected_evidence_count(old: &Connection) -> Result<i64, DbError> {

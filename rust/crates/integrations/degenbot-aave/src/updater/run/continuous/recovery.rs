@@ -79,6 +79,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     /// [`RunError::TerminalAnchor`] when the height's header cannot be resolved
     /// exactly or the answer names another chain, and [`RunError::Db`] when the
     /// observed head is not a chain height.
+    #[expect(clippy::result_large_err)]
     pub async fn check_branch(&self, observation: Observation) -> Result<BranchVerdict, RunError> {
         let branch = self.branch();
         if branch.height() > observed_height(observation)? {
@@ -107,6 +108,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     /// linked segment, [`RunError::RecoveryInput`] for a segment that starts
     /// above its first replaced height, and [`RunError::Recovery`] for the
     /// recovery transaction's own refusal. Every refusal writes nothing.
+    #[expect(clippy::result_large_err)]
     pub async fn recover(
         &mut self,
         observation: Observation,
@@ -183,6 +185,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     /// The deepest retained position the chain still serves at its own height:
     /// one canonical header read per distinct height, deepest first, so the
     /// first match is the common ancestor.
+    #[expect(clippy::result_large_err)]
     async fn canonical_ancestor(
         &self,
         positions: &[RetainedAnchor],
@@ -209,6 +212,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
 
     /// The linked canonical anchors from the common ancestor through `proven`:
     /// one anchor when the proven height is the ancestor itself.
+    #[expect(clippy::result_large_err)]
     async fn canonical_segment(
         &self,
         ancestor: ChainAnchor,
@@ -256,6 +260,7 @@ fn unavailable(
 }
 
 /// The observed head as a chain height.
+#[expect(clippy::result_large_err)]
 fn observed_height(observation: Observation) -> Result<u64, RunError> {
     u64::try_from(observation.chain_head()).map_err(|_| {
         RunError::Db(DbError::Decode(format!(

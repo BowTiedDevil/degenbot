@@ -57,6 +57,7 @@ impl FleetCommand {
 /// [`CliError::OperatorRefused`] for a `{"ok": false}` host reply;
 /// [`CliError::OperatorProtocol`] for an unreachable socket or a malformed
 /// response.
+#[expect(clippy::result_large_err)]
 pub(crate) fn execute(
     command: &FleetCommand,
     ctx: &CliContext<'_>,
@@ -78,6 +79,7 @@ pub(crate) fn execute(
 }
 
 /// Send one fleet request and render the echoed effective policy.
+#[expect(clippy::result_large_err)]
 fn call(
     ctx: &CliContext<'_>,
     socket: Option<&str>,

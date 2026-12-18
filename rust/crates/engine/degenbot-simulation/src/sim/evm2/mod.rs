@@ -126,6 +126,7 @@ pub fn handle_block_env(
 /// block env, and the composite capture inspector baked in. Both
 /// [`build_block_evm2`] and the per-block handle construct through here so the
 /// policy cannot fork into two copies.
+#[expect(clippy::large_types_passed_by_value)]
 pub(crate) fn build_production_evm<'a>(
     db: impl ::evm2::evm::DynDatabase + 'a,
     block_env: BlockEnvExt,

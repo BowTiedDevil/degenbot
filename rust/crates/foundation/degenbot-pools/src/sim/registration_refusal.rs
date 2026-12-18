@@ -109,6 +109,7 @@ impl From<&RegisterV4PoolError> for RegisterRefusal {
     /// The V4 register entry's typed refusal; its admission arms ride the
     /// [`BuildFailure`] classification, carrying the facts their messages
     /// interpolate.
+    #[expect(clippy::match_same_arms)]
     fn from(err: &RegisterV4PoolError) -> Self {
         match err {
             RegisterV4PoolError::HookedPool { hook_flags } => Self::Admission {

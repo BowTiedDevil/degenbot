@@ -374,6 +374,7 @@ struct RegisteredRow {
     cursor: ProjectionCursor,
 }
 
+#[expect(clippy::needless_pass_by_value)]
 fn compose(
     registry: &RunRegistry,
     registered: BTreeMap<ProjectionFamily, RegisteredRow>,

@@ -88,6 +88,7 @@ impl PySolveResult {
     ///
     /// Returns `Err` only if `Py::new` fails to allocate (essentially
     /// infallible).
+    #[expect(clippy::too_many_arguments)]
     fn from_parts(
         py: Python<'_>,
         path_id: Option<u64>,
@@ -1975,6 +1976,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn view_projects_from_canonical_solve_result() {
         use degenbot_pools::solve::SolvePathResult;
         Python::attach(|py| {

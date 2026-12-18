@@ -356,6 +356,7 @@ impl<'db> V4PoolEvents<'db> {
 
     /// Build the event half from an already-loaded manager-scoped committed-row
     /// map, so coordinator assembly and the event half share ONE startup load.
+    #[expect(clippy::too_many_arguments, clippy::unnecessary_wraps)]
     pub(crate) fn from_manager_states(
         db: &'db PoolUpdaterDb<'db>,
         provider: Arc<AlloyProvider>,
@@ -608,6 +609,7 @@ impl V4PoolEvents<'_> {
         }))
     }
 
+    #[expect(clippy::similar_names, clippy::too_many_lines)]
     fn scan_window_impl(
         &mut self,
         after_block: u64,

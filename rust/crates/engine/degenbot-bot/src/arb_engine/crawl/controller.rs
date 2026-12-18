@@ -604,6 +604,7 @@ impl CrawlConfig {
     /// signed id the database reads take, and
     /// [`CrawlConfigError::MaxDepthOutOfRange`] when `max_depth` is wider than
     /// the pathfinding core's hop domain.
+    #[expect(clippy::result_large_err)]
     pub fn discovery(&self) -> Result<DiscoveryConfig, CrawlConfigError> {
         Ok(DiscoveryConfig {
             chain_id: chain_id_i64(self.chain_id)?,
@@ -643,6 +644,7 @@ impl CrawlConfig {
     ///
     /// [`CrawlConfigError`] — an empty boundary set or pool-family list, a zero
     /// window/batch, or a chain id the database reads cannot take.
+    #[expect(clippy::result_large_err)]
     fn validate(&self) -> Result<(), CrawlConfigError> {
         if self.start_tokens.is_empty() {
             return Err(CrawlConfigError::EmptyBoundary { which: "start" });
@@ -736,6 +738,7 @@ pub enum CrawlConfigError {
 }
 
 /// The database's signed chain id, from the configuration's unsigned one.
+#[expect(clippy::result_large_err)]
 fn chain_id_i64(chain_id: u64) -> Result<i64, CrawlConfigError> {
     i64::try_from(chain_id).map_err(|_| CrawlConfigError::ChainIdOutOfRange { chain_id })
 }
@@ -1271,6 +1274,7 @@ impl CrawlController {
     ///
     /// [`CrawlConfigError`] — an invalid configuration, or a database the
     /// discovery source cannot open.
+    #[expect(clippy::result_large_err)]
     pub fn attach(host: CrawlHost, config: CrawlConfig) -> Result<Arc<Self>, CrawlConfigError> {
         config.validate()?;
         let chain_id = chain_id_i64(config.chain_id)?;
@@ -1285,6 +1289,7 @@ impl CrawlController {
     /// # Errors
     ///
     /// [`CrawlConfigError`] — an invalid configuration.
+    #[expect(clippy::result_large_err)]
     pub fn attach_with(
         host: CrawlHost,
         config: CrawlConfig,
@@ -1556,6 +1561,7 @@ impl CrawlController {
     /// The receipt stream is closed by [`RunResolution`], never here: a stream
     /// end written on the `Ok` path would be skipped by every `Err` and by a
     /// panic.
+    #[expect(clippy::result_large_err)]
     pub async fn run(&self) -> Result<(), CrawlRequestError> {
         self.run_with_discovery(true).await
     }
@@ -1567,6 +1573,7 @@ impl CrawlController {
     ///
     /// [`CrawlRequestError`] — a refused run, discovery failure, seat refusal,
     /// fatal unit abort, lost unit, or stop outcome.
+    #[expect(clippy::result_large_err)]
     pub async fn run_with_discovery(
         &self,
         startup_discovery: bool,
@@ -1616,6 +1623,7 @@ impl CrawlController {
     /// [`CrawlRequestError`] — a refused sweep (a stopping or stopped crawl, or
     /// a sweep already in flight), a discovery failure, a seat refusal, a fatal
     /// unit abort, or a lost unit.
+    #[expect(clippy::result_large_err)]
     pub async fn trigger_discovery(
         &self,
         bound: Option<usize>,
@@ -1654,6 +1662,7 @@ impl CrawlController {
     /// abort, a lost unit, one parked past the idle deadline
     /// ([`UNIT_IDLE_DEADLINE`]), or one a posture hold kept past
     /// [`HELD_WINDOW_BUDGET`].
+    #[expect(clippy::result_large_err)]
     pub async fn enqueue_path(
         &self,
         path: DiscoveredPath,
@@ -1728,6 +1737,7 @@ impl CrawlController {
 
     /// Prepare the sweep off the async loop: the DB reads and the graph build
     /// are one blocking turn, never a worker stall.
+    #[expect(clippy::result_large_err)]
     async fn prepare_sweep(&self) -> Result<DiscoverySweep, CrawlRequestError> {
         let source = Arc::clone(&self.source);
         let config = self.config.discovery()?;
@@ -1748,6 +1758,7 @@ impl CrawlController {
     /// reads past the operator's limit. A source that ends mid-turn answers the
     /// prefix it did yield and `None` from then on (exhaustion is sticky), so the
     /// turn after the prefix reports the source's end.
+    #[expect(clippy::result_large_err)]
     fn pull_turn(
         &self,
         sweep: &mut DiscoverySweep,
@@ -1786,6 +1797,7 @@ impl CrawlController {
     /// folds, [`sweep_halt`] ends the sweep, and the window drains before the call
     /// returns. Only a [`SweepEnd::Exhausted`] end whose probe answers latches the
     /// edition.
+    #[expect(clippy::result_large_err)]
     async fn drive(
         &self,
         bound: Option<usize>,
@@ -1893,6 +1905,7 @@ impl CrawlController {
     }
 
     /// Hand one unit to the seat, with its outcome funneled back to the loop.
+    #[expect(clippy::result_large_err)]
     fn submit(&self, unit: CrawlUnit, tx: &UnitSink) -> Result<(), CrawlRequestError> {
         let host = UnitHost {
             admission: Arc::clone(&self.host.admission),
@@ -1966,6 +1979,7 @@ impl CrawlController {
     /// concurrent `stop` cannot slip between the pose move and the phase move
     /// (a stop that already latched `Stopping` would otherwise be outrun by a
     /// run arming itself on top of it).
+    #[expect(clippy::result_large_err)]
     fn arm_run(&self) -> Result<(), CrawlRequestError> {
         let mut facts = self.run_facts.lock();
         if facts.is_live() {
@@ -2300,6 +2314,7 @@ impl<'a> Fold<'a> {
     /// lifted, and a hold in between is waited through. Either way the run
     /// resolves and names its outstanding submissions instead of parking its
     /// consumer with them.
+    #[expect(clippy::result_large_err)]
     async fn resolve_oldest(&mut self) -> Result<(), CrawlRequestError> {
         // An inline seat may already have delivered: fold it before awaiting,
         // or the wait would block on a receipt already in hand.
@@ -2337,6 +2352,7 @@ impl<'a> Fold<'a> {
 
     /// Drain the window: no submitted unit outlives the call, and none parks
     /// it (each wait is the idle deadline's).
+    #[expect(clippy::result_large_err)]
     async fn drain(&mut self) -> Result<(), CrawlRequestError> {
         while self.inflight() > 0 {
             self.resolve_oldest().await?;

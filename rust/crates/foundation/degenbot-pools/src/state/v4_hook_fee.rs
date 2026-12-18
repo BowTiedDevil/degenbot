@@ -145,6 +145,7 @@ impl HookFeeRecord {
     ///
     /// # Errors
     /// [`HookFeeUnsearchable`] naming the refusal kind.
+    #[expect(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
     pub const fn rankable_pips(self) -> Result<u32, HookFeeUnsearchable> {
         match self.pips() {
             None => Err(HookFeeUnsearchable::Refused),

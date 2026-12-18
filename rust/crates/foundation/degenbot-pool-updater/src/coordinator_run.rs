@@ -113,6 +113,7 @@ pub enum CoordinatorRunError {
 }
 
 /// Assemble the durable legacy baseline metadata a run report carries.
+#[expect(clippy::result_large_err, clippy::type_complexity)]
 fn baseline_report_metadata<A: PoolSyncAdapter, S: PoolSyncStore>(
     coordinator: &PoolSyncCoordinator<A, S>,
 ) -> Result<
@@ -167,7 +168,7 @@ pub enum RunStop {
     /// The cooperative cancel flag was observed between steps: the report is the
     /// partial state and the target was NOT reached.
     Cancelled,
-    /// Factory (or PoolManager) evidence names pools the store has never seen, and
+    /// Factory (or `PoolManager`) evidence names pools the store has never seen, and
     /// no creation event was delivered for them: the exchange is UNRECONCILED, so
     /// the run is not complete and says why instead of pretending an empty registry
     /// is a finished one.
@@ -285,6 +286,7 @@ impl CoordinatorRunReport {
 /// the census, [`CoordinatorRunError::Ceiling`] when the node cannot resolve the
 /// ceiling's block, [`CoordinatorRunError::Db`] for a store read failure, and
 /// [`CoordinatorRunError::Coordinator`] for any coordinator refusal.
+#[expect(clippy::result_large_err)]
 pub fn run_exchange_sync<'db>(
     db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
@@ -306,6 +308,7 @@ pub fn run_exchange_sync<'db>(
 ///
 /// The fence/registry refusal before any exchange work, or the first exchange
 /// failure; every selected exchange's record receives that terminal outcome.
+#[expect(clippy::needless_pass_by_value, clippy::result_large_err)]
 pub fn run_exchanges_sync<'db>(
     db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
@@ -372,6 +375,7 @@ pub fn run_exchanges_sync<'db>(
     }
 }
 
+#[expect(clippy::result_large_err)]
 fn run_exchange_with_fence<'db>(
     db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
@@ -452,6 +456,7 @@ fn now_ms() -> i64 {
         })
 }
 
+#[expect(clippy::result_large_err)]
 fn exchange_projection<'db>(
     db: &'db PoolUpdaterDb<'db>,
     exchange: &ExchangeSpec,
@@ -479,6 +484,7 @@ fn run_target_spec(ceiling: Option<u64>, forever: bool) -> String {
     }
 }
 
+#[expect(clippy::result_large_err)]
 fn begin_fence<'db>(
     db: &'db PoolUpdaterDb<'db>,
     exchanges: &[ExchangeSpec],
@@ -522,6 +528,7 @@ fn begin_fence<'db>(
     Ok(fence)
 }
 
+#[expect(clippy::result_large_err)]
 fn record_stopping(fence: &CoordinatorFence<'_>) -> Result<(), CoordinatorRunError> {
     fence
         .borrow_mut()
@@ -536,6 +543,7 @@ fn record_stopping(fence: &CoordinatorFence<'_>) -> Result<(), CoordinatorRunErr
         .map_err(CoordinatorRunError::Fence)
 }
 
+#[expect(clippy::result_large_err)]
 fn finalize_fence(
     fence: &CoordinatorFence<'_>,
     result: Result<CoordinatorRunReport, CoordinatorRunError>,
@@ -641,6 +649,7 @@ fn fold_report_stop(reports: &[CoordinatorRunReport], cancel: &AtomicBool) -> Ru
     folded
 }
 
+#[expect(clippy::match_same_arms)]
 fn error_stop_reason(error: &CoordinatorRunError) -> StopReason {
     match error {
         CoordinatorRunError::Fence(error) => error.stop_reason(),
@@ -652,9 +661,11 @@ fn error_stop_reason(error: &CoordinatorRunError) -> StopReason {
             degenbot_db::sync::PoolSyncError::Fence(error) => error.stop_reason(),
             _ => StopReason::InternalFailure,
         },
-        CoordinatorRunError::Coordinator(CoordinatorError::Adapter(_))
-        | CoordinatorRunError::Coordinator(CoordinatorError::Incomplete { .. })
-        | CoordinatorRunError::Coordinator(CoordinatorError::LegacyBaselineUnverified { .. })
+        CoordinatorRunError::Coordinator(
+            CoordinatorError::Adapter(_)
+            | CoordinatorError::Incomplete { .. }
+            | CoordinatorError::LegacyBaselineUnverified { .. },
+        )
         | CoordinatorRunError::Ceiling(_)
         | CoordinatorRunError::Census { .. } => StopReason::AnchorUnavailable,
         // Legacy adoption refusals are anchor-level operator actions, not a
@@ -662,18 +673,18 @@ fn error_stop_reason(error: &CoordinatorRunError) -> StopReason {
         // clear-updater-compatible stop reason, so after
         // `pool adopt-legacy --resnapshot-unresolved` a normal update is
         // admitted without a forced pool reset (ADR-119 W10).
-        CoordinatorRunError::Coordinator(CoordinatorError::LegacyAdoptionRequired { .. })
-        | CoordinatorRunError::Coordinator(CoordinatorError::LegacyBaselineInvalidated {
-            ..
-        })
-        | CoordinatorRunError::Coordinator(CoordinatorError::AnchorWithinLookback { .. }) => {
-            StopReason::AnchorUnavailable
-        }
-        CoordinatorRunError::Coordinator(CoordinatorError::ZeroBatchLimit)
-        | CoordinatorRunError::Coordinator(CoordinatorError::StalePin { .. })
-        | CoordinatorRunError::Coordinator(CoordinatorError::PinMismatch { .. })
-        | CoordinatorRunError::Coordinator(CoordinatorError::PinReorg { .. })
-        | CoordinatorRunError::Coordinator(CoordinatorError::SnapshotSubjectsMismatch)
+        CoordinatorRunError::Coordinator(
+            CoordinatorError::LegacyAdoptionRequired { .. }
+            | CoordinatorError::LegacyBaselineInvalidated { .. }
+            | CoordinatorError::AnchorWithinLookback { .. },
+        ) => StopReason::AnchorUnavailable,
+        CoordinatorRunError::Coordinator(
+            CoordinatorError::ZeroBatchLimit
+            | CoordinatorError::StalePin { .. }
+            | CoordinatorError::PinMismatch { .. }
+            | CoordinatorError::PinReorg { .. }
+            | CoordinatorError::SnapshotSubjectsMismatch,
+        )
         | CoordinatorRunError::MalformedPool { .. }
         | CoordinatorRunError::Assembly { .. } => StopReason::InternalFailure,
         CoordinatorRunError::MissingPoolManager { .. } => StopReason::ObservationUnavailable,
@@ -693,6 +704,7 @@ pub const FOREVER_MAX_RETAINED_BATCH_TIMINGS: usize = 64;
 /// The same assembly, fence, coordinator, and database failures as
 /// [`run_exchange_sync`]; the held fence is released on every exit while a
 /// crash leaves the active record for stale-run recovery.
+#[expect(clippy::result_large_err)]
 pub fn run_exchange_forever<'db>(
     db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
@@ -731,6 +743,11 @@ pub fn run_exchange_forever<'db>(
 /// assembly/step failure; every selected exchange's record receives that
 /// terminal outcome. Preparation and stepping share one closure so every
 /// post-acquisition error is finalized.
+#[expect(
+    clippy::needless_pass_by_value,
+    clippy::result_large_err,
+    clippy::too_many_lines
+)]
 pub fn run_exchanges_forever<'db, 'ctx>(
     db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
@@ -858,6 +875,7 @@ where
     finalize_chain_fence(&fence, result)
 }
 
+#[expect(clippy::result_large_err)]
 fn resolve_forever_head(
     provider: &AlloyProvider,
     chain_id: u64,
@@ -873,6 +891,7 @@ fn resolve_forever_head(
     Ok(BlockCoordinate::new(anchor.number(), anchor.hash()))
 }
 
+#[expect(clippy::result_large_err)]
 fn finalize_chain_fence(
     fence: &CoordinatorFence<'_>,
     result: Result<Vec<CoordinatorRunReport>, CoordinatorRunError>,
@@ -923,6 +942,7 @@ enum MemberStep {
     DiscoveryIncomplete(RunStop),
 }
 
+#[expect(clippy::type_complexity)]
 struct ForeverMember<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> {
     coordinator: PoolSyncCoordinator<A, S>,
     projection: ProjectionId,
@@ -972,6 +992,7 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
         }
     }
 
+    #[expect(clippy::result_large_err)]
     fn recover_stale(&mut self) -> Result<(), CoordinatorRunError> {
         self.coordinator.recover_stale_snapshotting()?;
         Ok(())
@@ -981,6 +1002,7 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
         self.idle_head == Some(head)
     }
 
+    #[expect(clippy::result_large_err)]
     fn update_status(
         &self,
         fence: &CoordinatorFence<'_>,
@@ -993,6 +1015,7 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
             .map_err(CoordinatorRunError::Fence)
     }
 
+    #[expect(clippy::result_large_err)]
     fn record_idle(
         &mut self,
         fence: &CoordinatorFence<'_>,
@@ -1022,6 +1045,7 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
         )
     }
 
+    #[expect(clippy::result_large_err, clippy::too_many_lines)]
     fn step(
         &mut self,
         fence: &CoordinatorFence<'_>,
@@ -1134,6 +1158,7 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
         Ok(MemberStep::Progress)
     }
 
+    #[expect(clippy::result_large_err)]
     fn report(&self, stop: RunStop) -> Result<CoordinatorRunReport, CoordinatorRunError> {
         let final_view = self.coordinator.report()?;
         let reconciliation_overshoot = final_view.total().saturating_sub(self.reported);
@@ -1166,6 +1191,7 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
     }
 }
 
+#[expect(clippy::large_enum_variant)]
 enum ChainForeverMember<'db, 'ctx>
 where
     'db: 'ctx,
@@ -1179,6 +1205,7 @@ impl<'db, 'ctx> ChainForeverMember<'db, 'ctx>
 where
     'db: 'ctx,
 {
+    #[expect(clippy::result_large_err)]
     fn recover_stale(&mut self) -> Result<(), CoordinatorRunError> {
         match self {
             Self::V2(member) => member.recover_stale(),
@@ -1195,6 +1222,7 @@ where
         }
     }
 
+    #[expect(clippy::result_large_err)]
     fn record_idle(
         &mut self,
         fence: &CoordinatorFence<'_>,
@@ -1207,6 +1235,7 @@ where
         }
     }
 
+    #[expect(clippy::result_large_err)]
     fn step(
         &mut self,
         fence: &CoordinatorFence<'_>,
@@ -1219,6 +1248,7 @@ where
         }
     }
 
+    #[expect(clippy::result_large_err)]
     fn report(&self, stop: RunStop) -> Result<CoordinatorRunReport, CoordinatorRunError> {
         match self {
             Self::V2(member) => member.report(stop),
@@ -1228,6 +1258,7 @@ where
     }
 }
 
+#[expect(clippy::result_large_err)]
 fn prepare_v4_fenced<'db, 'ctx>(
     db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
@@ -1314,6 +1345,7 @@ where
     clippy::needless_pass_by_value,
     reason = "the entry point owns the provider and hands a clone to the adapter, which consumes it"
 )]
+#[expect(clippy::result_large_err)]
 fn run_v4<'db>(
     db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
@@ -1405,6 +1437,7 @@ fn run_v4<'db>(
 /// [`CoordinatorRunError::MissingPoolManager`] when the exchange has no manager,
 /// [`CoordinatorRunError::MalformedPool`] when a read half cannot be built, and the
 /// census, target or store failures the run entry reports.
+#[expect(clippy::needless_pass_by_value, clippy::result_large_err)]
 pub fn assemble_v4_run<'a>(
     db: &'a PoolUpdaterDb<'a>,
     provider: AlloyProvider,
@@ -1499,6 +1532,7 @@ pub fn assemble_v4_run<'a>(
 /// What a run needs once its coordinator exists: the target it drives toward, the
 /// candidate count it reconciles against, whether the discovery scan covered all
 /// history, and the cancel latch it observes.
+#[expect(clippy::type_complexity)]
 pub struct RunContext<'a> {
     pub target: Option<BlockCoordinate>,
     pub reported: u64,
@@ -1552,6 +1586,7 @@ fn run_discovery_fence_fault_hook() {}
 /// really began at block 0, then answers what the database holds. The answer is
 /// cached for the run, so a multi-step run issues at most one claim write and one
 /// read instead of UPDATE+SELECT on every step.
+#[expect(clippy::result_large_err)]
 fn durable_coverage_reader<'a>(
     db: &'a PoolUpdaterDb<'a>,
     chain_id: i64,
@@ -1603,6 +1638,7 @@ fn durable_coverage_reader<'a>(
 }
 
 /// A recheck for a family that enumerates no candidates: there is nothing to answer.
+#[expect(clippy::result_large_err, clippy::unnecessary_wraps)]
 fn empty_recheck(_addresses: &[Address]) -> Result<Vec<Address>, CoordinatorRunError> {
     Ok(Vec::new())
 }
@@ -1614,6 +1650,7 @@ fn empty_recheck(_addresses: &[Address]) -> Result<Vec<Address>, CoordinatorRunE
 /// # Errors
 ///
 /// [`CoordinatorRunError`] from the composition, as the run entry reports it.
+#[expect(clippy::result_large_err)]
 fn assemble<A: PoolSyncAdapter, S: PoolSyncStore>(
     adapter: A,
     store: S,
@@ -1630,6 +1667,7 @@ fn assemble<A: PoolSyncAdapter, S: PoolSyncStore>(
 /// # Errors
 ///
 /// [`CoordinatorRunError`] when a step fails.
+#[expect(clippy::result_large_err)]
 pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
     coordinator: PoolSyncCoordinator<A, S>,
     context: RunContext<'_>,
@@ -1637,6 +1675,11 @@ pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
     drive_assembled_observed(coordinator, context, None)
 }
 
+#[expect(
+    clippy::result_large_err,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
 fn drive_assembled_observed<A: PoolSyncAdapter, S: PoolSyncStore>(
     mut coordinator: PoolSyncCoordinator<A, S>,
     context: RunContext<'_>,
@@ -1842,6 +1885,7 @@ fn drive_assembled_observed<A: PoolSyncAdapter, S: PoolSyncStore>(
 }
 /// The exchange's committed V4 pools as read identities, projected from the
 /// one manager-scoped committed-row load the run already owns.
+#[expect(clippy::result_large_err)]
 fn v4_census(
     rows: &HashMap<(Address, alloy::primitives::B256), V4PoolBootstrapState>,
     manager: Address,
@@ -1872,6 +1916,7 @@ fn v4_census(
 /// A pool the factory reports but the database does not hold is deliberately
 /// ABSENT: it is discovered later by its own creation event (ADR-119 D6), which
 /// keeps the naming door the only id source here.
+#[expect(clippy::result_large_err, clippy::type_complexity)]
 fn factory_census(
     db: &PoolUpdaterDb<'_>,
     exchange: &ExchangeSpec,
@@ -1949,6 +1994,7 @@ fn enumerate_factory_with_progress(
 /// enumeration selectors revert. Falling back to committed rows keeps the run
 /// alive over log discovery, with the same no-enumerator completeness shape as
 /// V4 (committed rows plus durable scan coverage and no factory candidates).
+#[expect(clippy::result_large_err, clippy::type_complexity)]
 fn v3_factory_census(
     db: &PoolUpdaterDb<'_>,
     exchange: &ExchangeSpec,
@@ -1996,6 +2042,7 @@ fn v3_factory_census(
 }
 
 /// Scope-correct a factory-enumerated address list against the committed rows.
+#[expect(clippy::result_large_err, clippy::type_complexity)]
 fn scope_factory_census(
     db: &PoolUpdaterDb<'_>,
     exchange: &ExchangeSpec,
@@ -2036,6 +2083,7 @@ fn scope_factory_census(
     clippy::needless_pass_by_value,
     reason = "the prepared fenced assembler takes the provider by value from the run entry"
 )]
+#[expect(clippy::result_large_err)]
 fn prepare_v3_fenced<'db, 'ctx>(
     db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
@@ -2114,6 +2162,7 @@ where
     clippy::needless_pass_by_value,
     reason = "the entry point owns the provider and hands a clone to the adapter, which consumes it"
 )]
+#[expect(clippy::result_large_err)]
 fn run_v3<'db>(
     db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
@@ -2183,6 +2232,7 @@ fn run_v3<'db>(
     )
 }
 
+#[expect(clippy::result_large_err, clippy::too_many_arguments)]
 fn run_v2<'db>(
     db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
@@ -2215,6 +2265,7 @@ fn run_v2<'db>(
 /// # Errors
 ///
 /// [`CoordinatorRunError`] from the census, the adapter, the target or the store.
+#[expect(clippy::result_large_err)]
 pub fn assemble_v2_run<'a>(
     db: &'a PoolUpdaterDb<'a>,
     provider: AlloyProvider,
@@ -2235,6 +2286,11 @@ pub fn assemble_v2_run<'a>(
     )
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    clippy::result_large_err,
+    clippy::too_many_arguments
+)]
 fn assemble_v2_run_with_fence<'db, 'ctx>(
     db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
@@ -2318,6 +2374,7 @@ where
 }
 
 /// Resolve the ceiling to the ONE target coordinate, with one header read.
+#[expect(clippy::result_large_err)]
 fn resolve_target(
     provider: &AlloyProvider,
     chain_id: u64,

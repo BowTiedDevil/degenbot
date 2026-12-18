@@ -443,6 +443,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(unused_must_use)]
     fn zero_balance_strips_every_touched_asset_but_preserves_owner_gas() {
         let path = lab_path();
         let mut db = ::evm2::evm::InMemoryDB::default();
@@ -500,6 +501,7 @@ mod tests {
     /// Regression (INV-T2): a settlement warmup warms the executor's balance
     /// words without minting capital over the chain's own values.
     #[test]
+    #[expect(unused_must_use)]
     fn settlement_warmup_preserves_the_chain_weth_balance_and_claims() {
         let mut db = ::evm2::evm::InMemoryDB::default();
         let slots = degenbot_executor::compute_simulation_warmup_slots(EXECUTOR, LAB_WETH);
@@ -537,6 +539,7 @@ mod tests {
     /// PoolManager claim coverage for a V4 path: both currencies' claims are
     /// cleared, including the non-WETH one, and each asset is named once.
     #[test]
+    #[expect(unused_must_use)]
     fn zero_balance_clears_pool_manager_claims_for_v4_currencies() {
         let path = v4_path();
         let composed = plan(ProbeCapital::ZeroBalance, &path, &[]);
@@ -577,6 +580,7 @@ mod tests {
     /// capital at all: the executor's own balance and words stand exactly as the
     /// chain holds them, while owner gas and the settlement warmup still land.
     #[test]
+    #[expect(unused_must_use)]
     fn a_no_write_plan_clears_nothing_beside_the_ordinary_overrides() {
         let mut db = ::evm2::evm::InMemoryDB::default();
         db.insert_account_info(
@@ -629,6 +633,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(unused_must_use)]
     fn self_fund_installs_the_declared_requirement_over_the_warmup() {
         let path = lab_path();
         let requirements = requirements();
@@ -670,6 +675,7 @@ mod tests {
 
     /// The production arm of the ONE capital value: no override at all.
     #[test]
+    #[expect(unused_must_use)]
     fn production_applies_no_capital_override() {
         let mut db = ::evm2::evm::InMemoryDB::default();
         apply_simulation_overrides(
@@ -814,6 +820,7 @@ mod tests {
     /// deployment arms, with a distinct owner, while owner gas funding, the
     /// deployed code, and every unrelated account survive.
     #[test]
+    #[expect(unused_must_use)]
     fn capital_overrides_target_the_executor_in_both_deployment_arms() {
         for (arm, expected_runtime, expected_nonce) in [
             (Arm::Deployed, DEPLOYED_RUNTIME, EXECUTOR_DEPLOYED_NONCE),
@@ -942,6 +949,7 @@ mod tests {
     /// executor) cannot redirect the clearing, and its own key keeps only the
     /// warmup's touches.
     #[test]
+    #[expect(unused_must_use)]
     fn clearing_follows_the_capital_target_not_the_warmup_subject() {
         let owner_slots = degenbot_executor::compute_simulation_warmup_slots(OWNER, LAB_WETH);
         let path = lab_path();
@@ -983,6 +991,7 @@ mod tests {
     /// The fail-closed boundary: an unverified token refuses the plan, so no
     /// override is ever applied and the seeded holding survives.
     #[test]
+    #[expect(unused_must_use)]
     fn an_unverified_token_refuses_before_any_override_is_applied() {
         let unknown = Address::from([0x99; 20]);
         let path = PathInfo::new(vec![HopInfo::V2(V2HopInfo {

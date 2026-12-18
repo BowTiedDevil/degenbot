@@ -56,6 +56,7 @@ impl Command {
     ///
     /// [`CliError`] for a declined prompt, a database failure, a schema refusal,
     /// an unresolved driver-domain value, or a core arm failure.
+    #[expect(clippy::result_large_err)]
     pub fn execute(
         &self,
         ctx: &CliContext<'_>,
@@ -70,6 +71,7 @@ impl Command {
     /// # Errors
     ///
     /// As [`execute`](Self::execute).
+    #[expect(clippy::result_large_err)]
     pub fn execute_with_cancel(
         &self,
         ctx: &CliContext<'_>,

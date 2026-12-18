@@ -55,10 +55,6 @@ use crate::state::v3_state::SimulateSwapError;
 /// pool's walk enters an unfetched tick-bitmap word (the caller fetches +
 /// retries), or [`SimulateSwapError::NotComputable`] on arithmetic overflow /
 /// invariant violation / non-positive amount.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the length is the dispatch's shape (one row per family, each      row a door call in the shared request vocabulary); per-row extraction      would re-duplicate the row scaffolding ADR-073 D2 collapsed"
-)]
 pub fn simulate_swap(
     entry: &PoolEntry,
     zero_for_one: bool,

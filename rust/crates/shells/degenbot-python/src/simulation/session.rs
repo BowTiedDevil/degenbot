@@ -420,7 +420,7 @@ impl PySessionConsumer {
     /// The advisory sample's reward percentiles: the foundation pair, read at
     /// build time so no cached or mirrored pair can redirect the sample. A
     /// percentile outside the wire's u32 domain refuses instead of becoming
-    /// u32::MAX.
+    /// `u32::MAX`.
     fn core_percentiles() -> PyResult<Vec<f64>> {
         degenbot_core::fee_percentiles::PRIORITY_FEE_PERCENTILES
             .iter()
@@ -524,7 +524,7 @@ mod tests {
         });
     }
 
-    /// A scripted batch must state timestamp, gas_used, and gas_limit: an absent
+    /// A scripted batch must state timestamp, `gas_used`, and `gas_limit`: an absent
     /// field is an ingress error, not a measured zero.
     #[test]
     fn a_scripted_batch_refuses_absent_gas_and_timestamp_fields() {
@@ -545,7 +545,7 @@ mod tests {
         });
     }
 
-    /// A scripted payload without a declared hop_count is an ingress refusal,
+    /// A scripted payload without a declared `hop_count` is an ingress refusal,
     /// never a zero-hop path rebuilt from absence.
     #[test]
     fn a_scripted_payload_refuses_an_absent_hop_count() {

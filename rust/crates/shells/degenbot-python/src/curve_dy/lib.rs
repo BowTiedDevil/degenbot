@@ -126,7 +126,7 @@ fn empty_inputs() -> CoreInputs {
 }
 
 /// Required snapshot fields the calculator cannot invent a default for.
-/// Each setter marks its bit; a snapshot missing one refuses at calculate_dy.
+/// Each setter marks its bit; a snapshot missing one refuses at `calculate_dy`.
 const REQUIRED_PRECISION: u32 = 1 << 0;
 const REQUIRED_FEE_DENOMINATOR: u32 = 1 << 1;
 const REQUIRED_FEE: u32 = 1 << 2;

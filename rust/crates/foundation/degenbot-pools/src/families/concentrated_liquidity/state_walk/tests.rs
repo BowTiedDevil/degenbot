@@ -317,6 +317,7 @@ fn none_tick_ranges_cached_to_avoid_rewalk_on_both_adapters() {
 // ------------------------------------------------------------------
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn walk_census_matches_the_pool_swap_loop_on_both_adapters() {
     fn walk_census_matches_the_pool_swap_loop<F: ClStateFixture>(
         tag: &str,

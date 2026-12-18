@@ -23,13 +23,10 @@ use crate::report::CoordinatedSync;
 /// [`CliError::PoolCoordinated`] for a coordinator, census, assembly, or ceiling
 /// failure, and [`CliError::InvalidArgument`] when the batch plan is refused.
 #[expect(
-    clippy::needless_pass_by_value,
-    reason = "the arm owns the run's provider and hands each exchange a clone, because an adapter consumes the provider it is built with"
-)]
-#[expect(
     clippy::too_many_arguments,
     reason = "the arm carries the console's resolved run inputs plus its cancellation latch"
 )]
+#[expect(clippy::result_large_err)]
 pub(crate) fn run_coordinated_update(
     database: &PoolUpdaterDb<'_>,
     provider: degenbot_rpc::provider::AlloyProvider,

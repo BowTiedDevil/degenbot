@@ -515,7 +515,7 @@ pub struct V4Slot0 {
 }
 
 impl V4Slot0 {
-    /// Widen a packed PoolManager Slot0 storage word through the canonical V4
+    /// Widen a packed `PoolManager` Slot0 storage word through the canonical V4
     /// storage-layout decoder. Reserved-bit and state-domain validation belong
     /// to the snapshot reader that establishes whether the word is initialized.
     #[must_use]

@@ -758,6 +758,7 @@ fn find_v3_pool(pools: &BTreeMap<i64, V3PoolRef>, address: Address) -> Option<(i
     clippy::too_many_arguments,
     reason = "one streamed V3 log decoder names the adapter context and the spool it appends to"
 )]
+#[expect(clippy::too_many_lines)]
 fn decode_v3_log_to_spool(
     log: &Log,
     stream_topics: &[B256],
@@ -951,10 +952,10 @@ fn decode_v3_log_to_spool(
             is_discovery: false,
             payload,
         })
-        .map_err(|error| AdapterError::Other(error))
+        .map_err(AdapterError::Other)
 }
 
-impl<'db> V3PoolAdapter<'db> {
+impl V3PoolAdapter<'_> {
     /// Use a custom per-request block span (tests lower it to force multiple
     /// bounded RPC subchunks inside one commit window).
     #[must_use]
@@ -1115,6 +1116,7 @@ impl<'db> V3PoolAdapter<'db> {
         Ok(PoolSubject::Pool { id: pool_id })
     }
 
+    #[expect(clippy::too_many_lines)]
     fn fold_subject_events_impl(
         &mut self,
         subject: PoolSubject,
@@ -1844,7 +1846,7 @@ fn decode_v2_log_to_spool(
                 row_exists,
             })),
         })
-        .map_err(|error| AdapterError::Other(error))
+        .map_err(AdapterError::Other)
 }
 
 impl V2PoolAdapter<'_> {
@@ -2084,6 +2086,7 @@ impl PoolSyncAdapter for V2PoolAdapter<'_> {
         materialize_spool_events(&mut spool, scanned_from)
     }
 
+    #[expect(clippy::similar_names)]
     fn read_snapshot(
         &mut self,
         pin: BlockCoordinate,
@@ -2368,7 +2371,6 @@ impl ScanSpoolCodec for V2EventPayload {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

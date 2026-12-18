@@ -681,17 +681,16 @@ impl<E: V4EventHalf> V4ChainAdapter<E> {
                     "managed pool {id} is named twice in one snapshot batch"
                 )));
             }
-            let identity = match self.identities.get(id) {
-                Some(identity) => identity.clone(),
-                None => {
-                    let resolved = self.events.identity_for(*id).ok_or_else(|| {
-                        AdapterError::Other(format!(
-                            "managed pool {id} has no V4 read identity in this adapter"
-                        ))
-                    })?;
-                    self.identities.insert(*id, resolved.clone());
-                    resolved
-                }
+            let identity = if let Some(identity) = self.identities.get(id) {
+                identity.clone()
+            } else {
+                let resolved = self.events.identity_for(*id).ok_or_else(|| {
+                    AdapterError::Other(format!(
+                        "managed pool {id} has no V4 read identity in this adapter"
+                    ))
+                })?;
+                self.identities.insert(*id, resolved.clone());
+                resolved
             };
             identities.push(identity);
         }

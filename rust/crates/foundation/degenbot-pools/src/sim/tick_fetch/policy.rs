@@ -75,6 +75,7 @@ pub type TickWordFingerprint = (u64, usize, u64);
 /// sum, changed liquidity) changes the fingerprint and makes the staged install
 /// report `Raced`.
 #[must_use]
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(crate) fn tick_map_fingerprint(
     update_block: u64,
     tick_data: &HashMap<i32, TickInfo>,

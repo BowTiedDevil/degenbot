@@ -109,6 +109,10 @@ fn run() -> Result<ExitCode, String> {
 
 /// Record every unanswered legacy envelope of one cassette; returns how many
 /// entries were (or, in a dry run, would be) replaced.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one cassette recorder keeps its read, replace, and verify path together"
+)]
 async fn record_one(
     spec: &Spec,
     client: &alloy::transports::http::reqwest::Client,
@@ -308,7 +312,7 @@ fn parse_args() -> Result<Spec, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--cassette" => {
-                cassettes.push(PathBuf::from(args.next().ok_or("--cassette needs a path")?))
+                cassettes.push(PathBuf::from(args.next().ok_or("--cassette needs a path")?));
             }
             "--rpc" => rpc = Some(args.next().ok_or("--rpc needs a URL")?),
             "--block" => {

@@ -716,6 +716,7 @@ impl EarlyProjection {
 /// here — the pre-admitted leaf has no thin stage, so a caller that stops
 /// passing it anywhere silently disables it.
 #[expect(clippy::expect_used)] // the poison guard is the policy's one loud-failure contract
+#[expect(clippy::missing_panics_doc)]
 pub fn project_early_admission(
     mut candidates: Vec<DispatchCandidate>,
     policy: &EarlyAdmissionPolicy<'_>,
@@ -983,9 +984,8 @@ fn drop_stale(
     if guard.pool_count() == 0 {
         return Vec::new();
     }
-    retain_dropped(candidates, |c| match candidate_is_stale(&guard, c) {
-        Ok(stale) => stale,
-        Err(_) => true,
+    retain_dropped(candidates, |c| {
+        candidate_is_stale(&guard, c).unwrap_or(true)
     })
 }
 
@@ -1132,6 +1132,7 @@ impl std::error::Error for StaleRefusal {}
 /// [`StaleRefusal::StepCountMismatch`] when `steps.len() != hops.len()`, or
 /// [`StaleRefusal::UnresolvedHop`] when a hop identity does not resolve.
 #[must_use]
+#[expect(clippy::double_must_use)]
 pub fn candidate_is_stale(
     core: &BotState,
     candidate: &DispatchCandidate,

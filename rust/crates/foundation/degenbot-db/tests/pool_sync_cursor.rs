@@ -720,6 +720,7 @@ fn no_event_advancement_converges_mixed_snapshot_heights_to_derived_completeness
 }
 
 #[test]
+#[expect(clippy::type_complexity)]
 fn mixed_pending_and_catching_up_counts_match_the_view_independently() {
     let (_dir, path, exchange_id) = seeded();
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();

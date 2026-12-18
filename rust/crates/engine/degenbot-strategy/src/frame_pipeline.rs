@@ -229,6 +229,7 @@ impl StageTrace {
 
     /// Render the buffered events to the offline-review capture, stamping
     /// each with the frame's trace identity, then drain the buffer.
+    #[expect(clippy::too_many_lines)]
     pub fn render(&mut self, trace_tx: &str) {
         for event in self.events.drain(..) {
             match event {

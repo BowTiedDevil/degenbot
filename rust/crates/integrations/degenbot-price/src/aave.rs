@@ -177,7 +177,7 @@ impl AavePriceOracle {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, clippy::expect_used)]
+#[expect(clippy::expect_used)]
 mod tests {
     use super::*;
     use degenbot_abi::abi_types::type_::{AbiType, BitWidth};

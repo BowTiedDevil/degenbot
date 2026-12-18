@@ -218,7 +218,7 @@ fn key_set(entries: &[(LegacySubjectKind, i64)]) -> HashSet<(u8, i64)> {
         .collect()
 }
 
-/// The current pending and resnapshot_required counts over registered subjects.
+/// The current pending and `resnapshot_required` counts over registered subjects.
 #[must_use]
 pub fn current_state_counts(snapshot: &AdoptionSnapshot) -> (u64, u64) {
     let cursor_map: HashMap<(u8, i64), &AdoptionCursor> = snapshot
@@ -280,6 +280,7 @@ pub fn whole_run_report(
 
 /// Build a recovery-mode report from the computed post-resolution counts.
 #[must_use]
+#[expect(clippy::needless_pass_by_value)]
 pub fn resolution_report(
     dry_run: bool,
     chain_id: i64,
@@ -313,10 +314,6 @@ pub fn resolution_report(
 
 /// Build the recovery-mode whole-run refusal when the exchange carries no
 /// legacy adoption state at all (ADR-119 W4/W10).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit report inputs keep the refusal report deterministic"
-)]
 #[must_use]
 pub fn resolution_no_evidence_report(
     dry_run: bool,
@@ -600,6 +597,11 @@ pub fn marker_from_operator(block: u64, hash: &str) -> EvidenceMarkerRead {
 /// Read a pre-v24 legacy backup's exchange marker read-only. Never modifies the
 /// backup.
 #[must_use]
+#[expect(
+    clippy::manual_unwrap_or_default,
+    clippy::too_many_lines,
+    clippy::type_complexity
+)]
 pub fn read_legacy_backup(path: &Path, chain_id: i64, name: &str) -> BackupMarkerLookup {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
@@ -629,7 +631,7 @@ pub fn read_legacy_backup(path: &Path, chain_id: i64, name: &str) -> BackupMarke
             [],
             |row| row.get::<_, i64>(0),
         )
-        .map_or(0, |v| v)
+        .unwrap_or(0)
         != 0;
     if !has_exchanges {
         return BackupMarkerLookup::Absent {
@@ -740,7 +742,7 @@ pub fn read_legacy_backup(path: &Path, chain_id: i64, name: &str) -> BackupMarke
             [],
             |row| row.get::<_, i64>(0),
         )
-        .map_or(0, |v| v)
+        .unwrap_or(0)
         != 0;
     if has_cursors {
         if let Ok(mut statement) =
@@ -813,8 +815,7 @@ pub async fn verify_marker_canonical(
 }
 
 fn coordinate_mismatch(hash: &str, marker_hash: B256) -> bool {
-    hash.parse::<B256>()
-        .map_or(true, |parsed| parsed != marker_hash)
+    hash.parse::<B256>() != Ok(marker_hash)
 }
 
 fn cursor_coordinates_text(cursor: &AdoptionCursor) -> String {

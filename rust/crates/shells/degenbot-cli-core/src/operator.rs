@@ -210,6 +210,7 @@ impl TryFrom<&str> for PathDirection {
 ///
 /// [`CliError::OperatorHygiene`] when the family is not V2/V3/V4 or the
 /// address is absent/empty - refused before any socket work.
+#[expect(clippy::result_large_err)]
 pub fn parse_hop_token(hop: &str) -> Result<PathStep, CliError> {
     let parts: Vec<&str> = hop.split(':').collect();
     let raw_family = parts.first().copied().unwrap_or_default();
@@ -260,6 +261,7 @@ impl PosturePatchValue {
     /// # Errors
     ///
     /// [`CliError::OperatorHygiene`] when a float is non-finite.
+    #[expect(clippy::result_large_err)]
     pub fn json_value(self) -> Result<Value, CliError> {
         match self {
             Self::Int(value) => Ok(Value::from(value)),
@@ -311,6 +313,7 @@ impl PosturePatchEntry {
 ///
 /// [`CliError::OperatorHygiene`] when the text is neither the sentinel nor an
 /// unsigned integer.
+#[expect(clippy::result_large_err)]
 pub fn parse_sim_intake_floor(raw: &str) -> Result<PosturePatchValue, CliError> {
     if raw.eq_ignore_ascii_case(SIM_INTAKE_FLOOR_RESTORE) {
         return Ok(PosturePatchValue::Null);
@@ -333,6 +336,7 @@ pub fn parse_sim_intake_floor(raw: &str) -> Result<PosturePatchValue, CliError> 
 ///
 /// [`CliError::OperatorHygiene`] with the refused key list or the empty-patch
 /// message.
+#[expect(clippy::result_large_err)]
 pub fn validate_posture_patch(patch: &[PosturePatchEntry]) -> Result<(), CliError> {
     let mut unknown: Vec<&str> = patch
         .iter()
@@ -399,6 +403,7 @@ impl WireRequest {
     /// # Errors
     ///
     /// [`CliError::OperatorHygiene`] when a patch float is non-finite.
+    #[expect(clippy::result_large_err)]
     pub fn payload(&self) -> Result<Value, CliError> {
         match self {
             Self::AddPath { steps, directions } => {
@@ -424,6 +429,7 @@ impl WireRequest {
     ///
     /// [`CliError::OperatorProtocol`] when the request cannot be serialized,
     /// or [`CliError::OperatorHygiene`] for a non-finite patch float.
+    #[expect(clippy::result_large_err)]
     pub fn encode_line(&self) -> Result<String, CliError> {
         let mut envelope = Map::new();
         envelope.insert("op".to_string(), Value::from(self.op_name()));
@@ -509,6 +515,7 @@ impl WireResponse {
 ///
 /// [`CliError::OperatorProtocol`] for an empty line, invalid UTF-8/JSON, a
 /// non-object frame, or an `ok` field that is missing/non-boolean.
+#[expect(clippy::result_large_err)]
 pub fn decode_response(line: &str) -> Result<WireResponse, CliError> {
     let trimmed = line.trim_end_matches(['\n', '\r']);
     if trimmed.is_empty() {
@@ -621,6 +628,7 @@ fn expand_tilde(env: &dyn EnvVars, raw: &str) -> PathBuf {
 /// [`CliError::OperatorProtocol`] when the socket is unreachable, the exchange
 /// times out, or the response is malformed; [`CliError::RuntimeNested`] when
 /// called from inside an existing `tokio` runtime.
+#[expect(clippy::result_large_err)]
 pub fn send_request(socket: &Path, request: &WireRequest) -> Result<WireResponse, CliError> {
     let line = request.encode_line()?;
     exchange_blocking(socket, line)
@@ -629,6 +637,7 @@ pub fn send_request(socket: &Path, request: &WireRequest) -> Result<WireResponse
 /// Drive one encoded request line to its response line over the operator
 /// socket.
 #[cfg(unix)]
+#[expect(clippy::result_large_err)]
 fn exchange_blocking(socket: &Path, line: String) -> Result<WireResponse, CliError> {
     block_on_operator(exchange(socket, line))?
 }
@@ -646,6 +655,7 @@ fn exchange_blocking(socket: &Path, line: String) -> Result<WireResponse, CliErr
 /// [`crate::block::block_on`]; any other mapping is a build failure and is
 /// reported as the operator-protocol error it is.
 #[cfg(unix)]
+#[expect(clippy::result_large_err)]
 fn block_on_operator<F: Future>(future: F) -> Result<F::Output, CliError> {
     crate::block::block_on(future).map_err(|err| match err {
         CliError::RuntimeNested => err,
@@ -659,6 +669,7 @@ fn block_on_operator<F: Future>(future: F) -> Result<F::Output, CliError> {
 /// The production budget is the single [`REQUEST_TIMEOUT`]; the body takes it
 /// as a parameter so tests can pin the deadline arithmetic with a short one.
 #[cfg(unix)]
+#[expect(clippy::result_large_err)]
 async fn exchange(socket: &Path, line: String) -> Result<WireResponse, CliError> {
     exchange_within(socket, line, REQUEST_TIMEOUT).await
 }
@@ -700,6 +711,7 @@ async fn exchange(socket: &Path, line: String) -> Result<WireResponse, CliError>
 /// resumable partial — "resumable" describes the deadline lap, never the
 /// cancelled future.
 #[cfg(unix)]
+#[expect(clippy::result_large_err)]
 async fn exchange_within(
     socket: &Path,
     line: String,

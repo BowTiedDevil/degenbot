@@ -1,7 +1,7 @@
 //! Schema v25 legacy adoption surface: migration/heal preservation, no-baseline
 //! invariants, typed status classification, resolution transitions, and reset
 //! purge coverage.
-#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 
@@ -62,6 +62,7 @@ fn add_exchange(path: &Path, id: i64, name: &str, active: bool) {
         .unwrap();
 }
 
+#[expect(clippy::cast_sign_loss)]
 fn add_pool(path: &Path, exchange_id: i64, pool_id: i64, kind: &str) -> i64 {
     let c = conn(path);
     c.execute(
@@ -115,6 +116,7 @@ fn set_baseline(path: &Path, exchange_id: i64, block: u64, byte: u8) {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn status_classification_total_precedence_and_fields() {
     let dir = TempDir::new().unwrap();
     let path = db_path(dir.path());
@@ -288,6 +290,7 @@ fn status_classification_total_precedence_and_fields() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn resolution_transition_table_preserves_independent_state() {
     let dir = TempDir::new().unwrap();
     let path = db_path(dir.path());
@@ -585,6 +588,7 @@ fn build_v23_fixture(path: &Path) {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, clippy::type_complexity)]
 fn v23_to_v25_preserves_staging_and_never_fabricates_baseline_or_cursors() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("v23.db");
@@ -981,6 +985,7 @@ fn downgrade_to_v24(path: &Path, keep_evidence_table: bool) {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn preexisting_v24_upgrade_flags_only_unresolved_legacy_exchanges() {
     for keep_evidence_table in [true, false] {
         let dir = TempDir::new().unwrap();
@@ -1107,6 +1112,7 @@ fn preexisting_v24_upgrade_flags_only_unresolved_legacy_exchanges() {
 }
 
 #[test]
+#[expect(clippy::type_complexity)]
 fn heal_derives_staging_without_certifying_a_baseline_or_seeding_cursors() {
     for with_frontier in [true, false] {
         let dir = TempDir::new().unwrap();

@@ -471,6 +471,7 @@ impl PoolState {
         clippy::too_many_lines,
         reason = "one event match is the renderer's state machine; keeping it in one place makes phase transitions auditable"
     )]
+    #[expect(clippy::assigning_clones)]
     fn apply_event(&mut self, event: &PoolEvent, now: Instant) -> Effect {
         let mut effect = Effect::default();
         match event {

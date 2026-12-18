@@ -213,6 +213,7 @@ impl<'db> StartingWriter<'db> {
     /// that step left usable, so no failure drops a live run. A classified refusal
     /// that committed its terminal record is the returned
     /// [`StartupOutcome::Stopped`], never an error.
+    #[expect(clippy::result_large_err)]
     pub fn start(
         self,
         startup: StartupObservation,
@@ -231,6 +232,7 @@ impl<'db> StartingWriter<'db> {
         }
     }
 
+    #[expect(clippy::result_large_err)]
     fn start_continuous(
         self,
         startup: &StartupObservation,
@@ -269,6 +271,7 @@ impl<'db> StartingWriter<'db> {
         ))
     }
 
+    #[expect(clippy::result_large_err)]
     fn start_forward(
         self,
         startup: StartupObservation,
@@ -359,6 +362,7 @@ impl<'db> StartingWriter<'db> {
     ///
     /// A failed stopping or terminal write hands the writer back instead of
     /// dropping it, so a refusal's own failure cannot strand a live run.
+    #[expect(clippy::result_large_err)]
     fn refuse(
         self,
         reason: StopReason,
@@ -367,6 +371,7 @@ impl<'db> StartingWriter<'db> {
         self.refuse_typed(reason, None, now_ms)
     }
 
+    #[expect(clippy::result_large_err)]
     fn refuse_typed(
         mut self,
         reason: StopReason,
@@ -393,6 +398,7 @@ impl<'db> StartingWriter<'db> {
 
     /// The cross-chain refusal, carrying the two chains so the run's taxonomy
     /// names the mismatch instead of re-deriving it (ADR-111 D1).
+    #[expect(clippy::result_large_err)]
     fn refuse_chain(
         self,
         observed: u64,
@@ -425,6 +431,7 @@ impl<'db> CatchUpWriter<'db> {
     /// Converts into the returned [`BaselineRefusal`] together with the writer
     /// that still holds the run's fence, so a caller corrects and retries instead
     /// of losing a live run.
+    #[expect(clippy::result_large_err)]
     pub fn finish_baseline(
         self,
         now_ms: i64,

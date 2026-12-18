@@ -421,7 +421,7 @@ impl BotState {
     /// The string twin of [`Self::registered_family`]. This is the uniform
     /// family-guard primitive every `from_handle` seam asserts against, so it
     /// is correct for every registered family. The Python `variant` getter on
-    /// `PyLiquidityPool` answers both reserve-pair families (V2 and AerodromeV2)
+    /// `PyLiquidityPool` answers both reserve-pair families (V2 and `AerodromeV2`)
     /// and returns `""` only for concentrated/balance families. `None` is explicit
     /// so a caller cannot mistake an unregistered pool for a family gap via an
     /// `""` sentinel.

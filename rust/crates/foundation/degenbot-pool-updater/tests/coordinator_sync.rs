@@ -2375,6 +2375,7 @@ fn an_eighty_thousand_pool_backlog_completes_within_the_production_step_budget()
     );
 }
 
+#[expect(clippy::doc_markdown)]
 /// SCPDXK: a live catch-up larger than one chunk commits 100k blocks at a
 /// time, advances exact canonical coverage, keeps CatchingUp until the final
 /// chunk reaches the selected head, and does not re-apply lookback duplicates.
@@ -2782,6 +2783,7 @@ fn zero_batch_limit_is_refused_at_construction() {
 }
 
 #[test]
+#[expect(clippy::field_reassign_with_default)]
 fn frontier_anchors_empty_and_live_scans_without_genesis_or_lookback_rescan() {
     // Empty exchange restarting with a durable frontier at head scans from that
     // frontier, not from genesis.
@@ -2860,6 +2862,7 @@ fn mixed_height_catch_up_does_not_regress_a_pool_ahead_of_the_chunk() {
 }
 
 #[test]
+#[expect(clippy::field_reassign_with_default)]
 fn windowed_frontier_without_genesis_claim_scans_unscanned_history_from_genesis() {
     let discovered = pool(1);
     let mut store = FakeStore::default();
@@ -2890,6 +2893,7 @@ fn windowed_frontier_without_genesis_claim_scans_unscanned_history_from_genesis(
 }
 
 #[test]
+#[expect(clippy::field_reassign_with_default)]
 fn genesis_frontier_without_durable_claim_rescans_from_genesis_to_repair() {
     let mut store = FakeStore::default();
     store.frontier = Some(ScanFrontier::new(coord(100), ScanFrontierOrigin::Genesis));

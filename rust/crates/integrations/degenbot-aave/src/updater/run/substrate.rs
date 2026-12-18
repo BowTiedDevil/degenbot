@@ -1821,7 +1821,7 @@ mod substrate_refusal_tests {
     }
 
     /// Revision and block numbers beyond their column domains refuse instead of
-    /// clamping to zero or i64::MAX.
+    /// clamping to zero or `i64::MAX`.
     #[test]
     fn lossy_revision_and_block_projections_refuse() {
         let mut substrate = ChunkSubstrate::lazy(1);

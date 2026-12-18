@@ -68,6 +68,7 @@ const TOKEN_DAI: Address = address!("6B175474E89094C44Da98b954EedeAC495271d0F");
 /// The pilot moves the tip by a few blocks, not a soak.
 const PILOT_BLOCKS_BELOW_TIP: u64 = 6;
 
+#[expect(clippy::map_unwrap_or)]
 fn node_uris() -> Vec<String> {
     if let Ok(url) = std::env::var("DEGENBOT_RPC_CHAINID_1") {
         return vec![url];
@@ -167,6 +168,7 @@ fn census() -> Vec<(i64, Address)> {
 }
 
 /// One bounded run against the live node: assemble, drive, return the elapsed time.
+#[expect(clippy::result_large_err)]
 fn bounded_run(
     db: &PoolUpdaterDb<'_>,
     provider: &AlloyProvider,
@@ -643,6 +645,7 @@ fn live_pilot_counts_served_versus_named_creations() {
     let named = discovered_pools(&path).len();
 
     // Count what the node serves for the factory over the same window, in chunks.
+    #[expect(clippy::items_after_statements)]
     const CHUNK: u64 = 100_000;
     let topic = PoolFamily::V2.topic0();
     let mut served: u64 = 0;

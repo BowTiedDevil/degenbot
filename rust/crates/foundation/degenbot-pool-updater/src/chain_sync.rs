@@ -286,6 +286,7 @@ struct ExchangeRun {
 ///
 /// [`CoordinatorRunError`] for a store, census, assembly, fence, or ceiling
 /// refusal from the coordinator.
+#[expect(clippy::result_large_err)]
 pub fn run_chain_sync<'db>(
     db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
@@ -319,6 +320,7 @@ pub fn run_chain_sync<'db>(
 
 /// Combine the reports a coordinator sweep produced with durable cancellation
 /// rows for every active exchange the sweep never visited.
+#[expect(clippy::result_large_err)]
 fn finish_chain_report(
     db: &PoolUpdaterDb<'_>,
     policy: ChainSyncPolicy,
@@ -341,6 +343,7 @@ fn finish_chain_report(
 
 /// A cancellation report built from the durable per-exchange rows for every
 /// active exchange, including exchanges the run never visited.
+#[expect(clippy::result_large_err)]
 fn cancelled_report(
     db: &PoolUpdaterDb<'_>,
     policy: ChainSyncPolicy,
@@ -356,6 +359,7 @@ fn cancelled_report(
 /// One exchange that never produced a live run report: its durable derived
 /// state is read fresh from the database, it is marked cancelled, and no last
 /// head is invented.
+#[expect(clippy::result_large_err)]
 fn durable_unvisited_run(
     db: &PoolUpdaterDb<'_>,
     spec: &ExchangeSpec,

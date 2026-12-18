@@ -648,7 +648,7 @@ fn verify_deployed_code_is_outside_the_designated_release_only() {
         ReleaseRegistry::with_releases(vec![release_2(Bytes::new())]).expect("v2 registers");
     let bound = BoundCmdExecutor::bind(
         binding(EXECUTOR_V1),
-        &declared_answers(&release_2(Bytes::new()).manifest()),
+        &declared_answers(release_2(Bytes::new()).manifest()),
         None,
         &registry,
     )

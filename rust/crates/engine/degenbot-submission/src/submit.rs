@@ -2926,6 +2926,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::redundant_closure_for_method_calls)]
     async fn public_fan_out_reaches_explicit_relay_and_read_provider() {
         // The private-broadcast arm's call site passes an extra list that
         // EXPLICITLY contains the read provider (private-first, public

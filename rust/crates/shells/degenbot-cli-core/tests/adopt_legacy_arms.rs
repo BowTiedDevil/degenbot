@@ -354,10 +354,6 @@ fn add_v2_pool(conn: &Connection, exchange_id: i64, id: i64) {
     .unwrap();
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "fixture helper maps one cursor row field-for-field"
-)]
 fn add_cursor(
     conn: &Connection,
     kind: &str,
@@ -537,6 +533,7 @@ fn big_chain1_fixture(dir: &Path) -> (PathBuf, PathBuf) {
     (path, backup_path)
 }
 
+#[expect(clippy::ignored_unit_patterns, clippy::let_unit_value)]
 fn mixed_v4_fixture(dir: &Path) -> PathBuf {
     let path = create_db(dir);
     let conn_holder = ();
@@ -697,6 +694,7 @@ fn refusal_classes(report: &PoolAdoptLegacyReport) -> Vec<&str> {
 }
 
 #[test]
+#[expect(clippy::assert_is_empty)]
 fn dry_run_chain1_fixture_reports_208902_and_12450_and_writes_nothing() {
     let dir = TempDir::new().unwrap();
     let (path, backup_path) = big_chain1_fixture(dir.path());
@@ -776,6 +774,7 @@ fn dry_run_chain1_fixture_reports_208902_and_12450_and_writes_nothing() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn apply_admits_subjects_atomically_and_is_idempotent_after_catch_up_progress() {
     let dir = TempDir::new().unwrap();
     let path = mixed_v4_fixture(dir.path());
@@ -1163,6 +1162,7 @@ fn hashless_malformed_and_missing_marker_evidence_refuses_before_rpc() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn backup_exchange_and_chain_conflicts_refuse_before_rpc() {
     let dir = TempDir::new().unwrap();
     let path = one_v4_pool_fixture(dir.path(), false);
@@ -1359,6 +1359,7 @@ fn rpc_verification_refusals_preserve_cv_and_zero_writes() {
 }
 
 #[test]
+#[expect(clippy::assert_is_empty, clippy::too_many_lines)]
 fn lookback_and_v2_zero_adoptable_refuse_then_resolution_preserves_independent_cursor() {
     let dir = TempDir::new().unwrap();
     let path = one_v4_pool_fixture(dir.path(), true);
@@ -1799,6 +1800,7 @@ fn missing_staged_marker_recovers_offline_without_rpc() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, clippy::type_complexity)]
 fn recovery_transition_table_preserves_independent_state_and_clears_invalidated_baseline() {
     let dir = TempDir::new().unwrap();
     let path = create_db(dir.path());
@@ -2344,6 +2346,7 @@ fn existing_baseline_at_different_coordinate_refuses_preserving_verification() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn report_json_has_the_exact_contract_keys_and_deterministic_shape() {
     let dir = TempDir::new().unwrap();
     let path = one_v4_pool_fixture(dir.path(), true);
@@ -2456,6 +2459,7 @@ fn report_json_has_the_exact_contract_keys_and_deterministic_shape() {
 }
 
 #[test]
+#[expect(clippy::assert_is_empty)]
 fn declined_confirmation_writes_nothing_and_all_member_rerun_is_idempotent() {
     let dir = TempDir::new().unwrap();
     let path = mixed_v4_fixture(dir.path());
@@ -3037,6 +3041,7 @@ fn legacy_adoption_required_recovery_allows_normal_pool_update_without_reset() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn legacy_baseline_invalidated_recovery_preserves_independent_state_and_allows_update() {
     let dir = TempDir::new().unwrap();
     let (path, exchange_id) = active_registered_v3_fixture(dir.path());

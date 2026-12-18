@@ -174,7 +174,7 @@ fn is_validator_reject(payload: &Box<dyn std::any::Any + Send>) -> bool {
 }
 
 #[cfg(test)]
-#[expect(clippy::panic, clippy::unwrap_used)]
+#[expect(clippy::panic)]
 mod tests {
     use super::is_validator_reject;
 

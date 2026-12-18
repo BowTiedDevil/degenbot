@@ -873,7 +873,8 @@ fn in_process_sim_standalone_slice() {
         &ctx.deployment
             .override_params(&[])
             .expect("production capital needs no path"),
-    );
+    )
+    .expect("the in-memory cache accepts the simulation overrides");
     cache_db.insert_account_info(
         &GIFT,
         AccountInfo::default()

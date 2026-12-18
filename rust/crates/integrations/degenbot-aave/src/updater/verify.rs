@@ -575,6 +575,7 @@ const LAST_INDEX_GETTER: &str = "getPreviousIndex";
 
 /// Whether `address` holds code at the view's anchor, read once per distinct
 /// token: one anchor answers for every position on the same token.
+#[expect(clippy::result_large_err)]
 async fn token_code_present(
     reads: &BlockReads<'_>,
     cache: &mut BTreeMap<Address, bool>,
@@ -589,6 +590,7 @@ async fn token_code_present(
 }
 
 /// One position read's word, or the refusal naming the evidence.
+#[expect(clippy::result_large_err)]
 fn position_word(
     row: &VerificationPosition,
     getter: &'static str,
@@ -625,6 +627,7 @@ fn position_word(
 /// a read at the anchor. A transport fault aborts the acquisition instead of
 /// reading every position as zero.
 #[hotpath::measure(label = "aave.verify.touched_acquire")]
+#[expect(clippy::result_large_err)]
 pub async fn acquire_position_truth(
     reads: &BlockReads<'_>,
     positions: &[VerificationPosition],
@@ -774,7 +777,7 @@ pub enum VerificationDivergence {
         expected: U256,
     },
     /// A stored GHO discount holder row has no acquired chain truth (check 4
-    /// join) — the mirror of StkAaveTruthMissing.
+    /// join) — the mirror of `StkAaveTruthMissing`.
     GhoDiscountTruthMissing {
         user_id: i64,
         user_address: Address,
@@ -1082,6 +1085,7 @@ fn load_gho_discount_rows(
 /// transport fault aborts the acquisition rather than reading every fact as
 /// zero.
 #[hotpath::measure(label = "aave.verify.full_acquire")]
+#[expect(clippy::result_large_err)]
 pub async fn acquire_verification_truth(
     rows: &VerificationTruthRows,
     reads: &BlockReads<'_>,
@@ -1273,6 +1277,7 @@ pub fn compare_verification_truth(
 ///
 /// [`RunError::VerificationEvidence`] when a read carries no word, and
 /// [`RunError::ExactRead`] when the node cannot serve a read at the anchor.
+#[expect(clippy::result_large_err)]
 pub async fn acquire_position_truth_at(
     provider: &AlloyProvider,
     chain_id: u64,
@@ -1290,6 +1295,7 @@ pub async fn acquire_position_truth_at(
 ///
 /// [`RunError::VerificationEvidence`] when a read carries no word, and
 /// [`RunError::ExactRead`] when the node cannot serve a read at the anchor.
+#[expect(clippy::result_large_err)]
 pub async fn acquire_verification_truth_at(
     provider: &AlloyProvider,
     chain_id: u64,
@@ -1589,6 +1595,7 @@ mod tests {
 
     /// Acquire the fixture market's position truth at the scripted chain's exact
     /// head block.
+    #[expect(clippy::result_large_err)]
     fn acquire(chain: &ScriptedChain, conn: &Connection) -> Result<Vec<PositionTruth>, RunError> {
         let runtime = degenbot_core::runtime::get_runtime();
         let provider = runtime.block_on(chain.provider());

@@ -464,34 +464,31 @@ fn v3_pool_row_on_conn(
     pool_address: Address,
 ) -> Result<Option<(i64, String)>, DbError> {
     let address = pool_address.to_checksum(None);
-    match chain {
-        Some(chain_id) => {
-            let row = conn.query_row(
-                "SELECT id, kind FROM pools WHERE address = ?1 AND chain = ?2 LIMIT 1",
-                rusqlite::params![address, chain_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            );
-            optional_row(row)
+    if let Some(chain_id) = chain {
+        let row = conn.query_row(
+            "SELECT id, kind FROM pools WHERE address = ?1 AND chain = ?2 LIMIT 1",
+            rusqlite::params![address, chain_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        );
+        optional_row(row)
+    } else {
+        let mut stmt =
+            conn.prepare("SELECT id, kind FROM pools WHERE address = ?1 ORDER BY id LIMIT 2")?;
+        let mut rows = stmt.query(rusqlite::params![address])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let first: (i64, String) = (row.get(0)?, row.get(1)?);
+        if rows.next()?.is_some() {
+            return Err(DbError::IdentityAmbiguity {
+                table: String::from("pools"),
+                id: first.0,
+                detail: format!(
+                    "address {address} matches pools on multiple chains; use the chain-scoped read"
+                ),
+            });
         }
-        None => {
-            let mut stmt =
-                conn.prepare("SELECT id, kind FROM pools WHERE address = ?1 ORDER BY id LIMIT 2")?;
-            let mut rows = stmt.query(rusqlite::params![address])?;
-            let Some(row) = rows.next()? else {
-                return Ok(None);
-            };
-            let first: (i64, String) = (row.get(0)?, row.get(1)?);
-            if rows.next()?.is_some() {
-                return Err(DbError::IdentityAmbiguity {
-                    table: String::from("pools"),
-                    id: first.0,
-                    detail: format!(
-                        "address {address} matches pools on multiple chains; use the chain-scoped read"
-                    ),
-                });
-            }
-            Ok(Some(first))
-        }
+        Ok(Some(first))
     }
 }
 

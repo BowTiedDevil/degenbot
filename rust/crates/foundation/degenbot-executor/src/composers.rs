@@ -919,6 +919,7 @@ mod tests {
     /// over-take the pool, stranding a residual delta that the trailing
     /// V4_SETTLE_ALL repays via a failing `USDT.transfer(PM, …)` (0xfe halt).
     #[test]
+    #[expect(clippy::similar_names, clippy::too_many_lines)]
     fn three_hop_v3_v4_v3_take_uses_consumed_inputs2_not_hop_outputs1() {
         // Path-73385 numbers: solver predicted V4 output 85097884 (hop_outputs[1])
         // but the pool's byte-exact twin output is 85097881 (consumed_inputs[2]).

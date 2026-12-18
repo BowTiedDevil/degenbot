@@ -154,6 +154,7 @@ fn mock_no_rpc_provider() -> AlloyProvider {
 /// same fixture through the `simulate_in_process_success_probe` PyO3 binding.
 #[test]
 #[expect(clippy::too_many_lines)]
+#[expect(unused_must_use)]
 fn evm_sim_success_path_dual_driver_parity() {
     let fx = load_fixture();
     let provider = mock_no_rpc_provider();

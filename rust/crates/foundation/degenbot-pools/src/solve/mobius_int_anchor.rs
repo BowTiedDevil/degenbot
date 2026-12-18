@@ -261,6 +261,7 @@ mod tests {
     /// Regression (SP-4): K > M with a zero floored anchor is reported as
     /// unrepresentable, never as a 1-wei profitable optimum.
     #[test]
+    #[expect(clippy::assert_is_empty)]
     fn zero_anchor_is_unrepresentable_not_a_one_wei_guess() {
         let hops = [IntHopState::new(u256(1_000_000), u256(1_000_001), 1, 1)];
         let coeffs = compute_int_mobius_coefficients(&hops).unwrap();

@@ -764,6 +764,7 @@ impl<'db> StartingWriter<'db> {
     /// The same refusals [`Self::finish`] reports, paired with the writer they
     /// left usable: [`WriterError::Driver`] when no stop was requested, and the
     /// fence, supersession, and database refusals of a terminal write.
+    #[expect(clippy::result_large_err)]
     pub fn try_finish(mut self, now_ms: i64) -> Result<StopOutcome, StartupRefusal<'db>> {
         let before = self.driver.clone();
         match self.finish_driver(now_ms) {

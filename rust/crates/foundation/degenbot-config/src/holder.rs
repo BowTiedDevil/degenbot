@@ -114,7 +114,7 @@ pub fn config_arc() -> &'static Arc<BotConfig> {
     if let Some(installed) = read_slot(&CFG) {
         return installed;
     }
-    *DEFAULT.get_or_init(|| {
+    DEFAULT.get_or_init(|| {
         let leaked: &'static Arc<BotConfig> = Box::leak(Box::new(Arc::new(BotConfig::default())));
         leaked
     })

@@ -116,7 +116,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     /// parity-sensitive triplet insertion).
     /// # Errors
     ///
-    /// [`ParseError::IllFormedEvent`] when a BalanceTransfer carries no target
+    /// [`ParseError::IllFormedEvent`] when a `BalanceTransfer` carries no target
     /// address; a missing side would otherwise pair against the zero address.
     pub(super) fn create_deficit_coverage_operations(
         &self,
@@ -226,7 +226,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
         Ok(operations)
     }
 
-    /// Unassigned CollateralMint / DebtMint / GhoDebtMint events → pure
+    /// Unassigned `CollateralMint` / `DebtMint` / `GhoDebtMint` events → pure
     /// interest accrual operations. Includes dust mints from discounts.
     pub(super) fn create_interest_accrual_operations(
         &self,

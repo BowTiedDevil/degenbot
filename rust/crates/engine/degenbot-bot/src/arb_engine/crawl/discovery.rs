@@ -707,6 +707,7 @@ mod tests {
     }
 
     /// Two parallel V4 pools between A and B: `m·(m-1) = 2` two-hop cycles.
+    #[expect(clippy::cast_possible_truncation)]
     fn two_pool_graph() -> PathGraphData {
         let mut data = PathGraphData::default();
         for slot in 1..=2u64 {
@@ -871,6 +872,7 @@ mod tests {
     /// A malformed pool-hash column refuses the discovery pass by name; it is
     /// never treated as a legitimately hashless hop.
     #[test]
+    #[expect(clippy::manual_let_else)]
     fn a_malformed_pool_hash_column_refuses_the_pass_not_hashless() {
         let mut data = PathGraphData::default();
         data.edges

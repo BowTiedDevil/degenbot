@@ -88,6 +88,7 @@ impl fmt::Display for DiscoveryState {
 
 /// One exchange's discovery completeness, decoded from `exchange_sync_status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools)]
 pub struct DiscoveryStatus {
     /// The classified discovery state.
     pub state: DiscoveryState,
@@ -348,6 +349,7 @@ impl ExchangeStatusSnapshot {
 /// # Errors
 ///
 /// The underlying SQLite failure or a malformed count/flag column.
+#[expect(clippy::too_many_lines)]
 pub(crate) fn exchange_status_on(
     connection: &Connection,
 ) -> Result<BTreeMap<i64, ExchangeSyncStatus>, ReadError> {
@@ -530,7 +532,7 @@ pub fn read_exchange_status(
             name: configured_name,
             active: status
                 .registration()
-                .map(|registration| registration.active()),
+                .map(super::updater_status::Registration::active),
             exchange_sync: status.exchange_sync().cloned(),
             record: status.record().cloned(),
             fence: status.fence(),

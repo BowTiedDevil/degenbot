@@ -2293,7 +2293,7 @@ mod tests {
         );
         // A lower head through the single-entry alias must still perform the
         // reorg revival, never silently lower the clock.
-        let _ = authority.set_confirmed(0);
+        let () = authority.set_confirmed(0);
         assert_eq!(
             authority.occupant(0),
             Some(NonceOccupant::Broadcast { strategy: sid("a") }),

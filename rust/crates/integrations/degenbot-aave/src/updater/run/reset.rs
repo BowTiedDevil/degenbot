@@ -77,6 +77,7 @@ const RESET_CLEAR_REASON: &str = "aave reset";
 ///   resolves to a row other than `market_id` (the re-seed would otherwise
 ///   strand the purged market, leaving it inactive with a rewound cursor).
 /// - [`RunError::Sync`] when the market's record moved under the reset.
+#[expect(clippy::result_large_err)]
 pub fn reset_aave_market(
     database_path: &Path,
     market_id: i64,
@@ -139,6 +140,7 @@ impl From<AaveResetError> for RunError {
     }
 }
 
+#[expect(clippy::result_large_err)]
 fn parse_address(raw: &str, field: &str) -> Result<Address, RunError> {
     raw.parse()
         .map_err(|_| RunError::Db(DbError::Decode(format!("invalid {field} address: {raw}"))))

@@ -52,7 +52,7 @@ impl std::error::Error for GenTicksError {}
 pub enum TickRangesError {
     /// The tick walk refused its inputs (zero tick spacing).
     GenTicks(GenTicksError),
-    /// A boundary tick is outside the TickMath domain.
+    /// A boundary tick is outside the `TickMath` domain.
     TickOutOfBounds,
 }
 
@@ -449,8 +449,9 @@ fn collapse_walk_to_range_boundaries(
 ///
 /// [`TickRangesError::GenTicks`] when `tick_spacing` is zero and
 /// [`TickRangesError::TickOutOfBounds`] when a boundary tick is outside the
-/// TickMath domain.
+/// `TickMath` domain.
 #[must_use]
+#[expect(clippy::double_must_use)]
 pub fn compute_tick_ranges<S: std::hash::BuildHasher>(
     tick_data: &HashMap<i32, TickInfo, S>,
     current_tick: i32,

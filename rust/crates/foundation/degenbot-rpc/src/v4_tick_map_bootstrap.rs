@@ -1,4 +1,4 @@
-//! Complete Uniswap V4 pool snapshots read directly from PoolManager storage.
+//! Complete Uniswap V4 pool snapshots read directly from `PoolManager` storage.
 //!
 //! Each input supplies the manager-scoped pool id and its complete immutable
 //! [`V4PoolKey`]. The reader validates that identity before issuing one two-slot
@@ -20,7 +20,7 @@
 //!
 //! That absence-means-zero reading is what forces the exactly-once accounting in
 //! the bitmap word ledger: a wave or request dropped from the plan would
-//! otherwise return a complete-looking [PoolTickCoverage::Tracked] map whose
+//! otherwise return a complete-looking [`PoolTickCoverage::Tracked`] map whose
 //! missing words silently claim "no initialized ticks here". The ledger fails at
 //! the word instead — for a duplicate, an out-of-domain word, and any word left
 //! unanswered.
@@ -48,7 +48,7 @@ use crate::multicall3::{multicall3_batch_with_concurrency, MulticallOutcome};
 /// One manager-scoped V4 identity to read at a snapshot block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V4PoolSnapshotSpec {
-    /// The PoolManager that owns the pool's storage.
+    /// The `PoolManager` that owns the pool's storage.
     pub pool_manager: Address,
     /// The pool id, which must equal the hash of `pool_key`.
     pub pool_id: B256,
@@ -59,7 +59,7 @@ pub struct V4PoolSnapshotSpec {
 /// One V4 pool's mutable scalars and complete initialized-tick map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V4PoolSnapshot {
-    /// The PoolManager that supplied every storage word.
+    /// The `PoolManager` that supplied every storage word.
     pub pool_manager: Address,
     /// The manager-scoped pool identity.
     pub pool_id: B256,
@@ -362,7 +362,7 @@ const EXTSLOAD_ENVELOPE_CALL_BATCH: usize = 128;
 /// before hex encoding.
 const EXTSLOAD_ENVELOPE_REQUEST_BYTES: usize = 256 * 1024;
 /// Wire bytes outside the hex `data` field: the JSON-RPC method/id/params
-/// wrapper and the eth_call transaction object and block pin.
+/// wrapper and the `eth_call` transaction object and block pin.
 const EXTSLOAD_ENVELOPE_WRAPPER_BYTES: usize = 1024;
 /// The aggregate3 calldata a Multicall3 Call3[] header costs: selector,
 /// offset, and array length.
@@ -485,6 +485,7 @@ fn validate_specs(pools: &[V4PoolSnapshotSpec]) -> ProviderResult<()> {
     Ok(())
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 async fn read_scalar_states(
     transport: &impl ContractRead,
     pools: &[V4PoolSnapshotSpec],
@@ -711,6 +712,7 @@ impl BitmapWordLedger {
     }
 }
 
+#[expect(clippy::type_complexity)]
 fn bitmap_requests(
     pools: &[V4PoolSnapshotSpec],
     bounds: &[(i16, i16)],

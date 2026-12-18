@@ -68,6 +68,7 @@ const RPC_MAX_RETRIES: u32 = 5;
 /// [`CliError::InvalidBlockTag`], [`CliError::BlockResolution`],
 /// [`CliError::FinalizedUnsupported`], and
 /// [`CliError::FinalizedObservationFailed`].
+#[expect(clippy::result_large_err)]
 pub fn resolve_block_target(
     request: BlockTargetRequest,
     rpc_url: &str,
@@ -82,6 +83,7 @@ pub fn resolve_block_target(
     })?
 }
 
+#[expect(clippy::result_large_err)]
 async fn build_provider(rpc_url: &str) -> Result<Arc<dyn Provider<Ethereum>>, CliError> {
     let provider = AlloyProvider::new(rpc_url, RPC_MAX_RETRIES)
         .await
@@ -96,6 +98,7 @@ async fn build_provider(rpc_url: &str) -> Result<Arc<dyn Provider<Ethereum>>, Cl
 ///
 /// [`CliError::RuntimeNested`] when called from inside an existing runtime, or
 /// [`CliError::BlockResolution`] when the runtime cannot be built.
+#[expect(clippy::result_large_err)]
 pub(crate) fn block_on<F: Future>(fut: F) -> Result<F::Output, CliError> {
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err(CliError::RuntimeNested);
@@ -113,6 +116,7 @@ pub(crate) fn block_on<F: Future>(fut: F) -> Result<F::Output, CliError> {
 ///
 /// [`CliError::UnknownChain`] when the selector names no known chain slug and
 /// is not a number.
+#[expect(clippy::result_large_err)]
 pub fn resolve_chain_selector(selector: &str) -> Result<u64, CliError> {
     let lower = selector.trim().to_ascii_lowercase();
     if !lower.is_empty() {

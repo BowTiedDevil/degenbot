@@ -68,7 +68,7 @@ pub const TRY_AGGREGATE_SIGNATURE: &[u8] = b"tryAggregate(bool,(address,bytes)[]
 /// The Multicall2-patented batch primitive: same sub-call fan-out and the SAME
 /// `(bool,bytes)[]` return shape as `aggregate3`, so [`decode_aggregate3_results`]
 /// decodes it unchanged. It is an encoding primitive for recording modes such
-/// as the capture BatchMode, not a read-fallback step: `multicall3_batch` falls
+/// as the capture `BatchMode`, not a read-fallback step: `multicall3_batch` falls
 /// from `aggregate3` straight to one `eth_call` per sub-call. A test pins it
 /// to the derived hash of [`TRY_AGGREGATE_SIGNATURE`].
 pub const TRY_AGGREGATE_SELECTOR: [u8; 4] = [0xbc, 0xe3, 0x8b, 0xd7];
@@ -301,12 +301,12 @@ pub async fn multicall3_batch(
     Ok(results)
 }
 
-/// Run ordered Multicall3 chunks with at most max_in_flight requests pending.
+/// Run ordered Multicall3 chunks with at most `max_in_flight` requests pending.
 /// Results retain input order; each failed batch keeps the sequential fallback.
 ///
 /// # Errors
 ///
-/// Returns the same transport and decoding errors as multicall3_batch.
+/// Returns the same transport and decoding errors as `multicall3_batch`.
 pub async fn multicall3_batch_with_concurrency(
     transport: &impl ContractRead,
     calls: &[(Address, Bytes)],

@@ -2445,6 +2445,7 @@ struct Session {
 /// the market's stored state admits, the journal-free catch-up to its baseline
 /// when it needs one, and one block at a time through the engine. `between`
 /// states facts between blocks, before the next block's transaction.
+#[expect(clippy::result_large_err)]
 fn continuous_session(
     arm: &ContinuousArm,
     fixture: Fixture,
@@ -2461,6 +2462,7 @@ fn continuous_session(
     clippy::panic_in_result_fn,
     clippy::needless_pass_by_value
 )]
+#[expect(clippy::result_large_err)]
 fn continuous_session_over(
     arm: &ContinuousArm,
     fixture: Fixture,

@@ -685,9 +685,11 @@ mod tests {
         // Silence the default hook: this unwind is the assertion's subject, not
         // a test failure in the log. Restore it on drop so an assertion failure
         // inside the window cannot leave the process hook silenced.
+        #[expect(clippy::items_after_statements, clippy::type_complexity)]
         struct HookRestore(
             Option<Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>>,
         );
+        #[expect(clippy::items_after_statements)]
         impl Drop for HookRestore {
             fn drop(&mut self) {
                 if let Some(hook) = self.0.take() {

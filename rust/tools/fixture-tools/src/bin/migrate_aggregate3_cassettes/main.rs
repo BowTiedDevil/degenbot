@@ -65,6 +65,10 @@ fn main() -> ExitCode {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the migration CLI keeps its argument parse and walk in one entry function"
+)]
 fn run() -> Result<ExitCode, String> {
     let mut check = false;
     let mut root = PathBuf::from("tests/fixtures/cassettes");
@@ -98,8 +102,7 @@ fn run() -> Result<ExitCode, String> {
     for path in files {
         let name = path
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().into_owned());
         let bytes = read_artifact(&path)
             .map_err(|error| format!("{}: unreadable: {error}", path.display()))?;
         verify_cassette_bytes(&bytes).map_err(|error| {

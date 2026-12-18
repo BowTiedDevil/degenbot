@@ -179,6 +179,7 @@ impl AaveCommand {
 /// # Errors
 ///
 /// [`CliError::UnknownDeployment`] when the chain has no shipped deployment.
+#[expect(clippy::result_large_err)]
 pub fn resolve_aave_deployment(chain_id: u64) -> Result<&'static AaveDeployment, CliError> {
     AAVE_DEPLOYMENTS
         .iter()
@@ -198,6 +199,7 @@ pub fn resolve_aave_deployment(chain_id: u64) -> Result<&'static AaveDeployment,
 /// unresolved driver-domain value, [`CliError::NoActiveAaveMarkets`] when
 /// `aave update` finds nothing, and [`CliError::AaveUpdate`] for a core
 /// failure.
+#[expect(clippy::result_large_err)]
 pub(crate) fn execute(
     command: &AaveCommand,
     ctx: &CliContext<'_>,
@@ -304,6 +306,7 @@ pub(crate) fn execute(
 }
 
 /// `aave activate`.
+#[expect(clippy::result_large_err)]
 fn activate(ctx: &CliContext<'_>, chain_id: u64) -> Result<AaveReport, CliError> {
     let deployment = resolve_aave_deployment(chain_id)?;
     let database_path = ctx.database_path()?.value;
@@ -342,6 +345,7 @@ fn activate(ctx: &CliContext<'_>, chain_id: u64) -> Result<AaveReport, CliError>
 }
 
 /// `aave deactivate`.
+#[expect(clippy::result_large_err)]
 fn deactivate(
     ctx: &CliContext<'_>,
     chain_id: u64,
@@ -382,6 +386,7 @@ fn deactivate(
 }
 
 /// `aave digest`.
+#[expect(clippy::result_large_err)]
 fn digest(
     ctx: &CliContext<'_>,
     chain_id: u64,
@@ -411,6 +416,7 @@ fn digest(
 /// The record must be one this writer emitted (the serialization stamp is
 /// the version discriminant) and must carry a drive block; a record without
 /// one has nothing to carry.
+#[expect(clippy::result_large_err)]
 fn carried_drive(path: &std::path::Path) -> Result<CompletedMarketDrive, CliError> {
     let raw = std::fs::read_to_string(path).map_err(CliError::Io)?;
     let manifest = parse_completed_market_manifest(&raw)
@@ -427,6 +433,7 @@ fn carried_drive(path: &std::path::Path) -> Result<CompletedMarketDrive, CliErro
 ///
 /// [`CliError::InvalidArgument`] naming the flag: zero would disable the
 /// market-wide gate for a whole run while reading like a cadence.
+#[expect(clippy::result_large_err)]
 pub(crate) fn verify_all_interval(blocks: u64) -> Result<NonZeroU64, CliError> {
     NonZeroU64::new(blocks).ok_or_else(|| {
         CliError::InvalidArgument("--verify-all-interval must be at least one block".to_string())
@@ -449,6 +456,7 @@ pub(crate) fn verify_all_interval(blocks: u64) -> Result<NonZeroU64, CliError> {
 /// endpoint serves another chain (the run-scoped binding refuses before any
 /// comparison could report phantom divergences), and [`CliError::AaveUpdate`]
 /// for a chain-read or evidence failure.
+#[expect(clippy::result_large_err)]
 fn verify(
     ctx: &CliContext<'_>,
     chain_id: u64,
@@ -520,6 +528,7 @@ fn verify(
 /// land between them. The report renders the facts that transaction read back.
 /// No update run here: the command returns in seconds, and the next
 /// `aave update` takes the cold-boot path from the stamped cursor.
+#[expect(clippy::result_large_err)]
 fn reset(
     ctx: &CliContext<'_>,
     _cancel: &CancelHandle,
@@ -685,6 +694,7 @@ pub(crate) fn map_market_run_error(
 
 /// Delete the market's zero-balance collateral + debt rows through the write
 /// handle's own one-transaction sweep.
+#[expect(clippy::result_large_err)]
 pub(crate) fn cleanup_zero_balance_positions(
     database_path: &std::path::Path,
     market_id: i64,
@@ -695,6 +705,7 @@ pub(crate) fn cleanup_zero_balance_positions(
 }
 
 /// The `<stem>-<to_block>.db.bak` sibling the completion backup writes.
+#[expect(clippy::result_large_err)]
 pub(crate) fn backup_for_block(
     database_path: &std::path::Path,
     to_block: u64,
@@ -711,6 +722,7 @@ pub(crate) fn backup_for_block(
 }
 
 /// `aave position show`.
+#[expect(clippy::result_large_err)]
 fn position_show(
     ctx: &CliContext<'_>,
     raw_address: &str,

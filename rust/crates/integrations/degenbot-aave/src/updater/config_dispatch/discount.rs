@@ -19,8 +19,6 @@
 //! row 7 (consumer side of the per-tx revision re-resolve) + §(C) + the
 //! deprecation negative probe.
 
-#![expect(clippy::doc_markdown)]
-
 use std::collections::{HashMap, HashSet};
 
 use crate::projection::ConfigurationEffect;

@@ -431,6 +431,7 @@ fn hash(byte: u8) -> String {
     format!("0x{}", byte_hex.repeat(32))
 }
 
+#[expect(clippy::uninlined_format_args)]
 fn address(n: u8) -> String {
     format!("0x{:040x}", n)
 }
@@ -457,6 +458,7 @@ fn build_legacy_v23_fixture(path: &std::path::Path, with_frontier: bool) {
 
 /// Populate a v23-shaped fixture with claims/frontiers in every discovery shape
 /// and pending/ready/mixed per-pool cursors, receipts, managers and pools.
+#[expect(clippy::too_many_lines)]
 fn seed_legacy_population(conn: &Connection, with_frontier: bool) {
     for id in [1_i64, 2_i64] {
         conn.execute(
@@ -569,6 +571,7 @@ fn seed_legacy_population(conn: &Connection, with_frontier: bool) {
     .unwrap();
 }
 
+#[expect(clippy::type_complexity)]
 fn assert_decoded_discovery(conn: &Connection, with_frontier: bool) {
     let rows: Vec<(i64, i64, Option<i64>, Option<String>, Option<String>)> = conn
         .prepare(
@@ -627,6 +630,7 @@ fn assert_decoded_discovery(conn: &Connection, with_frontier: bool) {
     assert_eq!(present4, 0, "never-scanned exchange has no discovery row");
 }
 
+#[expect(clippy::too_many_lines)]
 fn assert_populated_heal_result(conn: &Connection, with_frontier: bool) {
     assert!(!has_table(conn, "alembic_version"));
     assert!(!has_table(conn, "exchange_scan_frontiers"));

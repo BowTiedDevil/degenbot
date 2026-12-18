@@ -239,6 +239,7 @@ fn low_u128(word: &B256) -> u128 {
 /// The depth probe a pool kind answers, or `None` when this index has no
 /// probe for it. V4 (and any future kind the non-exhaustive enum grows) has no
 /// depth probe here and scores 0 rather than being probed with `liquidity()`.
+#[expect(clippy::match_same_arms)]
 fn depth_selector(kind: PoolKind) -> Option<&'static [u8; 4]> {
     match kind {
         PoolKind::V2 => Some(&GET_RESERVES_SELECTOR),
@@ -250,6 +251,7 @@ fn depth_selector(kind: PoolKind) -> Option<&'static [u8; 4]> {
 
 /// The depth score for a completed probe of `kind`: V2 scores the quote-side
 /// reserve, V3 its in-range liquidity, and a kind with no probe scores 0.
+#[expect(clippy::match_same_arms)]
 fn depth_score(kind: PoolKind, result: &MulticallOutcome, quote_is_token0: bool) -> u128 {
     match kind {
         PoolKind::V2 => OnChainLiquidityRanker::v2_score(result, quote_is_token0),
@@ -637,6 +639,7 @@ impl V2ConnectorIndex {
     /// grouped by this index's fork table, so a fork's own rows stay contiguous
     /// in that table's order rather than the manifest's.
     #[must_use]
+    #[expect(clippy::too_many_lines)]
     pub fn from_connector_roster(roster: &ConnectorRoster) -> Self {
         let chain_id = roster.chain_id();
         let mut index = Self::default();

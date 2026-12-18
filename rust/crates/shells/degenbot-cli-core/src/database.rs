@@ -32,6 +32,7 @@ use crate::report::{ClearUpdaterOutcome, CutoverOutcome, DatabaseReport, DryRunK
 /// [`CliError`] for a declined prompt, a schema refusal
 /// ([`CliError::DatabaseForeign`] / [`CliError::DatabaseNothingToDo`]), or a
 /// degenbot-db op failure.
+#[expect(clippy::result_large_err)]
 pub(crate) fn execute(
     command: &DatabaseCommand,
     ctx: &CliContext<'_>,
@@ -114,6 +115,11 @@ pub(crate) fn execute(
     clippy::too_many_arguments,
     reason = "one argument per required operator flag keeps the arm's validation explicit"
 )]
+#[expect(
+    clippy::ref_option,
+    clippy::result_large_err,
+    clippy::trivially_copy_pass_by_ref
+)]
 fn restore_normal(
     source: &Option<PathBuf>,
     destination: &Option<PathBuf>,
@@ -186,6 +192,7 @@ fn restore_normal(
 
 /// `database restore --recover <path>`: recovery-only manifest phase-table
 /// recovery/roll-forward/cleanup under the destination maintenance fence.
+#[expect(clippy::result_large_err)]
 fn recover(destination: &Path, json: bool) -> Result<DatabaseReport, CliError> {
     if destination.as_os_str().is_empty() {
         return Err(CliError::InvalidArgument(
@@ -197,12 +204,14 @@ fn recover(destination: &Path, json: bool) -> Result<DatabaseReport, CliError> {
         .and_then(std::ffi::OsStr::to_str)
         .and_then(|name| name.strip_suffix(degenbot_db::RESTORE_MANIFEST_SUFFIX))
         .filter(|stripped| !stripped.is_empty())
-        .map(|stripped| {
-            let mut path = destination.to_path_buf();
-            path.set_file_name(stripped);
-            path
-        })
-        .unwrap_or_else(|| destination.to_path_buf());
+        .map_or_else(
+            || destination.to_path_buf(),
+            |stripped| {
+                let mut path = destination.to_path_buf();
+                path.set_file_name(stripped);
+                path
+            },
+        );
     let destination = normalized.as_path();
     let outcome = ops::recover_interrupted_restore(destination)?;
     tracing::info!(
@@ -217,6 +226,7 @@ fn recover(destination: &Path, json: bool) -> Result<DatabaseReport, CliError> {
     })
 }
 
+#[expect(clippy::result_large_err)]
 fn parse_row_probes(entries: &[String]) -> Result<Vec<ops::RowProbe>, CliError> {
     let mut probes = Vec::new();
     for entry in entries {
@@ -250,6 +260,7 @@ fn parse_row_probes(entries: &[String]) -> Result<Vec<ops::RowProbe>, CliError> 
     Ok(probes)
 }
 
+#[expect(clippy::needless_pass_by_value)]
 fn probe_shape_error(error: serde_json::Error) -> CliError {
     CliError::InvalidArgument(format!(
         "--row-probe must be a JSON object {{sql, expected}} or an array of them: {error}"
@@ -274,6 +285,11 @@ fn restore_prompt(destination: &Path, source: &Path, expect_sha256: &str) -> Str
 /// migrated by an arm that never adopted its schema. That same open is what applies
 /// the head DDL, so `--dry-run` writes nothing to existing state but still
 /// initialises a missing or empty file before it reads the plan.
+#[expect(
+    clippy::result_large_err,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
 fn migrate_pool_sync(
     path: &Path,
     prompt_plan: PromptPlan,
@@ -453,6 +469,7 @@ fn migrate_pool_sync_uncalibrated_prompt(
 
 /// The operator-facing text for a migration refusal: the two causes an operator can
 /// produce read as instructions; anything else keeps its debug form.
+#[expect(clippy::format_push_string)]
 fn migration_message(error: &degenbot_pool_updater::migration::MigrationError) -> String {
     use degenbot_pool_updater::migration::MigrationError;
     match error {
@@ -482,6 +499,7 @@ fn migration_message(error: &degenbot_pool_updater::migration::MigrationError) -
 /// already exists (the `backup-target-exists` condition). The existing backup is
 /// replaced only when the new one is complete and verified, so a declined or
 /// failed run leaves it in place.
+#[expect(clippy::result_large_err)]
 fn backup(
     path: &Path,
     plan: PromptPlan,
@@ -522,6 +540,7 @@ fn backup(
 }
 
 /// `reset`: remove and recreate the database (confirms unless `--force`).
+#[expect(clippy::result_large_err)]
 fn reset(
     path: &Path,
     plan: PromptPlan,
@@ -549,6 +568,7 @@ fn reset(
 /// D11). Confirms unless `--force`; a current schema is a no-op, a stale
 /// Rust-owned schema applies the ordered steps, an empty file is created
 /// fresh, a legacy Alembic file is healed, and a foreign file is refused.
+#[expect(clippy::result_large_err)]
 fn upgrade(
     path: &Path,
     plan: PromptPlan,
@@ -569,6 +589,7 @@ fn upgrade(
 
 /// `compact`: `VACUUM` the database under the exclusive maintenance fence;
 /// never prompts.
+#[expect(clippy::result_large_err)]
 fn compact(path: &Path) -> Result<DatabaseReport, CliError> {
     ops::compact_database(&MaintenanceGuard::acquire(path)?)?;
     tracing::info!(path = %path.display(), "compacted SQLite database");
@@ -579,6 +600,7 @@ fn compact(path: &Path) -> Result<DatabaseReport, CliError> {
 
 /// `cutover`: the opt-in one-way ownership flip (ADR-010). Refuses foreign /
 /// empty file DBs BEFORE any prompt; confirms unless `--force`.
+#[expect(clippy::result_large_err)]
 fn cutover(
     path: &Path,
     plan: PromptPlan,
@@ -630,6 +652,7 @@ fn cutover(
 /// `heal`: the out-of-place dump-and-restore rebuild (ADR-011). ACCEPTS a
 /// legacy `alembic_version`-marked DB (unlike `cutover`); refuses a foreign
 /// file; confirms unless `--force`.
+#[expect(clippy::result_large_err)]
 fn heal(
     path: &Path,
     plan: PromptPlan,
@@ -666,6 +689,7 @@ fn heal(
 }
 
 /// `inspect`: read-only schema-state inspection; never writes.
+#[expect(clippy::result_large_err)]
 fn inspect(path: &Path) -> Result<DatabaseReport, CliError> {
     let state = ops::inspect_schema_state(path)?;
     Ok(DatabaseReport::Inspected {
@@ -682,6 +706,7 @@ fn inspect(path: &Path) -> Result<DatabaseReport, CliError> {
 /// this arm takes no hold, opens no connection, and acquires no chain
 /// observation. Nothing here can issue RPC: `read_updater_status` has no
 /// provider to call.
+#[expect(clippy::result_large_err)]
 fn status(path: &Path, json: bool) -> Result<DatabaseReport, CliError> {
     let snapshot = read_updater_status(path, now_ms()?).map_err(status_failure)?;
     tracing::info!(
@@ -714,6 +739,7 @@ fn status_failure(error: ReadError) -> CliError {
 /// registry reconciles the rest: a missing fence is recreated, a foreign inode is
 /// re-recorded, an intact one is left untouched, and a record that moved under a
 /// live writer is refused rather than acknowledged blind.
+#[expect(clippy::result_large_err)]
 fn clear_updater(
     path: &Path,
     projection_key: &str,
@@ -765,6 +791,7 @@ fn clear_updater_error(error: UpdaterClearError) -> CliError {
 ///
 /// [`CliError::InvalidArgument`] when `key` is not a projection key, or
 /// [`CliError::Database`] when the database identity cannot be resolved.
+#[expect(clippy::result_large_err)]
 fn projection_of(database: &Path, key: &str) -> Result<ProjectionId, CliError> {
     let family = ProjectionFamily::parse(key).map_err(|_| {
         CliError::InvalidArgument(format!(
@@ -791,6 +818,7 @@ const DEFAULT_CLEAR_REASON: &str = "operator cleared the updater record";
 
 /// The wall clock every registry write is stated against, in Unix
 /// milliseconds — the crate's one fallible epoch read.
+#[expect(clippy::result_large_err)]
 pub(crate) fn now_ms() -> Result<i64, CliError> {
     let unix_ms = degenbot_core::time::try_unix_ms()
         .map_err(|err| CliError::Io(std::io::Error::other(err)))?;
@@ -864,6 +892,7 @@ fn heal_prompt(path: &Path) -> String {
 
 /// Remove `path` when present: `Ok` on any `NotFound`, `DbError::Io` for
 /// other filesystem errors.
+#[expect(clippy::result_large_err)]
 fn remove_file_if_exists(path: &Path) -> Result<(), CliError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),

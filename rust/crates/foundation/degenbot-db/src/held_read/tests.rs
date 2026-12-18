@@ -706,6 +706,7 @@ fn seed_duplicate_identities(database: &Path, proven_chain: i64, reverse: bool) 
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn duplicate_identity_admission_is_chain_specific_in_both_orders() {
     use crate::read::{ExchangeFamily, FamilyAnchor};
 
@@ -834,6 +835,7 @@ fn duplicate_identity_admission_is_chain_specific_in_both_orders() {
 }
 
 #[test]
+#[expect(clippy::format_push_string)]
 fn held_pool_snapshots_reuse_cached_family_anchors_for_many_pools() {
     use crate::read::{ExchangeFamily, FamilyAnchor};
 
