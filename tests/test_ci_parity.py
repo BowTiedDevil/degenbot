@@ -10,7 +10,7 @@ hook's own CI coverage is declared in `scripts/gates.toml` and validated by
 
 These are the gate's negative probes: each mutation is applied to a throwaway
 copy of the source and must produce an observed nonzero exit. The env overrides
-(`MANIFEST`, `CI`, `JF`, `TOOLS`) exist for exactly that.
+(`MANIFEST`, `CI_WORKFLOW`, `JF`, `TOOLS`) exist for exactly that.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ def _sh() -> str:
 
 def _run_ci_parity(**overrides: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
-    for var in ("MANIFEST", "CI", "JF", "TOOLS"):
+    for var in ("MANIFEST", "CI_WORKFLOW", "JF", "TOOLS"):
         env.pop(var, None)
     env.update(overrides)
     return subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
@@ -91,6 +91,13 @@ def test_parity_holds_on_the_committed_tree() -> None:
     assert "FAILED" not in result.stderr
 
 
+def test_parity_ignores_the_github_actions_ci_marker() -> None:
+    """GitHub Actions exports CI=true; it must not read as a workflow path."""
+    result = _run_ci_parity(CI="true")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_the_manifest_is_a_file_the_script_reads() -> None:
     script = SCRIPT.read_text(encoding="utf-8")
 
@@ -125,7 +132,7 @@ def test_a_ci_job_without_a_manifest_line_fails(tmp_path: Path) -> None:
         "jobs:\n  bogus-job:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n",
     )
 
-    result = _run_ci_parity(CI=str(mutated))
+    result = _run_ci_parity(CI_WORKFLOW=str(mutated))
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "bogus-job" in result.stderr
@@ -231,7 +238,7 @@ def test_a_job_missing_a_tool_its_recipe_needs_fails(tmp_path: Path) -> None:
         "      - name: Provision nothing\n        run: echo skipped",
     )
 
-    result = _run_ci_parity(CI=str(mutated))
+    result = _run_ci_parity(CI_WORKFLOW=str(mutated))
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "tier3-oracle" in result.stderr
@@ -262,7 +269,7 @@ def test_a_job_that_never_asserts_python3_fails(tmp_path: Path) -> None:
         "      - name: Provision nothing\n        run: echo skipped",
     )
 
-    result = _run_ci_parity(CI=str(mutated))
+    result = _run_ci_parity(CI_WORKFLOW=str(mutated))
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "test-rust-dev" in result.stderr
@@ -279,7 +286,7 @@ def test_a_wrong_install_action_tool_fails(tmp_path: Path) -> None:
         re.sub(r"nextest@\S+", "cargo-binstall", nextest),
     )
 
-    result = _run_ci_parity(CI=str(mutated))
+    result = _run_ci_parity(CI_WORKFLOW=str(mutated))
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "cargo-nextest" in result.stderr
@@ -301,7 +308,7 @@ def test_a_sha_only_action_pin_bump_keeps_the_anchor(tmp_path: Path) -> None:
         "      - name: Provision nothing\n        run: echo skipped",
     )
 
-    result = _run_ci_parity(CI=str(mutated))
+    result = _run_ci_parity(CI_WORKFLOW=str(mutated))
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "tier3-oracle" in result.stderr
@@ -314,7 +321,7 @@ def test_a_recipe_a_job_runs_without_a_row_fails(tmp_path: Path) -> None:
     # this failure can only come from the missing requirement row.
     mutated = _mutate(tmp_path, CI_YML, "run: just check-uv-lock", "run: just test-fork")
 
-    result = _run_ci_parity(CI=str(mutated))
+    result = _run_ci_parity(CI_WORKFLOW=str(mutated))
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "test-fork" in result.stderr
@@ -341,7 +348,7 @@ def test_a_missing_tool_needed_below_a_recipe_dependency_fails(tmp_path: Path) -
         "test-rust-dev|cargo-nextest,python3|",
     )
 
-    result = _run_ci_parity(CI=str(mutated_ci), TOOLS=str(mutated_tools))
+    result = _run_ci_parity(CI_WORKFLOW=str(mutated_ci), TOOLS=str(mutated_tools))
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "test-rust-nextest" in result.stderr
@@ -358,7 +365,7 @@ def test_a_row_no_job_runs_fails(tmp_path: Path) -> None:
         "fmt-check-python||\norphan-recipe|cargo-nextest|",
     )
 
-    result = _run_ci_parity(CI=str(CI_YML), TOOLS=str(mutated))
+    result = _run_ci_parity(CI_WORKFLOW=str(CI_YML), TOOLS=str(mutated))
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "orphan-recipe" in result.stderr
@@ -672,7 +679,7 @@ def test_a_job_without_the_llvm_toolchain_fails(tmp_path: Path) -> None:
     new_step = "\n      - name: Sync the uv environment (the wheel build needs maturin)"
     mutated = _mutate(tmp_path, CI_YML, old_step, new_step)
 
-    result = _run_ci_parity(CI=str(mutated))
+    result = _run_ci_parity(CI_WORKFLOW=str(mutated))
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "python-wheel" in result.stderr

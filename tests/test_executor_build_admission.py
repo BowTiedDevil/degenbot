@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess  # ruff: ignore[suspicious-subprocess-import] -- fixtures drive fixed argv
 import sys
@@ -69,6 +70,29 @@ def test_identity_is_canonical_and_self_hashing() -> None:
 
     assert first["toolchain_sha256"] == hashlib.sha256(canonical.encode()).hexdigest()
     assert first["toolchain_sha256"].startswith(first["build_key_hint"])
+
+
+def test_record_digest_ignores_venv_specific_install_noise() -> None:
+    spec = importlib.util.spec_from_file_location("executor_build_admission", TOOL)
+    admission = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(admission)
+    local = (
+        "cbor2/__init__.py,sha256=abc,10\n"
+        "cbor2-5.9.0.dist-info/METADATA,sha256=def,20\n"
+        "cbor2-5.9.0.dist-info/INSTALLER,sha256=ghi,2\n"
+        "../../../bin/cbor2,sha256=jkl,100\n"
+    )
+    elsewhere = (
+        "../../../bin/cbor2,sha256=zzz,200\n"
+        "cbor2-5.9.0.dist-info/RECORD,,\n"
+        "cbor2-5.9.0.dist-info/METADATA,sha256=def,20\n"
+        "cbor2-5.9.0.dist-info/REQUESTED,sha256=lmno,0\n"
+        "cbor2/__init__.py,sha256=abc,10\n"
+    )
+
+    assert admission._record_digest(local) == admission._record_digest(elsewhere)
+    changed = local.replace("cbor2/__init__.py,sha256=abc,10", "cbor2/__init__.py,sha256=xyz,10")
+    assert admission._record_digest(changed) != admission._record_digest(local)
 
 
 def test_stage_writes_the_complete_artifact_set_and_verifies(tmp_path: Path) -> None:

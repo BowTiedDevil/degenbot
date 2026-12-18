@@ -31,7 +31,7 @@
 #     justfile text.
 #
 # Override the sources for the negative probes (tests/test_ci_parity.py):
-#   MANIFEST=... CI=... JF=... TOOLS=...
+#   MANIFEST=... CI_WORKFLOW=... JF=... TOOLS=...
 #
 # live-invariant gate (ADR-087 D2): watches the live ci-parity manifest against the live ci.yml job set; not tripwire precedent.
 set -euo pipefail
@@ -47,7 +47,8 @@ fi
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 
-ci="${CI:-.github/workflows/ci.yml}"
+# CI_WORKFLOW, not CI: GitHub Actions exports CI=true for every job.
+ci="${CI_WORKFLOW:-.github/workflows/ci.yml}"
 jf="${JF:-justfile}"
 manifest_file="${MANIFEST:-scripts/hooks/ci-parity-manifest.txt}"
 

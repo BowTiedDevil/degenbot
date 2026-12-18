@@ -422,10 +422,7 @@ def test_nextest_filter_gate_parses_toml_not_regex(tmp_path: pathlib.Path) -> No
         "\n"
         "[[profile.ci.overrides]]\n"
         "filter = '''test(alpha)'''\n"
-        "slow-timeout = {\n"
-        '  period = "10s",\n'
-        "  terminate-after = 1,\n"
-        "}\n",
+        'slow-timeout = { period = "10s", terminate-after = 1 }\n',
         encoding="utf-8",
     )
     assert [name for _, name in gate.selectors(config)] == ["alpha"]

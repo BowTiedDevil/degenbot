@@ -119,6 +119,7 @@ pub(crate) fn stage_heads_from_events(events: &[serde_json::Value]) -> (usize, u
     (records, zero)
 }
 
+#[cfg(test)]
 pub(crate) fn stage_heads(trace: &str) -> (usize, usize) {
     stage_heads_from_events(&parse_trace_events(trace))
 }

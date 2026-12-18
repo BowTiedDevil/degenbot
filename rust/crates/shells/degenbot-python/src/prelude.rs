@@ -26,7 +26,10 @@ pub use pyo3::prelude::*;
 /// The three non-list spellings every list slot refuses: a dict, a string and
 /// empty bytes all iterate to nothing, so a door that accepts any iterable
 /// reads malformed input as a measured-empty sequence.
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(feature = "execution", feature = "simulation", feature = "submission")
+))]
 #[must_use]
 pub(crate) fn not_lists(py: Python<'_>) -> [Bound<'_, PyAny>; 3] {
     [

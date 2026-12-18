@@ -29,6 +29,21 @@
       "grandfathered_alias": true,
       "release_id": "cmd_executor/2",
       "toolchain_sha256": "764bf30ad78e1400c3d56963052237302bedaf59e4d6a09b16ebdb45a61bbbea"
+    },
+    {
+      "build_id": "cmd_executor/2@b4874e6a9e2c755f",
+      "files": {
+        "rust/crates/foundation/degenbot-executor/releases/v2/builds/b4874e6a9e2c755f/artifacts/cmd_executor.abi.json": "d064bdf218a104e8773f8610ffd7d13dcc084b37943dffd9696155decb75baef",
+        "rust/crates/foundation/degenbot-executor/releases/v2/builds/b4874e6a9e2c755f/artifacts/cmd_executor.creation.hex": "aa84dfca76f1f027442ceb20ca37328fedd3b60f327e7fdc668f2ca2e74486ad",
+        "rust/crates/foundation/degenbot-executor/releases/v2/builds/b4874e6a9e2c755f/artifacts/cmd_executor.error_map.json": "1fefdb255e603d2df7544f7500d9f2d685c56157d05dedd7eba9b552b0214f28",
+        "rust/crates/foundation/degenbot-executor/releases/v2/builds/b4874e6a9e2c755f/artifacts/cmd_executor.immutables.json": "36ae9287ae08fbc6d3a410997be17bf2d1401973348707002db883d9abbbf24e",
+        "rust/crates/foundation/degenbot-executor/releases/v2/builds/b4874e6a9e2c755f/artifacts/cmd_executor.method_identifiers.json": "2f5c59f5188b223db8a1380ac14c79701e9438978b762f9db38dd25571e34beb",
+        "rust/crates/foundation/degenbot-executor/releases/v2/builds/b4874e6a9e2c755f/artifacts/cmd_executor.runtime.hex": "f38bb958f6ab6da0d1dbcf2c0ad6e8683a9fc5384e8f3b8af9fbdc4130be1747",
+        "rust/crates/foundation/degenbot-executor/releases/v2/builds/b4874e6a9e2c755f/build.json": "996df6c7cab00c73c17ea5c8650cd02b77cfd772c14b21a76f8efbe4874dd6aa"
+      },
+      "grandfathered_alias": false,
+      "release_id": "cmd_executor/2",
+      "toolchain_sha256": "b4874e6a9e2c755f3818014619be8ed48b67274bd3148fea8559521b483e0f5e"
     }
   ],
   "packages": [

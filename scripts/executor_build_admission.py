@@ -80,6 +80,36 @@ def _normalize(value: Any) -> str:
     return str(value)
 
 
+def _record_digest(record: str) -> str:
+    """Hash distribution content, not install-time RECORD noise.
+
+    An installed RECORD also lists console scripts outside site-packages (their
+    generated-script hash embeds the absolute venv interpreter path) and
+    installer-owned metadata. Neither is distribution content, and both vary
+    across machines; hashing only the sorted in-site-packages rows keeps the
+    toolchain key portable across venvs.
+    """
+    rows: list[str] = []
+    for line in record.splitlines():
+        if not line:
+            continue
+        path = line.partition(",")[0]
+        parts = path.split("/")
+        if ".." in parts or path.startswith("/"):
+            continue
+        if (
+            len(parts) >= 2
+            and parts[0].endswith(".dist-info")
+            and parts[1] in {"INSTALLER", "REQUESTED", "RECORD", "direct_url.json"}
+        ):
+            continue
+        rows.append(line)
+    if not rows:
+        msg = "distribution RECORD has no in-site-packages files"
+        raise AdmissionError(msg)
+    return "sha256:" + hashlib.sha256("\n".join(sorted(rows)).encode()).hexdigest()
+
+
 def toolchain_identity() -> dict[str, Any]:
     codegen = {
         field.name: _normalize(getattr(Settings(), field.name))
@@ -90,7 +120,7 @@ def toolchain_identity() -> dict[str, Any]:
         record = importlib.metadata.distribution(name).read_text("RECORD")
         if record is None:
             raise AdmissionError(f"bytecode-affecting distribution {name} has no RECORD")
-        dists[name] = "sha256:" + hashlib.sha256(record.encode()).hexdigest()
+        dists[name] = _record_digest(record)
     return {
         "python": f"{platform.python_implementation()} {platform.python_version()}",
         "vyper": vyper.__long_version__,
