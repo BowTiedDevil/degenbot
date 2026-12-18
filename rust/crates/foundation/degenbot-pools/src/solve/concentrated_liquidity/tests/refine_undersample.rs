@@ -19,6 +19,7 @@
     clippy::unreadable_literal
 )]
 
+#[cfg(feature = "capture-fixtures")]
 use std::sync::Arc;
 
 use crate::state::v3_state::ConcentratedLiquiditySlotLayout;
@@ -29,10 +30,12 @@ use degenbot_math::concentrated_liquidity::tick_math::get_sqrt_ratio_at_tick_int
 use hashbrown::HashMap;
 
 use crate::solve::bounded_brent::{minimize_scalar_bounded, DEFAULT_MAXFUN};
+#[cfg(feature = "capture-fixtures")]
 use crate::solve::concentrated_liquidity::{
-    solve_concentrated_liquidity_piecewise, ConcentratedLiquidityPathSim, IntV3TickRangeSequence,
-    PreparedConcentratedLiquidityHop, WalkNsCensus, WalkOutcome, WalkTelemetry,
+    solve_concentrated_liquidity_piecewise, PreparedConcentratedLiquidityHop, WalkNsCensus,
+    WalkOutcome, WalkTelemetry,
 };
+use crate::solve::concentrated_liquidity::{ConcentratedLiquidityPathSim, IntV3TickRangeSequence};
 use crate::solve::runtime::SolveRuntimeConfig;
 
 const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -547,6 +550,7 @@ fn refine_window_matches_brent_helper_on_stress_books() {
     }
 }
 
+#[cfg(feature = "capture-fixtures")]
 fn captured_anchor_sequences(path_id: u64) -> Vec<IntV3TickRangeSequence> {
     let content = crate::solve::fixtures::read_fixture(crate::solve::fixtures::fixture_path(
         "concentrated_liquidity_capture_offline.jsonl",
@@ -558,10 +562,12 @@ fn captured_anchor_sequences(path_id: u64) -> Vec<IntV3TickRangeSequence> {
     sequences_from_capture_row(&row)
 }
 
+#[cfg(feature = "capture-fixtures")]
 fn sequences_from_capture_row(row: &serde_json::Value) -> Vec<IntV3TickRangeSequence> {
     crate::solve::capture::parse_capture_hops(row["hops"].as_array().unwrap()).unwrap()
 }
 
+#[cfg(feature = "capture-fixtures")]
 fn truncate_sequences(
     seqs: &[IntV3TickRangeSequence],
     limits: &[usize],
@@ -575,6 +581,7 @@ fn truncate_sequences(
         .collect()
 }
 
+#[cfg(feature = "capture-fixtures")]
 fn solve_with_section_telemetry(refs: &[&IntV3TickRangeSequence]) -> (WalkOutcome, WalkNsCensus) {
     let prepared: Vec<_> = refs
         .iter()
@@ -593,11 +600,14 @@ fn solve_with_section_telemetry(refs: &[&IntV3TickRangeSequence]) -> (WalkOutcom
     (outcome, telemetry.drain_ns())
 }
 
+#[cfg(feature = "capture-fixtures")]
 fn assert_mobius_matches_brent(
     label: &str,
     seqs: &[IntV3TickRangeSequence],
     require_telemetry: bool,
 ) {
+    #[cfg(not(feature = "telemetry"))]
+    let _ = require_telemetry;
     let refs: Vec<&IntV3TickRangeSequence> = seqs.iter().collect();
     #[cfg(feature = "telemetry")]
     let (walk, ns) = solve_with_section_telemetry(&refs);
@@ -650,6 +660,7 @@ fn assert_mobius_matches_brent(
     );
 }
 
+#[cfg(feature = "capture-fixtures")]
 #[test]
 fn captured_anchor_path4_mobius_matches_brent() {
     let full = captured_anchor_sequences(4);
@@ -658,6 +669,7 @@ fn captured_anchor_path4_mobius_matches_brent() {
     assert_mobius_matches_brent("path 4 uncut", &full, true);
 }
 
+#[cfg(feature = "capture-fixtures")]
 #[test]
 fn captured_anchor_path105_mobius_matches_brent() {
     let full = captured_anchor_sequences(105);
